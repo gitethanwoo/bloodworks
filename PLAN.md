@@ -124,12 +124,13 @@ app/<next> (robotic actuator & hardware benchmarks)
 ### Phase 4 — The Hero Hardware Benchmark (M4: Full Robotic Actuator Module)
 **Goal:** Deliver an undeniable, load-bearing, multi-process electromechanical assembly built and verified end-to-end in Bloodworks.
 
-- [ ] **Complete ~18-part parametric actuator (`app/actuator`):**
+- [x] **Complete ~18-part parametric actuator (`app/actuator`):**
   - Motor mount (NEMA 17 / 5010 BLDC), planetary or cycloidal reduction stage, dual-bearing output carrier, bolted split housing, encoder cap, cable exit channel, full standard fastener & bearing BOM.
-- [ ] **Coupled engineering verification suite:**
+- [x] **Coupled engineering verification suite:**
   - All 11 `app/sconce`-grade assembly checks (manifoldness, thin walls, contacts, clearances, wire path, assembly insertion order, tool access, thread engagement) **plus** 3D structural FEA under rated output torque (e.g., `15 N·m`) + radial cantilever load **plus** process-specific DFM (`FDM` and `3-axis CNC` targets).
-- [ ] **Automated deliverable bundle:** Multi-part STEP assembly, per-part STEP/STL/3MF, BOM JSON/CSV, orthographic/section/exploded/stress-heatmap drawings, and full `CLEAN` verification report.
+- [x] **Automated deliverable bundle:** Multi-part STEP assembly, per-part STEP/STL/3MF, BOM JSON/CSV, orthographic/section/exploded/stress-heatmap drawings, and full `CLEAN` verification report.
 - [ ] **Physical Reality Oracle:** Print/machine the parts, bolt together with off-the-shelf bearings & fasteners, and torque-test under load.
+- **Status:** built as `app/actuator`: ratio 64 in two steel planetary stages, 15 N m with 200 N sideways, 99 parts, 1.9 kg. Both motors with both housings pass all their checks, and Open CASCADE reads every part as a valid solid with no overlap but press fits, inserts and threads. Weak points: the motor has only 1.16 times the torque it needs, by a figure from memory; lost motion is 19 minutes of arc as drawn but 32 in the worst case, over the limit of 30, which is a note and not a failure. Not covered: fatigue, wear, heat, shock, and the strength of the rear housing, mount and cap. Sizes of bought parts are from memory: `report.txt` lists what a buyer must check. Still open: the SolidWorks check and a real build.
 
 ---
 
@@ -137,11 +138,11 @@ app/<next> (robotic actuator & hardware benchmarks)
 **Goal:** Demonstrate what desktop GUI CAD fundamentally cannot do: massive parallel headless exploration and self-correcting hardware redesign.
 
 - [ ] **Unified Agent CLI (`app/bw`):** also `inspect`, `compare` and `draw`, for any STEP file. Open: `verify` with a load case.
-  - [ ] (`bw bracket` and the enclosure have it; the gear stage only takes `KEY=VALUE`, the sconce nothing) `--params --json` & `--set KEY=VALUE` live sweeps without recompiling.
+  - [ ] (`bw bracket`, the enclosure and the actuator have it; the gear stage only takes `KEY=VALUE`, the sconce nothing) `--params --json` & `--set KEY=VALUE` live sweeps without recompiling.
   - [x] `bw catalog "<query>" --json` self-discoverable API/material/fastener/DFM search.
   - [x] `bw pick FILE X,Y,Z` spatial probe returning semantic face tag, local wall thickness, clearance, and Von Mises stress at any point.
   - [x] `bw verify FILE` returning `CLEAN` or structured, machine-actionable defect diagnostics (exact violating feature, delta to fix, affected parameter).
-- [ ] **Closed-loop optimization benchmark:**
+- [ ] **Closed-loop optimization benchmark:** (`app/actuator --quick` is the ground for it; its failed checks name the part, not yet the parameter)
   - Given a cold spec change (*"switch motor from NEMA 17 to 5010 BLDC, increase gear ratio from 5:1 to 12:1, switch housing from PETG-CF to 6061-T6 3-axis CNC, minimize mass while keeping SF ≥ 2.5 and 0 DFM/assembly violations"*), agents sweep candidates in parallel, converge automatically via structured diagnostics, and output manufacturing-ready STEP + BOM + FEA + drawings in minutes with zero human clicking.
 - [ ] **Optional GPU acceleration (`pkg/gpu` / Metal):** Accelerate high-res shaded/heatmap renders and parallel SDF/ray queries when desired while keeping all CPU verifiers 100% deterministic.
 
