@@ -27,6 +27,7 @@
 - `Handle` — A hole in one closed surface; `Health.holes` adds them up without the voids
 - `Walls` — Every place where a solid is thinner than a limit
 - `Sketch` — Outline of lines and arcs to extrude, revolve or sweep
+- `Sketch.Ramp` — How a groove's floor rises to the surface: `Curved` or `Straight`
 - `Facets` — Whether the flats of a round lie inside it (`Under`) or outside (`Over`, for cutters)
 - `Face` — True face of a `Brep`, named by its `Surface`
 - `Tri` — Oriented triangle indexing into `Solid.verts`

@@ -49,8 +49,8 @@ app/<next> (robotic actuator & hardware benchmarks)
 
 - [x] **Git baseline:** Create clean initial commit on `main`/`master` capturing the verified `238/238` green state.
 - [ ] **Resolve open items #4–#7 in [app/sconce/ENGINE_NOTES.md](app/sconce/ENGINE_NOTES.md):**
-  - [ ] `#4`: Add straight vs. curved groove fade mode and allow fading across multi-segment outlines.
-  - [ ] `#5`: Switch smooth sweep spline parameterization to chord-length spacing so uneven point intervals do not overshoot or spuriously refuse valid paths.
+  - [x] `#4`: Add straight vs. curved groove fade mode and allow fading across multi-segment outlines.
+  - [x] `#5`: Switch smooth sweep spline parameterization to chord-length spacing so uneven point intervals do not overshoot or spuriously refuse valid paths.
   - [x] `#6`: Add a direct blind-hole full-depth seating query alongside `passage`.
   - [x] `#7`: Add through-hole count to `Health`, per-part tags on render `Face`s, customizable drawing palettes, hidden-vs-visible mark styling, and reusable part-group lists.
 - [x] **Unify onto `bw.solid` + `bw.step`:**

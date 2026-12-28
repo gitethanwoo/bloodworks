@@ -50,7 +50,8 @@ Build the sconce, check it and draw it:
 
 ```sh
 blood build sconce.main -o ./target/sconce
-./target/sconce ./output/sconce   # exit 0 passed, 3 differs from its drawings only, 1 fault
+# exit 0 passed, 3 differs from its drawings only, 1 fault or not complete, as without --photos DIR
+./target/sconce ./output/sconce
 ```
 
 See [PLAN.md](PLAN.md), [ARCHITECTURE.md](ARCHITECTURE.md), [GLOSSARY.md](GLOSSARY.md), and [AGENTS.md](AGENTS.md).

@@ -40,6 +40,16 @@ later. The floor was cut at the same fraction of its length as the outline, so o
 with a corner 0.002 mm off the ramp. The STEP export found it: the corner was not on both surfaces. Now the floor is cut at the
 point beside the outline, and the channel is 5.338 mm from the end of the flute instead of 5.349.
 
+**4. A groove could fade only within its last edge, and only in a curve.** `ramp: .Straight` rises at one slope and cuts away
+half; `.Curved`, the default, is the parabola as before. A fade is measured along the outline and crosses as many edges of that
+name as it needs, with one face for each. The sconce still uses the curve.
+
+**5. A smooth sweep swung out where the points were uneven.** A step longer than its neighbour is taken for a straight run, and
+no step is entered faster than its length allows. After 100 mm, steps of 50 mm and a corner of 0.3 rad the bar dips 0.66 mm
+instead of 1.09, and steps of 10 and 15 mm build. Spacing by chord length or its square root was compared: both swing out
+further. Even points give the same curve as before. Where a path bends, put the points about evenly. `Sketch.curve` still wants
+even points.
+
 **6. Asking whether something fits all the way into a blind hole.** `passage` called a blind hole not clear, and there was no
 short way to ask. `seating` pushes a round pin straight in and tells whether it gets to its depth with a wall round its tip,
 what it lands on, how much room is left, and the thickest pin that would fit. For a path that bends, `Passage.reaches` says
@@ -53,15 +63,9 @@ off the plane of a cut are dashed, and the drawing says so. A `Group` keeps part
 
 ## Falls short
 
-**4. A groove can fade only within its last edge, and only in a curve.** An outline traced from a photo has short edges, so
-a fade of 12 mm along 5 mm lines is refused. The message is clear. In the arm the last edge happens to be long enough. The
-curve costs brass: 5.35 mm over the channel where a straight end leaves 5.94, and the floor of the flute is up to 0.634 mm
-off the drawing. A choice between the two would do.
-
-**5. A smooth sweep swings out where the points are uneven.** After a step of 100 mm, steps of 50 mm make the bar dip
-1.1 mm below its path without a word. Steps of 15 mm or less are refused, because of a bend with a radius of less than 1 mm
-that nobody drew, so the message is hard to understand. Spacing the curve by the distance between the points should help
-(not tried). Meanwhile `wire_line` in `outlines.blood` puts points in between on the straight runs.
+**5. STEP export refuses some sharp-edged bars.** Along a smooth path with long runs between its points, `trace` can fail with
+"no curve fits", for uneven and for evenly spaced points. Likely cause, not verified: `spline_through` in
+`pkg/step/curve.blood` puts its joints at equal fractions, not where the bend of the path changes.
 
 **7. What is left of it.** `walls` leaves out the 2 mm front edge of the bracket's spigot, between two chamfers. That is within
 its documented limit of 50 degrees, but such an edge is worth a finding.

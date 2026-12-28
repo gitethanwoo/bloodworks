@@ -31,7 +31,7 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### The solid engine (`pkg/solid`, `bw.solid`)
 - **Scope (implemented):** A `Solid` is a closed triangle mesh in which every triangle names its true surface: a plane, cylinder, cone, ball or ring, or a `Patch` of cubic pieces for drawn curves, smooth sweeps and slanting corners. `combine` joins, cuts and intersects; it refuses with `Error.Stuck` rather than return a wrong answer. Sketches, extrude, revolve, sweep, stacks and chamfers; wall thickness, clearance, passage, insertion and section checks; drawings and path-traced pictures.
-- **Limits:** curved surfaces are cut as facets. No fillets, lofts, shells or constraint solver. A smooth sweep through unevenly spaced points can swing off its path.
+- **Limits:** curved surfaces are cut as facets. No fillets, lofts, shells or constraint solver. A smooth sweep still dips a little at a real corner between long steps.
 - **House rules still open:** index sentinels (`PLN_NONE`, `CHK_NONE`) and the `pln_`, `chk_` and `shapes_` name prefixes.
 
 ### True solids and STEP (`pkg/step`, `bw.step`)
