@@ -1,0 +1,236 @@
+/// Inner corners that stand upright in a setup: how tight, how deep, and what they lie between.
+///
+/// A corner is where two true surfaces meet at an angle, or a hollow round between them. The edges between the facets of one
+/// surface are none. A corner that another setup can cut, with one of its faces as the floor, does not count.
+///
+/// Not seen: corners that lean more than 10 degrees from the tool, corners between free forms that curve tightly without
+/// being round, and inner corners that lie across every setup, such as the bottom of a V, which need a tool of that shape.
+namespace bw.dfm
+
+/// One inner corner, or one round hole.
+struct Corner {
+    /// Nothing if it is sharp.
+    radius: Option<f64>
+    /// All the way round, or nearly: a drill makes it.
+    hole: bool
+    /// Its own piece of face, if it has one, and those beside it.
+    pieces: Vec<u64>
+    faces: Vec<str>
+    at: bw.solid.V3
+    /// Setups that it is open to and stands upright in.
+    from: Vec<bw.solid.V3>
+    depth: f64
+}
+
+/// cos 10 degrees and sin 10 degrees.
+const UPRIGHT: f64 = 0.984807753012208
+const LEVEL: f64 = 0.17364817766693
+
+/// Holes go further round than this, in radians: 190 degrees.
+const WRAPPED: f64 = 3.316
+
+/// A round face that is hollow, about its axis.
+struct Hollowed { piece: u64, tri: u64, origin: bw.solid.V3, axis: bw.solid.V3, radius: f64, lo: f64, hi: f64, turn: f64, mid: bw.solid.V3 }
+
+/// Every piece of a cylinder that has the material outside it.
+fn Shape.hollowed(s: Shape) -> Vec<Hollowed> {
+    let members: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(s.pieces, [])
+    for i in 0..s.tris.len() { if !s.is_sliver(i) { members[s.piece[i]].push(i) } }
+    let out: Vec<Hollowed> = []
+    for k in 0..s.pieces {
+        if members[k].is_empty() { continue }
+        let first = members[k][0]
+        let .Cylinder { origin, axis, radius } = s.kind(first) else { continue }
+        let w = axis.unit()
+        if off_axis(s.centre(first).sub(origin), w).dot(s.normal[first]) > 0.0 { continue }
+        let (u, v) = beside(w)
+        let (lo, hi) = (1e300f64, -1e300f64)
+        let spans: Vec<(f64, f64)> = []
+        for i in members[k] {
+            let c = s.centre(i).sub(origin)
+            let base = c.dot(v).atan2(c.dot(u))
+            let (from, to) = (0.0f64, 0.0f64)
+            for m in corners(s.tris[i]) {
+                let q = s.verts[m].sub(origin)
+                lo = lo.min(q.dot(w))
+                hi = hi.max(q.dot(w))
+                let turn = wrapped(q.dot(v).atan2(q.dot(u)) - base)
+                from = from.min(turn)
+                to = to.max(turn)
+            }
+            let start = wrapped(base + from) + std.f64.PI
+            let end = start + to - from
+            // Cut where the count starts again.
+            spans.push((start, end.min(std.f64.TAU)))
+            if end > std.f64.TAU { spans.push((0.0, end - std.f64.TAU)) }
+        }
+        spans.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        // The arc is what is left of the circle without its widest gap.
+        let (reach, gap, after) = (spans[0].1, 0.0f64, 0.0f64)
+        for x in spans {
+            if x.0 - reach > gap {
+                gap = x.0 - reach
+                after = x.0
+            }
+            reach = reach.max(x.1)
+        }
+        let round = spans[0].0 + std.f64.TAU - reach
+        if round > gap {
+            gap = round
+            after = spans[0].0
+        }
+        let turn = std.f64.TAU - gap
+        let (sin, cos) = (after + 0.5 * turn - std.f64.PI).sin_cos()
+        out.push(Hollowed { piece: k, tri: first, origin, axis: w, radius, lo, hi, turn, mid: u.scale(cos).add(v.scale(sin)) })
+    }
+    out
+}
+
+/// The same angle from -pi to pi.
+fn wrapped(x: f64) -> f64 { x - std.f64.TAU * (x / std.f64.TAU).round() }
+
+/// Corners and holes that stand upright in some setup that they are open to, and that no other setup can cut better.
+fn Shape.upright_corners(s: Shape, setups: Vec<bw.solid.V3>) -> Vec<Corner> {
+    let out: Vec<Corner> = []
+    let flanks: Vec<Set<u64>> = Vec.filled<Set<u64>>(s.pieces, Set.new())
+    for h in 0..s.mates.len() {
+        let (i, j) = (h / 3, s.across[h])
+        if s.piece[i] != s.piece[j] { let _ = flanks[s.piece[i]].insert(s.piece[j]) }
+    }
+    for x in s.hollowed() {
+        // Less than this is only a trace of a round.
+        if x.turn < 0.05 { continue }
+        let hole = x.turn > WRAPPED
+        let from: Vec<bw.solid.V3> = []
+        for d in setups {
+            let along = d.dot(x.axis)
+            if along.abs() < UPRIGHT { continue }
+            // From the far end, a little inside, beside the wall or in the middle of a hole.
+            let low = if along > 0.0 { x.lo } else { x.hi }
+            let deep = low + (0.5 * (x.lo + x.hi) - low) * 0.02
+            let p = x.origin.add(x.axis.scale(deep)).add(x.mid.scale(if hole { 0.0 } else { 0.9 * x.radius - 2.0 * s.slack }))
+            if s.is_open(p, d) { from.push(d) }
+        }
+        if from.is_empty() { continue }
+        let half = 0.5 * x.turn
+        let wall = x.origin.add(x.axis.scale(0.5 * (x.lo + x.hi))).add(x.mid.scale(x.radius))
+        if !hole && setups.any({ d =>
+            // The whole round faces this setup, which lies across it: a floor with a rounded edge.
+            let lean = 0.0 - x.mid.dot(d)
+            d.dot(x.axis).abs() < LEVEL && lean > 0.0 && lean.min(1.0).acos() + half < 0.5 * std.f64.PI + 0.01 && s.is_open(wall.sub(x.mid.scale(0.1 * x.radius + 2.0 * s.slack)), d)
+        }) { continue }
+        let pieces: Vec<u64> = [x.piece]
+        let faces: Vec<str> = [s.name(x.tri)]
+        if !hole {
+            for i in 0..s.tris.len() {
+                let q = s.piece[i]
+                if !flanks[x.piece].contains(q) || pieces.contains(q) || s.is_sliver(i) || s.normal[i].dot(x.axis).abs() > LEVEL { continue }
+                pieces.push(q)
+                note(mut faces, s.on[s.face[i]].name)
+            }
+        }
+        let at = if hole { x.origin.add(x.axis.scale(0.5 * (x.lo + x.hi))) } else { wall }
+        out.push(Corner { radius: .Some(x.radius), hole, pieces, faces, at, depth: depth_from(from, x.hi - x.lo), from })
+    }
+    for x in s.sharp_corners(setups) { out.push(x.clone()) }
+    out
+}
+
+/// Something open to both sides is cut half from either.
+fn depth_from(from: Vec<bw.solid.V3>, whole: f64) -> f64 {
+    for a in from { for b in from { if a.dot(b) < 0.0 - UPRIGHT { return 0.5 * whole } } }
+    whole
+}
+
+/// A sharp inner edge, and the two pieces of face beside it.
+struct Crease { a: u64, b: u64, i: u64, j: u64, at: bw.solid.V3, way: bw.solid.V3, lo: f64, hi: f64 }
+
+fn Shape.sharp_corners(s: Shape, setups: Vec<bw.solid.V3>) -> Vec<Corner> {
+    let creases: Vec<Crease> = []
+    for h in 0..s.mates.len() {
+        let (i, j) = (h / 3, s.across[h])
+        if s.is_sliver(i) || i >= j || s.piece[i] == s.piece[j] || s.face[i] == s.face[j] { continue }
+        let c = corners(s.tris[i])
+        let (p, q) = (s.verts[c[h % 3]], s.verts[c[(h % 3 + 1) % 3]])
+        let way = q.sub(p).unit()
+        if !setups.any({ d => d.dot(way).abs() > UPRIGHT }) { continue }
+        let mid = p.add(q).scale(0.5)
+        let (m, n) = (s.out_at(i, mid), s.out_at(j, mid))
+        // Where a round runs smoothly into a flat, facets that stop short of the line leave a small angle.
+        let slack = 0.26 + s.stray(i) + s.stray(j)
+        if m.cross(n).dot(way).atan2(m.dot(n)) > 0.0 - slack { continue }
+        let (a, b) = if s.piece[i] < s.piece[j] { (s.piece[i], s.piece[j]) } else { (s.piece[j], s.piece[i]) }
+        let (x, y) = (p.dot(way), q.dot(way))
+        let same = creases.find_index({ e => e.a == a && e.b == b && off_axis(p.sub(e.at), e.way).length() < 1e-3 + 2.0 * s.slack && e.way.dot(way).abs() > UPRIGHT })
+        if same is .Some(k) {
+            let (u, v) = (p.dot(creases[k].way), q.dot(creases[k].way))
+            creases[k].lo = creases[k].lo.min(u).min(v)
+            creases[k].hi = creases[k].hi.max(u).max(v)
+        } else { creases.push(Crease { a, b, i, j, at: p, way, lo: x, hi: y }) }
+    }
+    let out: Vec<Corner> = []
+    for e in creases {
+        let long = e.hi - e.lo
+        if long <= 4.0 * s.slack + 1e-3 { continue }
+        let (m, n) = (s.out_at(e.i, e.at), s.out_at(e.j, e.at))
+        let clear = m.add(n).unit().scale(0.02 + 4.0 * s.slack)
+        let middle = slid(e.at, e.way, 0.5 * (e.lo + e.hi))
+        let from: Vec<bw.solid.V3> = []
+        for d in setups {
+            let along = d.dot(e.way)
+            if along.abs() < UPRIGHT { continue }
+            let low = if along > 0.0 { e.lo + 0.01 * long } else { e.hi - 0.01 * long }
+            if s.is_open(slid(e.at, e.way, low).add(clear), d) { from.push(d) }
+        }
+        if from.is_empty() { continue }
+        // An endmill cuts it sharp with its end on one face and its side on the other.
+        if setups.any({ d => (m.dot(d) > UPRIGHT && n.dot(d).abs() < LEVEL || n.dot(d) > UPRIGHT && m.dot(d).abs() < LEVEL) && s.is_open(middle.add(clear), d) }) { continue }
+        let faces: Vec<str> = [s.name(e.i)]
+        note(mut faces, s.on[s.face[e.j]].name)
+        out.push(Corner { radius: .None, hole: false, pieces: [e.a, e.b], faces, at: middle, depth: depth_from(from, long), from })
+    }
+    out
+}
+
+/// `p` moved along `way` until it is `t` along it.
+fn slid(p: bw.solid.V3, way: bw.solid.V3, t: f64) -> bw.solid.V3 { p.add(way.scale(t - p.dot(way))) }
+
+/// The angle by which a facet of a round face can be off at its edge.
+fn Shape.stray(s: Shape, i: u64) -> f64 {
+    let r = roundness(s.kind(i), s.kind(i)).max(radius_at(s.kind(i), s.centre(i)))
+    if r > 0.0 { 2.0 * (2.0 * s.slack / r).sqrt().min(0.4) } else { 0.0 }
+}
+
+/// Upright walls that face each other over open space, closer than `limit`.
+struct Channel { wide: f64, depth: f64, at: bw.solid.V3, pieces: Vec<u64>, faces: Vec<str> }
+
+fn Shape.channels(s: Shape, setups: Vec<bw.solid.V3>, limit: f64, mut unseen: Vec<str>) -> Vec<Channel> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let hollow = Vec.filled<bool>(s.pieces, false)
+    for x in s.hollowed() { hollow[x.piece] = true }
+    let out: Vec<Channel> = []
+    for t in s.narrow_gaps(limit, mut unseen)? {
+        let p = t.pinch
+        // Holes and rounded corners are looked at as such. Round grooves have a hollow side and one that is not.
+        let round = s.kind(p.i) is .Cylinder { .. } && s.kind(p.j) is .Cylinder { .. } && s.piece[p.i] != s.piece[p.j] && hollow[s.piece[p.i]] != hollow[s.piece[p.j]]
+        if (hollow[s.piece[p.i]] || hollow[s.piece[p.j]]) && !round { continue }
+        let way = p.to.sub(p.from).unit()
+        let at = middle_of(p)
+        let depth: Option<f64> = .None
+        for d in setups {
+            if way.dot(d).abs() > LEVEL || s.out_at(p.i, p.from).dot(d).abs() > LEVEL || s.out_at(p.j, p.to).dot(d).abs() > LEVEL { continue }
+            if !s.is_open(at, d) { continue }
+            let (a, b) = (s.reach(s.piece[p.i], d), s.reach(s.piece[p.j], d))
+            let top = a.1.min(b.1)
+            let low = a.0.max(b.0)
+            if s.first_hit(at, d.scale(-1.0)) is .Some(floor) { low = low.max(at.dot(d) - floor) }
+            let deep = if setups.any({ e => e.dot(d) < 0.0 - UPRIGHT }) && s.is_open(at, d.scale(-1.0)) { 0.5 * (top - low) } else { top - low }
+            if deep < (depth ?? 1e300) { depth = .Some(deep) }
+        }
+        let .Some(deep) = depth else { continue }
+        let pieces: Vec<u64> = [s.piece[p.i], s.piece[p.j]]
+        let faces: Vec<str> = [s.name(p.i)]
+        note(mut faces, s.on[s.face[p.j]].name)
+        out.push(Channel { wide: p.wide, depth: deep, at, pieces, faces })
+    }
+    out
+}

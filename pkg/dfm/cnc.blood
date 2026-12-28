@@ -1,0 +1,112 @@
+/// Can this be milled with three axes from the given setups?
+///
+///     let report = bw.dfm.check_cnc(part, bw.dfm.CncRules { endmill_mm: 6.0 }, [bw.solid.V3.Z, bw.solid.V3.X])?
+///
+/// The files `sight`, `corners` and `thickness` say what each check does not see. Not looked at at all: how the part is held,
+/// drafts and slopes that a flat endmill leaves in steps, tolerances, threads and burrs.
+namespace bw.dfm
+
+/// Checks one solid. Each setup is the direction from the part to the tool: `V3.Z` mills from above. Refuses a solid that is
+/// not sound.
+pub fn check_cnc(s: bw.solid.Solid, rules: CncRules, setups: [bw.solid.V3]) -> Report needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if !(rules.endmill_mm > 0.0 && rules.endmill_mm < 1e6) { fail refused("endmill_mm must be more than 0 mm") }
+    if !(rules.max_depth_ratio > 0.0 && rules.max_drill_ratio > 0.0) { fail refused("max_depth_ratio and max_drill_ratio must be more than 0") }
+    if !(rules.min_wall_mm >= 0.0 && rules.min_wall_mm < 1e6) { fail refused("min_wall_mm must be 0 or more mm") }
+    if setups.len() == 0 { fail refused("give at least one setup direction, from the part to the tool") }
+    let ways: Vec<bw.solid.V3> = []
+    for d in setups {
+        if !(d.length() > 1e-9 && d.length() < 1e9) { fail refused("a setup has no direction") }
+        ways.push(d.unit())
+    }
+    let shape = sound(s, "the part")?
+    let out = Report { findings: [], unseen: [] }
+    let free: Vec<str> = []
+    for i in 0..shape.tris.len() { if shape.kind(i) is .Free { note(mut free, shape.on[shape.face[i]].name) } }
+    if !free.is_empty() { out.unseen.push("${quoted(free)} have no true surface that is known here, so inner corners on them are not looked for") }
+
+    for x in shape.shades(ways, rules.seat_is_stock) {
+        let share: Map<u64, f64> = Map.new()
+        for i in x.tris { share.insert(shape.face[i], (share.lookup(shape.face[i]) ?? 0.0) + shape.size[i]) }
+        let order = share.entries()
+        order.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
+        let faces: Vec<str> = []
+        for e in order { note(mut faces, shape.on[e.0].name) }
+        let text = "No tool reaches ${mm(x.area)} mm2 of ${quoted(faces)}, for example at ${place(x.at)}, from any of the ${ways.len()} setups. Open it up, add a setup that sees it, or split the part."
+        out.findings.push(Finding { rule: .Undercut, part: 0, faces, at: x.at, value: x.area, limit: 0.0, text })
+    }
+    shape.report_corners(rules, ways, mut out)?
+    for t in shape.thin_walls(s, rules.min_wall_mm, mut out.unseen)? { shape.report_wall(0, t, rules.min_wall_mm, mut out) }
+    out
+}
+
+/// A place that needs a long tool, and the thickest one that fits there.
+struct Deep { depth: f64, tool: f64, at: bw.solid.V3, pieces: Vec<u64>, faces: Vec<str> }
+
+fn Shape.report_corners(s: Shape, rules: CncRules, setups: Vec<bw.solid.V3>, mut out: Report) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let tool = rules.endmill_mm
+    let deep: Vec<Deep> = []
+    let slots: Set<u64> = Set.new()
+    // The deepest slot there can be says how wide a slot still matters.
+    let tall: f64 = 0.0
+    for d in setups {
+        let (lo, hi) = (1e300f64, -1e300f64)
+        for p in s.verts {
+            lo = lo.min(p.dot(d))
+            hi = hi.max(p.dot(d))
+        }
+        tall = tall.max(hi - lo)
+    }
+    for c in s.channels(setups, tool.max(tall / rules.max_depth_ratio), mut out.unseen)? {
+        if c.wide < tool - 1e-6 {
+            for p in c.pieces { let _ = slots.insert(p) }
+            let text = "The slot at ${place(c.at)} between ${quoted(c.faces)} is ${mm(c.wide)} mm wide. The endmill is ${mm(tool)} mm: widen the slot, or use a thinner endmill."
+            out.findings.push(Finding { rule: .NarrowSlot, part: 0, faces: c.faces.clone(), at: c.at, value: c.wide, limit: tool, text })
+        } else { deep.push(Deep { depth: c.depth, tool: c.wide, at: c.at, pieces: c.pieces.clone(), faces: c.faces.clone() }) }
+    }
+    for c in s.upright_corners(setups) {
+        let r = c.radius ?? 0.0
+        if c.hole {
+            let limit = rules.max_drill_ratio * 2.0 * r
+            if c.depth > limit + 1e-6 {
+                let text = "The hole ${quoted(c.faces)} at ${place(c.at)} is ${mm(c.depth)} mm deep from the side it is drilled from. A drill of ${mm(2.0 * r)} mm goes ${mm(limit)} mm deep: make the hole wider or shorter, or drill from both ends."
+                out.findings.push(Finding { rule: .DeepHole, part: 0, faces: c.faces.clone(), at: c.at, value: c.depth, limit, text })
+            }
+            continue
+        }
+        // The corners of a slot that is too narrow are the same defect.
+        if c.pieces.any({ p => slots.contains(p) }) { continue }
+        if r < 0.5 * tool - 1e-6 {
+            let what = if c.radius is .Some(_) { "has a radius of ${mm(r)} mm" } else { "is sharp" }
+            let text = "The upright inner corner at ${place(c.at)}, ${quoted(c.faces)}, $what. An endmill of ${mm(tool)} mm leaves at least ${mm(0.5 * tool)} mm: round the corner to that or more, or use a thinner endmill."
+            out.findings.push(Finding { rule: .InnerCorner, part: 0, faces: c.faces.clone(), at: c.at, value: r, limit: 0.5 * tool, text })
+        }
+        deep.push(Deep { depth: c.depth, tool: tool.max(2.0 * r), at: c.at, pieces: c.pieces.clone(), faces: c.faces.clone() })
+    }
+    let bad = [x.clone() for x in deep if x.depth > rules.max_depth_ratio * x.tool + 1e-6]
+    // All corners of one pocket share its walls. The one that asks most of the tool speaks for them.
+    bad.sort_by { a, b =>
+        let (x, y) = (a.depth / a.tool, b.depth / b.tool)
+        if x > y { .Less } else if x < y { .Greater } else { .Equal }
+    }
+    let used = Vec.filled<bool>(bad.len(), false)
+    for first in 0..bad.len() {
+        if used[first] { continue }
+        let pieces = bad[first].pieces.clone()
+        let faces = bad[first].faces.clone()
+        let more = true
+        while more {
+            more = false
+            for k in first..bad.len() {
+                if used[k] || !bad[k].pieces.any({ p => pieces.contains(p) }) { continue }
+                used[k] = true
+                more = true
+                for p in bad[k].pieces { pieces.push(p) }
+                for f in bad[k].faces { note(mut faces, f) }
+            }
+        }
+        let x = bad[first]
+        let limit = rules.max_depth_ratio * x.tool
+        let text = "The pocket at ${place(x.at)} between ${quoted(faces)} is ${mm(x.depth)} mm deep. No tool thicker than ${mm(x.tool)} mm fits its corners, and that one goes ${mm(limit)} mm deep: make the pocket shallower, or its corners or slot wider."
+        out.findings.push(Finding { rule: .DeepPocket, part: 0, faces, at: x.at, value: x.depth, limit, text })
+    }
+}
