@@ -100,3 +100,102 @@ test "a sweep that would run into itself is refused" {
     let outside = Sketch.rect(width: 2.0, depth: 4.0, at: (0.0, -4.0)).sweep(path: corner, bend: 2.0)?
     check_shape(outside)
 }
+
+/// The middle line of a smooth sweep: the centres of a thin square bar's cross sections.
+priv fn shape_middle(move path: Vec<V3>) -> Vec<V3> fails { Error } {
+    let bar = Sketch.rect(width: 0.2, depth: 0.2).sweep(path: path, tolerance: 0.001)?
+    let out: Vec<V3> = []
+    for k in 0..bar.verts.len() / 4 {
+        let sum = ORIGIN
+        for m in 0..4 { sum = sum.add(bar.verts[4 * k + m]) }
+        out.push(sum.scale(0.25))
+    }
+    out
+}
+
+test "a long run before short steps stays straight" {
+    // 100 mm straight, a quarter bend of 30 mm drawn in short steps, and 100 mm straight again.
+    for (steps, slack) in [(3u64, 0.06f64), (5, 0.012), (9, 0.002)] {
+        let path: Vec<V3> = [ORIGIN]
+        for k in 0..steps + 1 {
+            let (s, c) = (std.f64.PI * 0.5 * k.to_f64() / steps.to_f64()).sin_cos()
+            path.push(v3(100.0 + 30.0 * s, 0.0, 30.0 - 30.0 * c))
+        }
+        path.push(v3(130.0, 0.0, 130.0))
+        for p in shape_middle(path.clone())? {
+            let off = if p.x < 100.0 { p.z } else if p.z > 30.0 { p.x - 130.0 } else { v3(p.x - 100.0, 0.0, p.z - 30.0).length() - 30.0 }
+            if off.abs() > slack { std.test.fail_msg("with $steps steps it is $off mm off the path at ${shapes_place(p)}") }
+        }
+        let pipe = Solid.pipe(path: path, radius: 8.0, facets: .Even)?
+        check_shape(pipe)
+        check_shape_volume(pipe, 64.0 * std.f64.PI * (200.0 + 15.0 * std.f64.PI), 2e-3)
+    }
+}
+
+test "a long run swings out no further than even short steps would" {
+    // Then a corner of 0.3 rad. The curve leaves its last point at a slope: a cubic dips 4/27 of what it leaves that point with.
+    let (up, on) = 0.3f64.sin_cos()
+    for step in [100.0f64, 50.0, 25.0, 15.0, 10.0] {
+        let path: Vec<V3> = [ORIGIN]
+        for k in 0..5 { path.push(v3(100.0 + step * k.to_f64() * on, 0.0, step * k.to_f64() * up)) }
+        let low: f64 = 0.0
+        for p in shape_middle(path.clone())? { low = low.min(p.z) }
+        let want = 4.0 / 27.0 * up * 0.5 * (100.0 + step) * step * step / (10000.0 + step * step)
+        if (low + want).abs() > 0.002 { std.test.fail_msg("after steps of $step mm it dips $low mm, not $want") }
+        assert want < 4.0 / 27.0 * up * 0.5 * step + 1e-9
+        check_shape(Solid.pipe(path: path, radius: 1.9)?)
+    }
+}
+
+test "even steps give the same curve as in an outline" {
+    let knots: Vec<V3> = []
+    for k in 0..9 {
+        let (s, c) = (0.4 * k.to_f64()).sin_cos()
+        knots.push(v3(40.0 * c, 40.0 * s, 5.0 * k.to_f64()))
+    }
+    let even = ShapesEdge { kind: .Curve, a: knots[0], b: knots[8], knots: knots.clone() }
+    let path = ShapesEdge { uneven: true, ..even.clone() }
+    for k in 0..81 {
+        let t = k.to_f64() / 80.0
+        assert even.at(t).sub(path.at(t)).length() < 1e-12 && even.heading(t).sub(path.heading(t)).length() < 1e-12
+    }
+}
+
+test "the true surfaces of a smooth sweep keep their distance from an uneven path" {
+    // A flat path, so a bar 4 mm high keeps 2 mm from it, above and below, and its sides stay flat.
+    // The facets may stray 0.01 mm; the true surfaces ten times less.
+    let path: Vec<V3> = [ORIGIN, v3(100.0, 0.0, 0.0), v3(110.0, 0.0, 2.0), v3(118.0, 0.0, 8.0), v3(122.0, 0.0, 17.0), v3(122.0, 0.0, 90.0)]
+    let line = ShapesEdge { kind: .Curve, a: path[0], b: path[5], knots: path.clone(), uneven: true }
+    let bar = Sketch.rect(width: 6.0, depth: 4.0).sweep(path: path)?
+    let seen: u64 = 0
+    for f in bar.faces {
+        let .Some(patch) = f.patch.clone() else { continue }
+        let (u0, u1) = (patch.us[0], patch.us[patch.us.len() - 1])
+        let long = patch.vs[patch.vs.len() - 1]
+        for k in 0..101 {
+            for u in [u0, u1] {
+                // A seam, where two sides meet.
+                let q = patch.at(u, long * k.to_f64() / 100.0).p
+                let near: f64 = 1e9
+                let best: f64 = 0.0
+                for m in 0..501 {
+                    let far = line.at(m.to_f64() / 500.0).sub(q).length()
+                    if far < near {
+                        near = far
+                        best = m.to_f64() / 500.0
+                    }
+                }
+                for _ in 0..30 {
+                    let (p, d) = (line.at(best), line.slope(best))
+                    best = (best + q.sub(p).dot(d) / d.dot(d)).clamp(0.0, 1.0)
+                }
+                let off = line.at(best).sub(q)
+                if (off.y.abs() - 3.0).abs() > 1e-9 || (off.x.hypot(off.z) - 2.0).abs() > 1e-3 {
+                    std.test.fail_msg("${f.name} is ${off.y} and ${off.x.hypot(off.z)} mm from the path at ${shapes_place(q)}")
+                }
+                seen += 1
+            }
+        }
+    }
+    assert seen == 4 * 202
+}
