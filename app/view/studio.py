@@ -108,6 +108,25 @@ def paint(name, colour, rough, brushed):
     return g.m
 
 
+def wood(name, colour, way):
+    """Oiled, with the grain along `way`."""
+    g = Mat(name, colour, .42)
+    long = [.05 if k == way else 1 for k in range(3)]
+    ring, pore = g.noise(48, 7, g.along(long), .5), g.noise(620, 2, g.along([.03 if k == way else 1 for k in range(3)]))
+    g.put(g.p, 'Base Color', g.ramp(g.sum('ADD', g.sum('MULTIPLY', ring, .8), g.sum('MULTIPLY', pore, .2)), [(at, tuple(c * k for c in colour)) for at, k in ((.3, .42), (.45, .85), (.55, 1.1), (.7, 1.7))]))
+    g.put(g.p, 'Roughness', g.span(pore, .3, .7, .5, .33)); g.put(g.p, 'Normal', g.bump(pore, .0001, .5))
+    return g.m
+
+
+def leaf():
+    """Waxy above, and the light comes through."""
+    g = Mat('Leaf', (.03, .1, .028), .3)
+    tint = g.ramp(g.noise(9, 3), [(.3, (.014, .058, .018)), (.55, (.034, .115, .03)), (.75, (.085, .19, .045))])
+    g.put(g.p, 'Base Color', tint); through = g.node('BsdfTranslucent'); g.put(through, 'Color', (.16, .36, .05))
+    g.put(g.p, 'Normal', g.bump(g.noise(70, 2), .0006, .35)); g.put(g.out, 0, g.blend(g.p.outputs[0], through.outputs[0], .22))
+    return g.m
+
+
 FINISHES = {
     'satin': lambda: brass('Brass, drawn', False), 'brass': lambda: brass('Brass, turned', True), 'glass': glass, 'lamp': lit,
     'white': lambda: Mat('Porcelain', (.79, .75, .66), .2).m, 'rubber': lambda: Mat('Rubber', (.02, .02, .02), .6).m,
@@ -173,6 +192,60 @@ def leaves(towards, material):
     o.visible_camera = o.visible_glossy = o.visible_transmission = False
 
 
+def turned(name, at, outline, material, around=48):
+    """A shape from the lathe: `outline` is (radius, height) from the bottom to the top."""
+    points = [(q * cos(k * tau / around), q * sin(k * tau / around), z) for q, z in outline for k in range(around)]
+    m = mesh(name, points, [(n * around + k, n * around + (k + 1) % around, (n + 1) * around + (k + 1) % around, (n + 1) * around + k) for n in range(len(outline) - 1) for k in range(around)])
+    m.polygons.foreach_set('use_smooth', np.ones(len(m.polygons), bool)); m.set_sharp_from_angle(angle=radians(35))
+    o = thing(name, m, material); o.location = at
+    return o
+
+
+TOP, FLOOR = -.47, -1.22  # the desk stands right under the rail
+
+
+def desk():
+    along, up = wood('Walnut', (.098, .052, .029), 0), wood('Walnut, upright', (.088, .046, .026), 2)
+    slab('Desk top', (0, .335, TOP - .014), (1.36, .6, .028), along, .004)
+    slab('Desk frame', (0, .335, TOP - .088), (1.22, .5, .12), along, .002)
+    knob = brass('Brass, knobs', True)
+    for side in (-1, 1):
+        slab('Drawer', (side * .3, .589, TOP - .088), (.56, .012, .096), along, .002)
+        o = turned('Knob', (side * .3, .595, TOP - .088), [(0, 0), (.006, 0), (.005, .01), (.011, .016), (.012, .021), (.008, .026), (0, .027)], knob, 32); o.rotation_euler.x = -pi / 2
+        for y in (.095, .575):
+            # A leg gets thinner towards the floor.
+            a, b, high = .024, .014, TOP - .028
+            thing('Leg', mesh('Leg', [(side * .605 + i * w, y + j * w, z) for w, z in ((b, FLOOR), (a, high)) for i, j in ((-1, -1), (1, -1), (1, 1), (-1, 1))], [(3, 2, 1, 0), (4, 5, 6, 7), *((k, (k + 1) % 4, (k + 1) % 4 + 4, k + 4) for k in range(4))]), up)
+
+
+def plant(at):
+    """A rubber plant in a glazed pot: three stems, with leaves that go round them."""
+    r = random.Random(12); pot = Mat('Glaze', (.62, .57, .48), .28)
+    pot.put(pot.p, 'Base Color', pot.ramp(pot.noise(60, 4), [(.3, (.42, .37, .29)), (.55, (.66, .61, .52)), (.8, (.74, .7, .62))]))
+    turned('Pot', at, [(0, 0), (.058, 0), (.063, .004), (.074, .05), (.083, .11), (.088, .15), (.092, .152), (.0925, .163), (.088, .166), (.081, .164), (.079, .14), (0, .14)], pot.m)
+    turned('Soil', at + Vector((0, 0, .001)), [(.0805, .147), (.05, .152), (0, .154)], Mat('Soil', (.022, .014, .009), .95).m)
+    points, faces, stem, tubes = [], [], [], []
+    for s in range(3):
+        turn = s * tau / 3 + .5; foot = at + Vector((.022 * cos(turn), .022 * sin(turn), .148)); lean = Vector((cos(turn), sin(turn), 0)) * (.09 + .03 * s); high = (.36, .3, .24)[s]
+        line = lambda t: foot + lean * t * t + Vector((0, 0, high * t))
+        first = len(stem)
+        for k in range(9): stem += [line(k / 8) + Vector((cos(q * tau / 8), sin(q * tau / 8), 0)) * (.0048 - .0028 * k / 8) for q in range(8)]
+        tubes += [(first + k * 8 + q, first + k * 8 + (q + 1) % 8, first + k * 8 + 8 + (q + 1) % 8, first + k * 8 + 8 + q) for k in range(8) for q in range(8)]
+        count = (17, 14, 12)[s]
+        for n in range(count):
+            t = .2 + .8 * n / (count - 1); way = turn + n * 2.4 + r.uniform(-.25, .25); long = (.18 - .06 * t) * r.uniform(.88, 1.12); wide = long * .28
+            out, across = Vector((cos(way), sin(way), 0)), Vector((-sin(way), cos(way), 0)); rise = .45 + .75 * t + r.uniform(-.12, .12); p = line(t); k0 = len(points)
+            # From the stem to the tip it bends down, and its two halves stand up from the middle.
+            for k in range(13):
+                u = k / 12; half = wide * max(0, sin(pi * min(1, max(0, (u - .14) / .86)) ** .82)) if u > .14 else .0012
+                bend = rise - 1.25 * u; p = p + (out * cos(bend) + Vector((0, 0, sin(bend)))) * long / 12
+                over = Vector((0, 0, cos(bend))) - out * sin(bend)
+                points += [p + across * half * q + over * abs(q) ** 1.4 * half * .3 for q in (-1, -.5, 0, .5, 1)]
+            faces += [(k0 + k * 5 + q, k0 + k * 5 + q + 1, k0 + k * 5 + q + 6, k0 + k * 5 + q + 5) for k in range(12) for q in range(4)]
+    for name, m, material in (('Stems', mesh('Stems', stem, tubes), Mat('Stem', (.07, .06, .025), .6).m), ('Foliage', mesh('Foliage', points, faces), leaf())):
+        m.polygons.foreach_set('use_smooth', np.ones(len(m.polygons), bool)); thing(name, m, material)
+
+
 def room():
     """Everything hangs on one empty thing, so that the wall can step back."""
     first = set(bpy.data.objects)
@@ -182,6 +255,8 @@ def room():
     for side in (-1, 1):
         slab('Stile', (side * .365, .006, .3), (.056, .012, 1.42), trim, .001); moulding('Panel', side * .76, .3, .68, 1.3, trim)
     slab('Rail', (0, .01, -.42), (60, .021, .07), trim, .002); slab('Cap', (0, .021, -.385), (60, .042, .013), ridge, .002)
+    slab('Floor', (0, 10, FLOOR - .02), (60, 20.2, .04), wood('Floor', (.13, .078, .045), 0)); slab('Skirting', (0, .011, FLOOR + .07), (60, .022, .14), trim, .004)
+    desk(); plant(Vector((-.45, .3, TOP)))
     sun = Vector((1, .7, .36))
     light('SUN', sun, (0, 0, 0), 8, (1, .68, .37))
     leaves(sun, trim)
