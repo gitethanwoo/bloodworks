@@ -6,21 +6,26 @@ struct Seam { left: u64, right: u64, convex: bool, smooth: bool, run: Vec<u64> }
 
 /// How a rounding ends: a row of places across it from the left face to the right one, the corners there, and any further
 /// corners between them.
-struct End { at: Vec<(f64, f64)>, corners: Vec<u64>, between: Vec<Vec<u64>> }
+struct End { at: Vec<(f64, f64)>, corners: Vec<u64>, between: Vec<Vec<u64>>, over: Option<Over> = .None }
 
 /// One edge to be rounded.
 struct Bend { edge: u64, what: str, roll: Roll, start: Option<End> = .None, stop: Option<End> = .None }
 
-/// A line still to be drawn on the face that a rounding runs out through.
+/// A line still to be drawn on the face that a rounding runs out through. Its end may have begun elsewhere: then the line goes from
+/// the last of the places `before` to `to`.
+struct Exit { bend: u64, at_start: bool, face: u64, before: Vec<(f64, f64, u64)>, to: Option<(f64, f64, u64)> = .None }
+
+/// A line still to be drawn on face `across`, where the face that a rounding ends at is cut into it: from the end of the rounding
+/// to the old corner. It belongs to the outline of a gain.
 @derive(Copy)
-struct Exit { bend: u64, at_start: bool, face: u64 }
+struct Spill { gain: u64, face: u64, across: u64, from: u64, corner: u64 }
 
 /// A bit of a face to be added where a rounding meets a wall: its outline, counter-clockwise or not.
 struct Gain { face: u64, ring: Vec<u64>, at: u64 }
 
 /// Part of a ball where three roundings meet. Each arc runs from one corner to the next. For flats it is a triangle, and `centre` is
 /// the corner that was there.
-struct Cap { name: str, centre: bw.solid.V3, convex: bool, arcs: Vec<Vec<u64>> }
+struct Cap { name: str, centre: bw.solid.V3, radius: f64 = 0.0, convex: bool, arcs: Vec<Vec<u64>> }
 
 struct Work {
     brep: bw.step.Brep
@@ -30,20 +35,20 @@ struct Work {
     bend_of: Map<u64, u64>
     exits: Vec<Exit>
     gains: Vec<Gain>
+    spills: Vec<Spill>
     caps: Vec<Cap>
     name: str
-    radius: f64
     tolerance: f64
     /// How many flats go across a rounding. The same for all, so that they fit where they meet.
     across: u64
-    /// The edges get flats this wide on either face, instead of roundings.
-    width: Option<f64> = .None
+    /// The edges get flats instead of roundings.
+    flat: bool
 }
 
 /// Faces that meet at less than this angle (its sine) go over into each other: there is no edge to round.
 const SMOOTH: f64 = 2e-3
 
-fn Work.new(s: bw.solid.Solid, name: str, radius: f64, tolerance: f64, width: Option<f64> = .None) -> Work fails { bw.solid.Error } {
+fn Work.new(s: bw.solid.Solid, name: str, tolerance: f64, flat: bool) -> Work fails { bw.solid.Error } {
     let brep = bw.step.trace(s)?
     let skin = Skin.of(s, brep)?
     let left = Vec.filled<u64>(brep.edges.len(), 0)
@@ -61,13 +66,16 @@ fn Work.new(s: bw.solid.Solid, name: str, radius: f64, tolerance: f64, width: Op
         seams.push(Seam { left: left[k], right: right[k], convex: fold > 0.0, smooth: fold.abs() < SMOOTH, run })
     }
     Work {
-        brep, skin, seams, bends: [], bend_of: Map.new(), exits: [], gains: [], caps: [], name: name.clone(), radius, tolerance, across: if width is .Some(_) { 1 } else { 3 }, width
+        brep, skin, seams, bends: [], bend_of: Map.new(), exits: [], gains: [], spills: [], caps: [], name: name.clone(), tolerance, across: if flat { 1 } else { 3 }, flat
     }
 }
 
 /// The sine of the angle by which the surface turns from one face to the other across an edge that runs `way`: positive where
 /// the metal turns away.
 fn Skin.fold(k: Skin, left: u64, right: u64, p: bw.solid.V3, way: bw.solid.V3) -> f64 { k.out(left, p).cross(k.out(right, p)).dot(way) }
+
+/// What a refusal calls an edge, and what its new face is called.
+fn Work.what(w: Work, edge: u64) -> str { "${w.name} between \"${w.title(w.seams[edge].left)}\" and \"${w.title(w.seams[edge].right)}\"" }
 
 fn Work.title(w: Work, face: u64) -> str { w.skin.on[face].name.clone() }
 
@@ -117,11 +125,24 @@ fn Work.chained(w: Work, chosen: Vec<u64>) -> Vec<u64> {
 }
 
 /// Sets the ball beside an edge.
-fn Work.take(mut w: Work, edge: u64) fails { bw.solid.Error } {
-    if w.width is .Some(wide) { return w.take_flat(edge, wide)? }
-    let seam = w.seams[edge].clone()
-    let what = "${w.name} between \"${w.title(seam.left)}\" and \"${w.title(seam.right)}\""
+fn Work.take(mut w: Work, pick: Pick) fails { bw.solid.Error } {
+    let edge = pick.edge
+    let radius: f64 = 0.0
+    let even = true
+    for m in pick.marks {
+        radius = radius.max(m.1)
+        if m.1 != pick.marks[0].1 { even = false }
+    }
     let e = w.brep.edges[edge].clone()
+    let sizes: Option<Sizes> = .None
+    if !even {
+        let z = Sizes.through([m.0 for m in pick.marks], [m.1 for m in pick.marks])
+        z.paced(e, w.brep.corners[e.from], w.brep.corners[e.to])
+        sizes = .Some(z)
+    }
+    if w.flat { return w.take_flat(edge, radius, sizes)? }
+    let seam = w.seams[edge].clone()
+    let what = w.what(edge)
     let (from, to) = (w.brep.corners[e.from], w.brep.corners[e.to])
     for f in [seam.left, seam.right] {
         let s = w.skin.on[f].clone()
@@ -136,22 +157,24 @@ fn Work.take(mut w: Work, edge: u64) fails { bw.solid.Error } {
         if (fold > 0.0) != seam.convex { fail refused("$what: the edge changes from an outer to an inner one near ${place(p)}") }
     }
     // An outer edge is rounded by a ball in the metal, an inner one by a ball outside.
-    let off = if seam.convex { 0.0 - w.radius } else { w.radius }
+    let off = if seam.convex { 0.0 - radius } else { radius }
     let roll = Roll {
         left: w.skin.on[seam.left].clone(), right: w.skin.on[seam.right].clone(), off_left: off * w.skin.hand[seam.left]
-        off_right: off * w.skin.hand[seam.right], radius: w.radius, convex: seam.convex, edge: e, from, to, length
+        off_right: off * w.skin.hand[seam.right], radius, convex: seam.convex, edge: e, from, to, length, sizes
     }
-    let step = 2.0 * (1.0 - (w.tolerance / w.radius).min(0.5)).acos()
     for k in 0..17 {
         let s = k.to_f64() / 16.0
         let near = roll.base(s).0
-        let .Some(b) = roll.at(s) else { fail refused("$what: no ball of ${w.radius} mm touches both faces near ${place(near)}; use a smaller radius") }
-        if !is_loose(roll.left, b.centre, w.radius) || !is_loose(roll.right, b.centre, w.radius) {
-            fail refused("$what: a face curves more tightly than the ball of ${w.radius} mm near ${place(near)}; use a smaller radius")
+        let size = roll.size(s)
+        let .Some(b) = roll.at(s) else { fail refused("$what: no ball of ${size} mm touches both faces near ${place(near)}; use a smaller radius") }
+        if !is_loose(roll.left, b.centre, size) || !is_loose(roll.right, b.centre, size) {
+            fail refused("$what: a face curves more tightly than the ball of ${size} mm near ${place(near)}; use a smaller radius")
         }
         if b.turn() > 3.05 { fail refused("$what: the edge is too sharp near ${place(near)}") }
+        let step = 2.0 * (1.0 - (w.tolerance / size).min(0.5)).acos()
         w.across = bw.solid.most(w.across, (b.turn() / step - 1e-9).ceil().to_u64())
     }
+    if roll.sizes is .Some(_) { roll.steady(what)? }
     w.bend_of.insert(edge, w.bends.len())
     w.bends.push(Bend { edge, what, roll })
 }
@@ -162,4 +185,19 @@ fn Work.set_end(mut w: Work, bend: u64, at_start: bool, move end: End) { if at_s
 fn Bend.spot(b: Bend, s: f64, v: f64) -> bw.solid.V3 fails { bw.solid.Error } {
     let .Some(p) = b.roll.spot(s, v) else { fail refused("${b.what}: the ball does not fit near ${place(b.roll.base(s).0)}; use a smaller radius") }
     p
+}
+
+/// A ball that grows or shrinks too fast for its edge would leave a surface with a fold in it.
+fn Roll.steady(r: Roll, what: str) fails { bw.solid.Error } {
+    let small: f64 = 1e-4
+    for k in 0..129 {
+        let s = k.to_f64() / 128.0
+        let quick = "$what: the size changes too fast near ${place(r.base(s).0)}; give it more room"
+        let .Some(b) = r.at(s) else { fail refused(quick) }
+        let way = r.heading(b, r.base(s).1)
+        for v in [0.0f64, 0.25, 0.5, 0.75, 1.0] {
+            let (.Some(p), .Some(q)) = (r.spot(s - small, v), r.spot(s + small, v)) else { fail refused(quick) }
+            if !(q.sub(p).dot(way) > 0.1 * small * r.length) { fail refused(quick) }
+        }
+    }
 }
