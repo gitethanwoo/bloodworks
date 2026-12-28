@@ -59,7 +59,7 @@ function letters(c, [x, y], text, hue) {
   c.strokeStyle = '#000c'; c.lineWidth = 5; c.strokeText(text, x, y); c.fillStyle = hue; c.fillText(text, x, y);
 }
 afterPaint = () => {
-  if (!restored && parts.length) { restored = true; try { marks = JSON.parse(localStorage.getItem(shelf())) || []; } catch { marks = []; } show(); tell(); }
+  if (!restored && parts.length) { restored = true; try { marks = JSON.parse(localStorage.getItem(shelf())) || []; } catch { marks = []; } show(); sendSoon(); }
   ink.width = canvas.width; ink.height = canvas.height; brush.scale(devicePixelRatio, devicePixelRatio);
   const r = rig();
   for (const m of marks) {
@@ -73,7 +73,7 @@ afterPaint = () => {
 // ---- the list of marks
 const shelf = () => `marks ${document.title}`;
 function set(next) { past.push(marks); future = []; marks = next; keep(); }
-function keep() { try { localStorage.setItem(shelf(), JSON.stringify(marks)); } catch { /* Without storage they last until the page closes. */ } show(); draw(); tell(); }
+function keep() { try { localStorage.setItem(shelf(), JSON.stringify(marks)); } catch { /* Without storage they last until the page closes. */ } show(); draw(); sendSoon(); }
 function undo() { if (past.length) { future.push(marks); marks = past.pop(); keep(); } }
 function redo() { if (future.length) { past.push(marks); marks = future.pop(); keep(); } }
 function show() {
@@ -150,10 +150,10 @@ note.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') finishNote()
 // ---- sending: every change goes to Claude by itself, once the hand has rested for a moment
 const REST = 1200, AGAIN = 3000, sentShelf = () => `sent ${document.title}`;
 let due = 0, sending = false;
-function tell(ms = REST) { clearTimeout(due); due = setTimeout(send, ms); }
+function sendSoon(ms = REST) { clearTimeout(due); due = setTimeout(send, ms); }
 function sent() { try { return localStorage.getItem(sentShelf()) || '[]'; } catch { return ''; } }
 async function send() {
-  if (live || !note.hidden || sending) return tell();
+  if (live || !note.hidden || sending) return sendSoon();
   const now = JSON.stringify(marks), say = text => { $('sent').textContent = text; };
   if (now === sent()) return say(marks.length ? 'Claude can see this' : '');
   sending = true; say('Sending');
@@ -170,7 +170,7 @@ async function send() {
     if (!got.ok) throw Error(got.status);
     try { localStorage.setItem(sentShelf(), now); } catch { /* Then a reload sends it once more. */ }
     if (now === JSON.stringify(marks)) say(marks.length ? 'Claude can see this' : '');
-  } catch { say('Not sent, trying again'); tell(AGAIN); }
+  } catch { say('Not sent, trying again'); sendSoon(AGAIN); }
   sending = false;
 }
 
