@@ -100,6 +100,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 **Exit Gate (M2 Artifact — Two-Piece Bolted Clamping Enclosure):**
 - Multi-part enclosure with alignment lip, heat-set inserts, PCB standoffs, counterbored bolts, and fillets — compiled for **both** FDM (`PETG-CF`) and 3-axis CNC (`6061-T6`) from one Blood source.
 - Zero interference across worst-case `±0.15 mm` tolerance stack, all DFM checks `CLEAN`, STEP passes SolidWorks `Import Diagnostics` with `0` faults.
+- **Status:** built as `app/enclosure`, and both versions pass their own checks. Open CASCADE 8 reads the STEP files as valid solids and finds only the overlaps that are meant: inserts, threads and the clamped cable. Still open: the SolidWorks import. The peak stress of the printed lid lies at a sharp seat edge and does not settle (safety factor 3.8, then 2.7 on a finer mesh); away from the screws it does (13).
 
 ---
 
