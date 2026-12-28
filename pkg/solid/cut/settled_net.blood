@@ -1,0 +1,322 @@
+/// Keeps the facets in order while `Solid.settled` moves their corners: turns edges over where that helps, and takes moves back
+/// where it does not.
+namespace bw.solid
+
+/// Two triangles pass through each other when it takes more than this to part them, in mm.
+const SETTLED_BITE: f64 = 1e-9
+
+/// A triangle that leans further than 60 degrees from the way it faced gets its edges turned over, if that helps.
+const SETTLED_LEAN: f64 = 0.5
+
+/// So many times room is made before moves are taken back.
+const SETTLED_ROUNDS: u64 = 4
+
+/// Neighbours whose directions multiply to less than this lie flat on each other, somewhat sooner than `Solid.inspect` says so.
+const SETTLED_FLAT: f64 = -0.99999999
+
+/// The triangles, linked as in `PlnMesh`. `was` is where the corners were, and `up` the way each triangle faced there. A corner in
+/// the middle of a round face is `loose`: it may be anywhere on that face. Its number is that of its point.
+struct SettledNet { was: Vec<V3>, start: Vec<u64>, ends: Vec<u64>, twin: Vec<u64>, mates: Vec<u64>, face: Vec<u64>, up: Vec<V3>, loose: Vec<Option<u64>>, all: Vec<TrueSurface> }
+
+fn SettledNet.of(s: Solid, mates: Vec<u64>, points: Vec<SettledPoint>, all: Vec<TrueSurface>) -> SettledNet {
+    let ends: Vec<u64> = Vec.with_capacity(3 * s.tris.len())
+    for t in s.tris { for v in chk_corners(t) { ends.push(v) } }
+    let n = SettledNet { was: s.verts.clone(), start: ends.clone(), ends, twin: mates.clone(), mates: mates.clone(), face: s.face.clone(), up: [], loose: Vec.filled<Option<u64>>(s.verts.len(), .None), all: all.clone() }
+    for k in 0..points.len() { if points[k].verts.len() == 1 && points[k].faces.len() == 1 { n.loose[points[k].verts[0]] = .Some(k) } }
+    n.up = [n.normal(n.was, t) for t in 0..s.tris.len()]
+    n
+}
+
+fn SettledNet.normal(n: SettledNet, verts: Vec<V3>, t: u64) -> V3 {
+    let a = verts[n.ends[3 * t]]
+    pln_fine_cross(verts[n.ends[3 * t + 1]].sub(a), verts[n.ends[3 * t + 2]].sub(a)).unit()
+}
+
+fn SettledNet.height(n: SettledNet, verts: Vec<V3>, t: u64) -> f64 { pln_height(verts[n.ends[3 * t]], verts[n.ends[3 * t + 1]], verts[n.ends[3 * t + 2]]) }
+
+/// 1 for a triangle that faces the way it did, 0 or less for one that has turned over, has no height left or lies flat on a neighbour.
+fn SettledNet.score(n: SettledNet, verts: Vec<V3>, t: u64) -> f64 {
+    let low = n.height(verts, t)
+    if low < SETTLED_BITE && low < n.height(n.was, t) { return -1.0 }
+    if n.is_flat_on(verts, t) { return -1.0 }
+    n.normal(verts, t).dot(n.up[t])
+}
+
+/// Whether a triangle has come to lie flat on a larger neighbour. A round face does so where all three corners of a triangle are on
+/// its edge with a plane: once they are exactly on it, a wall without thickness is left.
+fn SettledNet.is_flat_on(n: SettledNet, verts: Vec<V3>, t: u64) -> bool {
+    let now = n.normal(verts, t)
+    for h in 3 * t..3 * t + 3 {
+        let u = n.twin[h] / 3
+        if now.dot(n.normal(verts, u)) >= SETTLED_FLAT || n.up[t].dot(n.up[u]) < SETTLED_FLAT { continue }
+        let (own, other) = (n.size(t), n.size(u))
+        if own < other || (own == other && t < u) { return true }
+    }
+    false
+}
+
+/// Takes back moves until nothing is folded and nothing crosses. When all of them are taken back and no edge is turned over, the
+/// solid is what it was, so this ends, and never with something worse. Returns the points that were taken back.
+fn SettledNet.hold(mut n: SettledNet, mut verts: Vec<V3>, mut owner: Vec<Option<u64>>, points: Vec<SettledPoint>) -> Vec<u64> {
+    let (first_verts, first_owner, up) = (verts.clone(), owner.clone(), n.up.clone())
+    if n.hold_with(true, mut verts, mut owner, points) is .Some(held) { return held }
+    n.ends = n.start.clone()
+    n.twin = n.mates.clone()
+    n.up = move up
+    verts = move first_verts
+    owner = move first_owner
+    n.hold_with(false, mut verts, mut owner, points) ?? []
+}
+
+/// None when something is wrong that taking back moves does not help. That takes an edge that was turned over.
+fn SettledNet.hold_with(mut n: SettledNet, turning: bool, mut verts: Vec<V3>, mut owner: Vec<Option<u64>>, points: Vec<SettledPoint>) -> Option<Vec<u64>> {
+    let held: Vec<u64> = []
+    // Triangles that changed since they were last looked at.
+    let fresh: Vec<bool> = [owner[n.ends[3 * t]] is .Some(_) || owner[n.ends[3 * t + 1]] is .Some(_) || owner[n.ends[3 * t + 2]] is .Some(_) for t in 0..n.face.len()]
+    loop {
+        if turning {
+            n.turn_edges(verts, mut fresh)
+            for _ in 0..SETTLED_ROUNDS {
+                if !n.slide_loose(mut verts, mut owner, mut fresh) { break }
+                n.turn_edges(verts, mut fresh)
+            }
+        }
+        let back = Vec.filled<bool>(points.len(), false)
+        let bad: Vec<u64> = []
+        for t in 0..n.face.len() {
+            if !fresh[t] { continue }
+            if n.score(verts, t) <= 0.0 {
+                if n.culprit(verts, owner, t) is .Some(k) { back[k] = true } else { bad.push(t) }
+            } else if n.is_folded(verts, t) { bad.push(t) }
+        }
+        n.crossed(verts, fresh, mut bad)
+        for t in bad { if n.furthest(verts, owner, t) is .Some(k) { back[k] = true } }
+        if !back.contains(true) { return if bad.is_empty() { .Some(held) } else { .None } }
+        let still: Set<u64> = Set.new()
+        for k in 0..points.len() {
+            if !back[k] { continue }
+            held.push(k)
+            for v in points[k].verts {
+                verts[v] = n.was[v]
+                owner[v] = .None
+                // It must not go again, or this would never end.
+                n.loose[v] = .None
+                let _ = still.insert(v)
+            }
+        }
+        for t in 0..n.face.len() { fresh[t] = still.contains(n.ends[3 * t]) || still.contains(n.ends[3 * t + 1]) || still.contains(n.ends[3 * t + 2]) }
+        // Those that nothing was taken back for are still wrong.
+        for t in bad { fresh[t] = true }
+    }
+}
+
+/// Slides loose corners of bad triangles towards the middle of their neighbours, where that makes the worst triangle around them
+/// better. The true edge of a round face often runs just beyond a corner that was beside the edge of the flats.
+fn SettledNet.slide_loose(n: SettledNet, mut verts: Vec<V3>, mut owner: Vec<Option<u64>>, mut fresh: Vec<bool>) -> bool {
+    let any = false
+    for t in 0..n.face.len() {
+        if !fresh[t] || n.score(verts, t) >= SETTLED_LEAN { continue }
+        for h in 3 * t..3 * t + 3 {
+            let v = n.ends[h]
+            let .Some(k) = n.loose[v] else { continue }
+            let fan = n.fan(h)
+            let middle = ORIGIN
+            for u in fan { middle = middle.add(verts[n.ends[pln_next(u)]].scale(1.0 / fan.len().to_f64())) }
+            let from = verts[v]
+            let best = n.worst(verts, fan)
+            let to = from
+            for share in [1.0f64, 0.5, 0.25] {
+                let aim = from.add(middle.sub(from).scale(share))
+                let .Some((p, off)) = offset_meeting([n.all[n.face[t]].clone()], aim, middle.sub(from).length()) else { continue }
+                if off > OFFSET_MEET { continue }
+                verts[v] = p
+                let score = n.worst(verts, fan)
+                if score > best + 1e-3 {
+                    best = score
+                    to = p
+                }
+            }
+            verts[v] = to
+            if to.sub(from).length() == 0.0 { continue }
+            owner[v] = .Some(k)
+            for u in fan { fresh[u / 3] = true }
+            any = true
+        }
+    }
+    any
+}
+
+/// The edges that leave the corner where edge h starts.
+fn SettledNet.fan(n: SettledNet, h: u64) -> Vec<u64> {
+    let out: Vec<u64> = [h]
+    let at = n.twin[pln_prev(h)]
+    while at != h {
+        out.push(at)
+        at = n.twin[pln_prev(at)]
+    }
+    out
+}
+
+fn SettledNet.worst(n: SettledNet, verts: Vec<V3>, fan: Vec<u64>) -> f64 {
+    let low: f64 = 1.0
+    for u in fan { low = low.min(n.score(verts, u / 3)) }
+    low
+}
+
+/// The one move of a triangle's corners that has to be taken back to put it right, if one is enough.
+fn SettledNet.culprit(n: SettledNet, verts: Vec<V3>, owner: Vec<Option<u64>>, t: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let top: f64 = 0.0
+    for i in 0..3 {
+        let .Some(k) = owner[n.ends[3 * t + i]] else { continue }
+        let c = [verts[n.ends[3 * t]], verts[n.ends[3 * t + 1]], verts[n.ends[3 * t + 2]]]
+        c[i] = n.was[n.ends[3 * t + i]]
+        let score = pln_fine_cross(c[1].sub(c[0]), c[2].sub(c[0])).unit().dot(n.up[t])
+        if score > top && pln_height(c[0], c[1], c[2]) >= SETTLED_BITE {
+            top = score
+            best = .Some(k)
+        }
+    }
+    best
+}
+
+/// The corner of a triangle that moved most. One at a time, as the others may stay.
+fn SettledNet.furthest(n: SettledNet, verts: Vec<V3>, owner: Vec<Option<u64>>, t: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far: f64 = -1.0
+    for i in 3 * t..3 * t + 3 {
+        let v = n.ends[i]
+        let moved = verts[v].sub(n.was[v]).length()
+        if owner[v] is .Some(k) && moved > far {
+            far = moved
+            best = .Some(k)
+        }
+    }
+    best
+}
+
+/// Turns over edges inside a face where that makes the worse of the two triangles beside it face more nearly the right way.
+fn SettledNet.turn_edges(mut n: SettledNet, verts: Vec<V3>, mut fresh: Vec<bool>) {
+    let todo: Vec<u64> = [t for t in 0..n.face.len() if fresh[t] && n.score(verts, t) < SETTLED_LEAN]
+    let budget = 64 * todo.len()
+    while budget > 0 && todo.try_pop() is .Some(t) {
+        budget -= 1
+        let own = n.score(verts, t)
+        if own >= SETTLED_LEAN { continue }
+        let best: Option<u64> = .None
+        let gain: f64 = 1e-6
+        for h in 3 * t..3 * t + 3 {
+            let better = n.gain(verts, h, own)
+            if better > gain {
+                gain = better
+                best = .Some(h)
+            }
+        }
+        let .Some(h) = best else { continue }
+        let g = n.twin[h]
+        let up = n.shared_up(h)
+        pln_turn_over(mut n.ends, mut n.twin, h)
+        for u in [h / 3, g / 3] {
+            n.up[u] = up
+            fresh[u] = true
+            // A neighbour that could not be helped before may be now.
+            for x in 3 * u..3 * u + 3 { todo.push(n.twin[x] / 3) }
+            todo.push(u)
+        }
+    }
+}
+
+/// The way two neighbours faced together.
+fn SettledNet.shared_up(n: SettledNet, h: u64) -> V3 {
+    let g = n.twin[h]
+    n.up[h / 3].scale(n.size(h / 3)).add(n.up[g / 3].scale(n.size(g / 3))).unit()
+}
+
+/// Twice the area that a triangle had.
+fn SettledNet.size(n: SettledNet, t: u64) -> f64 {
+    let a = n.was[n.ends[3 * t]]
+    n.was[n.ends[3 * t + 1]].sub(a).cross(n.was[n.ends[3 * t + 2]].sub(a)).length()
+}
+
+/// How much better the worse triangle at edge h gets by turning the edge over. 0 when it cannot turn.
+fn SettledNet.gain(n: SettledNet, verts: Vec<V3>, h: u64, own: f64) -> f64 {
+    let g = n.twin[h]
+    if n.face[h / 3] != n.face[g / 3] || n.up[h / 3].dot(n.up[g / 3]) <= 0.0 { return 0.0 }
+    let (a, b, m, c) = (n.ends[h], n.ends[g], n.ends[pln_prev(h)], n.ends[pln_prev(g)])
+    if m == c { return 0.0 }
+    let up = n.shared_up(h)
+    let after: f64 = 1.0
+    for (p, q, r) in [(a, c, m), (b, m, c)] {
+        if pln_height(verts[p], verts[q], verts[r]) < SETTLED_BITE { return 0.0 }
+        after = after.min(pln_fine_cross(verts[q].sub(verts[p]), verts[r].sub(verts[p])).unit().dot(up))
+    }
+    let better = after - own.min(n.score(verts, g / 3))
+    if better <= 0.0 { return 0.0 }
+    // No edge may be there twice.
+    let at = pln_prev(h)
+    loop {
+        if n.ends[pln_next(at)] == c { return 0.0 }
+        at = n.twin[pln_prev(at)]
+        if at == pln_prev(h) { break }
+    }
+    better
+}
+
+/// Whether moving its corners has folded a triangle onto a neighbour, or through it.
+fn SettledNet.is_folded(n: SettledNet, verts: Vec<V3>, t: u64) -> bool {
+    let (was, now) = (n.up[t], n.normal(verts, t))
+    for h in 3 * t..3 * t + 3 {
+        let g = n.twin[h]
+        let (old, new) = (n.up[g / 3], n.normal(verts, g / 3))
+        if now.dot(new) >= 0.0 { continue }
+        // Smooth before and folded now.
+        if was.dot(old) >= 0.0 && n.face[t] == n.face[g / 3] { return true }
+        // Two sides of a sharp edge that change places have passed through each other.
+        let (far, near) = (n.ends[pln_prev(g)], n.ends[h])
+        if was.dot(old) < 0.0 && was.dot(n.was[far].sub(n.was[near])) * now.dot(verts[far].sub(verts[near])) < 0.0 { return true }
+    }
+    false
+}
+
+fn SettledNet.tri(n: SettledNet, verts: Vec<V3>, t: u64) -> ChkTri { chk_tri(verts[n.ends[3 * t]], verts[n.ends[3 * t + 1]], verts[n.ends[3 * t + 2]], t) }
+
+/// Adds every triangle that runs through one of the `fresh` ones, and that one too, unless they did so before.
+fn SettledNet.crossed(n: SettledNet, verts: Vec<V3>, fresh: Vec<bool>, mut bad: Vec<u64>) {
+    let tree = chk_plant([n.tri(verts, t) for t in 0..n.face.len()])
+    for p in tree.tris {
+        if !fresh[p.id] { continue }
+        let box = p.box()
+        let at: u64 = 0
+        while at < tree.nodes.len() {
+            let node = tree.nodes[at]
+            if box.gap(node) > 0.0 {
+                at = node.skip
+                continue
+            }
+            for j in node.first..(node.first + node.count) {
+                let q = tree.tris[j]
+                if q.id == p.id || (fresh[q.id] && q.id < p.id) || n.common(p.id, q.id) >= 2 { continue }
+                let bite = p.bite(q)
+                if !(bite > SETTLED_BITE + 4.0 * (p.blur() + q.blur())) { continue }
+                // Crossed as much before anything moved. Triangles that were turned over were not there then.
+                let same = n.is_as_built(p.id) && n.is_as_built(q.id)
+                if same && n.tri(n.was, p.id).bite(n.tri(n.was, q.id)) >= bite { continue }
+                bad.push(p.id)
+                bad.push(q.id)
+            }
+            at += 1
+        }
+    }
+}
+
+fn SettledNet.is_as_built(n: SettledNet, t: u64) -> bool {
+    for i in 3 * t..3 * t + 3 { if n.ends[i] != n.start[i] { return false } }
+    true
+}
+
+/// How many corners two triangles share.
+fn SettledNet.common(n: SettledNet, t: u64, u: u64) -> u64 {
+    let count: u64 = 0
+    for i in 3 * t..3 * t + 3 { for j in 3 * u..3 * u + 3 { if n.ends[i] == n.ends[j] { count += 1 } } }
+    count
+}

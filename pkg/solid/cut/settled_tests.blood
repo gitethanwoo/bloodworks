@@ -1,0 +1,275 @@
+/// Corners on the true surfaces. Distances are worked out here from the numbers of each shape, not with the code under test.
+namespace bw.solid
+
+fn settled_ball(r: f64, tolerance: f64 = 0.01) -> Solid fails { Error } {
+    Sketch.start(0.0, 0.0 - r).arc((r, 0.0), (0.0, r)).revolve(name: "ball", tolerance: tolerance)?
+}
+
+fn settled_ring(out: f64, r: f64, tolerance: f64 = 0.01) -> Solid fails { Error } { Sketch.circle(radius: r, at: (out, 0.0)).revolve(name: "ring", tolerance: tolerance)? }
+
+fn settled_vase() -> Solid fails { Error } {
+    Sketch.start(0.0, 0.0).line(3.0, 0.0).curve([(6.0, 3.0), (4.0, 6.0), (5.0, 10.0)], name: "side").line(0.0, 10.0).revolve(name: "vase", at: v3(0.0, 0.0, -5.0), tolerance: 0.1)?
+}
+
+/// A block that takes away everything beyond a point, seen along `way`.
+fn settled_beyond(at: V3, way: V3) -> Solid fails { Error } { Solid.block(width: 80.0, depth: 80.0, height: 40.0, at: at, axis: way)? }
+
+/// How high along an axis a point is, and how far from it.
+fn settled_about(origin: V3, axis: V3, p: V3) -> (f64, f64) {
+    let q = p.sub(origin)
+    let h = q.dot(axis.unit())
+    (h, q.sub(axis.unit().scale(h)).length())
+}
+
+/// How far a point is off a surface. Of a patch, how far off the nearest of a fine net of its points it seems, by the slope there.
+fn settled_far(s: Surface, p: V3) -> f64 {
+    match s.kind {
+        .Plane { normal, offset } => (normal.dot(p) - offset).abs() / normal.length()
+        .Cylinder { origin, axis, radius } => (settled_about(origin, axis, p).1 - radius).abs()
+        .Cone { apex, axis, slope } => {
+            let (h, r) = settled_about(apex, axis, p)
+            (r - slope * axis.length() * h).abs() / (1.0 + slope * slope * axis.dot(axis)).sqrt()
+        }
+        .Sphere { centre, radius } => (p.sub(centre).length() - radius).abs()
+        .Torus { centre, spin, radius } => {
+            let (h, r) = settled_about(centre, spin, p)
+            let across = r - spin.length()
+            ((across * across + h * h).sqrt() - radius).abs()
+        }
+        .Free => {
+            let .Some(patch) = s.patch else { return 0.0 }
+            settled_far_patch(patch, p)
+        }
+    }
+}
+
+fn settled_step(x: f64, lo: f64, hi: f64, round: bool) -> f64 { if round { lo + (x - lo).rem_euclid(hi - lo) } else { x.clamp(lo, hi) } }
+
+/// Steps from the nearest corner of the pieces of a patch to whatever is closer, in ever smaller steps.
+fn settled_far_patch(patch: Patch, p: V3) -> f64 {
+    let best = std.f64.INFINITY
+    let (u, v) = (0.0f64, 0.0f64)
+    for a in patch.us {
+        for b in patch.vs {
+            let far = patch.at(a, b).p.sub(p).length()
+            if far < best {
+                best = far
+                u = a
+                v = b
+            }
+        }
+    }
+    let (lo_u, hi_u, lo_v, hi_v) = (patch.us[0], patch.us[patch.us.len() - 1], patch.vs[0], patch.vs[patch.vs.len() - 1])
+    let round_u = patch.at(lo_u, (lo_v + hi_v) * 0.5).p.sub(patch.at(hi_u, (lo_v + hi_v) * 0.5).p).length() < 1e-6
+    let round_v = patch.at((lo_u + hi_u) * 0.5, lo_v).p.sub(patch.at((lo_u + hi_u) * 0.5, hi_v).p).length() < 1e-6
+    let (wide_u, wide_v) = ((hi_u - lo_u) / patch.us.len().to_f64(), (hi_v - lo_v) / patch.vs.len().to_f64())
+    while wide_u > 1e-11 * (hi_u - lo_u) {
+        let better = false
+        for (i, j) in [(1.0f64, 0.0f64), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
+            // Round again where the patch closes.
+            let a = settled_step(u + i * wide_u, lo_u, hi_u, round_u)
+            let b = settled_step(v + j * wide_v, lo_v, hi_v, round_v)
+            let far = patch.at(a, b).p.sub(p).length()
+            if far < best {
+                best = far
+                u = a
+                v = b
+                better = true
+            }
+        }
+        if !better {
+            wide_u = wide_u * 0.5
+            wide_v = wide_v * 0.5
+        }
+    }
+    best
+}
+
+/// The furthest that a corner where two or more surfaces meet is off one of them.
+fn settled_worst(s: Solid, left: Vec<LeftCorner>) -> f64 {
+    let around = Vec.filled<Vec<u64>>(s.verts.len(), [])
+    for t in 0..s.tris.len() { for v in chk_corners(s.tris[t]) { if !around[v].contains(s.face[t]) { around[v].push(s.face[t]) } } }
+    let spared = Vec.filled<bool>(s.verts.len(), false)
+    for x in left { for v in 0..s.verts.len() { if s.verts[v].sub(x.at).length() == 0.0 { spared[v] = true } } }
+    let worst: f64 = 0.0
+    for v in 0..s.verts.len() { if around[v].len() > 1 && !spared[v] { for f in around[v] { worst = worst.max(settled_far(s.faces[f], s.verts[v])) } } }
+    worst
+}
+
+/// Settles a solid and checks that it is still the same thing, and that every corner is in place or listed.
+fn settled_checked(name: str, s: Solid) -> Settled needs { std.tasks.Tasks, std.test.Asserts } fails { Error } {
+    let d = s.settled()?
+    let (h, g) = (s.inspect(), d.solid.inspect())
+    if !h.sound || !g.sound || h.bodies != g.bodies || h.voids != g.voids || h.holes != g.holes || s.faces.len() != d.solid.faces.len() {
+        std.test.fail_msg("$name: sound ${h.sound} ${g.sound}, bodies ${h.bodies} ${g.bodies}, voids ${h.voids} ${g.voids}, ${g.flaw_count} flaws")
+    }
+    let off = settled_worst(d.solid, d.left)
+    if off > 1e-6 { std.test.fail_msg("$name: a corner is still $off mm off and not listed") }
+    d
+}
+
+/// The corner on both cuts that is nearest to a height.
+fn settled_near(s: Solid, z: f64) -> V3 {
+    let best = ORIGIN
+    for p in s.verts { if (p.x - 1.3).abs() < 1e-9 && (p.y - 0.7).abs() < 1e-9 && (p.z - z).abs() < (best.z - z).abs() { best = p } }
+    best
+}
+
+test "a corner of a ball with two cuts goes onto the ball" {
+    provide { std.tasks.PoolTasks } {
+        let s = settled_ball(5.0)?.cut(settled_beyond(v3(1.3, 0.0, 0.0), V3.X)?)?.cut(settled_beyond(v3(0.0, 0.7, 0.0), V3.Y)?)?
+        // The two cuts meet the ball above and below.
+        let high = (25.0f64 - 1.3 * 1.3 - 0.7 * 0.7).sqrt()
+        assert (settled_near(s, high).length() - 5.0).abs() > 1e-4
+        let d = settled_checked("ball", s)?
+        assert d.left.is_empty() && d.moved > 50 && d.furthest < 0.05
+        for z in [high, 0.0 - high] { assert settled_near(d.solid, z).sub(v3(1.3, 0.7, z)).length() < 1e-9 }
+    }
+}
+
+test "corners between round faces of every kind go onto both" {
+    provide { std.tasks.PoolTasks } {
+        let shapes = [("ball", settled_ball(5.0, 0.1)?), ("rod", Solid.cylinder(radius: 4.0, height: 12.0, centred: true, tolerance: 0.1)?), ("cone", Solid.cone(base_radius: 6.0, top_radius: 2.0, height: 10.0, at: v3(0.0, 0.0, -5.0), tolerance: 0.1)?), ("ring", settled_ring(5.0, 2.0, 0.1)?), ("vase", settled_vase()?)]
+        let (corners, left) = (0u64, 0u64)
+        for i in 0..shapes.len() {
+            for j in i..shapes.len() {
+                let other = shapes[j].1.rotated(axis: v3(0.3, 1.0, 0.2), degrees: 73.0)?.moved(v3(2.1, 1.3, 0.4))?
+                for op in [[Op.Join, Op.Cut, Op.Common][(i + 2 * j) % 3]] {
+                    let s = combine(shapes[i].1, other, op)?
+                    let name = "${shapes[i].0} and ${shapes[j].0}"
+                    if settled_worst(s, []) < 1e-3 { std.test.fail_msg("$name: nothing was off") }
+                    let d = settled_checked(name, s)?
+                    corners += d.moved + d.left.len()
+                    left += d.left.len()
+                }
+            }
+        }
+        // Few are left where they were, on facets as coarse as these.
+        assert left * 20 < corners
+    }
+}
+
+test "settled solids have the volume that the formula gives" {
+    provide { std.tasks.PoolTasks } {
+        let pi = std.f64.PI
+        let r: f64 = 5.0
+        let cases = [
+            ("cap", settled_ball(8.0)?.cut(settled_beyond(v3(0.0, 0.0, 3.0), v3(0.0, 0.0, -1.0))?)?, pi * 25.0 * (24.0 - 5.0) / 3.0)
+            ("drilled ball", settled_ball(8.0)?.cut(Solid.cylinder(radius: 3.0, height: 40.0, centred: true)?)?, 4.0 / 3.0 * pi * 55.0 * (55.0f64).sqrt())
+            ("two rods", Solid.cylinder(radius: r, height: 30.0, centred: true)?.common(Solid.cylinder(radius: r, height: 30.0, axis: V3.X, centred: true)?)?, 16.0 / 3.0 * r * r * r)
+            ("half ring", settled_ring(6.0, 2.0)?.cut(settled_beyond(ORIGIN, V3.X)?)?, pi * 6.0 * pi * 4.0)
+            ("cut cone", Solid.cone(base_radius: 6.0, top_radius: 0.0, height: 12.0)?.cut(settled_beyond(v3(0.0, 0.0, 8.0), V3.Z)?)?, pi * 144.0 - pi * 4.0 * 4.0 / 3.0)
+            ("two balls", settled_ball(5.0)?.common(settled_ball(5.0)?.moved(v3(6.0, 0.0, 0.0))?)?, 2.0 * pi * 4.0 * (15.0 - 2.0) / 3.0)
+        ]
+        for (name, s, want) in cases {
+            let d = settled_checked(name, s)?
+            assert d.left.is_empty()
+            let g = d.solid.inspect()
+            // The middle of a facet lies up to 0.01 mm inside a rod, and twice that inside a ball or ring, which bend both ways. A hole
+        // has its flats inside of its circle as well, and is smaller for it.
+            if (g.volume - want).abs() > 0.02 * g.area { std.test.fail_msg("$name: ${g.volume}, not $want") }
+        }
+    }
+}
+
+test "faces that only touch, share a plane or leave slivers stay sound" {
+    provide { std.tasks.PoolTasks } {
+        let rod = Solid.cylinder(radius: 4.0, height: 20.0, centred: true)?
+        let tools = [
+            ("same rod across", Solid.cylinder(radius: 4.0, height: 20.0, axis: V3.X, centred: true)?)
+            ("nearly the same rod across", Solid.cylinder(radius: 4.0001, height: 20.0, axis: V3.X, centred: true)?)
+            ("rod a hair inside", Solid.cylinder(radius: 2.0, height: 10.0, at: v3(1.9999, 0.0, 0.0), centred: true)?)
+            ("rod that touches inside", Solid.cylinder(radius: 2.0, height: 30.0, at: v3(2.0, 0.0, 0.0), centred: true)?)
+            ("rod with the same end", Solid.cylinder(radius: 2.0, height: 10.0, at: v3(3.0, 0.0, 0.0))?)
+            ("rod with the same axis", Solid.cylinder(radius: 4.0, height: 10.0, at: v3(0.0, 0.0, 5.0))?)
+            ("block that shaves", settled_beyond(v3(3.999, 0.0, 0.0), V3.X)?)
+            ("block that shaves flats only", settled_beyond(v3(3.995, 0.1, 0.0), v3(1.0, 0.01, 0.003))?)
+            ("ball that touches the end", settled_ball(3.0, 0.05)?.moved(v3(0.0, 0.0, 12.9999))?)
+            ("ball of the same radius", settled_ball(4.0, 0.05)?)
+            ("ring that touches", settled_ring(6.0, 2.0, 0.05)?)
+        ]
+        for (name, tool) in tools {
+            for op in [Op.Join, Op.Cut, Op.Common] {
+                let made = try combine(rod, tool, op)
+                if made is .Err(.Empty) { continue }
+                let s = made?
+                let _ = settled_checked(name, s)?
+            }
+        }
+    }
+}
+
+fn settled_random(mut r: std.rand.Rng) -> Solid fails { Error } {
+    let at = v3(r.range_f64(-6.0, 6.0), r.range_f64(-6.0, 6.0), r.range_f64(-6.0, 6.0))
+    let axis = v3(r.range_f64(-1.0, 1.0), r.range_f64(-1.0, 1.0), r.range_f64(-1.0, 1.0))
+    let size = r.range_f64(1.5, 4.0)
+    match r.below(5) {
+        0 => settled_ball(size, 0.1)?.moved(at)?
+        1 => Solid.cylinder(radius: size, height: 14.0, at: at, axis: axis, centred: true, tolerance: 0.1, facets: .Over)?
+        2 => Solid.cone(base_radius: size, top_radius: 0.5, height: 8.0, at: at, axis: axis, tolerance: 0.1)?
+        3 => Sketch.circle(radius: 1.0, at: (size + 1.0, 0.0)).revolve(at: at, axis: axis, tolerance: 0.1)?
+        _ => Solid.block(width: size, depth: 2.0 * size, height: 6.0, at: at, axis: axis)?
+    }
+}
+
+test "after a chain of twelve cuts and joins nothing but the corners changes" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        let s = Solid.block(width: 14.0, depth: 14.0, height: 12.0, corner: 2.0, centred: true, tolerance: 0.1)?
+        for k in 0..12 { s = combine(s, settled_random(mut r)?, if k % 2 == 0 { .Cut } else { .Join })? }
+        let d = settled_checked("chain", s)?
+        assert d.moved > 100 && d.left.len() * 4 < d.moved
+    }
+}
+
+test "a corner that has no true place, or no safe way there, stays and is listed" {
+    provide { std.tasks.PoolTasks } {
+        // The corners of these flats are outside of the rod. The block takes a little off some of them and never meets the rod.
+        let rod = Solid.cylinder(radius: 4.0, height: 10.0, tolerance: 0.1, facets: .Over)?
+        let corner = shapes_dir(std.f64.TAU / 32.0)
+        let shaved = rod.cut(settled_beyond(corner.scale(4.02), corner)?)?
+        let d = settled_checked("shaved rod", shaved)?
+        assert !d.left.is_empty()
+        for x in d.left {
+            assert shaved.verts[x.vert].sub(x.at).length() == 0.0 && d.solid.verts[x.vert].sub(x.at).length() == 0.0
+            assert x.reason != .Tight && x.off is .Some(off) && off > 0.0199
+        }
+        // Coarse facets, so that the true edge runs across some of them.
+        let tilted = Solid.cylinder(radius: 4.0, height: 12.0, centred: true, tolerance: 0.1)?.rotated(axis: v3(0.3, 1.0, 0.2), degrees: 73.0)?.moved(v3(2.1, 1.3, 0.4))?
+        let e = settled_checked("ball and rod", settled_ball(5.0, 0.1)?.common(tilted)?)?
+        assert !e.left.is_empty()
+        for x in e.left { assert e.solid.verts[x.vert].sub(x.at).length() == 0.0 && x.reason == .Tight }
+    }
+}
+
+test "what is made of the same facets fits until it is settled" {
+    provide { std.tasks.PoolTasks } {
+        // The reason that `combine` does not settle by itself.
+        let ball = settled_ball(8.0)?
+        let tool = Solid.cylinder(radius: 3.0, height: 40.0, at: v3(1.0, 0.5, 0.0), centred: true)?
+        let hole = ball.cut(tool)?
+        assert (try hole.common(tool)) is .Err(.Empty)
+        let whole = hole.join(ball.common(tool)?)?.inspect()
+        assert (whole.volume - ball.inspect().volume).abs() < 1e-8
+        // The rim of the settled hole is no longer on the flats of the tool.
+        assert hole.settled()?.solid.common(tool)?.tris.len() > 0
+    }
+}
+
+fn settled_alike(a: Solid, b: Solid) -> bool {
+    for v in 0..a.verts.len() { if a.verts[v].sub(b.verts[v]).length() != 0.0 { return false } }
+    for t in 0..a.tris.len() { if a.tris[t].a != b.tris[t].a || a.tris[t].b != b.tris[t].b || a.tris[t].c != b.tris[t].c { return false } }
+    true
+}
+
+test "settling leaves what has no round face, or is settled already, as it is" {
+    let box = Solid.block(width: 4.0, depth: 5.0, height: 6.0)?
+    let s = box.cut(box.moved(v3(1.0, 2.0, 3.0))?)?
+    let d = s.settled()?
+    assert d.moved == 0 && d.left.is_empty() && settled_alike(s, d.solid)
+    let once = settled_ball(5.0)?.cut(settled_beyond(v3(1.3, 0.0, 0.0), V3.X)?)?.settled()?
+    assert once.moved > 0 && once.solid.settled()?.moved == 0
+    let open = s.clone()
+    open.tris.truncate(open.tris.len() - 1)
+    assert (try open.settled()) is .Err(.BadInput { .. })
+}
