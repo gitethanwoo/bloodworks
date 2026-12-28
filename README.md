@@ -6,7 +6,7 @@ SolidWorks and traditional desktop CAD were built around a single human clicking
 
 ## Workspace Layout (Strict Compile-Time DAG)
 
-`bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.mass, bw.io, bw, sconce }`
+`bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.mass, bw.reuse, bw.io, bw, sconce }`
 
 `{ bw.math, bw.solid }` → `{ bw.dfm, bw.tet }`, `bw.solid` → `bw.kin`, `{ bw.math, bw.solid, bw.tet }` → `bw.fea`
 
@@ -22,6 +22,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `bw.blend` | `pkg/blend` | `caps: []` | Rolling-ball fillets, and chamfers, on edges named by their two faces |
 | `bw.shell` | `pkg/shell` | `caps: []` | Hollows a solid to one wall thickness, inward or outward, with chosen faces open |
 | `bw.mass` | `pkg/mass` | `caps: []` | Volume, area, centre and inertia from the true faces, with the doubt of each |
+| `bw.reuse` | `pkg/reuse` | `caps: []` | Keeps finished work under a name made of all that went into it, so that a change makes new only what it touches |
 | `bw.parts` | `pkg/parts` | `caps: []` | Metric screws, bearings, inserts and gears, and the holes and seats that fit them |
 | `bw.kin` | `pkg/kin` | `caps: []` | Sketch constraints solved to exact outlines, mates between named surfaces, gears and threads, sweeps of a joint with proven gaps, play, and tolerance stacks |
 | `bw.dfm` | `pkg/dfm` | `caps: []` | Layer 5: Checks for printing (FDM, SLA, SLS) and three-axis milling, with the faces, place and value of every finding |
@@ -84,7 +85,7 @@ blood build planetary.main --release -o ./target/planetary-stage
 ./target/planetary-stage ./output/planetary
 ```
 
-Build the desk fan, check it and draw it, which takes about a minute. `--params` lists the sizes, and `--no-pictures` is quicker. `mates.json` lists the mates, which STEP cannot hold:
+Build the desk fan, check it and draw it. `--params` lists the sizes, and `--no-pictures` is much quicker: some 5 seconds the first time. Slow results stay in `.kept` in the output folder, and the next run says on the error stream what it had to make new; `--fresh` makes everything new. `mates.json` lists the mates, which STEP cannot hold:
 
 ```sh
 blood build fan.main --release -o ./target/fan
