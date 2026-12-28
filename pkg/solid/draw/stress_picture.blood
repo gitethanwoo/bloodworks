@@ -1,0 +1,252 @@
+/// A part coloured by how hard it is stressed, or by any other value known at the nodes of its skin.
+namespace bw.solid
+
+/// How to draw a part coloured by a value.
+pub struct StressLook {
+    pub title: str = ""
+    /// What the numbers are, over the colour bar. A bar | starts a new line.
+    pub what: str = "von Mises|MPa"
+    /// The unit, after the value at the peak.
+    pub unit: str = "MPa"
+    /// Where the part is seen from. If left out, the corner that shows the peak best.
+    pub from: Option<V3> = .None
+    /// Where the colours end. Anything above is drawn in ink. Useful where a sharp corner has a peak without limit, or to
+    /// give several pictures one scale. The greatest value if left out.
+    pub top: Option<f64> = .None
+    /// Show only what lies around a place, this many mm across. Everything if left out.
+    pub zoom: Option<(V3, f64)> = .None
+    pub width: u64 = 1600
+    pub height: u64 = 1200
+}
+
+/// The corners to look from, those from above first.
+const STRESS_CORNERS: [V3; 8] = [
+    V3 { x: 0.55, y: 1.0, z: 0.5 }, V3 { x: -0.55, y: 1.0, z: 0.5 }, V3 { x: 0.55, y: -1.0, z: 0.5 }, V3 { x: -0.55, y: -1.0, z: 0.5 }
+    V3 { x: 0.55, y: 1.0, z: -0.5 }, V3 { x: -0.55, y: 1.0, z: -0.5 }, V3 { x: 0.55, y: -1.0, z: -0.5 }, V3 { x: -0.55, y: -1.0, z: -0.5 }
+]
+
+/// What one ray finds: the band its value falls in, and how squarely the light meets the surface.
+@derive(Copy)
+struct StressSeen { band: u64, light: f64 }
+
+/// What all rays share. `soft` is the way the surface faces at each node, or nothing where it has an edge.
+struct StressScene { eye: ChkEye, bodies: Vec<ChkBody>, tris: Vec<Tri>, values: Vec<f64>, soft: Vec<V3>, nodes: Vec<V3>, scale: StressScale }
+
+/// A picture of a closed skin, coloured by `values`, one for each of `nodes`. Between the corners of a triangle the value
+/// varies evenly. The greatest value on the skin is marked, dashed if it cannot be seen from there.
+pub fn stress_picture(nodes: [V3], tris: [Tri], values: [f64], look: StressLook = StressLook {}) -> Image needs { std.tasks.Tasks } fails { Error } {
+    if tris.is_empty() { fail Error.Empty }
+    if nodes.len() != values.len() { fail Error.BadInput { message: "there are ${nodes.len()} nodes but ${values.len()} values" } }
+    let (loose, normals): (Vec<ChkTri>, Vec<V3>) = ([], [])
+    let soft = Vec.filled<V3>(nodes.len(), ORIGIN)
+    let peak: Option<u64> = .None
+    let (least_value, greatest) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for i in 0..tris.len() {
+        let t = tris[i]
+        for v in [t.a, t.b, t.c] {
+            if v >= nodes.len() { fail Error.BadInput { message: "triangle $i names node $v, which does not exist" } }
+            if !values[v].is_finite() || !chk_in_reach(nodes[v]) { fail Error.BadInput { message: "node $v has no proper value or place" } }
+            least_value = chk_min(least_value, values[v])
+            if values[v] > greatest {
+                greatest = values[v]
+                peak = .Some(v)
+            }
+        }
+        let f = chk_tri(nodes[t.a], nodes[t.b], nodes[t.c], i)
+        let area = nodes[t.b].sub(nodes[t.a]).cross(nodes[t.c].sub(nodes[t.a]))
+        for v in [t.a, t.b, t.c] { soft[v] = soft[v].add(area) }
+        normals.push(f.n)
+        loose.push(f)
+    }
+    let .Some(worst) = peak else { fail Error.Empty }
+    let bodies: Vec<ChkBody> = [ChkBody { tree: chk_plant(loose), normals }]
+    let from = look.from ?? stress_corner(bodies, nodes[worst], soft[worst].unit())
+    if !chk_in_reach(from) || from.length() < 1e-12 { fail Error.BadInput { message: "a view needs a direction to look from" } }
+    if look.top is .Some(t) { if !(t > least_value) || !t.is_finite() { fail Error.BadInput { message: "the colours end at $t, but the least value is $least_value" } } }
+
+    if look.zoom is .Some(z) { if !chk_in_reach(z.0) || !(z.1 > 1e-6) || !z.1.is_finite() { fail Error.BadInput { message: "a zoom needs a place and a width above zero" } } }
+
+    let scale = StressScale.over(least_value, greatest, look.top)
+    let (im, frame, size) = chk_paper(look.width, look.height, look.title, "seen from ${chk_axis_of(from.unit()).0}", [])
+    let dot = size.to_f64()
+    let bar = frame.right.to_f64() - 62.0 * dot
+    frame.right = (bar - 12.0 * dot).to_u64()
+    frame.left = 12 * size
+    let eye = stress_eye(from, frame, nodes, tris, look.zoom)
+    im.stress_bar(scale, greatest, look.what, bar, frame.top.to_f64() + 4.0 * dot, frame.bottom.to_f64() - 6.0 * dot, size)
+    let scene = StressScene { eye, bodies, tris: tris.to_vec(), values: values.to_vec(), soft: stress_soft(tris, soft, bodies[0].normals), nodes: nodes.to_vec(), scale }
+    im.shoot_stress(scene, frame)
+    im.scale_bar(scene.eye.page.scale, frame.left.to_f64(), frame.bottom.to_f64() + 18.0 * dot, 0.3 * frame.width(), size)
+    im.compass(scene.eye, frame, size)
+    let p = nodes[worst]
+    let pin = ChkPin {
+        ends: [scene.eye.page.put(p.dot(scene.eye.right), p.dot(scene.eye.up))]
+        hidden: [scene.eye.misses(scene.bodies, p)]
+        text: "peak ${stress_number(greatest)} ${look.unit}"
+    }
+    im.mark_peak(move pin, frame, size)
+    im
+}
+
+/// The mean way each node faces, but nothing at an edge, where the sides turn by more than 25 degrees from it.
+fn stress_soft(tris: [Tri], sums: Vec<V3>, normals: Vec<V3>) -> Vec<V3> {
+    let out = [n.unit() for n in sums]
+    let sharp = Vec.filled(sums.len(), false)
+    for i in 0..tris.len() {
+        for v in [tris[i].a, tris[i].b, tris[i].c] { if normals[i].length() > 0.5 && normals[i].dot(out[v]) < 0.906 { sharp[v] = true } }
+    }
+    for v in 0..out.len() { if sharp[v] { out[v] = ORIGIN } }
+    out
+}
+
+/// Four digits that count.
+fn stress_number(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    std.text.fmt_f64_fixed(x, chk_max(0.0, 3.0 - x.abs().log10().floor()).to_u64())
+}
+
+/// The corner that sees a place best: nothing before it, and its surface turned towards the eye.
+fn stress_corner(bodies: Vec<ChkBody>, p: V3, facing: V3) -> V3 {
+    let (best, most_turned) = (STRESS_CORNERS[0], -1.0f64)
+    let page = ChkPage { a: 0.0, b: 0.0, x: 0.0, y: 0.0, scale: 1.0 }
+    for c in STRESS_CORNERS {
+        // From below only if the place is not well seen from above.
+        if c.z < 0.0 && most_turned > 0.2 { break }
+        let n = c.unit()
+        let eye = ChkEye { right: ORIGIN, up: ORIGIN, n, far: 0.0, page, cut: .None, palette: Palette.usual() }
+        let turned = facing.dot(n)
+        if eye.misses(bodies, p) || turned <= most_turned + 0.01 { continue }
+        best = c
+        most_turned = turned
+    }
+    best
+}
+
+/// The directions of the view and the part fitted into the frame.
+fn stress_eye(from: V3, frame: ChkFrame, nodes: [V3], tris: [Tri], zoom: Option<(V3, f64)>) -> ChkEye {
+    let n = from.unit()
+    let pole = if n.z.abs() > 0.9999 { V3.Y } else { V3.Z }
+    let up = pole.sub(n.scale(pole.dot(n))).unit()
+    let right = up.cross(n)
+    let lo = v3(CHK_FAR, CHK_FAR, CHK_FAR)
+    let hi = v3(0.0 - CHK_FAR, 0.0 - CHK_FAR, 0.0 - CHK_FAR)
+    for t in tris {
+        for v in [t.a, t.b, t.c] {
+            lo = chk_low(lo, chk_flat(nodes[v], right, up, n))
+            hi = chk_high(hi, chk_flat(nodes[v], right, up, n))
+        }
+    }
+    let page = ChkPage.fit(Pt { a: lo.x, b: lo.y, grooved: false }, Pt { a: hi.x, b: hi.y, grooved: false }, frame)
+    if zoom is .Some(z) {
+        page.a = z.0.dot(right)
+        page.b = z.0.dot(up)
+        page.scale = frame.width() / z.1
+    }
+    ChkEye { right, up, n, far: hi.z + 1.0, page, cut: .None, palette: Palette.usual() }
+}
+
+fn StressScene.look(s: StressScene, x: f64, y: f64, key: V3) -> (ChkSeen, StressSeen) {
+    let seen = s.eye.look(s.bodies, x, y)
+    let none = StressSeen { band: 0, light: 1.0 }
+    if seen.shown != 1 { return (seen, none) }
+    // Once more for the triangle, which `look` does not tell.
+    let e = s.eye
+    let o = e.right.scale(e.page.a + (x - e.page.x) / e.page.scale).add(e.up.scale(e.page.b - (y - e.page.y) / e.page.scale)).add(e.n.scale(e.far))
+    let hit = s.bodies[0].tree.cast(o, e.n.scale(-1.0), 0.0, CHK_FAR)
+    if hit.tri == CHK_NONE { return (seen, none) }
+    let t = s.tris[hit.tri]
+    let (a, b, c) = (s.nodes[t.a], s.nodes[t.b], s.nodes[t.c])
+    let p = o.sub(e.n.scale(hit.t))
+    let whole = b.sub(a).cross(c.sub(a))
+    let all = whole.dot(whole)
+    if !(all > 0.0) { return (seen, none) }
+    let u = (c.sub(b).cross(p.sub(b)).dot(whole) / all).clamp(0.0, 1.0)
+    let v = (a.sub(c).cross(p.sub(c)).dot(whole) / all).clamp(0.0, 1.0 - u)
+    let w = 1.0 - u - v
+    // Rounds are shaded as rounds, and corners at an edge as the flat triangle.
+    let way = ORIGIN
+    for (corner, part) in [(t.a, u), (t.b, v), (t.c, w)] { way = way.add((if s.soft[corner].length() > 0.5 { s.soft[corner] } else { seen.n }).scale(part)) }
+    (seen, StressSeen { band: s.scale.band(s.values[t.a] * u + s.values[t.b] * v + s.values[t.c] * w), light: chk_max(0.0, way.unit().dot(key)) })
+}
+
+/// Fills the frame, band by band on all cores, with two looks to a pixel each way.
+fn Image.shoot_stress(mut im: Image, s: StressScene, frame: ChkFrame) needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = []
+    let y = frame.top
+    while y < frame.bottom {
+        rows.push(y)
+        y += 16
+    }
+    let done = std.tasks.par_map_dynamic(rows, 1, { top => s.strip(frame, top, least(top + 16, frame.bottom)) })
+    let wide = 3 * (frame.right - frame.left)
+    for i in 0..rows.len() {
+        for k in 0..done[i].len() { im.rgb[3 * ((rows[i] + k / wide) * im.width + frame.left) + k % wide] = done[i][k] }
+    }
+}
+
+fn StressScene.strip(s: StressScene, frame: ChkFrame, top: u64, bottom: u64) -> Vec<u8> {
+    let key = s.eye.n.scale(0.62).add(s.eye.up.scale(0.66)).sub(s.eye.right.scale(0.42)).unit()
+    let wide = 2 * (frame.right - frame.left) + 2
+    let high = 2 * (bottom - top) + 2
+    let looks: Vec<(ChkSeen, StressSeen)> = Vec.with_capacity(wide * high)
+    for j in 0..high {
+        for i in 0..wide { looks.push(s.look(frame.left.to_f64() + (i.to_f64() - 0.5) / 2.0, top.to_f64() + (j.to_f64() - 0.5) / 2.0, key)) }
+    }
+    let out: Vec<u8> = Vec.with_capacity(3 * (wide / 2) * (bottom - top))
+    for j in 0..(bottom - top) {
+        for i in 0..(frame.right - frame.left) {
+            let sum = ORIGIN
+            for k in 0..4 {
+                let at = (2 * j + 1 + k / 2) * wide + 2 * i + 1 + k % 2
+                let (me, mine) = looks[at]
+                let c = CHK_PAPER
+                // Only a little shade, so that a colour still matches the bar.
+                if me.shown == 1 { c = s.scale.colour(mine.band).scale(0.91 + 0.09 * mine.light) }
+                let (is_edge, is_step) = (false, false)
+                for (to, dx, dy) in [(at + 1, 0.5f64, 0.0f64), (at - 1, -0.5f64, 0.0f64), (at + wide, 0.0f64, -0.5f64), (at - wide, 0.0f64, 0.5f64)] {
+                    if s.eye.parted(me, looks[to].0, dx, dy) { is_edge = true }
+                    if me.shown == 1 && looks[to].1.band < mine.band { is_step = true }
+                }
+                // A dark line where the part has an edge, a faint one where the value passes a number of the bar.
+                if is_edge { c = CHK_INK } else if is_step { c = chk_blend(c, CHK_INK, 0.45) }
+                sum = sum.add(c)
+            }
+            out.push(chk_level(sum.x / 4.0))
+            out.push(chk_level(sum.y / 4.0))
+            out.push(chk_level(sum.z / 4.0))
+        }
+    }
+    out
+}
+
+/// A ring round the peak and a label beside it. Paper under the ink keeps the ring in sight on any colour.
+fn Image.mark_peak(mut im: Image, move pin: ChkPin, frame: ChkFrame, size: u64) {
+    let dot = size.to_f64()
+    let window = ChkTag { x: frame.left.to_f64(), y: frame.top.to_f64(), wide: frame.width(), high: frame.height() }
+    let (x, y) = pin.ends[0]
+    if x < window.x || y < window.y || x >= window.x + window.wide || y >= window.y + window.high {
+        im.write(window.x + 6.0 * dot, window.y + window.high - 12.0 * dot, "${pin.text}, outside this picture", size, CHK_INK)
+        return
+    }
+    let is_hidden = pin.is_hidden()
+    let text = if is_hidden { "${pin.text}, hidden from here" } else { pin.text.clone() }
+    let shown: Vec<(ChkPin, f64, f64)> = [(ChkPin { ends: [(x, y)], hidden: [is_hidden], text: text.clone() }, x, y)]
+    let tag = im.labels(shown, window, size)[0]
+    let to = (x.clamp(tag.x, tag.x + tag.wide), y.clamp(tag.y, tag.y + tag.high))
+    let long = (to.0 - x).hypot(to.1 - y)
+    // The line starts at the ring, so that the place itself stays free.
+    let rim = (x + (to.0 - x) / long * 5.0 * dot, y + (to.1 - y) / long * 5.0 * dot)
+    for (wide, c) in [(3.2f64, CHK_PAPER), (1.2f64, CHK_INK)] {
+        let lines = frame.layer()
+        lines.ring((x, y), 5.0 * dot, wide * dot, is_hidden)
+        lines.stroke(rim, to, wide * dot, is_hidden, dot)
+        im.stamp(lines, c)
+    }
+    im.slab(tag.x, tag.y, tag.wide, tag.high, CHK_INK, 1.0)
+    im.slab(tag.x + dot, tag.y + dot, tag.wide - 2.0 * dot, tag.high - 2.0 * dot, CHK_PAPER, 1.0)
+    let line = tag.y + 3.0 * dot
+    for words in shown[0].0.lines() {
+        im.write(tag.x + 3.0 * dot, line, words, size, CHK_INK)
+        line += 10.0 * dot
+    }
+}
