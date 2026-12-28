@@ -1,0 +1,139 @@
+/// Places along true edges, and sizes that change along a row of edges.
+namespace bw.blend
+
+/// An edge with its ends, measured by its length.
+struct Track { edge: bw.step.Edge, from: bw.solid.V3, to: bw.solid.V3, pace: Sizes, length: f64 }
+
+fn Work.track(w: Work, edge: u64) -> Track {
+    let e = w.brep.edges[edge].clone()
+    let (from, to) = (w.brep.corners[e.from], w.brep.corners[e.to])
+    let pace = Sizes.through([0.0, 1.0], [1.0, 1.0])
+    pace.paced(e, from, to)
+    let length = if e.curve is .Line { to.sub(from).length() } else if pace.pace.is_empty() { pace_at(e, from, to, 0.5) } else { pace.span }
+    Track { edge: e, from, to, pace, length }
+}
+
+fn Track.place(t: Track, part: f64) -> bw.solid.V3 { t.edge.spot(t.from, t.to, t.pace.place(part)).0 }
+
+/// The part of the length nearest to a point, and how far that is.
+fn Track.nearest(t: Track, p: bw.solid.V3) -> (f64, f64) {
+    let best: (f64, f64) = (0.0, 1e300)
+    let n: u64 = 128
+    for k in 0..n + 1 {
+        let s = k.to_f64() / n.to_f64()
+        let far = t.edge.spot(t.from, t.to, s).0.sub(p).length()
+        if far < best.1 { best = (s, far) }
+    }
+    // By thirds, down to where rounding ends it.
+    let (lo, hi) = ((best.0 - 1.0 / n.to_f64()).max(0.0), (best.0 + 1.0 / n.to_f64()).min(1.0))
+    if root(best.0, 1e-4, { s =>
+        let (q, way) = t.edge.spot(t.from, t.to, s)
+        .Some(way.dot(p.sub(q)))
+    }) is .Some(s) && s > lo && s < hi { best = (s, t.edge.spot(t.from, t.to, s).0.sub(p).length()) }
+    (t.pace.part(best.0).0, best.1)
+}
+
+/// Gives every edge of a row its sizes, and those that run on from it. An edge without a size of its own goes from what its
+/// neighbours have on one side to what they have on the other.
+fn Work.sized(w: Work, picks: Vec<Pick>) -> Vec<Pick> fails { bw.solid.Error } {
+    let own: Map<u64, Vec<(f64, f64)>> = Map.new()
+    for p in picks { own.insert(p.edge, p.marks.clone()) }
+    let all = w.chained([p.edge for p in picks])
+    // Most often there is only one size.
+    let one = picks[0].marks.clone()
+    let even = !one.is_empty()
+    for p in picks { for m in p.marks { if one.is_empty() || m.1 != one[0].1 { even = false } } }
+    if even { return [Pick { edge: k, marks: [(0.0, one[0].1), (1.0, one[0].1)] } for k in all] }
+    let marks_of: Map<u64, Vec<(f64, f64)>> = Map.new()
+    for k in all {
+        if marks_of.contains(k) { continue }
+        for (edge, marks) in w.row_sizes(w.row_from(k, all), own)? { marks_of.insert(edge, marks.clone()) }
+    }
+    [Pick { edge: k, marks: marks_of.lookup(k) ?? [] } for k in all]
+}
+
+/// The edge that runs on from the end of another one, and whether it starts there.
+fn Work.beyond(w: Work, edge: u64, at_start: bool, among: Vec<u64>) -> Option<(u64, bool)> {
+    let e = w.brep.edges[edge].clone()
+    let way = w.leaves(edge, at_start)
+    for (other, starts) in w.edges_at(if at_start { e.from } else { e.to }) {
+        if !among.contains(other) || w.seams[other].convex != w.seams[edge].convex || (other == edge && starts == at_start) { continue }
+        if way.dot(w.leaves(other, starts)) < -1.0 + 0.5 * SMOOTH * SMOOTH { return .Some((other, starts)) }
+    }
+    .None
+}
+
+/// A row of edges that run on into each other, from one end to the other, and whether each runs forward. `closed` when it comes back.
+struct Row { edges: Vec<(u64, bool)>, closed: bool }
+
+fn Work.row_from(w: Work, edge: u64, among: Vec<u64>) -> Row {
+    // Go back to where the row begins, then along it.
+    let at = (edge, true)
+    for _ in among {
+        let .Some((next, starts)) = w.beyond(at.0, at.1, among) else { break }
+        if next == edge { break }
+        at = (next, !starts)
+    }
+    let out: Vec<(u64, bool)> = [at]
+    loop {
+        let (last, forward) = out[out.len() - 1]
+        let .Some((next, starts)) = w.beyond(last, !forward, among) else { return Row { edges: out, closed: false } }
+        if next == at.0 || out.len() > among.len() { return Row { edges: out, closed: true } }
+        out.push((next, starts))
+    }
+}
+
+fn Work.row_sizes(w: Work, row: Row, own: Map<u64, Vec<(f64, f64)>>) -> Vec<(u64, Vec<(f64, f64)>)> fails { bw.solid.Error } {
+    let starts: Vec<f64> = [0.0]
+    let marks: Vec<(f64, f64)> = []
+    for (edge, forward) in row.edges {
+        let (from, length) = (starts[starts.len() - 1], w.track(edge).length)
+        for (part, size) in own.lookup(edge) ?? [] { marks.push((from + length * (if forward { part } else { 1.0 - part }), size)) }
+        starts.push(from + length)
+    }
+    let whole = starts[starts.len() - 1]
+    let what = w.what(row.edges[0].0)
+    if marks.is_empty() { fail refused("$what: no size is given for the edge near ${place(w.track(row.edges[0].0).place(0.5))}; give one for a place on it") }
+    marks.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let clean: Vec<(f64, f64)> = []
+    for m in marks {
+        if !clean.is_empty() && m.0 - clean[clean.len() - 1].0 < 1e-6 * whole {
+            if (m.1 - clean[clean.len() - 1].1).abs() > 1e-9 { fail refused("$what: two sizes, ${clean[clean.len() - 1].1} and ${m.1} mm, are given for one place; the edge runs on smoothly there, so say where the size changes") }
+            continue
+        }
+        clean.push(m)
+    }
+    if row.closed && clean.len() > 1 && clean[0].0 + whole - clean[clean.len() - 1].0 < 1e-6 * whole {
+        if (clean[0].1 - clean[clean.len() - 1].1).abs() > 1e-9 { fail refused("$what: two sizes, ${clean[0].1} and ${clean[clean.len() - 1].1} mm, are given for one place; the edge closes there") }
+        clean.truncate(clean.len() - 1)
+    }
+    if clean.len() == 1 { clean.push((clean[0].0 + 0.5 * whole, clean[0].1)) }
+    if row.closed {
+        // Once more on either side, so that it goes on over the place where it closes.
+        let n = clean.len()
+        let round: Vec<(f64, f64)> = []
+        for k in [-1.0f64, 0.0, 1.0] { for i in 0..n { round.push((clean[i].0 + k * whole, clean[i].1)) } }
+        clean = round
+    }
+    let law = Sizes.through([m.0 for m in clean], [m.1 for m in clean])
+    let out: Vec<(u64, Vec<(f64, f64)>)> = []
+    for k in 0..row.edges.len() {
+        let (edge, forward) = row.edges[k]
+        let (from, length) = (starts[k], starts[k + 1] - starts[k])
+        let mine: Vec<(f64, f64)> = []
+        // A ring has no ends: its sizes go on past where it starts.
+        let ring = row.closed && row.edges.len() == 1
+        if !ring { mine.push((0.0, law.of(from, .None).0)) }
+        for (at, size) in clean {
+            let part = (at - from) / length
+            if ring || (part > 1e-6 && part < 1.0 - 1e-6) { mine.push((part, size)) }
+        }
+        if !ring { mine.push((1.0, law.of(from + length, .None).0)) }
+        if !forward {
+            mine = [(1.0 - m.0, m.1) for m in mine]
+            mine.reverse()
+        }
+        out.push((edge, mine))
+    }
+    out
+}
