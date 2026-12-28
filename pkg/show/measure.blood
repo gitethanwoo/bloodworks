@@ -1,0 +1,231 @@
+/// What the viewer says about a face or an edge that is clicked. All of it comes from the true surfaces and curves that a part is exported
+/// with. What only has a value by way of its facets or of a fitted curve is marked as not exact.
+namespace bw.show
+
+/// A face: its triangles and its size. `nums` says where it is: for a plane its normal and a point; for a cylinder a point on the axis, the
+/// axis and the radius; for a cone its tip, the axis and half its angle in degrees; for a sphere the centre and the radius; for a ring the
+/// centre, the axis, its radius and that of its section. `long` is how far a round face reaches along its axis, or 0 where that is not one
+/// length.
+@derive(std.Json)
+struct Patch { name: str, tris: u64, kind: str = "", nums: Vec<f64> = [], area: f64 = 0.0, exact: bool = false, long: f64 = 0.0, round: f64 = 0.0 }
+
+/// An edge: how many of the part's lines draw it, and its size. `nums` holds for a line both ends; for a circle the centre, the axis, the
+/// radius and how far it turns in degrees; for an ellipse the centre, the axis and both radii. `between` are its two faces.
+@derive(std.Json)
+struct Seam { lines: u64, kind: str, nums: Vec<f64>, length: f64, exact: bool, between: Vec<u64> }
+
+/// A part cut up into what can be clicked. `group` is the face of every triangle, and `rows` the points that draw each edge.
+struct Measured { group: Vec<u64>, faces: Vec<Patch>, seams: Vec<Seam>, rows: Vec<Vec<bw.solid.V3>> }
+
+/// How far the area of the facets may be from that of the face they stand for, as a part of it. More means that the sum went wrong.
+const FACETS_OFF: f64 = 0.03
+const DEGREES: f64 = 180.0 / std.f64.PI
+
+fn flat(vs: Vec<bw.solid.V3>, more: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for v in vs { for x in [v.x, v.y, v.z] { out.push(x) } }
+    for x in more { out.push(x) }
+    out
+}
+
+/// None where the part has no true faces: then nobody can say what its edges are.
+fn measured(s: bw.solid.Solid) -> Option<Measured> needs { std.tasks.Tasks } {
+    for f in s.face { if s.faces[f].kind is .Free && s.faces[f].patch is .None { return .None } }
+    let .Ok(b) = try bw.step.trace(s) else { return .None }
+    let none = std.u64.MAX
+    let group = Vec.filled<u64>(s.tris.len(), none)
+    for k in 0..b.faces.len() { for t in b.faces[k].facets { group[t] = k } }
+    if group.contains(none) { return .None }
+    let between = Vec.filled<Vec<u64>>(b.edges.len(), [])
+    for k in 0..b.faces.len() { for l in b.faces[k].loops { for u in l { between[u.edge].push(k) } } }
+    let walks = [e.steps(b.corners[e.from], b.corners[e.to]) for e in b.edges]
+    let out = Measured { group, faces: [patch_of(s, b, f, walks) for f in b.faces], seams: [], rows: [] }
+    for k in 0..b.edges.len() {
+        let row = row_of(s, b, b.edges[k])
+        out.seams.push(seam_of(b, b.edges[k], walks[k], row.len() - 1, between[k]))
+        out.rows.push(row)
+    }
+    .Some(out)
+}
+
+/// The points that draw an edge: where the facets have it, so that it lies on what is drawn.
+fn row_of(s: bw.solid.Solid, b: bw.step.Brep, e: bw.step.Edge) -> Vec<bw.solid.V3> {
+    if e.sides.is_empty() { return [e.spot(b.corners[e.from], b.corners[e.to], k.to_f64() / 48.0).0 for k in 0..49] }
+    let out: Vec<bw.solid.V3> = []
+    for h in e.sides { out.push(corner_of(s, h)) }
+    let last = e.sides[e.sides.len() - 1]
+    out.push(corner_of(s, if last % 3 == 2 { last - 2 } else { last + 1 }))
+    out
+}
+
+/// Where side `3 * t + k` of triangle t starts.
+fn corner_of(s: bw.solid.Solid, side: u64) -> bw.solid.V3 {
+    let t = s.tris[side / 3]
+    s.verts[if side % 3 == 0 { t.a } else if side % 3 == 1 { t.b } else { t.c }]
+}
+
+fn long_of(walk: Vec<(bw.solid.V3, bw.solid.V3)>) -> f64 {
+    let sum: f64 = 0.0
+    for (_, by) in walk { sum += by.length() }
+    sum
+}
+
+fn seam_of(b: bw.step.Brep, e: bw.step.Edge, walk: Vec<(bw.solid.V3, bw.solid.V3)>, lines: u64, between: Vec<u64>) -> Seam {
+    let (from, to) = (b.corners[e.from], b.corners[e.to])
+    let (_, turn) = e.sweep(from, to)
+    let length = long_of(walk)
+    let (kind, nums) = match e.curve {
+        .Line => ("line", flat([from, to], []))
+        .Circle { centre, axis, radius } => ("circle", flat([centre, axis.unit()], [radius, turn * DEGREES]))
+        .Ellipse { centre, axis, long, short } => ("ellipse", flat([centre, axis.unit()], [long.length(), short]))
+        .Spline { .. } => ("curve", flat([], []))
+    }
+    Seam { lines, kind, nums, length, exact: !(e.curve is .Spline { .. }), between: between.clone() }
+}
+
+/// The steps along one loop of a face, the way the face walks it.
+fn along(l: Vec<bw.step.Use>, walks: Vec<Vec<(bw.solid.V3, bw.solid.V3)>>) -> Vec<(bw.solid.V3, bw.solid.V3)> {
+    let out: Vec<(bw.solid.V3, bw.solid.V3)> = []
+    for u in l {
+        let n = walks[u.edge].len()
+        for k in 0..n {
+            let (p, by) = walks[u.edge][if u.forward { k } else { n - 1 - k }]
+            out.push((p, if u.forward { by } else { by.scale(-1.0) }))
+        }
+    }
+    out
+}
+
+fn patch_of(s: bw.solid.Solid, b: bw.step.Brep, f: bw.step.Face, walks: Vec<Vec<(bw.solid.V3, bw.solid.V3)>>) -> Patch {
+    let about: f64 = 0.0
+    for t in f.facets {
+        let c = s.tris[t]
+        about += s.verts[c.b].sub(s.verts[c.a]).cross(s.verts[c.c].sub(s.verts[c.a])).length() * 0.5
+    }
+    let loops = [along(l, walks) for l in f.loops]
+    // Whether only curves that are known to the last digit bound it.
+    let sharp = true
+    let round: f64 = 0.0
+    for l in f.loops { for u in l { if b.edges[u.edge].curve is .Spline { .. } { sharp = false } } }
+    for l in loops { round += long_of(l) }
+    let (kind, nums) = match f.surface.kind {
+        .Plane { normal, offset } => ("plane", flat([normal.unit(), normal.scale(offset / normal.dot(normal))], []))
+        .Cylinder { origin, axis, radius } => ("cylinder", flat([origin, axis.unit()], [radius]))
+        .Cone { apex, axis, slope } => ("cone", flat([apex, axis.unit()], [(slope * axis.length()).abs().atan() * DEGREES]))
+        .Sphere { centre, radius } => ("sphere", flat([centre], [radius]))
+        .Torus { centre, spin, radius } => ("torus", flat([centre, spin.unit()], [spin.length(), radius]))
+        .Free => ("free", flat([], []))
+    }
+    let area = true_area(f.surface.kind, loops, about)
+    let is_right = if area is .Some(a) { (a - about).abs() <= FACETS_OFF * a } else { false }
+    Patch {
+        name: f.surface.name.clone(), tris: f.facets.len(), kind, nums, area: if is_right { area ?? about } else { about }, exact: is_right && sharp
+        long: reach_of(f.surface.kind, b, f), round
+    }
+}
+
+/// How far a cylinder or cone reaches along its axis, where each of its loops goes round it at one height. 0 for all others.
+fn reach_of(kind: bw.solid.SurfaceKind, b: bw.step.Brep, f: bw.step.Face) -> f64 {
+    let (.Cylinder { origin, axis, .. } | .Cone { apex: origin, axis, .. }) = kind else { return 0.0 }
+    let (way, low, high) = (axis.unit(), 1e300f64, -1e300f64)
+    for l in f.loops {
+        for u in l {
+            let e = b.edges[u.edge]
+            let is_level = if e.curve is .Circle { axis: a, .. } { a.unit().cross(way).length() < 1e-9 } else { false }
+            if !is_level && !(e.curve is .Line) { return 0.0 }
+            for c in [e.from, e.to] {
+                let h = b.corners[c].sub(origin).dot(way)
+                low = low.min(h)
+                high = high.max(h)
+            }
+        }
+    }
+    if high - low > 1e-9 { high - low } else { 0.0 }
+}
+
+/// The area inside the loops of a face, by sums along them alone. None for what has no such sum. On surfaces that close on themselves the
+/// loops leave open how many times the whole of it is inside, and there `about`, the area of the facets, decides.
+fn true_area(kind: bw.solid.SurfaceKind, loops: Vec<Vec<(bw.solid.V3, bw.solid.V3)>>, about: f64) -> Option<f64> {
+    match kind {
+        .Plane { normal, .. } => {
+            let sum: f64 = 0.0
+            for l in loops { for (p, by) in l { sum += p.sub(loops[0][0].0).cross(by).dot(normal.unit()) } }
+            .Some(sum.abs() * 0.5)
+        }
+        .Cylinder { origin, axis, radius } => .Some(swept(loops, origin, axis.unit(), { h => radius * h }).abs())
+        .Cone { apex, axis, slope } => {
+            let lean = slope * axis.length()
+            .Some(swept(loops, apex, axis.unit(), { h => lean * (1.0 + lean * lean).sqrt() * h * h * 0.5 }).abs())
+        }
+        .Sphere { centre, radius } => nearest_whole(swept(loops, centre, bw.solid.V3.Z, { h => radius * h }), std.f64.TAU * radius * radius, about)
+        .Torus { centre, spin, radius } => {
+            let sum: f64 = 0.0
+            let (way, big) = (spin.unit(), spin.length())
+            for l in loops {
+                // The angle round the section, which must come back to where it began.
+                let (last, first): (Option<f64>, f64) = (.None, 0.0)
+                for (p, by) in l {
+                    let o = p.sub(centre)
+                    let h = o.dot(way)
+                    let out = o.sub(way.scale(h))
+                    let raw = h.atan2(out.length() - big)
+                    let a = if last is .Some(x) { raw + std.f64.TAU * ((x - raw) / std.f64.TAU).round() } else { raw }
+                    if last is .None { first = a }
+                    last = .Some(a)
+                    sum += radius * (big * a + radius * a.sin()) * way.cross(out).dot(by) / out.dot(out)
+                }
+                if ((last ?? first) - first).abs() > std.f64.PI { return .None }
+            }
+            nearest_whole(sum, std.f64.TAU * std.f64.TAU * big * radius, about)
+        }
+        .Free => .None
+    }
+}
+
+/// Adds up `of(height)` times the angle turned about an axis, along all loops.
+fn swept(loops: Vec<Vec<(bw.solid.V3, bw.solid.V3)>>, origin: bw.solid.V3, way: bw.solid.V3, of: f64 -> f64) -> f64 {
+    let sum: f64 = 0.0
+    for l in loops {
+        for (p, by) in l {
+            let o = p.sub(origin)
+            let h = o.dot(way)
+            let out = o.sub(way.scale(h))
+            if out.length() > 1e-9 { sum += of(h) * way.cross(out).dot(by) / out.dot(out) }
+        }
+    }
+    sum
+}
+
+/// Of `sum` and `-sum`, with any number of `whole` added, the one nearest to `about`.
+fn nearest_whole(sum: f64, whole: f64, about: f64) -> Option<f64> {
+    let best: f64 = -1e300
+    for x in [sum, -sum] {
+        let a = x + whole * ((about - x) / whole).round()
+        if (a - about).abs() < (best - about).abs() { best = a }
+    }
+    .Some(best)
+}
+
+/// How far the parts reach along x, y and z together, and for each whether it is known to the last digit: it ends in flat faces there.
+fn whole_of(pieces: Vec<Piece>) -> (Vec<f64>, Vec<bool>) {
+    let (size, sharp): (Vec<f64>, Vec<bool>) = ([], [])
+    for axis in 0..3 {
+        let ends: [(f64, bool); 2] = [(-1e300, false), (-1e300, false)]
+        for p in pieces {
+            for t in 0..p.solid.tris.len() {
+                let c = p.solid.tris[t]
+                for v in [c.a, c.b, c.c] {
+                    let x = p.solid.verts[v].along(axis)
+                    for (k, far) in [(0u64, -x), (1u64, x)] {
+                        if far < ends[k].0 - 1e-9 { continue }
+                        let is_flat = if p.solid.faces[p.solid.face[t]].kind is .Plane { normal, .. } { normal.unit().along(axis).abs() > 1.0 - 1e-12 } else { false }
+                        ends[k] = (far.max(ends[k].0), is_flat || far <= ends[k].0 + 1e-9 && ends[k].1)
+                    }
+                }
+            }
+        }
+        size.push(ends[0].0 + ends[1].0)
+        sharp.push(ends[0].1 && ends[1].1)
+    }
+    (size, sharp)
+}

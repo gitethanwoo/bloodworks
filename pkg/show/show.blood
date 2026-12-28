@@ -2,7 +2,7 @@
 ///
 /// The bytes are: the length of the heading, the heading as JSON filled up with spaces to a multiple of 4, then for all parts one after
 /// the other the corners (three f32 for the place, four i8 for the direction it faces), the triangles (three u32 each) and the lines
-/// (six f32 each). Everything is little-endian.
+/// (six f32 each), edge by edge. Everything is little-endian.
 namespace bw.show
 
 /// A part as it is shown. One that is `clear` can be looked through. `way` is the direction in which it goes home when the design is put
@@ -11,16 +11,17 @@ pub struct Piece {
     pub name: str, pub solid: bw.solid.Solid, pub colour: (f64, f64, f64), pub clear: bool = false, pub way: Option<bw.solid.V3> = .None, pub finish: str = ""
 }
 
-/// A stretch of triangles that lie on one named surface.
+/// A size that the design was made with, in plain words. `group` is what it belongs to, and `unit` is empty for a bare number.
 @derive(std.Json)
-struct Patch { name: str, tris: u64 }
+pub struct Size { pub group: str, pub name: str, pub value: f64, pub unit: str = "mm" }
 
-/// `mark` changes when the part does. `way` has three numbers or none.
+/// `mark` changes when the part does. `way` has three numbers or none. The lines come edge by edge, as in `seams`, and there are none of
+/// those where nobody can say what the edges are.
 @derive(std.Json)
-struct Entry { name: str, colour: Vec<f64>, finish: str, clear: bool, way: Vec<f64>, corners: u64, tris: u64, lines: u64, mark: str, faces: Vec<Patch> }
+struct Entry { name: str, colour: Vec<f64>, finish: str, clear: bool, way: Vec<f64>, corners: u64, tris: u64, lines: u64, mark: str, faces: Vec<Patch>, seams: Vec<Seam> }
 
 @derive(std.Json)
-struct Heading { title: str, parts: Vec<Entry> }
+struct Heading { title: str, whole: Vec<f64>, sharp: Vec<bool>, sizes: Vec<Size>, parts: Vec<Entry> }
 
 /// The corners, triangles and lines of one part or of several.
 struct Drawn { corners: std.bytes.Bytes, tris: std.bytes.Bytes, lines: std.bytes.Bytes }
@@ -28,28 +29,28 @@ struct Drawn { corners: std.bytes.Bytes, tris: std.bytes.Bytes, lines: std.bytes
 fn put(mut b: std.bytes.Bytes, v: bw.solid.V3) { for x in [v.x, v.y, v.z] { b.push_u32_le(x.to_f32().to_bits()) } }
 
 /// The whole design, ready to be sent. The pieces come in the order in which they are put together: the viewer takes them apart by it.
-pub fn pack(title: str, pieces: Vec<Piece>) -> Vec<u8> {
+pub fn pack(title: str, pieces: Vec<Piece>, sizes: Vec<Size> = []) -> Vec<u8> needs { std.tasks.Tasks } {
     let entries: Vec<Entry> = []
-    let drawn = [draw(p.solid) for p in pieces]
+    let all = std.tasks.par_map_dynamic(pieces, 1) { p => {
+        let m = measured(p.solid) ?? as_named(p.solid)
+        (draw(p.solid, m), m)
+    } }
     for k in 0..pieces.len() {
-        let faces: Vec<Patch> = []
-        let sizes = Vec.filled<u64>(pieces[k].solid.faces.len(), 0)
-        for f in pieces[k].solid.face { sizes[f] += 1 }
-        for f in 0..sizes.len() { if sizes[f] > 0 { faces.push(Patch { name: pieces[k].solid.faces[f].name.clone(), tris: sizes[f] }) } }
         let (r, g, b) = pieces[k].colour
         entries.push(Entry {
-            name: pieces[k].name.clone(), colour: [r, g, b], finish: pieces[k].finish.clone(), clear: pieces[k].clear, way: if pieces[k].way is .Some(w) { [w.x, w.y, w.z] } else { [] }, corners: drawn[k].corners.len() / 16, tris: drawn[k].tris.len() / 12
-            lines: drawn[k].lines.len() / 24, mark: "${mark_of(drawn[k].corners.view_of()) ^ mark_of(drawn[k].tris.view_of())}", faces
+            name: pieces[k].name.clone(), colour: [r, g, b], finish: pieces[k].finish.clone(), clear: pieces[k].clear, way: if pieces[k].way is .Some(w) { [w.x, w.y, w.z] } else { [] }, corners: all[k].0.corners.len() / 16, tris: all[k].0.tris.len() / 12
+            lines: all[k].0.lines.len() / 24, mark: "${mark_of(all[k].0.corners.view_of()) ^ mark_of(all[k].0.tris.view_of())}", faces: all[k].1.faces.clone(), seams: all[k].1.seams.clone()
         })
     }
-    let heading = std.json.encode(Heading { title: title.clone(), parts: entries })
+    let (whole, sharp) = whole_of(pieces)
+    let heading = std.json.encode(Heading { title: title.clone(), whole, sharp, sizes: sizes.clone(), parts: entries })
     while heading.len() % 4 != 0 { heading.push(" ") }
     let out = std.bytes.Bytes.new()
     out.push_u32_le(heading.len().to_u32())
     out.push_bytes(std.bytes.of_str(heading))
-    for d in drawn { out.push_bytes(d.corners.view_of()) }
-    for d in drawn { out.push_bytes(d.tris.view_of()) }
-    for d in drawn { out.push_bytes(d.lines.view_of()) }
+    for d in all { out.push_bytes(d.0.corners.view_of()) }
+    for d in all { out.push_bytes(d.0.tris.view_of()) }
+    for d in all { out.push_bytes(d.0.lines.view_of()) }
     std.bytes.Bytes.into_vec(out)
 }
 
@@ -61,23 +62,23 @@ fn mark_of(bytes: [u8]) -> u64 {
 }
 
 /// Triangles in the order of their faces. Inside a face the corners share one smooth direction, and across its edge they do not.
-fn draw(s: bw.solid.Solid) -> Drawn {
+fn draw(s: bw.solid.Solid, m: Measured) -> Drawn {
     let out = Drawn { corners: std.bytes.Bytes.new(), tris: std.bytes.Bytes.new(), lines: std.bytes.Bytes.new() }
     // Where the triangles of each face start in the new order.
-    let start = Vec.filled<u64>(s.faces.len() + 1, 0)
-    for f in s.face { start[f + 1] += 1 }
-    for f in 0..s.faces.len() { start[f + 1] += start[f] }
+    let start = Vec.filled<u64>(m.faces.len() + 1, 0)
+    for f in m.group { start[f + 1] += 1 }
+    for f in 0..m.faces.len() { start[f + 1] += start[f] }
     let order = Vec.filled<u64>(s.tris.len(), 0)
     let next = start.clone()
     for t in 0..s.tris.len() {
-        order[next[s.face[t]]] = t
-        next[s.face[t]] += 1
+        order[next[m.group[t]]] = t
+        next[m.group[t]] += 1
     }
     // For each vertex the corner that the face at hand gave it. Corners of earlier faces have lower numbers.
     let given = Vec.filled<u64>(s.verts.len(), std.u64.MAX)
     let places: Vec<bw.solid.V3> = []
     let ways: Vec<bw.solid.V3> = []
-    for f in 0..s.faces.len() {
+    for f in 0..m.faces.len() {
         let first = places.len()
         for k in start[f]..start[f + 1] {
             let t = s.tris[order[k]]
@@ -100,13 +101,25 @@ fn draw(s: bw.solid.Solid) -> Drawn {
         let n = ways[k].unit()
         for x in [n.x, n.y, n.z, 0.0] { out.corners.push_byte(((x * 127.0).round().to_i64() & 255).to_u8()) }
     }
-    out.lines = borders(s)
+    for row in m.rows {
+        for k in 1..row.len() {
+            put(mut out.lines, row[k - 1])
+            put(mut out.lines, row[k])
+        }
+    }
     out
 }
 
-/// The edges between two faces.
-fn borders(s: bw.solid.Solid) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
+/// A part whose true faces are not known: the names of its faces and the lines between them, and no sizes.
+fn as_named(s: bw.solid.Solid) -> Measured {
+    let sizes = Vec.filled<u64>(s.faces.len(), 0)
+    for f in s.face { sizes[f] += 1 }
+    Measured { group: s.face.clone(), faces: [Patch { name: s.faces[f].name.clone(), tris: sizes[f] } for f in 0..sizes.len()], seams: [], rows: borders(s) }
+}
+
+/// The stretches between two faces, one side of a triangle each.
+fn borders(s: bw.solid.Solid) -> Vec<Vec<bw.solid.V3>> {
+    let out: Vec<Vec<bw.solid.V3>> = []
     // Every edge is kept at its lower vertex until its second triangle comes.
     let open = Vec.filled<Vec<(u64, u64)>>(s.verts.len(), [])
     for t in 0..s.tris.len() {
@@ -117,8 +130,7 @@ fn borders(s: bw.solid.Solid) -> std.bytes.Bytes {
             for (end, face) in open[low] { if end == high { other = .Some(face) } }
             let .Some(face) = other else { open[low].push((high, s.face[t])); continue }
             if face == s.face[t] { continue }
-            put(mut out, s.verts[a])
-            put(mut out, s.verts[b])
+            out.push([s.verts[a], s.verts[b]])
         }
     }
     out
