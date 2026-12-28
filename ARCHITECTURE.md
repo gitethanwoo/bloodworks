@@ -81,12 +81,14 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Scope (v0 implemented):** Prefab engineering material library (PLA, PETG-CF, PA12-SLS, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V); multi-element Euler-Bernoulli beam FEM solver (`solve_cantilever_fem`) with global stiffness assembly, Dirichlet BCs, deflection, bending moment, peak bending stress, and safety factor; Roark's analytical verifier; mass, centre and inertia of any solid; beam sections measured on the solid.
 - **3D stress (implemented):** `solve_stress` takes a `TetMesh`, with supports and loads by face name, and returns displacement, stress, reactions and largest values. Four or ten nodes per tetrahedron. It refuses a bad mesh and a part that can still move.
 - **Meshing (`pkg/tet`, implemented):** `TetMesh.fill` turns a solid into tetrahedra with its face names kept. It returns a sound mesh or refuses with the face and the place. All 26 sconce parts mesh at 2 mm.
-- **Together:** a bent bar, a pressed tube and a pulled strip with a hole, from solid to stress. Displacements come within 0.2 % of the formulas on fine meshes.
-- **Limits:** straight-edged tetrahedra, so round faces are flats. These meet at slight corners, which puts peak stress on a round face 1 to 2 % too high on fine meshes and 5 % on coarse ones. One even material, small displacements, no contact. At a sharp inner corner the peak grows with a finer mesh and the safety factor means little.
-- **Next:** curved tetrahedra, modal frequencies, steady-state thermal.
+- **Together:** a bent bar, a pressed tube and a pulled strip with a hole, from solid to stress. The tube moves within 0.05 % of the formula, and the bar settles 0.3 % below beam theory, which leaves out its clamped end. Peak stress on round faces comes within 0.3 to 1 % at a turn of 6 degrees or finer, and 1 to 3 % at 18.
+- **Limits:** stress is averaged at the nodes, so a peak still moves by about 1 % from one mesh to the next. No stress result has been checked on a free-form face. One even material, small displacements, no contact. At a sharp inner corner the peak grows with a finer mesh and the safety factor means little.
+- **Curved edges:** the middle nodes of skin edges lie on the true surfaces, listed in `TetMesh.middles`. An edge that would fold or badly squash its tetrahedron stays straight.
+- **Pictures:** `bw.solid.stress_picture` draws values on plain triangles, with a scale and a mark at the peak. `StressResult.skin` gives it the triangles.
+- **Next:** modal frequencies, steady-state thermal.
 - **Oracle:** **Roark's & NAFEMS benchmarks** (cantilever beam tip deflection & root stress `< 1e-9` for beam FEM, `< 2%` for 3D tet FEM vs. NAFEMS LE1/LE10). The LE10 result depends on how the mesh is graded: the test's mesh is within 1 %, others tried were still 2 to 3 % off at 34,000 unknowns.
 
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.
-- **Next:** 3MF with units/materials, DXF/SVG 2D profiles, headless GPU orthographic/section/stress-heatmap renderer using Blood's `pkg/gpu`.
+- **Next:** 3MF with units/materials, DXF/SVG 2D profiles, headless GPU orthographic/section renderer using Blood's `pkg/gpu`.
 - **Oracle:** STEP imports into SolidWorks/FreeCAD as a valid closed solid with 0 faulty faces; binary STL exact byte-size & watertight check.

@@ -75,7 +75,7 @@ app/<next> (robotic actuator & hardware benchmarks)
   - [x] 4-node (TET4) and 10-node quadratic (TET10) tetrahedral elements (essential to avoid shear locking in bending).
   - [x] Boundary conditions specified via **semantic surface selectors** (`Surface.name` — e.g. fixed on `"bracket.web_back"`, bearing/distributed load on `"bracket.flange_top"`).
   - [x] Outputs: nodal displacements, Cauchy stress tensor, Von Mises equivalent stress, principal stresses, safety factor, peak stress coordinates.
-- [ ] **Stress heatmap overlay** in `bw.solid/draw/render.blood` (headless PNG diagnostic output for agents & humans).
+- [x] **Stress heatmap overlay** in `pkg/solid/draw/stress_picture.blood` (headless PNG diagnostic output for agents & humans).
 
 **Exit Gate (Objective Physics Oracles):**
 - **Roark's cantilever beam** (3D solid) deflection & root stress within **2%** of closed-form solution.

@@ -46,6 +46,8 @@
 - `BeamSection` — Area, second moment and furthest fibre of a cut through a beam
 - `TetMesh` — A solid filled with tetrahedra: what the mesher makes and the stress solver takes
 - `TetMesh.Quality` — How well shaped the tetrahedra of a mesh are: their least and greatest angle and worst aspect ratio
+- `Middle` — The point halfway along a curved edge of a tetrahedron, on the true surface
+- `openness` — How far a tetrahedron is from folding: 1 when straight, 0 or less when it folds
 - `PrintRules`, `CncRules` — What a process allows; plain data with common shop defaults
 - `Finding` — One fault a manufacturing check found: its rule, faces, place, value, limit and what to do
 - `Metric` — An ISO metric thread size, and the parts and holes that go with it
