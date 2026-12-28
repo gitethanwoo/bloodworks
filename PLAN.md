@@ -6,7 +6,7 @@
 
 ## 1. Where We Are Today (Verified Baseline)
 
-- **Codebase:** `26,540` lines of pure Blood across 9 workspace packages (`0` Python files).
+- **Codebase:** `26,540` lines of pure Blood across 9 workspace packages (one Python file, `app/view/studio.py`, as Blender takes nothing else).
 - **Gate status:** `blood check` (`ok`), `blood lint` (`0` findings under `{"lexicon": true, "allow": []}`), `blood test` (`238 / 238` passing, including randomized fuzz suites).
 - **Proven core architecture (`bw.solid` + `bw.step`):**
   - `bw.solid.Solid` pairs a watertight oriented triangle mesh with exact analytic surface provenance (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `Free` + `Patch`) and semantic surface names (`Surface.name`).
