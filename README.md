@@ -74,7 +74,7 @@ blood build actuator.main --release -o ./target/actuator
 ./target/actuator ./output/actuator --set motor=bldc5010 --set housing=al6061_t6
 ```
 
-Build the planetary stage and turn it through 360 degrees, which takes some minutes. A shorter `--turn` is quicker, but the report then fails on purpose:
+Build the planetary stage and turn it through 360 degrees, which takes about a minute with all checks. A shorter `--turn` is quicker, but the report then fails on purpose:
 
 ```sh
 blood build planetary.main --release -o ./target/planetary-stage

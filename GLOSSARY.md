@@ -28,6 +28,7 @@
 - `Palette` — The colours of the parts in a drawing
 - `Handle` — A hole in one closed surface; `Health.holes` adds them up without the voids
 - `Figure` — Points, lines, circles and arcs with constraints, solved to its true shape
+- `Drift` — How far the points of a part can move in a small step, for proofs between positions
 - `Pose` — A turn, then a shift, of a part
 - `Assembly` — Parts held together by mates
 - `FreedomReport` — What can still move, and which constraints add nothing
