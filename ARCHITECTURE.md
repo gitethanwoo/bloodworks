@@ -48,10 +48,12 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### Fillets and chamfers (`pkg/blend`, `bw.blend`)
 - **Scope (implemented):** `fillet` rolls a ball along edges named by their two faces, or along all of them; `chamfer` cuts flats of one width. An edge that runs on smoothly is taken as a whole. The new faces are true rounds, rings, balls, cones or patches, and later steps can use their names. Facets elsewhere do not change.
-- **Corners:** an edge may run on smoothly, end at a face across it, meet another at an equal angle, or meet two others at a corner of three faces.
-- **Refuses:** a ball that does not fit, roundings that run into each other or into another face, an outer edge that meets an inner one, unequal mitres, and more than three edges at a corner. A chamfer must be flat, or a cone or cylinder.
-- **Oracle:** exact volumes for boxes, brackets and pockets, Pappus for rods, bosses and holes, and a separate integral for crossing rods. Open CASCADE 8 read all 42 sample shapes as valid solids, and agreed with the exact volume to 1e-4 mm³ on the nine that have one.
-- **Next:** a radius that changes along the edge.
+- **Changing sizes:** `fillet_sized` and `chamfer_sized` take a size for each edge, or several at stated places along it. The size changes smoothly between them. Stretches of one size stay true rounds, and the rest is a patch that follows the rolling ball.
+- **Corners:** an edge may run on smoothly, end at a face across it, meet another edge, or meet two others at a corner of three faces. The edges may be outer or inner, and their sizes may differ. An inner rounding that ends at an outer edge, as at the foot of a rib, ends flush, and the face there grows. Of three edges at a corner the odd one goes first, or the largest, and the others roll round it. Each turn works on the traced result of the last.
+- **Refuses:** a ball that does not fit, roundings that run into each other or into another face, more than three edges at a corner unless they run on smoothly, and edges that each wait for another. Choosing all edges with a different size for each is mostly refused.
+- **Limits:** where a rounding of one size ends at a slant on a curved wall, its facets can stray up to twice the tolerance. The true surfaces are right.
+- **Oracle:** exact volumes for boxes, brackets, ribs, trays and pockets, Pappus for rods, bosses and holes, and separate integrals for crossing rods and changing sizes. Open CASCADE 8 read all 102 sample shapes as valid solids. Of the 60 newest, 23 have an exact volume, and it agreed to 2 parts in 10 million.
+- **Next:** setbacks, and corners of four or more edges.
 
 ### Shells (`pkg/shell`, `bw.shell`)
 - **Scope (implemented):** `hollow` leaves a wall of one thickness inside or outside a solid, with any flat faces open and round ones where they end at an edge. The true faces move, so a cylinder stays a cylinder and a free form gets a new patch. The engine measures the wall of every result and refuses one that is too thin.

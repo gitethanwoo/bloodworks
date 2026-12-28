@@ -88,7 +88,8 @@ app/<next> (robotic actuator & hardware benchmarks)
 **Goal:** Close the remaining day-to-day SolidWorks modeling gaps needed for real CNC, 3D-printed, and sheet-metal hardware.
 
 - [x] **True rolling-ball fillets & chamfers** on `bw.solid` edges (preserving `Torus`/`Cylinder`/`Free` analytic surface provenance in `bw.step`).
-- [ ] **Variable-radius fillets, variable chamfers,** and corners where outer and inner edges meet.
+- [x] **Variable-radius fillets, variable chamfers,** and corners where outer and inner edges meet (`fillet_sized`, `chamfer_sized`).
+- [ ] **Fillet corners of four or more edges,** and setbacks.
 - [x] **Shell / offset-solid** operation (constant-thickness hollowing of arbitrary solids with open faces).
 - [x] **2D Geometric Constraint Solver (`bw.kin` / `bw.solid`):** Levenberg-Marquardt / L-BFGS-B solver for coincident, tangent, concentric, parallel, perpendicular, distance, and angle constraints (with under/over-constrained diagnostics).
 - [x] **Multi-process DFM rulebooks (`bw.dfm`):**

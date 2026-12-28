@@ -52,6 +52,7 @@
 - `Finding` — One fault a manufacturing check found: its rule, faces, place, value, limit and what to do
 - `hollow` — Leaves only a `wall` of a solid; an `open` face has none, and a `rim` is where the wall ends beside a smooth one
 - `Settled` — A solid with its corners moved onto its true surfaces; `LeftCorner` is one that stayed, and why
+- `Sized` — The size of a rounding or flat between two faces: one for the whole edge, or several at stated places
 - `Metric` — An ISO metric thread size, and the parts and holes that go with it
 - `Limits` — The least and greatest deviation of a size, in mm
 - `Fit` — How a bearing sits in its seat: press, slip or an ISO zone
