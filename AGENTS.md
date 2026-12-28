@@ -29,6 +29,9 @@ ls -t target/view/marks-*                           # what the user drew on it: 
 
 ## Where to look
 
+- Choose the simplest construction that preserves design intent. Use sketches and primitives for mechanical features, sweeps for a section along a path, and [NURBS](docs/freeform.md) for freeform surfaces. Run `./target/bw catalog "loft profiles"` or `./target/bw catalog "edge continuity"`. Sew closed surfaces before booleans and check the STEP round trip.
+- For heat, thermal stress or vibration, see [the reference cases](docs/heat.md) and run `./target/bw fea-test`. Check support assumptions and mesh convergence for the part itself.
+
 - Which package may use which, and where a new part goes: [ARCHITECTURE.md](ARCHITECTURE.md), `blood map --deps`.
 - Words for names: [GLOSSARY.md](GLOSSARY.md). What comes next: [PLAN.md](PLAN.md).
 - Something is slow: profile it before you change it (`blood profile`), and pin the fix with a `work limit` test.

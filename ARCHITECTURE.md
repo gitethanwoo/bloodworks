@@ -36,6 +36,7 @@ A new part gets a folder in `app/` and uses `bw.solid`.
 - **Oracle:** Exact expansion identities on nearly-collinear/coplanar perturbations (`1e-15` offsets), linear solver residual `||Ax - b|| < 1e-11`, `Mat3 * Mat3.inv() == I`.
 
 ### Layer 1 — Analytic & NURBS Curves/Surfaces (`pkg/solid`, `pkg/step`)
+- **[Freeform editing](docs/freeform.md).** `bw.solid.Nurbs` represents editable clamped rational surfaces of degree 1–3. Use exact knot insertion, splitting, isocurves and profile lofts before conversion to kernel patches. `surface_edges` diagnoses boundaries, `Nurbs.continuity` samples G0/G1/G2 and `sew` checks a closed shell of compatible faces.
 - **Scope (implemented):** Planes, cylinders, cones, balls, rings and `Patch`es of cubic pieces; distance and direction to each; the line, circle, ellipse or spline in which two of them meet.
 - **Next:** rational B-splines.
 - **Oracle:** Analytic derivatives vs. autodiff/finite-difference; SSI curves satisfy both implicit surface equations `< 1e-12`.

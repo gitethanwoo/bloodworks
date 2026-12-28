@@ -66,6 +66,10 @@ blood build bw.main -o ./target/bw
 ./target/bw catalog "M4 screw"
 ```
 
+### Freeform modeling
+
+Use [NURBS curves, lofts and surfaces](docs/freeform.md) alongside ordinary solid operations. Run `./target/bw catalog "freeform surface"` for the API. Check seams, sew a closed set of faces, then cut holes or export STEP through the usual tools.
+
 ### Heat, thermal stress and vibration
 
 Run `./target/bw fea-test` (or add `--json`) for two mesh levels and the reference errors. Use [steady heat conduction](docs/heat.md) to calculate a temperature field, [thermal expansion](docs/thermal.md) to combine it with mechanical loads, and [modal analysis](docs/vibration.md) to find natural frequencies and mode shapes of a supported solid.

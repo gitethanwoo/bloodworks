@@ -19,6 +19,9 @@
 ## Core Domain Nouns
 - `Solid` — Closed triangle mesh in which every triangle names its true `Surface`
 - `Surface` — Named plane, cylinder, cone, ball, ring or free form that triangles lie on
+- `Spline` — Clamped rational B-spline profile in 3D
+- `Nurbs` — Editable freeform surface with a rectangular control net, knots and optional weights
+- `Border` — One of the four edges of an untrimmed parametric surface
 - `Patch` — Smooth surface of cubic pieces that a free form follows
 - `Brep` — A solid as its true faces, edges and corners, without facets; made by `bw.step.trace`
 - `PatchRow` — A ball round some joints of a patch, by which a search passes over what is too far away
