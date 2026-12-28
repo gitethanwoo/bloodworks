@@ -1,0 +1,106 @@
+/// Curved ten-node tetrahedra on their own: even stresses pass through them unchanged, and their volume adds up.
+namespace bw.fea
+
+/// A smooth warp that bends every edge of a block, inner ones too.
+priv fn warp(p: bw.solid.V3) -> bw.solid.V3 {
+    bw.solid.v3(p.x + 0.35 * (p.y * 1.3).sin() * (1.0 + p.z * 0.2), p.y + 0.3 * (p.x * 1.1 + p.z).cos(), p.z + 0.12 * p.x * p.y)
+}
+
+priv fn warped_block() -> bw.tet.TetMesh {
+    let m = bw.tet.TetMesh.block(bw.solid.v3(3.0, 2.0, 2.0), (2, 2, 2))
+    let seen: Set<u64> = Set.new()
+    let middles: Vec<bw.tet.Middle> = []
+    for t in m.tets {
+        let v = [t.a, t.b, t.c, t.d]
+        for (i, j) in bw.tet.EDGES {
+            if seen.insert(bw.tet.edge_key(v[i], v[j])) { middles.push(bw.tet.Middle { a: v[i], b: v[j], place: warp(m.nodes[v[i]].add(m.nodes[v[j]]).scale(0.5)) }) }
+        }
+    }
+    for p in mut m.nodes { p = warp(p) }
+    m.middles = middles
+    m
+}
+
+priv fn held_still(m: ElementMesh) -> Holds {
+    let h = holds_none(m.nodes.len())
+    for i in m.skin { hold_all(mut h, i, bw.solid.ORIGIN) }
+    h
+}
+
+/// Stretch, shear and a turn at once.
+priv fn stretched(p: bw.solid.V3) -> bw.solid.V3 { bw.solid.v3(0.001 * p.x + 0.002 * p.y - 0.003 * p.z + 0.01, 0.0005 * p.x - 0.001 * p.y, 0.004 * p.z + 0.002 * p.y) }
+
+test "patch: an even strain passes through curved tetrahedra unchanged" {
+    let mesh = warped_block()
+    assert mesh.quality().openness > 0.3 && mesh.quality().openness < 0.9
+    let m = element_mesh(mesh, .Quadratic)?
+    let even = Stress { xx: 646.153846153846154, yy: 323.076923076923077, zz: 1130.769230769230769, xy: 201.923076923076923, yz: 161.538461538461538, zx: -242.307692307692308 }
+    let h = holds_none(m.nodes.len())
+    for i in m.skin { hold_all(mut h, i, stretched(m.nodes[i])) }
+    let r = solve_held(m, metal(), h, Vec.filled(m.nodes.len(), bw.solid.ORIGIN))?
+    assert r.unknowns > 0
+    for i in 0..m.nodes.len() {
+        assert r.moved[i].sub(stretched(m.nodes[i])).length() < 1e-13
+        assert largest_part(r.stress[i].add(even.scale(-1.0))) < 1e-8
+    }
+}
+
+test "patch: pressure all round a curved body squeezes it evenly" {
+    // Three of its nodes keep it from drifting; an even squeeze asks nothing of them.
+    let m = element_mesh(warped_block(), .Quadratic)?
+    let force = Vec.filled(m.nodes.len(), bw.solid.ORIGIN)
+    for face in ["left", "right", "front", "rear", "base", "top"] { add_load(m, .Pressure { face: face.clone(), mpa: 80.0 }, mut force)? }
+    let h = holds_none(m.nodes.len())
+    // Held as an even squeeze would move them: towards the origin, by p (1 - 2 nu) / E.
+    let shrink = 0.0 - 80.0 * 0.4 / 210000.0
+    for i in [0u64, 2, 8] { hold_all(mut h, i, m.nodes[i].scale(shrink)) }
+    let r = solve_held(m, metal(), h, force)?
+    for s in r.stress { assert largest_part(s.add(Stress { xx: 80.0, yy: 80.0, zz: 80.0, xy: 0.0, yz: 0.0, zx: 0.0 })) < 1e-7 }
+    let most: f64 = 0.0
+    for f in r.reactions { most = std.f64.max(most, f.length()) }
+    assert most < 1e-7
+}
+
+test "samples add up to the volume of the curved mesh, and its skin to its area" {
+    let mesh = warped_block()
+    let m = element_mesh(mesh, .Quadratic)?
+    let volume: f64 = 0.0
+    for t in 0..m.curved.len() {
+        let (k, whole): (u64, f64) = (0, 0.0)
+        while sample_of(m, t, k) is .Some(p) {
+            volume += p.part * element_slopes(m, t, p.at).volume
+            whole += p.part
+            assert (p.at[0] + p.at[1] + p.at[2] + p.at[3] - 1.0).abs() < 1e-14
+            k += 1
+        }
+        assert k == 14 && (whole - 1.0).abs() < 1e-14
+    }
+    assert off(volume, mesh.volume()) < 1e-13
+    let area: f64 = 0.0
+    for i in 0..m.face.len() { for s in skin_shares(m, i) { area += s.1 } }
+    let want: f64 = 0.0
+    for a in mesh.face_areas() { want += a }
+    assert off(area, want) < 1e-13
+}
+
+test "a middle that folds a tetrahedron, or belongs to no edge, is refused" {
+    let mesh = small_block()
+    mesh.middles = [bw.tet.Middle { a: 2, b: 3, place: bw.solid.v3(1.0, 0.0, 0.0) }]
+    assert refusal(mesh, [.Fixed { face: "base" }]).contains("folds")
+    mesh.middles = [bw.tet.Middle { a: 1, b: 2, place: bw.solid.v3(1.0, 1.0, 0.0) }]
+    assert refusal(mesh, [.Fixed { face: "base" }]).contains("belongs to no edge")
+}
+
+test "the skin to draw is closed, faces out, and passes through the middles" {
+    let m = element_mesh(warped_block(), .Quadratic)?
+    let r = solve_held(m, metal(), held_still(m), Vec.filled(m.nodes.len(), bw.solid.ORIGIN))?
+    assert r.skin.len() == 4 * m.face.len()
+    let (sides, six): (Set<(u64, u64)>, f64) = (Set.new(), 0.0)
+    for t in r.skin {
+        for side in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] { assert sides.insert(side) }
+        six += r.nodes[t.a].cross(r.nodes[t.b]).dot(r.nodes[t.c])
+    }
+    for (a, b) in sides.items_view() { assert sides.contains((b, a)) }
+    // Flats between the middles hold nearly as much as the curved mesh.
+    assert off(six / 6.0, warped_block().volume()) < 0.02
+}

@@ -62,6 +62,8 @@ pub struct StressResult {
     pub von_mises: Vec<f64>
     /// The force in N with which the supports hold each node.
     pub reactions: Vec<bw.solid.V3>
+    /// The outside as triangles between these nodes, four to a ten-node tetrahedron's side, to draw a picture of.
+    pub skin: Vec<bw.solid.Tri>
     /// All loads and all reactions added up. They cancel.
     pub load: bw.solid.V3
     pub reaction: bw.solid.V3
@@ -124,32 +126,59 @@ priv fn nodes_on(m: ElementMesh, name: str) -> Vec<u64> fails { StressError } {
     out
 }
 
-/// Half the outward normal's length is the triangle's area.
-priv fn skin_normal(m: ElementMesh, i: u64) -> bw.solid.V3 {
-    let at = i * m.skin_per
-    let a = m.nodes[m.skin[at]]
-    m.nodes[m.skin[at + 1]].sub(a).cross(m.nodes[m.skin[at + 2]].sub(a))
+/// Adds up the outward normal over a skin triangle, times each node's weight: what an even pressure of 1 pushes on that node.
+/// Also gives how much of the area each node stands for. With straight edges that is a third at each corner, or with six
+/// nodes a third at each edge's middle and nothing at the corners.
+priv fn skin_shares(m: ElementMesh, i: u64) -> Vec<(bw.solid.V3, f64)> {
+    let ids = m.skin[i * m.skin_per..(i + 1) * m.skin_per]
+    let (a, b, c) = (m.nodes[ids[0]], m.nodes[ids[1]], m.nodes[ids[2]])
+    if m.skin_per == 3 {
+        let n = b.sub(a).cross(c.sub(a)).scale(1.0 / 6.0)
+        return [(n, n.length()), (n, n.length()), (n, n.length())]
+    }
+    let p: [bw.solid.V3; 6] = [a, b, c, m.nodes[ids[3]], m.nodes[ids[4]], m.nodes[ids[5]]]
+    let out = Vec.filled<(bw.solid.V3, f64)>(6, (bw.solid.ORIGIN, 0.0))
+    for (at, part) in bw.tet.TRIANGLE_SAMPLES {
+        let n = bw.tet.tangent_normal(p, at).scale(0.5 * part)
+        let weights = [
+            at[0] * (2.0 * at[0] - 1.0), at[1] * (2.0 * at[1] - 1.0), at[2] * (2.0 * at[2] - 1.0)
+            4.0 * at[0] * at[1], 4.0 * at[1] * at[2], 4.0 * at[2] * at[0]
+        ]
+        for k in 0u64..6 { out[k] = (out[k].0.add(n.scale(weights[k])), out[k].1 + n.length() * weights[k]) }
+    }
+    out
 }
 
-/// An even pull on a flat triangle does the same work as a third of it at each corner, or with six nodes a third at each
-/// edge's middle and nothing at the corners.
+/// A pressure or an even pull, as the forces on the nodes that do the same work on them.
 priv fn add_load(m: ElementMesh, load: Load, mut force: Vec<bw.solid.V3>) -> () fails { StressError } {
     let (tris, pressure, pull) = match load {
         .Pressure { face, mpa } => (skin_of(m, face)?, mpa, bw.solid.ORIGIN)
-        .Force { face, total } => {
-            let tris = skin_of(m, face)?
-            let area: f64 = 0.0
-            for i in tris { area += 0.5 * skin_normal(m, i).length() }
-            (tris, 0.0f64, total.scale(1.0 / area))
-        }
+        .Force { face, total } => (skin_of(m, face)?, 0.0f64, total)
     }
     if !(pressure + pull.x + pull.y + pull.z).is_finite() { fail StressError.BadLoad { message: "a load is not a number" } }
-    for i in tris {
-        let n = skin_normal(m, i)
-        let third = n.scale(-0.5 * pressure).add(pull.scale(0.5 * n.length())).scale(1.0 / 3.0)
-        let at = i * m.skin_per + m.skin_per - 3
-        for k in m.skin[at..at + 3] { force[k] = force[k].add(third) }
+    let shares: Vec<Vec<(bw.solid.V3, f64)>> = [skin_shares(m, i) for i in tris]
+    let area: f64 = 0.0
+    for of in shares { for s in of { area += s.1 } }
+    for k in 0..tris.len() {
+        let ids = m.skin[tris[k] * m.skin_per..(tris[k] + 1) * m.skin_per]
+        for j in 0..m.skin_per {
+            let (n, part) = shares[k][j]
+            force[ids[j]] = force[ids[j]].add(n.scale(0.0 - pressure)).add(pull.scale(part / area))
+        }
     }
+}
+
+priv fn skin_tris(m: ElementMesh) -> Vec<bw.solid.Tri> {
+    let out: Vec<bw.solid.Tri> = []
+    for i in 0..m.face.len() {
+        let v = m.skin[i * m.skin_per..(i + 1) * m.skin_per]
+        if m.skin_per == 3 {
+            out.push(bw.solid.Tri { a: v[0], b: v[1], c: v[2] })
+            continue
+        }
+        for (a, b, c) in [(0u64, 3u64, 5u64), (3u64, 1u64, 4u64), (5u64, 4u64, 2u64), (3u64, 4u64, 5u64)] { out.push(bw.solid.Tri { a: v[a], b: v[b], c: v[c] }) }
+    }
+    out
 }
 
 /// Turns a node's three rows, and its three columns, of an element's stiffness into the directions it is held in.
@@ -248,30 +277,31 @@ priv fn recover(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>
     let inner = Vec.filled<bw.solid.V3>(n, bw.solid.ORIGIN)
     let rise: Vec<bw.solid.V3> = []
     for t in 0..m.elems.len() / m.per {
-        let s = element_slopes(m, t)
         let ids = m.elems[t * m.per..(t + 1) * m.per]
-        let samples: Vec<[f64; 4]> = if quadratic { [SAMPLES[0], SAMPLES[1], SAMPLES[2], SAMPLES[3]] } else { [MIDDLE] }
-        let part = s.volume / samples.len().to_f64()
-        for at in samples {
-            weights_rise(s, quadratic, at, mut rise)
+        let (k, volume): (u64, f64) = (0, 0.0)
+        while sample_of(m, t, k) is .Some(p) {
+            let s = element_slopes(m, t, p.at)
+            weights_rise(s, quadratic, p.at, mut rise)
             let stress = element_stress(m, t, lambda, mu, rise, moved)
-            for i in 0..m.per { inner[ids[i]] = inner[ids[i]].add(stress.across(rise[i]).scale(part)) }
+            for i in 0..m.per { inner[ids[i]] = inner[ids[i]].add(stress.across(rise[i]).scale(p.part * s.volume)) }
+            volume += p.part * s.volume
+            k += 1
         }
         for i in 0..m.per {
             let at: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
             if i < 4 { at[i] = 1.0 } else {
-                at[EDGES[i - 4].0] = 0.5
-                at[EDGES[i - 4].1] = 0.5
+                at[bw.tet.EDGES[i - 4].0] = 0.5
+                at[bw.tet.EDGES[i - 4].1] = 0.5
             }
-            weights_rise(s, quadratic, at, mut rise)
+            weights_rise(element_slopes(m, t, at), quadratic, at, mut rise)
             let stress = element_stress(m, t, lambda, mu, rise, moved)
-            sum[ids[i]] = sum[ids[i]].add(stress.scale(s.volume))
-            around[ids[i]] += s.volume
+            sum[ids[i]] = sum[ids[i]].add(stress.scale(volume))
+            around[ids[i]] += volume
         }
     }
     let first = Peak { value: 0.0, node: 0, place: m.nodes[0] }
     let out = StressResult {
-        nodes: m.nodes.clone(), moved, stress: [], von_mises: [], reactions: []
+        nodes: m.nodes.clone(), moved, stress: [], von_mises: [], reactions: [], skin: skin_tris(m)
         load: bw.solid.ORIGIN, reaction: bw.solid.ORIGIN
         most_moved: first, most_stressed: first, most_pulled: first, most_squeezed: first
         safety_factor: .None, unknowns: 0, steps: 0, residual: 0.0

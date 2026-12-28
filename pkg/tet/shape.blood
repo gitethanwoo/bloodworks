@@ -11,6 +11,8 @@ struct Shape {
     hands: Vec<f64>
     /// The facets of each free-form surface; empty for the others.
     trees: Vec<Tree>
+    /// The smooth patch of each free-form surface that has one.
+    nets: Vec<Option<PatchNet>>
     all: Tree
     creases: Vec<Crease>
     /// How far one edge may turn on a curve, in radians.
@@ -43,7 +45,9 @@ fn Shape.of(s: bw.solid.Solid, turn: f64, finest: f64) -> Shape {
     for h in mut hands { h = if h < 0.0 { -1.0 } else { 1.0 } }
     let trees: Vec<Tree> = []
     for f in own { trees.push(Tree.of(f.clone())) }
-    Shape { kinds, hands, trees, all: Tree.of(every), creases: [], turn, finest }
+    let nets: Vec<Option<PatchNet>> = []
+    for f in s.faces { nets.push(if f.kind is .Free && f.patch is .Some(p) { .Some(PatchNet.of(p)) } else { .None }) }
+    Shape { kinds, hands, trees, nets, all: Tree.of(every), creases: [], turn, finest }
 }
 
 /// Every axis and normal is made exactly 1 long.
@@ -93,9 +97,26 @@ fn offset_from(k: bw.solid.SurfaceKind, p: bw.solid.V3) -> Offset {
 /// The place on a surface nearest to p.
 fn Shape.onto(s: Shape, face: u32, p: bw.solid.V3) -> bw.solid.V3 {
     let k = face.to_u64()
-    if s.kinds[k] is .Free { return if s.trees[k].nearest(p) is .Some(near) { near.0 } else { p } }
-    let o = offset_from(s.kinds[k], p)
-    p.sub(o.way.scale(o.by))
+    if s.offset(face, p) is .Some(o) { return p.sub(o.way.scale(o.by)) }
+    if s.trees[k].nearest(p) is .Some(near) { near.0 } else { p }
+}
+
+/// Reads a point against the true surface of a face. Nothing for a free-form one that is known only by its facets.
+fn Shape.offset(s: Shape, face: u32, p: bw.solid.V3) -> Option<Offset> {
+    let k = face.to_u64()
+    if !(s.kinds[k] is .Free) { return .Some(offset_from(s.kinds[k], p)) }
+    let .Some(net) = s.nets[k] else { return .None }
+    // The facets tell which part of the patch is meant. They stray from it by far less than their own size.
+    let .Some(facet) = s.trees[k].nearest_facet(p) else { return .None }
+    let near = facet.nearest(p)
+    let .Some((at, way)) = net.nearest(p) else { return .None }
+    let size = facet.b.sub(facet.a).length().max(facet.c.sub(facet.b).length()).max(facet.a.sub(facet.c).length())
+    if at.sub(near).length() > 0.25 * size { return .None }
+    // At the rim of a patch the nearest place may lie aside, so the way there counts and not the way the patch faces.
+    let off = p.sub(at)
+    let by = off.dot(way)
+    if off.sub(way.scale(by)).length() > 1e-9 { return .None }
+    .Some(Offset { by, way })
 }
 
 /// The way a surface faces at p, out of the part.
@@ -112,19 +133,26 @@ fn Shape.onto_crease(s: Shape, crease: u32, p: bw.solid.V3) -> bw.solid.V3 {
     let (one, two) = (s.kinds[c.left.to_u64()], s.kinds[c.right.to_u64()])
     let at = best
     for _ in 0..8 {
-        let (u, v) = (offset_from(one, at), offset_from(two, at))
+        let (left, right) = (s.offset(c.left, at), s.offset(c.right, at))
+        // Beside a surface known only by its facets the solid's own line is as good as it gets, but the other surface is
+        // still met. The same goes for a bend within one surface.
+        let (.Some(u), .Some(v)) = (left, right) else {
+            if left is .Some(u) { at = at.sub(u.way.scale(u.by)) }
+            if right is .Some(v) { at = at.sub(v.way.scale(v.by)) }
+            break
+        }
+        if c.left == c.right {
+            at = at.sub(u.way.scale(u.by))
+            break
+        }
         if u.by.abs() + v.by.abs() < 1e-13 { break }
         let lean = u.way.dot(v.way)
         let room = 1.0 - lean * lean
-        // Beside a free-form surface the solid's own line is as good as it gets, but the other surface is still met.
-        if one is .Free || two is .Free || c.left == c.right {
-            if !(one is .Free) { at = at.sub(u.way.scale(u.by)) } else if !(two is .Free) { at = at.sub(v.way.scale(v.by)) }
-            break
-        }
         // Where the two are tangent, each is met in turn, a flat one last.
         if room < 0.01 {
             at = at.sub(if one is .Plane { .. } { v.way.scale(v.by) } else { u.way.scale(u.by) })
-            at = at.sub(if one is .Plane { .. } { offset_from(one, at).way.scale(offset_from(one, at).by) } else { offset_from(two, at).way.scale(offset_from(two, at).by) })
+            let last = if one is .Plane { .. } { s.offset(c.left, at) } else { s.offset(c.right, at) }
+            if last is .Some(w) { at = at.sub(w.way.scale(w.by)) }
             continue
         }
         let (a, b) = ((u.by - lean * v.by) / room, (v.by - lean * u.by) / room)
@@ -132,6 +160,30 @@ fn Shape.onto_crease(s: Shape, crease: u32, p: bw.solid.V3) -> bw.solid.V3 {
     }
     // The true curve is next to the line. Anything further off is another branch of it.
     if at.sub(best).length() < 0.5 { at } else { best }
+}
+
+/// The nearest place that is on all of these surfaces, or nothing if there is none near or p is there already.
+fn Shape.onto_all(s: Shape, faces: Vec<u32>, p: bw.solid.V3) -> Option<bw.solid.V3> {
+    let at = p
+    for step in 0u64..40 {
+        // The least move that brings every offset to nothing solves (sum of n nᵀ) move = - sum of offset n. A trace of
+        // the unit matrix keeps the point from sliding along what all surfaces share.
+        let (row_x, row_y, row_z) = (bw.solid.v3(1e-9, 0.0, 0.0), bw.solid.v3(0.0, 1e-9, 0.0), bw.solid.v3(0.0, 0.0, 1e-9))
+        let (sum, worst) = (bw.solid.ORIGIN, 0.0f64)
+        for f in faces {
+            let .Some(o) = s.offset(f, at) else { return .None }
+            let n = o.way
+            row_x = row_x.add(n.scale(n.x))
+            row_y = row_y.add(n.scale(n.y))
+            row_z = row_z.add(n.scale(n.z))
+            sum = sum.sub(n.scale(o.by))
+            worst = worst.max(o.by.abs())
+        }
+        if worst < 1e-12 { return if step == 0 { .None } else { .Some(at) } }
+        let det = row_x.dot(row_y.cross(row_z))
+        at = at.add(row_y.cross(row_z).scale(sum.x).add(row_z.cross(row_x).scale(sum.y)).add(row_x.cross(row_y).scale(sum.z)).scale(1.0 / det))
+    }
+    .None
 }
 
 /// The tightest radius of a surface at p, and whether it curves both ways.
