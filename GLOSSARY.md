@@ -57,6 +57,11 @@
 - `Gear` — An involute gear, outer or ring
 - `Meshing` — How two gears run together, with any faults named
 - `CycloidDisc` — The lobed disc of a cycloidal drive
+- `SweepReport` — Least gaps and collisions of an assembly while one joint moves through its range
+- `PairGap` — The least gap between two parts over a motion, and where it is
+- `PlayReport` — How far a part moves both ways before it touches, and what stops it
+- `Stack` — Dimensions with limits, and a result that depends on them; `StackReport` has its worst case and spread
+- `gauge` — Watches a distance or angle of an assembly without holding it; `limit` says how far it may go
 - `StressStudy` — What `solve_stress` is asked: a material, `Support`s and `Load`s on named faces, and the element `Order`
 - `StressResult` — Displacement, `Stress` and reactions at every node, with each largest value as a `Peak`
 - `Stress` — The six pulls and shears at a point; `Principal` has the three without shear

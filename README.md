@@ -21,7 +21,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `bw.step` | `pkg/step` | `caps: []` | Turns the facets of a `bw.solid` solid back into true faces and curves, writes parts and coloured assemblies as STEP AP214, and reads STEP files |
 | `bw.blend` | `pkg/blend` | `caps: []` | Rolling-ball fillets, and chamfers, on edges named by their two faces |
 | `bw.parts` | `pkg/parts` | `caps: []` | Metric screws, bearings, inserts and gears, and the holes and seats that fit them |
-| `bw.kin` | `pkg/kin` | `caps: []` | Sketch constraints solved to exact outlines, positions of parts, and mates between named surfaces |
+| `bw.kin` | `pkg/kin` | `caps: []` | Sketch constraints solved to exact outlines, mates between named surfaces, gears and threads, sweeps of a joint with proven gaps, play, and tolerance stacks |
 | `bw.dfm` | `pkg/dfm` | `caps: []` | Layer 5: Checks for printing (FDM, SLA, SLS) and three-axis milling, with the faces, place and value of every finding |
 | `bw.tet` | `pkg/tet` | `caps: []` | Fills a solid with tetrahedra for the stress solver |
 | `bw.fea` | `pkg/fea` | `caps: []` | Layer 6: Prefab material library (PLA, PETG-CF, PA12, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V) & multi-element Euler-Bernoulli FEM verified vs. Roark's beam theory; mass, centre and inertia of any solid, and beam sections measured on it; 3D stress in tetrahedra with loads by face name, held against NAFEMS LE1 and LE10 |

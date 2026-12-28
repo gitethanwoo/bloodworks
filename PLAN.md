@@ -106,9 +106,9 @@ app/<next> (robotic actuator & hardware benchmarks)
 ### Phase 3 — Assemblies, Kinematics & Moving Tolerances (`bw.kin`)
 **Goal:** Prove Bloodworks handles precision moving mechanical assemblies where `0.15 mm` error causes binding or failure.
 
-- [ ] **3D Semantic Mate Solver (`bw.kin`):** Coincident, concentric, coaxial, distance, angle, gear ratio, and screw mates referencing semantic `Surface.name` selectors (zero fragile face IDs).
-- [ ] **Continuous Kinematic Sweep & Backlash Verification:** Evaluate assembly across full joint range (`0°..360°`), computing signed minimum clearance, swept collision envelopes, and worst-case contact backlash.
-- [ ] **Tolerance Stack-Up Engine:** Worst-case and Monte Carlo statistical stack-up across coupled dimensional tolerances (`blood test` / `verify` property shrinking to exact failing tolerance vector).
+- [x] **3D Semantic Mate Solver (`bw.kin`):** Coincident, concentric, coaxial, distance, angle, gear ratio, and screw mates referencing semantic `Surface.name` selectors (zero fragile face IDs).
+- [x] **Continuous Kinematic Sweep & Backlash Verification:** Evaluate assembly across full joint range (`0°..360°`), computing signed minimum clearance, swept collision envelopes, and worst-case contact backlash.
+- [x] **Tolerance Stack-Up Engine:** Worst-case and Monte Carlo statistical stack-up across coupled dimensional tolerances (`blood test` / `verify` property shrinking to exact failing tolerance vector).
 - [x] **Precision Gear & Mechanism Generators:** Exact involute spur/helical/internal ring gears (with profile shift & root fillets) and cycloidal disk/pin generators.
 
 **Exit Gate (M3 Artifact — Working Planetary Gear Stage on Prefab Bearings):**

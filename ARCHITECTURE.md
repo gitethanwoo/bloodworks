@@ -65,9 +65,12 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### Layer 4 — Assemblies, Mates & Kinematics (`pkg/solid`, `pkg/kin`)
 - **Scope (implemented):** exact shared volume, gap and contact between solids (`Solid.clearance`), and whether a part can be put in (`insertion`).
-- **Mates (`pkg/kin`, implemented):** coincident, concentric, distance, angle and parallel between surfaces by name, with the ways each part can still turn and slide.
-- **Next:** gear and screw ratios, joint limits, swept motion envelopes, worst-case & Monte Carlo tolerance stack-up.
-- **Oracle:** Analytical 4-bar & planetary gear kinematics; SolidWorks `Interference Detection` differential match.
+- **Mates (`pkg/kin`, implemented):** coincident, concentric, distance, angle and parallel between surfaces by name, gear ratios and threads, and limits on joints. The report gives the ways each part can still turn and slide.
+- **Sweep (`Assembly.sweep`, implemented):** drives one joint through its range and gives the least gap of every pair of parts, with the faces, the place and the position. `floor` is proven for the whole motion, between the positions looked at as well, so a thin obstacle cannot be jumped over. The proof is for the facets, not the true round surfaces, and leaves out rounding. Gauge readings are sampled and refined, not proven.
+- **Play (`turn_play`, `slide_play`, implemented):** how far a part turns or slides before it touches, and what stops it.
+- **Tolerances (`Stack`, implemented):** worst case, Monte Carlo with a fixed seed, the share of each dimension, and the fewest changes that break a limit. The worst case is exact only when all corners were measured and no size turns back between its limits; `is_exact` says so.
+- **Next:** contact forces, and assemblies whose parts bend.
+- **Oracle:** a four-bar, a slider-crank and an off-centre disc against closed formulas, a planetary set against the Willis equation, and tolerance stacks worked out by hand. A real planetary set from `bw.parts` (24, 18 and 60 teeth, 0.10 mm backlash) through a full turn of its carrier: no collision, least gaps 0.0470 mm at the sun and 0.0427 mm at the ring, and nowhere less than 0.024 mm, which is proven. With the planets 0.2 mm too close it reports the collision.
 
 ### Layer 5 — Manufacturing & DFM Analyzers (`pkg/dfm`, `bw.dfm`)
 - **Scope (implemented):** `check_print` for FDM, SLA and SLS, and `check_cnc` for three-axis milling. Each finding names the rule, the faces, a place, the value and its limit. `Report.unseen` says what could not be judged, and a report with any of that does not pass. `audit_for_print` is the older, shorter audit.
