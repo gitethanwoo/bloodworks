@@ -1,0 +1,206 @@
+/// `bw catalog`: what does the engine have for this?
+namespace bw
+
+fn catalog_spec() -> CommandSpec {
+    CommandSpec {
+        name: "catalog"
+        usage: "bw catalog \"QUERY\" [--kind K] [--most N] [--json]"
+        about: "Finds API calls, materials, screws, bearings, inserts and manufacturing rules by plain words.\nSignatures and comments come from the engine's source, numbers from the engine itself. The full name of a call or\ntype, such as Solid.clearance, shows all of it, and\na kind alone, such as rule, lists it. A guide is what the top of a source file says about how things go together."
+        flags: [
+            Flag { name: "--kind", value: "K", help: "only api, guide, material, screw, bearing, insert, process or rule" }
+            Flag { name: "--most", value: "N", help: "how many answers (6)" }
+            Flag { name: "--full", help: "whole comments and all fields for every answer" }
+            JSON_FLAG
+        ]
+        examples: ["bw catalog \"round an edge\"", "bw catalog \"M3 clearance hole\"", "bw catalog \"bearing for a 8 mm shaft\"", "bw catalog Solid.clearance", "bw catalog material"]
+        exits: "0 found, 1 nothing fits, 2 called wrongly"
+    }
+}
+
+@derive(std.Json)
+struct CatalogReport { command: str = "catalog", query: str, found: u64, entries: Vec<CatalogEntry>, @std.Json(omit_empty) see_also: Vec<str> = [] }
+
+/// Words that people use, and the engine's own words for the same. A test holds the second ones against the index.
+fn other_words() -> Vec<(str, str)> {
+    [
+        ("round", "fillet"), ("rounding", "fillet"), ("smooth", "fillet"), ("subtract", "cut"), ("difference", "cut"), ("union", "join"), ("merge", "join"), ("fuse", "join"), ("combine", "join"), ("intersection", "common"), ("intersect", "common")
+        ("weight", "mass"), ("strength", "yield"), ("interference", "overlap"), ("collision", "overlap"), ("clash", "overlap"), ("collide", "overlap"), ("translate", "moved"), ("render", "shaded"), ("picture", "image")
+        ("bolt", "screw"), ("fastener", "screw"), ("shell", "hollow"), ("machining", "milling"), ("import", "read"), ("export", "step"), ("export", "stl"), ("write", "step"), ("save", "step"), ("load", "force"), ("bevel", "chamfer"), ("tapped", "tap"), ("countersunk", "countersink"), ("threaded", "thread")
+        ("aluminum", "al6061"), ("aluminium", "al6061"), ("aluminum", "al7075"), ("aluminium", "al7075"), ("titanium", "ti6al4v"), ("nylon", "pa12"), ("stainless", "steel304"), ("box", "block"), ("cube", "block"), ("copy", "row"), ("pattern", "row"), ("array", "row"), ("thickness", "wall"), ("gap", "clearance")
+    ]
+}
+
+/// Words in small letters. `PrintRules`, `min_wall_mm` and `Solid.cut` come apart; `M2.5` stays whole.
+fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let small = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        let large = c >= 'A' && c <= 'Z'
+        let point = c == '.' && i > 0 && i + 1 < text.len() && is_digit(text.byte(i - 1)) && is_digit(text.byte(i + 1))
+        let starts = large && i > 0 && text.byte(i - 1) >= 'a' && text.byte(i - 1) <= 'z'
+        if (starts || !(small || large || point)) && !word.is_empty() {
+            out.push(stem(word))
+            word = ""
+        }
+        if small || large || point { word.push(text[i..i + 1].lower()) }
+    }
+    if !word.is_empty() { out.push(stem(word)) }
+    out
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Takes endings off, so that holes, rounded and cutting are found as hole, round and cut.
+fn stem(word: str) -> str {
+    let n = word.len()
+    if is_digit(word.byte(n - 1)) || is_digit(word.byte(0)) || n < 4 { return word.clone() }
+    let out: str = if n > 5 && word.ends_with("ing") { word[0..n - 3].clone() }
+        else if n > 4 && word.ends_with("ed") { word[0..n - 2].clone() }
+        else if word.ends_with("s") && !word.ends_with("ss") { word[0..n - 1].clone() }
+        else { word.clone() }
+    let m = out.len()
+    // cutt(ing), and a last e that some forms have and others do not.
+    if m > 3 && m < n && out.byte(m - 1) == out.byte(m - 2) && out.byte(m - 1) != 's' && out.byte(m - 1) != 'l' { return out[0..m - 1].clone() }
+    if m > 3 && out.ends_with("e") { out[0..m - 1].clone() } else { out }
+}
+
+const SMALL_WORDS: str = " a an the of for to in on at is it and or with by how do i what my me from one another two its this that which be can are mm "
+
+fn catalog_entries(api: Vec<ApiEntry>) -> Vec<CatalogEntry> {
+    let out: Vec<CatalogEntry> = [CatalogEntry { kind: if e.kind == "file" { "guide" } else { "api" }, name: e.name.clone(), call: e.signature.clone(), text: e.doc.clone(), members: e.members.clone(), source: e.source.clone() } for e in api]
+    for some in [material_entries(), screw_entries(), bearing_entries(), insert_entries(), rule_entries(api)] { for e in some { out.push(e.clone()) } }
+    out
+}
+
+fn first_sentence(whole: str) -> str {
+    let text = whole.replace("\n", " ")
+    match text.find(". ") catch { NotFound => return text.clone() } { at => text[0..at + 1].clone() }
+}
+
+fn rest_of(text: str, first: str) -> str { text[first.len()..text.len()].clone() }
+
+/// The words of an entry with what each is worth there: most in a name, least far down in a comment.
+fn weighted_words(e: CatalogEntry) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
+    let first = first_sentence(e.text)
+    let last = e.name.split(".")
+    let values = ""
+    e.values.for_each({ name, x => values.push("$name ${said(x)} ") })
+    let some: Vec<(str, f64)> = [
+        (last[last.len() - 1].clone(), 5.0), (e.name.clone(), 3.0), (if e.kind == "api" { "" } else { e.kind.clone() }, 3.0), (first.clone(), 2.5), (values, 2.0), (e.call.clone(), 1.5), (rest_of(e.text, first), 1.0), (std.text.join(e.members, " "), 0.8)
+    ]
+    for (text, worth) in some { for w in words_of(text) { if worth > (out.lookup(w) ?? 0.0) { out.insert(w.clone(), worth) } } }
+    out
+}
+
+/// The entries that fit, best first.
+fn search(all: Vec<CatalogEntry>, query: str) -> Vec<CatalogEntry> {
+    let asked = query.trim().lower()
+    let words: Vec<Vec<str>> = []
+    for raw in asked.split(" ") {
+        if raw.trim().is_empty() || SMALL_WORDS.contains(" $raw ") { continue }
+        for w in words_of(raw) {
+            let same: Vec<str> = [w.clone()]
+            for (theirs, ours) in other_words() { if stem(theirs) == w { same.push(stem(ours)) } }
+            words.push(same)
+        }
+    }
+    if words.is_empty() { return [] }
+    let bags = [weighted_words(e) for e in all]
+    let score = Vec.filled<f64>(all.len(), 0.0)
+    let hits = Vec.filled<f64>(all.len(), 0.0)
+    let whole = 0.0f64
+    for same in words {
+        let worth = Vec.filled<f64>(all.len(), 0.0)
+        let count: f64 = 0.0
+        for k in 0..all.len() {
+            for i in 0..same.len() { worth[k] = worth[k].max((bags[k].lookup(same[i]) ?? 0.0) * (if i == 0 { 1.0 } else { 0.9 })) }
+            if worth[k] > 0.0 { count += 1.0 }
+        }
+        // A word that few entries have says more than one that all have.
+        let rare = (1.0 + all.len().to_f64() / (1.0 + count)).ln()
+        whole += rare
+        for k in 0..all.len() {
+            score[k] += rare * worth[k]
+            if worth[k] > 0.0 { hits[k] += rare }
+        }
+    }
+    let order: Vec<(f64, u64)> = []
+    for k in 0..all.len() {
+        let name = all[k].name.lower()
+        let share = hits[k] / whole
+        // Somebody who asks how to do a thing wants the call, and seldom its error.
+        let sort = if name.ends_with("error") || all[k].kind == "guide" { 0.5 } else if all[k].call.starts_with("fn ") { 1.2 } else { 1.0 }
+        let total = score[k] * share * share * sort
+        // The name itself is what was asked for.
+        if name == asked || name.ends_with(".$asked") { total += 1000.0 }
+        if total > 0.0 { order.push((total, k)) }
+    }
+    order.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else if all[a.1].name.len() != all[b.1].name.len() { all[a.1].name.len().cmp(all[b.1].name.len()) } else { a.1.cmp(b.1) } }
+    [all[o.1].clone() for o in order]
+}
+
+fn catalog_command(words: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CommandError, std.sys.IoError } {
+    let c = catalog_spec()
+    let args = c.read(words)?
+    if args.operands.is_empty() { fail called_wrong("what are you looking for?", "for example ${c.examples[0]}") }
+    let query = std.text.join(args.operands, " ")
+    // The name of a kind alone lists it.
+    let whole = args.last("--kind") is .None && query.lower() != "api" && ["guide", "material", "screw", "bearing", "insert", "process", "rule"].any({ k => query.lower() == k || query.lower() == "${k}s" })
+    let most = if args.size("--most")? is .Some(n) { n.to_u64() } else if whole { 60 } else { 6 }
+    let all = catalog_entries(api_entries())
+    if args.last("--kind") is .Some(kind) {
+        all = [e.clone() for e in all if e.kind == kind]
+        if all.is_empty() { fail called_wrong("no kind is called \"$kind\"", "it is api, guide, material, screw, bearing, insert, process or rule") }
+    }
+    let got = if whole { [e.clone() for e in all if query.lower().starts_with(e.kind)] } else { search(all, query) }
+    let r = CatalogReport { query: query.clone(), found: got.len(), entries: [] }
+    // Asked for by its name: all of it, with its options where they go by the same name, and only the names of what belongs to it.
+    let asked = query.lower()
+    let exact: Vec<CatalogEntry> = [e.clone() for e in got if e.name.lower() == asked || e.name.lower().ends_with(".$asked")]
+    if !exact.is_empty() {
+        let own: Vec<str> = [e.name.clone() for e in all if exact.any({ x => e.name.starts_with("${x.name}.") })]
+        let r = CatalogReport { query: query.clone(), found: exact.len(), entries: exact, see_also: own }
+        r.entries.truncate(most)
+        std.sys.Stdio.write_out(if args.has("--json") { "${std.json.encode(r)}\n" } else { r.text() })?
+        return 0
+    }
+    for k in 0..bw.solid.least(got.len(), most) {
+        let e = got[k].clone()
+        if !args.has("--full") {
+            e.text = first_sentence(e.text)
+            e.members.truncate(0)
+        }
+        r.entries.push(e)
+    }
+    if args.has("--json") { std.sys.Stdio.write_out("${std.json.encode(r)}\n")? }
+    else if r.entries.is_empty() { std.sys.Stdio.write_out("nothing fits \"$query\"\nnext: try other or fewer words, or a kind alone, as in `bw catalog bearing`\n")? }
+    else { std.sys.Stdio.write_out(r.text())? }
+    if r.entries.is_empty() { FOUND_FAULTS } else { 0 }
+}
+
+fn api_entries() -> Vec<ApiEntry> {
+    let out: Vec<ApiEntry> = []
+    for text in index_texts() { for e in read_index(text) { out.push(e.clone()) } }
+    out
+}
+
+fn CatalogReport.text(r: CatalogReport) -> str {
+    let out = ""
+    for e in r.entries {
+        out.push("${e.name}  [${e.kind}]\n")
+        if !e.call.is_empty() { out.push("  ${e.call}\n") }
+        if !e.text.is_empty() { for line in e.text.split("\n") { out.push(if line.is_empty() { "\n" } else { "  $line\n" }) } }
+        let values: Vec<str> = []
+        e.values.for_each({ name, x => values.push("$name ${said(x)}") })
+        if !values.is_empty() { out.push("  ${std.text.join(values, ", ")}\n") }
+        for m in e.members { out.push("    $m\n") }
+        if e.kind == "api" || e.kind == "guide" { out.push("  ${e.source}\n") }
+        out.push("\n")
+    }
+    if !r.see_also.is_empty() { out.push("belongs to it: ${listed_plain(r.see_also, 40)}\n") }
+    if r.found > r.entries.len() { out.push("${r.found - r.entries.len()} more fit less well; --most N shows them, a full name shows all of one\n") }
+    out
+}

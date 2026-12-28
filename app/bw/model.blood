@@ -1,0 +1,206 @@
+/// The finished file that a command is asked about: its parts, each with a name of its own.
+namespace bw
+
+/// One part where it stands in the whole. `colour` is red, green and blue from 0 to 1.
+struct NamedPart { name: str, solid: bw.solid.Solid, lo: bw.solid.V3, hi: bw.solid.V3, colour: Option<(f64, f64, f64)> }
+
+/// `left_out` is what the file has and these parts do not. `notes` is what else the reader said.
+struct PartFile { file: str, schema: str, parts: Vec<NamedPart>, left_out: Vec<str>, notes: Vec<str> }
+
+const TOLERANCE_FLAG: Flag = Flag { name: "--tolerance", value: "MM", help: "how far facets may be off a true surface (0.01)" }
+const PART_FLAG: Flag = Flag { name: "--part", value: "NAME", help: "only this part of an assembly; * stands for any text; may be repeated" }
+const JSON_FLAG: Flag = Flag { name: "--json", help: "the answer as JSON" }
+
+fn PartFile.names(m: PartFile) -> Vec<str> { [p.name.clone() for p in m.parts] }
+
+/// Reads a STEP file and keeps the parts that `--part` asks for.
+fn read_parts(path: str, args: Args) -> PartFile needs { std.sys.Fs, std.tasks.Tasks } fails { CommandError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail called_wrong("cannot read $path", "check the path; bw reads STEP files, such as `Brep.step` and `bw.step.assembly` write")
+    }
+    parts_from(path, std.text.from_utf8_lossy(bytes), args)?
+}
+
+fn parts_from(path: str, text: str, args: Args) -> PartFile needs { std.tasks.Tasks } fails { CommandError } {
+    let tolerance = args.size("--tolerance")? ?? 0.01
+    if tolerance < 1e-4 || tolerance > 1.0 { fail called_wrong("--tolerance must be from 0.0001 to 1 mm, got $tolerance", "leave it out for 0.01") }
+    if text.trim().is_empty() { fail bad_file("$path is empty", "write the part again with `bw.step.trace(solid)?.step(name)`") }
+    let got = bw.step.read(text, tolerance) catch { bw.step.ReadError { message, line, entity } => {
+        let entry = if entity is .Some(id) { ", entry #$id" } else { "" }
+        let place = if line > 0 { ", line $line$entry" } else { "" }
+        fail bad_file("$path$place: $message", next_for(message))
+    } }
+    let out = PartFile { file: path.clone(), schema: got.schema.clone(), parts: [], left_out: [], notes: [] }
+    for n in got.notes { if n.contains("left out") { out.left_out.push(n.clone()) } else { out.notes.push(n.clone()) } }
+    let seen: Map<str, u64> = Map.new()
+    for p in got.parts {
+        let count = (seen.lookup(p.name) ?? 0) + 1
+        seen.insert(p.name.clone(), count)
+        // The second part of one name is told apart by its number.
+        let name = if count == 1 { p.name.clone() } else { "${p.name}#$count" }
+        let (lo, hi) = p.solid.mesh().bounds()
+        out.parts.push(NamedPart { name, solid: p.solid.clone(), lo, hi, colour: p.colour })
+    }
+    let wanted = args.all("--part")
+    if wanted.is_empty() { return out }
+    for w in wanted {
+        if !out.parts.any({ p => is_like(p.name, w) }) { fail called_wrong("there is no part \"$w\" in $path", "it has ${listed(out.names(), 12)}") }
+    }
+    let all = out.parts.len()
+    out.parts = [p.clone() for p in out.parts if wanted.any({ w => is_like(p.name, w) })]
+    if out.parts.len() < all { out.notes.push("only ${out.parts.len()} of ${all} parts were looked at, as --part says") }
+    out
+}
+
+/// What to do about a file that the reader refuses.
+fn next_for(message: str) -> str {
+    if message.contains("so the shell is open") { return "a face is missing beside that edge: make the part from solids that `Solid.inspect` calls sound, or export it again as a solid and not as surfaces" }
+    if message.contains("does not start with ISO-10303-21") { return "bw reads STEP files; an STL or 3MF has no true faces, so write STEP with `bw.step.trace(solid)?.step(name)`" }
+    if message.contains("no solid in this file") { return "export the part as a solid, not as surfaces or wires" }
+    if message.contains("not supported") { return "the reader does not know this kind of entry; export the part again as AP214 with plain solids" }
+    if message.contains("not sound") || message.contains("way is out") { return "the faces do not close to one outside: repair the part in the program that made it and export it again" }
+    "the file is damaged there: export or write it again"
+}
+
+/// Names with commas, and how many more there are.
+fn listed(names: Vec<str>, most: u64) -> str {
+    let out = ""
+    for k in 0..bw.solid.least(names.len(), most) { out.push(if k == 0 { "\"${names[k]}\"" } else { ", \"${names[k]}\"" }) }
+    if names.len() > most { out.push(" and ${names.len() - most} more") }
+    out
+}
+
+fn PartFile.bounds(m: PartFile) -> (bw.solid.V3, bw.solid.V3) {
+    let (lo, hi) = (m.parts[0].lo, m.parts[0].hi)
+    for p in m.parts {
+        lo = low(lo, p.lo)
+        hi = high(hi, p.hi)
+    }
+    (lo, hi)
+}
+
+fn material_for(args: Args) -> Option<bw.fea.Material> fails { CommandError } {
+    let .Some(name) = args.last("--material") else { return .None }
+    let .Some(m) = bw.fea.Material.by_name(name) else { fail called_wrong("no material is called \"$name\"", "the engine has ${std.text.join([m.name.clone() for m in all_materials()], ", ")}") }
+    .Some(m)
+}
+
+/// Every material of `bw.fea`. The tests hold this against the names that `Material.by_name` knows.
+fn all_materials() -> Vec<bw.fea.Material> {
+    [
+        bw.fea.Material.al_6061_t6(), bw.fea.Material.al_7075_t6(), bw.fea.Material.steel_304(), bw.fea.Material.ti_6al4v()
+        bw.fea.Material.petg_cf(), bw.fea.Material.pla(), bw.fea.Material.pa12_sls()
+    ]
+}
+
+/// The engine does not say which materials are plastics; nothing that is lighter than this is a metal in its list.
+fn is_plastic(m: bw.fea.Material) -> bool { m.density_kg_m3 < 2000.0 }
+
+// ------------------------------------------------------------------------------------------------------- true surfaces
+
+/// What a face really is, in words and numbers. Lengths in mm.
+@derive(std.Json)
+struct TrueFace {
+    name: str
+    /// plane, cylinder, cone, ball, ring or free
+    kind: str
+    /// Whether a round face is hollow, as in a hole. Not for flat or free ones.
+    @std.Json(omit_empty)
+    hollow: Option<bool> = .None
+    @std.Json(omit_empty)
+    diameter: Option<f64> = .None
+    /// Of a ring: from its middle to the middle of its section, across.
+    @std.Json(omit_empty)
+    ring_diameter: Option<f64> = .None
+    /// The angle between a cone's side and its axis.
+    @std.Json(omit_empty)
+    half_angle_deg: Option<f64> = .None
+    /// How far a cylinder or a cone goes along its axis.
+    @std.Json(omit_empty)
+    length: Option<f64> = .None
+    @std.Json(omit_empty)
+    axis: Option<Vec<f64>> = .None
+    /// A point of the axis, or the middle of a ball or ring.
+    @std.Json(omit_empty)
+    centre: Option<Vec<f64>> = .None
+    area_mm2: f64
+    lo: Vec<f64>
+    hi: Vec<f64>
+}
+
+fn kind_name(s: bw.solid.Surface) -> str {
+    match s.kind { .Plane { .. } => "plane", .Cylinder { .. } => "cylinder", .Cone { .. } => "cone", .Sphere { .. } => "ball", .Torus { .. } => "ring", .Free => "free" }
+}
+
+/// How far some places of a face go along an axis, from its first triangle on.
+fn reach_along(s: bw.solid.Solid, face: u64, origin: bw.solid.V3, axis: bw.solid.V3) -> (f64, f64) {
+    let (from, to) = (1e300f64, -1e300f64)
+    for i in 0..s.tris.len() {
+        if s.face[i] != face { continue }
+        let (a, b, c) = corners_of(s, i)
+        for p in [a, b, c] {
+            let t = p.sub(origin).dot(axis)
+            from = from.min(t)
+            to = to.max(t)
+        }
+    }
+    (from, to)
+}
+
+/// `size` is the face's own entry of `face_sizes`, `outward` the direction out of the material at `at`.
+fn true_face(s: bw.solid.Solid, face: u64, size: FaceSize, at: bw.solid.V3, outward: bw.solid.V3) -> TrueFace {
+    let surface = s.faces[face]
+    let out = TrueFace { name: surface.name.clone(), kind: kind_name(surface), area_mm2: tidy(size.area), lo: three(size.lo), hi: three(size.hi) }
+    let hollow = bw.step.reading(surface, at).way.dot(outward) < 0.0
+    match surface.kind {
+        .Cylinder { origin, axis, radius } => {
+            let (from, to) = reach_along(s, face, origin, axis)
+            out.hollow = .Some(hollow)
+            out.diameter = .Some(tidy(2.0 * radius))
+            out.length = .Some(tidy(to - from))
+            out.axis = .Some(three(axis))
+            out.centre = .Some(three(origin.add(axis.scale((from + to) * 0.5))))
+        }
+        .Cone { apex, axis, slope } => {
+            let (from, to) = reach_along(s, face, apex, axis)
+            out.hollow = .Some(hollow)
+            out.half_angle_deg = .Some(tidy(slope.atan() * 180.0 / std.f64.PI))
+            out.length = .Some(tidy(to - from))
+            out.axis = .Some(three(axis))
+            out.centre = .Some(three(apex))
+        }
+        .Sphere { centre, radius } => {
+            out.hollow = .Some(hollow)
+            out.diameter = .Some(tidy(2.0 * radius))
+            out.centre = .Some(three(centre))
+        }
+        .Torus { centre, spin, radius } => {
+            out.hollow = .Some(hollow)
+            out.diameter = .Some(tidy(2.0 * radius))
+            out.ring_diameter = .Some(tidy(2.0 * spin.length()))
+            out.axis = .Some(three(spin.unit()))
+            out.centre = .Some(three(centre))
+        }
+        .Plane { .. } | .Free => {}
+    }
+    out
+}
+
+fn TrueFace.text(f: TrueFace) -> str {
+    let hollow = f.hollow ?? false
+    let words = match f.kind {
+        "plane" => "flat face"
+        "cylinder" => if hollow { "hole or hollow round" } else { "round" }
+        "cone" => if hollow { "hollow cone" } else { "cone" }
+        "ball" => if hollow { "hollow ball" } else { "ball" }
+        "ring" => if hollow { "hollow ring" } else { "ring" }
+        _ => "free form"
+    }
+    let out = "\"${f.name}\", $words"
+    if f.diameter is .Some(d) { out.push(", diameter ${said(d)}") }
+    if f.ring_diameter is .Some(d) { out.push(" on a circle of ${said(d)}") }
+    if f.half_angle_deg is .Some(a) { out.push(", ${said(a)} degrees from its axis") }
+    if f.length is .Some(l) { out.push(", ${said(l)} long") }
+    out.push(", ${said(f.area_mm2)} mm2")
+    out
+}

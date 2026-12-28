@@ -1,397 +1,92 @@
+/// The `bw` program: which command is meant, and what happens when it cannot go on.
+///
+/// Parts are made by Blood programs. This program answers questions about finished files and about the engine.
 namespace bw
 
-/// Live-tunable typed parameters for the M1 Structural L-Bracket (`--params --json` / `--set KEY=VALUE`).
-pub struct BracketParams {
-    pub spec: LBracketSpec
-    pub material: bw.fea.Material
-    pub load_n: f64
-    pub max_overhang_deg: f64
-    pub out_dir: str
-}
+fn command_specs() -> Vec<CommandSpec> { [catalog_spec(), inspect_spec(), pick_spec(), verify_spec(), compare_spec(), draw_spec(), index_spec(), bracket_help(), oracle_help()] }
 
-pub fn BracketParams.default() -> BracketParams {
-    BracketParams {
-        spec: LBracketSpec.default()
-        material: bw.fea.Material.al_6061_t6()
-        load_n: 500.0
-        max_overhang_deg: 45.0
-        out_dir: "output/m1-bracket"
+/// These two read their own flags; here is only what `--help` shows.
+fn bracket_help() -> CommandSpec {
+    CommandSpec {
+        name: "bracket", usage: "bw bracket [--params] [--set KEY=VALUE]... [--out-dir DIR]", about: "Builds and checks the L-bracket of milestone M1 and writes its files."
+        flags: [Flag { name: "--params", help: "what can be set, with units and limits, as JSON" }, Flag { name: "--set", value: "KEY=VALUE", help: "change one of them; may be repeated" }, Flag { name: "--out-dir", value: "DIR", help: "where the files go" }]
+        examples: ["bw bracket --set width=60 --out-dir target/bracket"]
     }
 }
 
-/// The range that each number may take. The schema shows it and `bracket` holds to it.
-struct LimitSpec { name: str, unit: str, least: f64, most: f64 }
-
-const BRACKET_LIMITS: [LimitSpec; 6] = [
-    LimitSpec { name: "width_mm", unit: "mm", least: 10.0, most: 500.0 }
-    LimitSpec { name: "flange_len_mm", unit: "mm", least: 20.0, most: 500.0 }
-    LimitSpec { name: "web_height_mm", unit: "mm", least: 20.0, most: 500.0 }
-    LimitSpec { name: "thickness_mm", unit: "mm", least: 2.0, most: 80.0 }
-    LimitSpec { name: "load_n", unit: "N", least: 1.0, most: 50000.0 }
-    LimitSpec { name: "max_overhang_deg", unit: "deg", least: 15.0, most: 75.0 }
-]
-
-fn BracketParams.value_of(p: BracketParams, name: str) -> f64 {
-    match name {
-        "width_mm" => p.spec.width_mm
-        "flange_len_mm" => p.spec.flange_len_mm
-        "web_height_mm" => p.spec.web_height_mm
-        "thickness_mm" => p.spec.thickness_mm
-        "load_n" => p.load_n
-        _ => p.max_overhang_deg
+fn oracle_help() -> CommandSpec {
+    CommandSpec {
+        name: "oracle", usage: "bw oracle REPORT.json [--live] [--sw-mcp-dir DIR]", about: "Holds the report.json of `bw bracket` against reference values."
+        flags: [Flag { name: "--live", help: "ask a running SolidWorks as well" }, Flag { name: "--sw-mcp-dir", value: "DIR", help: "where its server is" }]
+        examples: ["bw oracle target/bracket/report.json"]
     }
 }
 
-pub fn bracket_params_schema_json() -> str {
-    let standard = BracketParams.default()
-    let j = "{\n"
-    j.push("  \"part\": \"m1_structural_l_bracket\",\n")
-    j.push("  \"params\": [\n")
-    for limit in BRACKET_LIMITS {
-        j.push("    { \"name\": \"${limit.name}\", \"type\": \"f64\", \"unit\": \"${limit.unit}\", \"default\": ${standard.value_of(limit.name)}, \"min\": ${limit.least}, \"max\": ${limit.most} },\n")
+fn overview() -> str {
+    let out = "bw answers questions about STEP files and about the Bloodworks engine. Parts themselves are made by Blood programs.\n\n"
+    for c in command_specs() {
+        let first = first_sentence(c.about.replace("\n", " "))
+        out.push("  ${padded(c.name, 9)} $first\n")
     }
-    j.push("    { \"name\": \"material\", \"type\": \"enum\", \"default\": \"al6061_t6\", \"choices\": [\"al6061_t6\", \"al7075_t6\", \"steel304\", \"ti6al4v\", \"petg_cf\", \"pla\", \"pa12_sls\"] }\n")
-    j.push("  ]\n")
-    j.push("}\n")
-    j
+    out.push("\n`bw COMMAND --help` shows the flags and an example. Lengths are in mm. --json gives any answer as JSON.\n")
+    out.push("exit code: 0 good, 1 faults or differences found, 2 called wrongly, 3 something could not be checked, 4 bad file\n")
+    out
 }
 
-pub fn apply_bracket_set(mut params: BracketParams, expr: str) -> bool fails { std.Malformed } {
-    let eq = expr.find("=") catch { NotFound => return false }
-    let key = expr[0..eq].trim()
-    let val = expr[(eq + 1)..expr.len()].trim()
+@derive(std.Json)
+struct ErrorBody { message: str, next: str }
 
-    if key == "width_mm" || key == "width" {
-        params.spec.width_mm = std.num.parse_f64(val)?
-        return true
-    }
-    if key == "flange_len_mm" || key == "flange" {
-        params.spec.flange_len_mm = std.num.parse_f64(val)?
-        return true
-    }
-    if key == "web_height_mm" || key == "height" {
-        params.spec.web_height_mm = std.num.parse_f64(val)?
-        return true
-    }
-    if key == "thickness_mm" || key == "thick" {
-        params.spec.thickness_mm = std.num.parse_f64(val)?
-        return true
-    }
-    if key == "load_n" || key == "load" {
-        params.load_n = std.num.parse_f64(val)?
-        return true
-    }
-    if key == "max_overhang_deg" {
-        params.max_overhang_deg = std.num.parse_f64(val)?
-        return true
-    }
-    if key == "material" {
-        let .Some(found) = bw.fea.Material.by_name(val) else { return false }
-        params.material = found
-        return true
-    }
-    false
-}
+@derive(std.Json)
+struct ErrorReport { command: str, error: ErrorBody }
 
-/// Whether the bracket may be made: sound, as large as the closed formulas say, printable and strong enough.
-pub fn is_bracket_clean(params: BracketParams, topo: TopologyReport, health: bw.solid.Health, dfm: bw.dfm.PrintAudit, fea: bw.fea.CantileverFemResult) -> bool {
-    topo.is_closed_manifold &&
-        topo.outward_volume_positive &&
-        topo.euler_characteristic == 2 &&
-        bw.math.rel_approx_eq(health.volume, params.spec.analytical_volume_mm3(), 1e-9, 1e-9) &&
-        bw.math.rel_approx_eq(health.area, params.spec.analytical_surface_area_mm2(), 1e-9, 1e-9) &&
-        dfm.passed &&
-        fea.deflection_rel_error < 1e-6 &&
-        fea.safety_factor >= 1.5
-}
-
-pub fn build_bracket_report_json(
-    params: BracketParams,
-    topo: TopologyReport,
-    health: bw.solid.Health,
-    mass: bw.fea.MassProps,
-    dfm: bw.dfm.PrintAudit,
-    fea: bw.fea.CantileverFemResult,
-    step_path: str,
-    stl_path: str,
-    threemf_path: str,
-) -> str {
-    let size = health.hi.sub(health.lo)
-    let passed = is_bracket_clean(params, topo, health, dfm, fea)
-
-    let j = "{\n"
-    j.push("  \"engine\": \"bloodworks 0.1.0\",\n")
-    j.push("  \"milestone\": \"M1_structural_l_bracket\",\n")
-    j.push("  \"verdict\": \""); j.push(if passed { "CLEAN" } else { "FAILED" }); j.push("\",\n")
-    j.push("  \"passed\": "); std.text.push_bool(mut j, passed); j.push(",\n")
-    j.push("  \"artifacts\": {\n")
-    j.push("    \"step\": \"${step_path}\",\n")
-    j.push("    \"stl\": \"${stl_path}\",\n")
-    j.push("    \"threemf\": \"${threemf_path}\"\n")
-    j.push("  },\n")
-    j.push("  \"spec\": {\n")
-    j.push("    \"width_mm\": "); push_f64_6(mut j, params.spec.width_mm); j.push(",\n")
-    j.push("    \"flange_len_mm\": "); push_f64_6(mut j, params.spec.flange_len_mm); j.push(",\n")
-    j.push("    \"web_height_mm\": "); push_f64_6(mut j, params.spec.web_height_mm); j.push(",\n")
-    j.push("    \"thickness_mm\": "); push_f64_6(mut j, params.spec.thickness_mm); j.push("\n")
-    j.push("  },\n")
-    j.push("  \"topology\": {\n")
-    j.push("    \"vertices\": ${topo.vertex_count},\n")
-    j.push("    \"edges\": ${topo.edge_count},\n")
-    j.push("    \"faces\": ${topo.face_count},\n")
-    j.push("    \"triangles\": ${topo.triangle_count},\n")
-    j.push("    \"euler_characteristic\": ${topo.euler_characteristic},\n")
-    j.push("    \"unpaired_half_edges\": ${topo.unpaired_half_edges},\n")
-    j.push("    \"is_closed_manifold\": "); std.text.push_bool(mut j, topo.is_closed_manifold); j.push("\n")
-    j.push("  },\n")
-    j.push("  \"dfm_print\": {\n")
-    j.push("    \"passed\": "); std.text.push_bool(mut j, dfm.passed); j.push(",\n")
-    j.push("    \"seated_on_bed\": "); std.text.push_bool(mut j, dfm.seated_on_bed); j.push(",\n")
-    j.push("    \"bed_contact_area_mm2\": "); push_f64_6(mut j, dfm.bed_contact_area_mm2); j.push(",\n")
-    j.push("    \"overhang_area_mm2\": "); push_f64_6(mut j, dfm.overhang_area_mm2); j.push(",\n")
-    j.push("    \"overhang_face_count\": ${dfm.overhang_face_count}")
-    if dfm.walls is .Some(walls) {
-        j.push(",\n    \"thin_wall_count\": ${walls.thin_count}")
-        if walls.thinnest_mm is .Some(thinnest) { j.push(",\n    \"thinnest_wall_mm\": "); push_f64_6(mut j, thinnest) }
-    }
-    j.push("\n")
-    j.push("  },\n")
-    j.push("  \"mass_properties\": {\n")
-    j.push("    \"material\": \"${params.material.name}\",\n")
-    j.push("    \"volume_mm3\": "); push_f64_6(mut j, health.volume); j.push(",\n")
-    j.push("    \"surface_area_mm2\": "); push_f64_6(mut j, health.area); j.push(",\n")
-    j.push("    \"mass_g\": "); push_f64_6(mut j, mass.mass_g); j.push(",\n")
-    j.push("    \"size_mm\": ["); push_f64_6(mut j, size.x); j.push(", "); push_f64_6(mut j, size.y); j.push(", "); push_f64_6(mut j, size.z); j.push("],\n")
-    j.push("    \"centroid_mm\": ["); push_f64_6(mut j, health.centre.x); j.push(", "); push_f64_6(mut j, health.centre.y); j.push(", "); push_f64_6(mut j, health.centre.z); j.push("],\n")
-    let i = mass.inertia
-    j.push("    \"inertia_g_mm2\": { ")
-    for (name, value) in [("xx", i.xx), ("yy", i.yy), ("zz", i.zz), ("xy", i.xy), ("yz", i.yz), ("zx", i.zx)] {
-        if name != "xx" { j.push(", ") }
-        j.push("\"$name\": "); push_f64_6(mut j, value)
-    }
-    j.push(" }\n")
-    j.push("  },\n")
-    j.push("  \"fea\": {\n")
-    j.push("    \"tip_load_n\": "); push_f64_6(mut j, params.load_n); j.push(",\n")
-    j.push("    \"tip_deflection_mm\": "); push_f64_6(mut j, fea.tip_deflection_mm); j.push(",\n")
-    j.push("    \"roark_deflection_mm\": "); push_f64_6(mut j, fea.roark_deflection_mm); j.push(",\n")
-    j.push("    \"deflection_rel_error\": "); std.text.push_f64_sci(mut j, fea.deflection_rel_error, 4); j.push(",\n")
-    j.push("    \"max_bending_stress_mpa\": "); push_f64_6(mut j, fea.max_bending_stress_mpa); j.push(",\n")
-    j.push("    \"yield_strength_mpa\": "); push_f64_6(mut j, params.material.yield_strength_mpa); j.push(",\n")
-    j.push("    \"safety_factor\": "); push_f64_6(mut j, fea.safety_factor); j.push("\n")
-    j.push("  }\n")
-    j.push("}\n")
-    j
-}
-
-priv fn push_f64_6(mut out: str, x: f64) {
-    let clean = if std.f64.abs(x) < 1e-14 { 0.0 } else { x }
-    std.text.push_f64(mut out, clean, 6)
-}
-
-/// Builds the bracket, checks it, writes its files and report, and gives the number to end with.
-fn run_bracket(params: BracketParams) -> u8
+fn run_command(name: str, rest: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, bw.solid.Error, bw.math.LinearError }
+    fails { CommandError, std.sys.IoError, std.Malformed }
 {
-    let solid = params.spec.build()?
-    let brep = bw.step.trace(solid)?
-    let health = solid.inspect()
-    let topo = TopologyReport.of(brep, health, solid.tris.len())
-    let mass = bw.fea.mass_props(solid, params.material)?
-    let dfm = bw.dfm.audit_for_print(solid, bw.dfm.PrintAuditOptions { max_overhang_deg: params.max_overhang_deg })?
-    let fea = bw.fea.analyze_l_bracket_flange(solid, params.material, params.load_n)?
+    match name {
+        "catalog" => catalog_command(rest)?
+        "inspect" => inspect_command(rest)?
+        "pick" => pick_command(rest)?
+        "verify" => verify_command(rest)?
+        "compare" => compare_command(rest)?
+        "draw" => draw_command(rest)?
+        "index" => index_command(rest)?
+        _ => fail called_wrong("bw has no command \"$name\"", "it has catalog, inspect, pick, verify, compare, draw, index, bracket and oracle; `bw --help` says what they do")
+    }
+}
 
-    std.sys.Fs.make_dir_all(params.out_dir)?
-    let step_path = std.path.join(params.out_dir, "bracket.step")
-    let stl_path = std.path.join(params.out_dir, "bracket.stl")
-    let threemf_path = std.path.join(params.out_dir, "bracket.3mf")
-    let report_path = std.path.join(params.out_dir, "report.json")
-
-    let step_text = brep.step("m1_l_bracket")
-    let stl_bytes = std.bytes.Bytes.into_vec(solid.mesh().stl())
-    let mf_bytes = bw.io.encode_3mf(solid, "m1_l_bracket")?
-    let report_json = build_bracket_report_json(params, topo, health, mass, dfm, fea, step_path, stl_path, threemf_path)
-
-    std.sys.write_text(step_path, step_text)?
-    std.sys.Fs.write(stl_path, stl_bytes)?
-    std.sys.Fs.write(threemf_path, mf_bytes)?
-    std.sys.write_text(report_path, report_json)?
-
-    let passed = is_bracket_clean(params, topo, health, dfm, fea)
-    let verdict = if passed { "CLEAN" } else { "FAILED" }
-
-    let summary = "bloodworks M1 L-Bracket [${verdict}]\n"
-    summary.push("  manifold: ")
-    std.text.push_bool(mut summary, topo.is_closed_manifold)
-    summary.push(" (V=${topo.vertex_count} E=${topo.edge_count} F=${topo.face_count} chi=${topo.euler_characteristic})\n")
-    summary.push("  dfm:      seated=")
-    std.text.push_bool(mut summary, dfm.seated_on_bed)
-    summary.push(" overhangs=${dfm.overhang_face_count} bed_area=")
-    push_f64_6(mut summary, dfm.bed_contact_area_mm2)
-    summary.push(" mm^2\n")
-    summary.push("  volume:   ")
-    push_f64_6(mut summary, health.volume)
-    summary.push(" mm^3 (mass=")
-    push_f64_6(mut summary, mass.mass_g)
-    summary.push(" g, ${params.material.name})\n")
-    summary.push("  FEA:      deflection=")
-    push_f64_6(mut summary, fea.tip_deflection_mm)
-    summary.push(" mm, stress=")
-    push_f64_6(mut summary, fea.max_bending_stress_mpa)
-    summary.push(" MPa, SF=")
-    push_f64_6(mut summary, fea.safety_factor)
-    summary.push("\n")
-    summary.push("  wrote:    ${step_path}, ${stl_path}, ${threemf_path}, ${report_path}\n")
-    std.sys.Stdio.write_out(summary)?
-
-    if passed { 0 } else { 1 }
+/// Runs one of the commands above, and says so when it stops. All that a program needs is on standard output.
+fn answer(name: str, rest: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    if rest.contains("--help") {
+        for c in command_specs() {
+            if c.name == name {
+                std.sys.Stdio.write_out(c.help())?
+                return 0
+            }
+        }
+    }
+    run_command(name, rest) catch {
+        CommandError { message, next, exit } => {
+            if rest.contains("--json") {
+                std.sys.Stdio.write_out("${std.json.encode(ErrorReport { command: name.clone(), error: ErrorBody { message, next } })}\n")?
+            } else { std.sys.Stdio.eprintln("bw $name: $message\nnext: $next") }
+            exit
+        }
+        e => fail e
+    }
 }
 
 pub fn main() -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, bw.math.LinearError }
 {
     let args = std.os.args()
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        std.sys.Stdio.write_out(
-            "bloodworks (bw) 0.1.0 - agent-native CAD & mechanical verification engine\n\n"
-        )?
-        std.sys.Stdio.write_out(
-            "usage:\n"
-        )?
-        std.sys.Stdio.write_out(
-            "  bw bracket [--params [--json]] [--set KEY=VALUE]... [--out-dir DIR]\n"
-        )?
-        std.sys.Stdio.write_out(
-            "  bw oracle <report.json> [--live] [--sw-mcp-dir DIR]\n"
-        )?
+    if args.is_empty() || args[0] == "--help" || args[0] == "help" {
+        std.sys.Stdio.write_out(overview())?
         return 0
     }
-
-    if args[0] == "oracle" {
-        if args.len() < 2 {
-            std.sys.Stdio.eprintln("usage: bw oracle <report.json> [--live] [--sw-mcp-dir DIR]")
-            return 2
-        }
-        let report_path = args[1].clone()
-        let live = false
-        let sw_dir = "../astra-solidworks/code-mode"
-        let i: u64 = 2
-        while i < args.len() {
-            if args[i] == "--live" {
-                live = true
-                i += 1
-            } else if args[i] == "--sw-mcp-dir" && i + 1 < args.len() {
-                sw_dir = args[i + 1].clone()
-                i += 2
-            } else {
-                std.sys.Stdio.eprintln("unknown oracle flag: ${args[i]}")
-                return 2
-            }
-        }
-        return run_oracle(report_path, live, sw_dir)?
-    }
-
-    if args[0] != "bracket" {
-        std.sys.Stdio.eprintln("unknown command: ${args[0]} (try: bw bracket | bw oracle)")
-        return 2
-    }
-
-    let params = BracketParams.default()
-    let i: u64 = 1
-    while i < args.len() {
-        let flag = args[i]
-        if flag == "--params" {
-            std.sys.Stdio.write_out(bracket_params_schema_json())?
-            return 0
-        }
-        if flag == "--json" {
-            i += 1
-            continue
-        }
-        if i + 1 >= args.len() {
-            std.sys.Stdio.eprintln("missing value for ${flag}")
-            return 2
-        }
-        let val = args[i + 1]
-        if flag == "--set" {
-            if !apply_bracket_set(mut params, val)? {
-                std.sys.Stdio.eprintln("invalid --set expression: ${val}")
-                return 2
-            }
-        } else if flag == "--width" {
-            params.spec.width_mm = std.num.parse_f64(val)?
-        } else if flag == "--flange" {
-            params.spec.flange_len_mm = std.num.parse_f64(val)?
-        } else if flag == "--height" {
-            params.spec.web_height_mm = std.num.parse_f64(val)?
-        } else if flag == "--thick" {
-            params.spec.thickness_mm = std.num.parse_f64(val)?
-        } else if flag == "--load" {
-            params.load_n = std.num.parse_f64(val)?
-        } else if flag == "--material" {
-            let .Some(found) = bw.fea.Material.by_name(val) else {
-                std.sys.Stdio.eprintln("unknown material: ${val}")
-                return 2
-            }
-            params.material = found
-        } else if flag == "--out-dir" {
-            params.out_dir = val.clone()
-        } else {
-            std.sys.Stdio.eprintln("unknown flag: ${flag}")
-            return 2
-        }
-        i += 2
-    }
-
-    for limit in BRACKET_LIMITS {
-        let value = params.value_of(limit.name)
-        if !(value >= limit.least && value <= limit.most) {
-            std.sys.Stdio.eprintln("${limit.name} must be from ${limit.least} to ${limit.most} ${limit.unit}, got ${value}")
-            return 2
-        }
-    }
-    if params.spec.flaw() is .Some(flaw) {
-        std.sys.Stdio.eprintln("impossible bracket: ${flaw}")
-        return 2
-    }
-    provide { std.tasks.PoolTasks } {
-        run_bracket(params) catch {
-            bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => {
-                std.sys.Stdio.eprintln("the bracket cannot be made: $message")
-                return 1
-            }
-            bw.solid.Error.Empty => {
-                std.sys.Stdio.eprintln("the bracket cannot be made: nothing is left")
-                return 1
-            }
-            e => fail e
-        }
-    }
-}
-
-test "bracket live --set overrides and report json work cleanly" {
-    let params = BracketParams.default()
-    assert apply_bracket_set(mut params, "width_mm=65")?
-    assert apply_bracket_set(mut params, "thickness_mm=10")?
-    assert apply_bracket_set(mut params, "material=steel304")?
-    assert bw.math.approx_eq(params.spec.width_mm, 65.0, 1e-9)
-    assert bw.math.approx_eq(params.spec.thickness_mm, 10.0, 1e-9)
-    assert params.material.name == "steel304"
-
-    provide { std.tasks.PoolTasks } {
-        let s = params.spec.build()?
-        let health = s.inspect()
-        let topo = TopologyReport.of(bw.step.trace(s)?, health, s.tris.len())
-        let mass = bw.fea.mass_props(s, params.material)?
-        let dfm = bw.dfm.audit_for_print(s, bw.dfm.PrintAuditOptions {})?
-        let fea = bw.fea.analyze_l_bracket_flange(s, params.material, params.load_n)?
-        let j = build_bracket_report_json(params, topo, health, mass, dfm, fea, "bracket.step", "bracket.stl", "bracket.3mf")
-        assert j.contains("\"verdict\": \"CLEAN\"")
-        assert j.contains("\"passed\": true")
-        // Two sums over the same triangles, made in two packages.
-        assert bw.math.rel_approx_eq(mass.volume_mm3, health.volume, 1e-12, 1e-9) && mass.centre.sub(health.centre).length() < 1e-9
-        let _ = std.json.format_pretty(j)?
-    }
+    let rest: Vec<str> = args[1..args.len()].to_vec()
+    if rest.contains("--help") { provide { std.tasks.PoolTasks } { return answer(args[0], rest)? } }
+    if args[0] == "oracle" { return oracle_command(rest)? }
+    provide { std.tasks.PoolTasks } { if args[0] == "bracket" { bracket_command(rest)? } else { answer(args[0], rest)? } }
 }

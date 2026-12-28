@@ -1,0 +1,127 @@
+/// `bw pick`: what is there, at one point of a finished file?
+namespace bw
+
+/// The material straight in from the surface: how thick it is, and the face on its far side.
+@derive(std.Json)
+struct WallThere { thickness_mm: f64, to_face: str, to: Vec<f64> }
+
+/// The nearest other part, measured from the place on the surface. A negative distance is how deep that place lies inside it.
+@derive(std.Json)
+struct OtherPart { part: str, face: str, distance_mm: f64, at: Vec<f64> }
+
+@derive(std.Json)
+struct PickReport {
+    command: str = "pick"
+    file: str
+    point: Vec<f64>
+    part: str
+    /// inside, outside or surface.
+    @std.Json(rename: "where")
+    side: str
+    /// From the point to the surface, negative inside the material.
+    distance_mm: f64
+    /// The nearest place on the surface. Everything below is measured there.
+    at: Vec<f64>
+    /// Square to the surface, out of the material.
+    normal: Vec<f64>
+    face: TrueFace
+    /// Faces that are as near, when the place is on an edge or a corner.
+    @std.Json(omit_empty)
+    edge_with: Vec<str>
+    /// Nothing when the ray in meets no other side, which a sound part does not have.
+    @std.Json(omit_empty)
+    wall: Option<WallThere>
+    @std.Json(omit_empty)
+    nearest_other: Option<OtherPart>
+    /// Every part that holds the point, when there is more than one: they overlap.
+    @std.Json(omit_empty)
+    also_inside: Vec<str>
+    @std.Json(omit_empty)
+    stress: Option<StressThere>
+}
+
+fn pick_spec() -> CommandSpec {
+    let flags: Vec<Flag> = [PART_FLAG, MATERIAL_FLAG]
+    for f in load_flags() { flags.push(f.clone()) }
+    flags.push(TOLERANCE_FLAG.clone())
+    flags.push(JSON_FLAG.clone())
+    CommandSpec {
+        name: "pick"
+        usage: "bw pick FILE X,Y,Z [--part NAME] [--hold FACE --push FACE=X,Y,Z --material M] [--json]"
+        about: "Says what is at a point: the part and the face nearest to it, the true surface with its size, whether the point\nis inside, how far off, the way out, how thick the wall is there, and the nearest other part.\nWith a load case it adds the stress there. Lengths in mm, in the coordinates of the file."
+        flags
+        examples: ["bw pick bracket.step 25,40,8", "bw pick bracket.step 25,8,30 --hold \"web_back\" --push \"flange_tip=0,0,-500\" --material al6061_t6"]
+        exits: "0 answered, 2 called wrongly, 4 the file is damaged or holds no sound solid"
+    }
+}
+
+fn pick_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
+    let c = pick_spec()
+    let args = c.read(words)?
+    let operands = args.operands_of(c, 2)?
+    let point = read_point(operands[1], "the point")?
+    let m = read_parts(operands[0], args)?
+    let r = pick(m, point, args)?
+    std.sys.Stdio.write_out(if args.has("--json") { "${std.json.encode(r)}\n" } else { r.text() })?
+    0
+}
+
+/// Closer to the surface than this is on it.
+const ON_SURFACE: f64 = 1e-4
+
+fn pick(m: PartFile, point: bw.solid.V3, args: Args) -> PickReport needs { std.tasks.Tasks } fails { CommandError } {
+    let probes = std.tasks.par_map_dynamic(m.parts, 1) { p => Probe.of(p.solid) }
+    let places = std.tasks.par_map_dynamic(probes, 1) { p => p.place(point) }
+    // The part that holds the point, or else the nearest.
+    let k: u64 = 0
+    let holding: Vec<u64> = []
+    for i in 0..places.len() {
+        if places[i].distance < 0.0 - ON_SURFACE { holding.push(i) }
+        if places[i].distance < places[k].distance { k = i }
+    }
+    let place = places[k].clone()
+    let part = m.parts[k]
+    let far = place.distance
+    let sizes = face_sizes(part.solid)
+    let wall: Option<WallThere> = .None
+    if probes[k].through(place) is .Some(t) { wall = .Some(WallThere { thickness_mm: tidy(t.wall), to_face: part.solid.faces[t.face].name.clone(), to: three(t.at) }) }
+    let other: Option<OtherPart> = .None
+    if m.parts.len() > 1 {
+        let theirs = std.tasks.par_map_dynamic(probes, 1) { p => p.place(place.at) }
+        let near: Option<u64> = .None
+        for i in 0..theirs.len() { if i != k && (near is .None || theirs[i].distance < theirs[near ?? 0].distance) { near = .Some(i) } }
+        if near is .Some(i) { other = .Some(OtherPart { part: m.parts[i].name.clone(), face: m.parts[i].solid.faces[theirs[i].face].name.clone(), distance_mm: tidy(theirs[i].distance), at: three(theirs[i].at) }) }
+    }
+    let stress: Option<StressThere> = .None
+    if study_of(args, part)? is .Some(study) { stress = .Some(stress_there(part, study, if far < 0.0 { point } else { place.at }, args.size("--mesh")?)?) }
+    PickReport {
+        file: m.file.clone(), point: three(point), part: part.name.clone()
+        side: if far.abs() <= ON_SURFACE { "surface" } else if far < 0.0 { "inside" } else { "outside" }
+        distance_mm: tidy(far), at: three(place.at), normal: three(place.normal), face: true_face(part.solid, place.face, sizes[place.face], place.at, place.normal)
+        edge_with: [part.solid.faces[f].name.clone() for f in place.beside], wall, nearest_other: other
+        also_inside: if holding.len() > 1 { [m.parts[i].name.clone() for i in holding if i != k] } else { [] }, stress
+    }
+}
+
+fn said_three(p: Vec<f64>) -> str { said_at(bw.solid.v3(p[0], p[1], p[2])) }
+
+fn PickReport.text(r: PickReport) -> str {
+    let away = match r.side { "surface" => "on the surface", "inside" => "inside, ${said(0.0 - r.distance_mm)} mm under the surface", _ => "outside, ${said(r.distance_mm)} mm away" }
+    let out = "part    ${r.part}\npoint   ${said_three(r.point)}, $away\n"
+    out.push("face    ${r.face.text()}\n")
+    if !r.edge_with.is_empty() { out.push("edge    with ${listed(r.edge_with, 6)}\n") }
+    out.push("at      ${said_three(r.at)}, way out ${said_three(r.normal)}\n")
+    if r.face.axis is .Some(a) { out.push("axis    ${said_three(a)} through ${said_three(r.face.centre ?? [0.0, 0.0, 0.0])}\n") }
+    if r.wall is .Some(w) { out.push("wall    ${said(w.thickness_mm)} mm to \"${w.to_face}\" at ${said_three(w.to)}\n") } else { out.push("wall    nothing on the far side\n") }
+    if r.nearest_other is .Some(o) {
+        out.push(if o.distance_mm < 0.0 { "next    ${said(0.0 - o.distance_mm)} mm INSIDE \"${o.part}\", under its face \"${o.face}\"\n" } else { "next    ${said(o.distance_mm)} mm to \"${o.part}\", face \"${o.face}\", at ${said_three(o.at)}\n" })
+    }
+    if !r.also_inside.is_empty() { out.push("OVERLAP the point is inside ${listed(r.also_inside, 6)} as well\n") }
+    if r.stress is .Some(s) {
+        let safety = if s.safety is .Some(x) { ", safety ${if x > 1000.0 { "over 1000" } else { said(x) }}" } else { "" }
+        let worst = if s.peak_safety is .Some(x) { ", safety ${if x > 1000.0 { "over 1000" } else { said(x) }}" } else { "" }
+        out.push("stress  ${said(s.von_mises_mpa)} MPa von Mises in ${s.material}$safety; moves ${said_three(s.moved_mm)} mm\n")
+        out.push("worst   ${said(s.peak_mpa)} MPa at ${said_three(s.peak_at)}$worst (mesh of ${said(s.mesh_mm)} mm; ask again with half of it before you trust a number)\n")
+    }
+    out
+}

@@ -1,0 +1,358 @@
+/// `bw verify`: is every part sound, can it be made, and is no other part in its way?
+namespace bw
+
+/// How the parts are to be made, with the limits to hold them to.
+enum Process {
+    Print { rules: bw.dfm.PrintRules }
+    Mill { rules: bw.dfm.CncRules, setups: Vec<bw.solid.V3> }
+}
+
+/// Two parts that are meant to be in each other's way, such as a screw in the hole for its thread, and how deep at most.
+struct AllowedOverlap { one: str, two: str, depth: f64 }
+
+struct VerifyJob {
+    process: Option<Process>
+    /// Patterns for the parts that are made; the others are bought. Empty for all.
+    made: Vec<str>
+    /// Which way is up on the printer, by pattern; the last one that fits counts.
+    ups: Vec<(str, bw.solid.V3)>
+    least_wall: f64
+    allowed: Vec<AllowedOverlap>
+    /// How many separate bodies one part may have.
+    bodies: u64
+    /// Two parts that share no more than this are touching.
+    touch: f64
+}
+
+/// What every process here can make, in mm. For a file whose process is not known yet.
+const LEAST_WALL: f64 = 0.8
+
+fn verify_spec() -> CommandSpec {
+    CommandSpec {
+        name: "verify"
+        usage: "bw verify FILE [--process fdm|sla|sls|cnc] [--material M] [--make NAME]... [--up X,Y,Z]... [--json]"
+        about: "Says CLEAN, or lists every fault with its rule, place, faces, measured value, limit and what would mend it.\nChecks that each part is one sound solid, how thick its walls are, whether the process can make it, and\nwhether parts are in each other's way. A check that could not be made is listed, and then it is never CLEAN."
+        flags: [
+            Flag { name: "--process", value: "P", help: "fdm, sla, sls or cnc; without it only solids, walls and overlaps are checked" }
+            MATERIAL_FLAG
+            Flag { name: "--make", value: "NAME", help: "a part that is made this way; the rest is bought. * stands for any text; all if left out" }
+            Flag { name: "--up", value: "[NAME=]X,Y,Z", help: "which way is up on the printer, for all parts or by name (+z)" }
+            Flag { name: "--setup", value: "X,Y,Z", help: "a side the mill comes from, from the part to the tool; may be repeated (all six)" }
+            Flag { name: "--rule", value: "KEY=VALUE", help: "another limit, such as min_wall_mm=1.2; `bw catalog rule` lists them" }
+            Flag { name: "--allow", value: "A:B=MM", help: "parts A and B are meant to overlap, by at most so much" }
+            Flag { name: "--bodies", value: "N", help: "a part may consist of so many separate bodies (1)" }
+            PART_FLAG
+            TOLERANCE_FLAG
+            Flag { name: "--all", help: "every fault, not only the first 20" }
+            JSON_FLAG
+        ]
+        examples: ["bw verify bracket.step --process cnc --material al6061_t6 --setup +z --setup -z", "bw verify box.step --process fdm --make base --make lid --up lid=-z --allow \"* insert *:base=0.4\""]
+        exits: "0 CLEAN, 1 faults, 2 called wrongly, 3 no fault but something could not be checked, 4 the file is damaged or holds no sound solid"
+    }
+}
+
+fn VerifyJob.of(args: Args) -> VerifyJob fails { CommandError } {
+    let out = VerifyJob { process: .None, made: args.all("--make"), ups: [], least_wall: LEAST_WALL, allowed: [], bodies: 1, touch: (2.0 * (args.size("--tolerance")? ?? 0.01)).max(bw.solid.TOUCH) }
+    let material = material_for(args)?
+    let plastic = if material is .Some(m) { is_plastic(m) } else { false }
+    if args.last("--process") is .Some(name) {
+        let process: Process = match name.lower() {
+            "fdm" => .Print { rules: bw.dfm.PrintRules.fdm() }
+            "sla" => .Print { rules: bw.dfm.PrintRules.sla() }
+            "sls" => .Print { rules: bw.dfm.PrintRules.sls() }
+            "cnc" => {
+                let rules = bw.dfm.CncRules {}
+                // The engine's own words for this limit: plastics need about twice as much as aluminium.
+                if plastic { rules.min_wall_mm = 2.0 * rules.min_wall_mm }
+                Process.Mill { rules, setups: [] }
+            }
+            _ => fail called_wrong("no process is called \"$name\"", "it is fdm, sla, sls or cnc")
+        }
+        if process is .Print { .. } && material is .Some(m) && !plastic { fail called_wrong("${m.name} is a metal, and ${name.lower()} prints plastic", "use --process cnc, or a material such as petg_cf, pla or pa12_sls") }
+        out.process = .Some(process)
+    }
+    let printed = out.process is .Some(.Print { .. })
+    let milled = out.process is .Some(.Mill { .. })
+    for text in args.all("--up") {
+        if !printed { fail called_wrong("--up is for a printer", "add --process fdm, sla or sls; a mill takes --setup") }
+        let (name, way) = if text.contains("=") { split_last(text, "--up", "--up NAME=X,Y,Z")? } else { ("*", text.clone()) }
+        out.ups.push((name, read_direction(way, "--up")?))
+    }
+    let setups: Vec<bw.solid.V3> = [read_direction(t, "--setup")? for t in args.all("--setup")]
+    if !setups.is_empty() && !milled { fail called_wrong("--setup is for a mill", "add --process cnc; a printer takes --up") }
+    for text in args.all("--rule") { out.change_rule(text)? }
+    if out.process is .Some(.Mill { rules, .. }) { out.process = .Some(.Mill { rules, setups }) }
+    for text in args.all("--allow") {
+        let (pair, depth) = split_last(text, "--allow", "--allow A:B=MM")?
+        let two = pair.split(":")
+        if two.len() != 2 { fail called_wrong("--allow: \"$pair\" is not two parts", "write --allow A:B=MM, for example --allow \"screw *:base=0.5\"") }
+        out.allowed.push(AllowedOverlap { one: two[0].trim(), two: two[1].trim(), depth: number(depth, "--allow")? })
+    }
+    if args.last("--bodies") is .Some(n) { out.bodies = std.num.parse_u64(n) catch { _ => fail called_wrong("--bodies: \"$n\" is not a count", "write --bodies 2") } }
+    out
+}
+
+/// Sets one limit of the process. The names are those of the fields of `PrintRules` and `CncRules`.
+fn VerifyJob.change_rule(mut j: VerifyJob, text: str) fails { CommandError } {
+    let (key, value) = split_last(text, "--rule", "--rule KEY=VALUE")?
+    if j.process is .None && key == "min_wall_mm" {
+        j.least_wall = number(value, "--rule $key")?
+        return
+    }
+    let off = value == "none"
+    let x = if off { 0.0 } else { number(value, "--rule $key")? }
+    let may: Option<f64> = if off { .None } else { .Some(x) }
+    let known = ""
+    let done = match j.process {
+        .Some(.Print { rules }) => {
+            known = "max_overhang_deg, max_ledge_mm, max_bridge_mm, min_bed_mm2, min_wall_mm, min_gap_mm and min_drain_mm"
+            let r = rules.clone()
+            let could = true
+            match key {
+                "max_overhang_deg" => { r.max_overhang_deg = may }
+                "min_bed_mm2" => { r.min_bed_mm2 = may }
+                "min_drain_mm" => { r.min_drain_mm = may }
+                "max_ledge_mm" => { r.max_ledge_mm = x }
+                "max_bridge_mm" => { r.max_bridge_mm = x }
+                "min_wall_mm" => { r.min_wall_mm = x }
+                "min_gap_mm" => { r.min_gap_mm = x }
+                _ => { could = false }
+            }
+            j.process = .Some(.Print { rules: r })
+            could
+        }
+        .Some(.Mill { rules, setups }) => {
+            known = "endmill_mm, max_depth_ratio, max_drill_ratio, min_wall_mm and seat_is_stock"
+            let r = rules
+            let could = true
+            match key {
+                "endmill_mm" => { r.endmill_mm = x }
+                "max_depth_ratio" => { r.max_depth_ratio = x }
+                "max_drill_ratio" => { r.max_drill_ratio = x }
+                "min_wall_mm" => { r.min_wall_mm = x }
+                "seat_is_stock" => { r.seat_is_stock = x != 0.0 }
+                _ => { could = false }
+            }
+            j.process = .Some(.Mill { rules: r, setups: setups.clone() })
+            could
+        }
+        .None => {
+            known = "min_wall_mm, and with --process those of the process"
+            false
+        }
+    }
+    if !done { fail called_wrong("no limit is called \"$key\" here", "there are $known") }
+}
+
+fn VerifyJob.makes(j: VerifyJob, name: str) -> bool { j.made.is_empty() || j.made.any({ m => is_like(name, m) }) }
+
+fn VerifyJob.up_of(j: VerifyJob, name: str) -> bw.solid.V3 {
+    let up = bw.solid.V3.Z
+    for (pattern, way) in j.ups { if is_like(name, pattern) { up = way } }
+    up
+}
+
+/// Whether two parts are the same shape, turned the same way, in two places. What holds for one then holds for the other.
+fn is_copy(a: NamedPart, b: NamedPart) -> bool {
+    if a.solid.verts.len() != b.solid.verts.len() || a.solid.tris.len() != b.solid.tris.len() { return false }
+    let shift = b.lo.sub(a.lo)
+    for k in 0..a.solid.verts.len() { if a.solid.verts[k].add(shift).sub(b.solid.verts[k]).length() > 1e-6 { return false } }
+    true
+}
+
+fn verify_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
+    let c = verify_spec()
+    let args = c.read(words)?
+    let path = args.operands_of(c, 1)?[0].clone()
+    let job = VerifyJob.of(args)?
+    let m = read_parts(path, args) catch {
+        CommandError { message, next, exit } => {
+            if exit != BAD_FILE { fail called_wrong(message, next) }
+            let r = VerifyReport.unreadable(path, message, next)
+            std.sys.Stdio.write_out(if args.has("--json") { "${std.json.encode(r)}\n" } else { r.text() })?
+            return BAD_FILE
+        }
+    }
+    for name in job.made { if !m.parts.any({ p => is_like(p.name, name) }) { fail called_wrong("--make: there is no part \"$name\"", "it has ${listed(m.names(), 12)}") } }
+    for (name, _) in job.ups { if !m.parts.any({ p => is_like(p.name, name) }) { fail called_wrong("--up: there is no part \"$name\"", "it has ${listed(m.names(), 12)}") } }
+    let r = verify(m, job)
+    let code = r.close()
+    if !args.has("--all") { r.findings.truncate(20) }
+    std.sys.Stdio.write_out(if args.has("--json") { "${std.json.encode(r)}\n" } else { r.text() })?
+    code
+}
+
+/// A file without one sound solid in it is a finding like any other, so that a script reads one shape. Nothing else was looked at.
+fn VerifyReport.unreadable(file: str, message: str, next: str) -> VerifyReport {
+    let f = Finding { rule: "unreadable", part: "", faces: [], at: [], value: 0.0, limit: 0.0, unit: "", text: message.clone(), fix: next.clone() }
+    let skipped = [Unchecked { check: check.clone(), part: "", why: "the file could not be read as closed solids", next: "mend the file first" } for check in ["solids", "walls and making", "overlaps"]]
+    VerifyReport { file: file.clone(), verdict: "UNREADABLE", parts: 0, finding_count: 1, findings: [f], not_checked: skipped }
+}
+
+fn verify(m: PartFile, job: VerifyJob) -> VerifyReport needs { std.tasks.Tasks } {
+    let r = VerifyReport { file: m.file.clone(), parts: m.parts.len() }
+    for x in m.left_out { r.not_checked.push(Unchecked { check: "reading", part: "", why: x.clone(), next: "export it as a solid if it belongs to the part; it is in the file and in none of the checks" }) }
+    r.notes = m.notes.clone()
+    r.check_sound(m, job)
+    r.check_making(m, job)
+    r.check_overlaps(m, job)
+    r
+}
+
+fn VerifyReport.check_sound(mut r: VerifyReport, m: PartFile, job: VerifyJob) needs { std.tasks.Tasks } {
+    r.checked.push("every part is a closed solid that does not cross itself, in one piece")
+    for p in m.parts {
+        let h = p.solid.inspect()
+        for f in h.flaws {
+            let spot = bw.solid.Spot { at: f.at, tri: f.tri, face: if f.tri < p.solid.face.len() { p.solid.face[f.tri] } else { 0 } }
+            let face = if spot.face < p.solid.faces.len() { p.solid.faces[spot.face].name.clone() } else { "" }
+            r.findings.push(Finding {
+                rule: "unsound", part: p.name.clone(), faces: [face], at: three(f.at), value: h.flaw_count.to_f64(), limit: 0.0, unit: "flaws"
+                text: "The surface is ${flaw_word(f.kind)} at ${said_at(f.at)}.", fix: "make the part from sound solids; no other check means anything until it is one"
+            })
+        }
+        if h.bodies > job.bodies {
+            // The smallest is most likely what came loose.
+            let least = h.shells[0].clone()
+            for s in h.shells { if !s.void && (least.void || s.volume < least.volume) { least = s.clone() } }
+            let at = least.lo.add(least.hi).scale(0.5)
+            r.findings.push(Finding {
+                rule: "loose_body", part: p.name.clone(), faces: [], at: three(at), value: h.bodies.to_f64(), limit: job.bodies.to_f64(), unit: "bodies"
+                text: "This one part consists of ${h.bodies} bodies that do not hang together. The smallest, of ${said(least.volume)} mm3, is around ${said_at(at)}."
+                fix: "let them overlap before they are joined, or write them as parts of their own; if it is meant, say --bodies ${h.bodies}"
+            })
+        }
+    }
+}
+
+fn flaw_word(k: bw.solid.FlawKind) -> str {
+    match k {
+        .Broken => "broken"
+        .Open => "open"
+        .Shared => "shared by more than two facets"
+        .Reversed => "turned inside out in part"
+        .Folded => "folded onto itself"
+        .Crossing => "passing through itself"
+        .InsideOut => "inside out"
+        .Buried => "inside other material"
+    }
+}
+
+/// Walls, and all else that the process asks for. Without a process only the walls.
+fn VerifyReport.check_making(mut r: VerifyReport, m: PartFile, job: VerifyJob) needs { std.tasks.Tasks } {
+    let done: Vec<u64> = []
+    let copies: Vec<str> = []
+    for i in 0..m.parts.len() {
+        let p = m.parts[i]
+        if !job.makes(p.name) { continue }
+        if done.find_index({ k => is_copy(m.parts[k], p) && job.up_of(m.parts[k].name).sub(job.up_of(p.name)).length() < 1e-9 }) is .Some(k) {
+            copies.push("\"${p.name}\" is \"${m.parts[done[k]].name}\" again")
+            continue
+        }
+        done.push(i)
+        let got = try {
+            match job.process {
+                .Some(.Print { rules }) => bw.dfm.check_print([p.solid], rules, job.up_of(p.name))?
+                .Some(.Mill { rules, setups }) => bw.dfm.check_cnc(p.solid, rules, if setups.is_empty() { all_sides() } else { setups.clone() })?
+                .None => bw.dfm.check_print([p.solid], walls_only(job.least_wall))?
+            }
+        } catch { e => {
+            r.not_checked.push(Unchecked { check: job.making(), part: p.name.clone(), why: why(e), next: "look at that place with `bw pick`; if the part is right there, this is a gap in the engine" })
+            continue
+        } }
+        for f in got.findings { r.findings.push(from_dfm(f, p.name)) }
+        for u in got.unseen { r.not_checked.push(Unchecked { check: job.making(), part: p.name.clone(), why: u.clone(), next: "measure there yourself with `bw pick`, or use a face with a known true surface" }) }
+    }
+    let bought = m.parts.len() - [p.name.clone() for p in m.parts if job.makes(p.name)].len()
+    if bought > 0 { r.assumed.push("${counted(bought, "part")} bought and not made, as --make names the others; their walls are not looked at") }
+    if copies.len() > 4 { r.notes.push("${copies.len()} parts are copies of others and were looked at once") } else { for c in copies { r.notes.push(c.clone()) } }
+    r.checked.push("${job.making()} of ${if job.made.is_empty() { "every part" } else { listed([m.parts[k].name.clone() for k in done], 6) }}")
+    match job.process {
+        .None => {
+            r.assumed.push("walls of at least ${said(job.least_wall)} mm; --rule min_wall_mm=MM changes it")
+            r.not_asked.push("whether it can be made: add --process fdm, sla, sls or cnc")
+        }
+        .Some(.Print { rules }) => {
+            let ways: Vec<str> = []
+            for k in done {
+                let way = "\"${m.parts[k].name}\" with ${said_at(job.up_of(m.parts[k].name))} up"
+                if !job.ups.is_empty() { ways.push(way) }
+            }
+            r.assumed.push("printed ${if ways.is_empty() { "as it stands in the file, with +z up; --up changes it" } else { listed_plain(ways, 8) }}")
+            r.assumed.push("limits of ${rules.process}: walls ${said(rules.min_wall_mm)} mm, gaps ${said(rules.min_gap_mm)} mm; `bw catalog ${rules.process.lower()}` has them all")
+        }
+        .Some(.Mill { rules, setups }) => {
+            r.assumed.push(if setups.is_empty() { "a setup from each of the six sides; --setup names the ones you will really use" } else { "setups from ${listed_plain([said_at(s) for s in setups], 6)}" })
+            r.assumed.push("an endmill of ${said(rules.endmill_mm)} mm and walls of ${said(rules.min_wall_mm)} mm; --rule changes them")
+        }
+    }
+}
+
+fn listed_plain(some: Vec<str>, most: u64) -> str {
+    let out = std.text.join([s.clone() for s in some.view_of()[0..bw.solid.least(some.len(), most)]], ", ")
+    if some.len() > most { out.push(" and ${some.len() - most} more") }
+    out
+}
+
+fn VerifyJob.making(j: VerifyJob) -> str {
+    match j.process { .None => "walls", .Some(.Print { rules }) => "printing by ${rules.process}", .Some(.Mill { .. }) => "milling with three axes" }
+}
+
+fn all_sides() -> Vec<bw.solid.V3> {
+    let (x, y, z) = (bw.solid.V3.X, bw.solid.V3.Y, bw.solid.V3.Z)
+    [z, z.scale(-1.0), x, x.scale(-1.0), y, y.scale(-1.0)]
+}
+
+/// The rules of a printer with everything off but the walls, because that check measures on the true surfaces.
+fn walls_only(least: f64) -> bw.dfm.PrintRules {
+    bw.dfm.PrintRules { process: "any process", max_overhang_deg: .None, max_ledge_mm: 0.0, max_bridge_mm: 0.0, min_bed_mm2: .None, min_wall_mm: least, min_gap_mm: 0.0, min_drain_mm: .None }
+}
+
+fn VerifyReport.check_overlaps(mut r: VerifyReport, m: PartFile, job: VerifyJob) needs { std.tasks.Tasks } {
+    if m.parts.len() < 2 { return }
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..m.parts.len() {
+        for j in i + 1..m.parts.len() {
+            let a = m.parts[i]
+            let b = m.parts[j]
+            let (lo, hi) = (high(a.lo, b.lo), low(a.hi, b.hi))
+            if lo.x < hi.x && lo.y < hi.y && lo.z < hi.z { pairs.push((i, j)) }
+        }
+    }
+    let got = std.tasks.par_map_dynamic(pairs, 1) { q => try m.parts[q.0].solid.clearance(m.parts[q.1].solid, job.touch) }
+    let used = Vec.filled<bool>(job.allowed.len(), false)
+    let meant: u64 = 0
+    for k in 0..pairs.len() {
+        let a = m.parts[pairs[k].0]
+        let b = m.parts[pairs[k].1]
+        match got[k] {
+            .Err(e) => r.not_checked.push(Unchecked { check: "overlap", part: "${a.name} and ${b.name}", why: why(e), next: "look at both with `bw inspect --part`" })
+            .Ok(c) => {
+                if c.state != .Overlapping { continue }
+                let deep = c.depth.max(0.0)
+                let limit = 0.0f64
+                for i in 0..job.allowed.len() {
+                    let x = job.allowed[i]
+                    if (is_like(a.name, x.one) && is_like(b.name, x.two)) || (is_like(a.name, x.two) && is_like(b.name, x.one)) {
+                        used[i] = true
+                        limit = limit.max(x.depth)
+                    }
+                }
+                if limit > 0.0 && c.depth_limit <= limit {
+                    meant += 1
+                    continue
+                }
+                let (fa, fb) = (a.solid.faces[c.on_a.face].name.clone(), b.solid.faces[c.on_b.face].name.clone())
+                let beyond = if limit > 0.0 { ", more than the ${said(limit)} mm allowed" } else { "" }
+                r.findings.push(Finding {
+                    rule: "overlap", part: "${a.name} and ${b.name}", faces: [fa.clone(), fb.clone()], at: three(c.on_a.at), value: tidy(deep), limit, unit: "mm"
+                    text: "\"${a.name}\" and \"${b.name}\" fill the same ${said(c.shared_volume)} mm3, ${said(deep)} mm deep$beyond, at ${said_at(c.on_a.at)} between \"$fa\" and \"$fb\"."
+                    fix: "move them ${said(deep - limit)} mm apart there or cut that much away; if a press fit or a thread is meant, say --allow \"${a.name}:${b.name}=${said(std.f64.ceil(c.depth_limit * 100.0) / 100.0)}\""
+                })
+            }
+        }
+    }
+    r.checked.push("no two of ${m.parts.len()} parts fill the same space, but for a skin of ${said(job.touch)} mm (a smaller --tolerance looks closer)")
+    if meant > 0 { r.notes.push("${counted(meant, "pair")} overlap as --allow says") }
+    for i in 0..used.len() { if !used[i] { r.notes.push("--allow \"${job.allowed[i].one}:${job.allowed[i].two}\" fits no pair that overlaps") } }
+}

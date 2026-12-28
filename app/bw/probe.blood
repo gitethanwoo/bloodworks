@@ -1,0 +1,272 @@
+/// Where a point is beside a solid, measured on the true surfaces and not on their facets.
+namespace bw
+
+/// A box around some triangles. Its first child follows it, and `skip` is the next box that is not inside this one. A box
+/// without children has `count` triangles from `from` on.
+struct ProbeBox { lo: bw.solid.V3, hi: bw.solid.V3, skip: u64, from: u64, count: u64 }
+
+/// A solid's triangles in a tree of boxes, so that one of them is found without looking at all.
+struct Probe { solid: bw.solid.Solid, order: Vec<u64>, boxes: Vec<ProbeBox> }
+
+/// The nearest place on the facets.
+@derive(Copy)
+struct NearFacet { at: bw.solid.V3, far: f64, tri: u64 }
+
+/// Where a ray crosses a facet. `out` when it leaves the material there.
+@derive(Copy)
+struct Crossing { along: f64, tri: u64, out: bool }
+
+/// The place on a solid's surface that is nearest to a point. `distance` is negative inside the material, and `normal` points
+/// out of it. `beside` are other faces that are as near, as on an edge.
+struct NearPlace { face: u64, tri: u64, at: bw.solid.V3, normal: bw.solid.V3, distance: f64, beside: Vec<u64> }
+
+/// The far side of the material, straight in from a place on the surface.
+@derive(Copy)
+struct Through { wall: f64, face: u64, at: bw.solid.V3 }
+
+/// Facets may be this much further off their true surface than the tolerance they were made with, mm.
+const FACET_ROOM: f64 = 0.05
+
+fn low(a: bw.solid.V3, b: bw.solid.V3) -> bw.solid.V3 { bw.solid.v3(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)) }
+
+fn high(a: bw.solid.V3, b: bw.solid.V3) -> bw.solid.V3 { bw.solid.v3(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)) }
+
+fn along(p: bw.solid.V3, axis: u64) -> f64 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+
+fn corners_of(s: bw.solid.Solid, tri: u64) -> (bw.solid.V3, bw.solid.V3, bw.solid.V3) {
+    let t = s.tris[tri]
+    (s.verts[t.a], s.verts[t.b], s.verts[t.c])
+}
+
+fn Probe.of(s: bw.solid.Solid) -> Probe {
+    let out = Probe { solid: s.clone(), order: [i for i in 0..s.tris.len()], boxes: [] }
+    if !out.order.is_empty() { out.grow(0, s.tris.len()) }
+    out
+}
+
+fn Probe.grow(mut p: Probe, from: u64, to: u64) {
+    let (a, _, _) = corners_of(p.solid, p.order[from])
+    let (lo, hi) = (a, a)
+    let (mid_lo, mid_hi) = (bw.solid.v3(1e300, 1e300, 1e300), bw.solid.v3(-1e300, -1e300, -1e300))
+    for k in from..to {
+        let (a, b, c) = corners_of(p.solid, p.order[k])
+        lo = low(lo, low(a, low(b, c)))
+        hi = high(hi, high(a, high(b, c)))
+        let mid = a.add(b).add(c)
+        mid_lo = low(mid_lo, mid)
+        mid_hi = high(mid_hi, mid)
+    }
+    let me = p.boxes.len()
+    p.boxes.push(ProbeBox { lo, hi, skip: 0, from, count: to - from })
+    let wide = mid_hi.sub(mid_lo)
+    let axis: u64 = if wide.x >= wide.y && wide.x >= wide.z { 0 } else if wide.y >= wide.z { 1 } else { 2 }
+    if to - from > 6 && along(wide, axis) > 0.0 {
+        let some: Vec<(f64, u64)> = []
+        for k in from..to {
+            let (a, b, c) = corners_of(p.solid, p.order[k])
+            some.push((along(a.add(b).add(c), axis), p.order[k]))
+        }
+        some.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { x.1.cmp(y.1) } }
+        for k in from..to { p.order[k] = some[k - from].1 }
+        let half = (from + to) / 2
+        p.boxes[me].count = 0
+        p.grow(from, half)
+        p.grow(half, to)
+    }
+    p.boxes[me].skip = p.boxes.len()
+}
+
+fn ProbeBox.far(b: ProbeBox, q: bw.solid.V3) -> f64 {
+    let (x, y, z) = ((b.lo.x - q.x).max(q.x - b.hi.x).max(0.0), (b.lo.y - q.y).max(q.y - b.hi.y).max(0.0), (b.lo.z - q.z).max(q.z - b.hi.z).max(0.0))
+    (x * x + y * y + z * z).sqrt()
+}
+
+/// The point of a triangle that is nearest to `q`: Ericson, Real-Time Collision Detection, 5.1.5.
+fn nearest_in(q: bw.solid.V3, a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3) -> bw.solid.V3 {
+    let (ab, ac, ap) = (b.sub(a), c.sub(a), q.sub(a))
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap))
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+    let bp = q.sub(b)
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp))
+    if d3 >= 0.0 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return a.add(ab.scale(d1 / (d1 - d3))) }
+    let cp = q.sub(c)
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp))
+    if d6 >= 0.0 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return a.add(ac.scale(d2 / (d2 - d6))) }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 >= d3 && d5 >= d6 { return b.add(c.sub(b).scale((d4 - d3) / ((d4 - d3) + (d5 - d6)))) }
+    let whole = va + vb + vc
+    if !(whole > 0.0) { return a }
+    a.add(ab.scale(vb / whole)).add(ac.scale(vc / whole))
+}
+
+fn Probe.nearest(p: Probe, q: bw.solid.V3) -> NearFacet {
+    let best = NearFacet { at: bw.solid.ORIGIN, far: 1e300, tri: 0 }
+    let i: u64 = 0
+    // The first way down goes to the nearer child each time, so that the walk after it can leave most boxes out.
+    while i < p.boxes.len() && p.boxes[i].count == 0 {
+        let other = p.boxes[i + 1].skip
+        i = if p.boxes[other].far(q) < p.boxes[i + 1].far(q) { other } else { i + 1 }
+    }
+    if i < p.boxes.len() { p.look(p.boxes[i], q, mut best) }
+    i = 0
+    while i < p.boxes.len() {
+        let b = p.boxes[i]
+        if b.far(q) >= best.far {
+            i = b.skip
+            continue
+        }
+        p.look(b, q, mut best)
+        i += 1
+    }
+    best
+}
+
+fn Probe.look(p: Probe, b: ProbeBox, q: bw.solid.V3, mut best: NearFacet) {
+    for k in b.from..b.from + b.count {
+        let (x, y, z) = corners_of(p.solid, p.order[k])
+        let at = nearest_in(q, x, y, z)
+        let far = at.sub(q).length()
+        if far < best.far { best = NearFacet { at, far, tri: p.order[k] } }
+    }
+}
+
+/// Every facet that a ray meets, nearest first. One that it meets at a side may come twice.
+fn Probe.crossings(p: Probe, from: bw.solid.V3, way: bw.solid.V3) -> Vec<Crossing> {
+    let out: Vec<Crossing> = []
+    let i: u64 = 0
+    while i < p.boxes.len() {
+        let b = p.boxes[i]
+        let middle = b.lo.add(b.hi).scale(0.5)
+        let round = b.hi.sub(b.lo).length() * 0.5 + 1e-9
+        let to = middle.sub(from)
+        let t = to.dot(way)
+        if t < 0.0 - round || to.sub(way.scale(t)).length() > round {
+            i = b.skip
+            continue
+        }
+        for k in b.from..b.from + b.count {
+            let (x, y, z) = corners_of(p.solid, p.order[k])
+            let (e, f) = (y.sub(x), z.sub(x))
+            let n = e.cross(f)
+            let lean = n.dot(way)
+            if lean.abs() < 1e-12 * n.length() || lean == 0.0 { continue }
+            let far = n.dot(x.sub(from)) / lean
+            let at = from.add(way.scale(far)).sub(x)
+            // The shares of two corners; a hair of room so that no ray slips through between two facets.
+            let u = at.cross(f).dot(n) / n.dot(n)
+            let v = e.cross(at).dot(n) / n.dot(n)
+            if far >= 0.0 && u >= -1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9 { out.push(Crossing { along: far, tri: p.order[k], out: lean > 0.0 }) }
+        }
+        i += 1
+    }
+    out.sort_by { a, b => if a.along < b.along { .Less } else if a.along > b.along { .Greater } else { .Equal } }
+    out
+}
+
+/// Whether the facets hold a point, from the angle that they fill as seen from there: a full ball inside, nothing outside.
+fn Probe.holds(p: Probe, q: bw.solid.V3) -> bool {
+    let whole: f64 = 0.0
+    for i in 0..p.solid.tris.len() {
+        let (a, b, c) = corners_of(p.solid, i)
+        let (x, y, z) = (a.sub(q), b.sub(q), c.sub(q))
+        let (l, m, n) = (x.length(), y.length(), z.length())
+        whole += 2.0 * x.dot(y.cross(z)).atan2(l * m * n + x.dot(y) * n + y.dot(z) * l + z.dot(x) * m)
+    }
+    whole > 2.0 * std.f64.PI
+}
+
+/// Whether a face has a true surface to measure on.
+fn is_known(s: bw.solid.Surface) -> bool { !(s.kind is .Free) || s.patch is .Some(_) }
+
+fn Probe.facet_normal(p: Probe, tri: u64) -> bw.solid.V3 {
+    let (a, b, c) = corners_of(p.solid, tri)
+    b.sub(a).cross(c.sub(a)).unit()
+}
+
+/// The direction out of the material at a place on the surface.
+fn Probe.outward(p: Probe, tri: u64, at: bw.solid.V3) -> bw.solid.V3 {
+    let flat = p.facet_normal(tri)
+    let surface = p.solid.faces[p.solid.face[tri]]
+    if !is_known(surface) { return flat }
+    let way = bw.step.reading(surface, at).way
+    if way.length() < 0.5 { flat } else if way.dot(flat) < 0.0 { way.scale(-1.0) } else { way }
+}
+
+fn onto(surface: bw.solid.Surface, q: bw.solid.V3) -> bw.solid.V3 {
+    let r = bw.step.reading(surface, q)
+    q.sub(r.way.scale(r.off))
+}
+
+fn Probe.place(p: Probe, q: bw.solid.V3) -> NearPlace {
+    let near = p.nearest(q)
+    let face = p.solid.face[near.tri]
+    let surface = p.solid.faces[face]
+    let (at, tri) = (near.at, near.tri)
+    if is_known(surface) {
+        // Straight to the true surface, if that ends on the same face. Beyond its edge the nearest place is on the edge.
+        let straight = onto(surface, q)
+        let under = p.nearest(straight)
+        if under.far < FACET_ROOM && p.solid.face[under.tri] == face && straight.sub(q).length() < near.far + FACET_ROOM {
+            at = straight
+            tri = under.tri
+        } else {
+            let on_edge = onto(surface, near.at)
+            if on_edge.sub(near.at).length() < FACET_ROOM { at = on_edge }
+        }
+    }
+    let normal = p.outward(tri, at)
+    let far = q.sub(at).length()
+    // Between a facet and its true surface only the true surface can tell.
+    let inside = if far < FACET_ROOM && far > 0.0 && q.sub(at).dot(normal).abs() > 0.7 * far { q.sub(at).dot(normal) < 0.0 } else { far > 0.0 && p.holds(q) }
+    let beside: Vec<u64> = []
+    for i in 0..p.solid.tris.len() {
+        let f = p.solid.face[i]
+        if f == face || beside.contains(f) { continue }
+        let (a, b, c) = corners_of(p.solid, i)
+        if nearest_in(at, a, b, c).sub(at).length() < 1e-4 { beside.push(f) }
+    }
+    NearPlace { face, tri, at, normal, distance: if inside { 0.0 - far } else { far }, beside }
+}
+
+/// How thick the material is, straight in from a place on the surface.
+fn Probe.through(p: Probe, from: NearPlace) -> Option<Through> {
+    let way = from.normal.scale(-1.0)
+    // Facets that the ray enters through do not count, so it is no matter on which side of its own facet the place lies.
+    for c in p.crossings(from.at, way) {
+        if !c.out || c.along < 1e-6 { continue }
+        let face = p.solid.face[c.tri]
+        let surface = p.solid.faces[face]
+        let wall = c.along
+        if is_known(surface) {
+            for _ in 0..8 {
+                let r = bw.step.reading(surface, from.at.add(way.scale(wall)))
+                let lean = r.way.dot(way)
+                if lean.abs() < 0.05 { break }
+                wall -= r.off / lean
+            }
+            if !((wall - c.along).abs() < FACET_ROOM * 4.0) { wall = c.along }
+        }
+        return .Some(Through { wall, face, at: from.at.add(way.scale(wall)) })
+    }
+    .None
+}
+
+/// What the facets of a face add up to in mm2, and the box around them.
+@derive(Copy)
+struct FaceSize { area: f64, lo: bw.solid.V3, hi: bw.solid.V3 }
+
+fn face_sizes(s: bw.solid.Solid) -> Vec<FaceSize> {
+    let out: Vec<FaceSize> = [FaceSize { area: 0.0, lo: bw.solid.v3(1e300, 1e300, 1e300), hi: bw.solid.v3(-1e300, -1e300, -1e300) } for _ in s.faces]
+    for i in 0..s.tris.len() {
+        let (a, b, c) = corners_of(s, i)
+        let f = s.face[i]
+        out[f].area += 0.5 * b.sub(a).cross(c.sub(a)).length()
+        out[f].lo = low(out[f].lo, low(a, low(b, c)))
+        out[f].hi = high(out[f].hi, high(a, high(b, c)))
+    }
+    out
+}

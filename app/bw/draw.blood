@@ -1,0 +1,129 @@
+/// `bw draw`: a picture of a finished file.
+namespace bw
+
+@derive(std.Json)
+struct DrawReport { command: str = "draw", file: str, out: str, parts: Vec<str>, width: u64, height: u64 }
+
+fn draw_spec() -> CommandSpec {
+    CommandSpec {
+        name: "draw"
+        usage: "bw draw FILE OUT.png [--from WAY] [--cut WAY@MM] [--section WAY@MM] [--explode F] [--zoom X,Y,Z,MM] [--mark X,Y,Z=TEXT]"
+        about: "Draws the parts, shaded and without perspective. --cut takes away what lies beyond a plane, --section shows only\nthe cut itself, square on and to scale. Where two parts fill the same place, a cut is solid red."
+        flags: [
+            Flag { name: "--from", value: "WAY", help: "where it is seen from: iso, front, back, left, right, top, bottom, or X,Y,Z (iso, or the open side of a cut)" }
+            Flag { name: "--cut", value: "WAY@MM", help: "cut open: +y@12 takes away all that lies beyond y = 12" }
+            Flag { name: "--section", value: "WAY@MM", help: "only the cut, seen from that side" }
+            Flag { name: "--explode", value: "F", help: "move parts away from the middle, by F times how far they are from it" }
+            Flag { name: "--zoom", value: "X,Y,Z,MM", help: "only what lies around a place, so many mm across" }
+            Flag { name: "--mark", value: "X,Y,Z=TEXT", help: "point at a place; may be repeated" }
+            Flag { name: "--size", value: "WxH", help: "in pixels (1600x1200)" }
+            PART_FLAG, TOLERANCE_FLAG, JSON_FLAG
+        ]
+        examples: ["bw draw bracket.step bracket.png", "bw draw box.step cut.png --cut +y@0", "bw draw box.step section.png --section +x@12.5"]
+        exits: "0 drawn, 2 called wrongly, 4 the file is damaged or holds no sound solid"
+    }
+}
+
+fn read_view(text: str) -> bw.solid.V3 fails { CommandError } {
+    match text {
+        "iso" => bw.solid.v3(0.6, -1.0, 0.55)
+        "front" => bw.solid.V3.Y.scale(-1.0)
+        "back" => bw.solid.V3.Y
+        "left" => bw.solid.V3.X.scale(-1.0)
+        "right" => bw.solid.V3.X
+        "top" => bw.solid.V3.Z
+        "bottom" => bw.solid.V3.Z.scale(-1.0)
+        _ => read_direction(text, "--from")?
+    }
+}
+
+/// `+y@12` as a point on the plane and the direction in which all is taken away.
+fn read_plane(text: str, what: str) -> (bw.solid.V3, bw.solid.V3) fails { CommandError } {
+    let some = text.split("@")
+    if some.len() != 2 { fail called_wrong("$what: \"$text\" is not a plane", "write a direction and how far along it, as in $what +y@12") }
+    let way = read_direction(some[0], what)?
+    // "-y@12" is the plane y = 12 seen from the other side, not y = -12.
+    let sense = if some[0] == "-x" || some[0] == "-y" || some[0] == "-z" { -1.0 } else { 1.0 }
+    (way.scale(sense * number(some[1], what)?), way)
+}
+
+fn draw_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
+    let c = draw_spec()
+    let args = c.read(words)?
+    let operands = args.operands_of(c, 2)?
+    let out = operands[1].clone()
+    if !out.ends_with(".png") { fail called_wrong("bw draw writes PNG, and $out does not end with .png", "name it like part.png") }
+    let m = read_parts(operands[0], args)?
+    let image = draw(m, args)?
+    std.sys.Fs.write(out, image.png()) catch { std.sys.IoError { .. } => fail called_wrong("cannot write $out", "check that its folder exists") }
+    let r = DrawReport { file: m.file.clone(), out: out.clone(), parts: m.names(), width: image.width, height: image.height }
+    std.sys.Stdio.write_out(if args.has("--json") { "${std.json.encode(r)}\n" } else { "$out  ${r.width} x ${r.height}, ${listed(r.parts, 8)}\n" })?
+    0
+}
+
+fn draw(m: PartFile, args: Args) -> bw.solid.Image needs { std.tasks.Tasks } fails { CommandError } {
+    let (wide, high_): (u64, u64) = (1600, 1200)
+    if args.last("--size") is .Some(text) {
+        let some = text.split("x")
+        if some.len() != 2 { fail called_wrong("--size: \"$text\" is not a size", "write --size 1600x1200") }
+        let (w, h) = (number(some[0], "--size")?, number(some[1], "--size")?)
+        if !(w >= 320.0 && h >= 240.0 && w <= 8000.0 && h <= 8000.0) { fail called_wrong("--size must be from 320x240 to 8000x8000, got $text", "write --size 1600x1200") }
+        wide = w.to_u64()
+        high_ = h.to_u64()
+    }
+    let zoom: Option<(bw.solid.V3, f64)> = .None
+    if args.last("--zoom") is .Some(text) {
+        let some = text.split(",")
+        if some.len() != 4 { fail called_wrong("--zoom: \"$text\" is not a place and a size", "write --zoom X,Y,Z,MM") }
+        zoom = .Some((read_point("${some[0]},${some[1]},${some[2]}", "--zoom")?, number(some[3], "--zoom")?))
+    }
+    let marks: Vec<bw.solid.Mark> = []
+    for text in args.all("--mark") {
+        let (place, words) = if text.contains("=") { split_last(text, "--mark", "--mark X,Y,Z=TEXT")? } else { (text.clone(), text.clone()) }
+        marks.push(.Place { at: read_point(place, "--mark")?, text: words })
+    }
+    let solids: Vec<bw.solid.Solid> = [p.solid.clone() for p in m.parts]
+    if args.last("--explode") is .Some(text) {
+        if args.has("--section") { fail called_wrong("--section and --explode do not go together", "use --cut with --explode, or leave one out") }
+        let by = number(text, "--explode")?
+        let (lo, hi) = m.bounds()
+        let middle = lo.add(hi).scale(0.5)
+        for k in 0..solids.len() {
+            let own = m.parts[k].lo.add(m.parts[k].hi).scale(0.5)
+            solids[k] = solids[k].moved(own.sub(middle).scale(by)) catch { e => fail called_wrong("--explode: ${why(e)}", "try --explode 1") }
+        }
+    }
+    let palette: Option<bw.solid.Palette> = .None
+    if m.parts.all({ p => p.colour is .Some(_) }) { palette = .Some(bw.solid.Palette.of([p.colour ?? (0.5, 0.5, 0.5) for p in m.parts]) catch { _ => bw.solid.Palette.spread(m.parts.len()) catch { _ => fail called_wrong("the file has colours that cannot be drawn", "draw fewer parts with --part") } }) }
+    let some = bw.solid.Group { names: [], parts: [] }
+    for k in 0..solids.len() { some.add(m.parts[k].name, solids[k]) catch { e => fail called_wrong("it cannot be drawn: ${why(e)}", "draw one part with --part") } }
+    try {
+        if args.last("--section") is .Some(text) {
+            let (at, way) = read_plane(text, "--section")?
+            // Only parts that the plane can meet, so that the others do not fill the list of names.
+            let met = bw.solid.Group { names: [], parts: [] }
+            let kept: Vec<(f64, f64, f64)> = []
+            for k in 0..solids.len() {
+                let (lo, hi) = (m.parts[k].lo, m.parts[k].hi)
+                let half = hi.sub(lo).scale(0.5)
+                let reach = half.x * way.x.abs() + half.y * way.y.abs() + half.z * way.z.abs()
+                if lo.add(half).sub(at).dot(way).abs() > reach { continue }
+                met.add(m.parts[k].name, solids[k])?
+                kept.push(m.parts[k].colour ?? (0.5, 0.5, 0.5))
+            }
+            if met.parts.is_empty() { fail bw.solid.Error.Empty }
+            if palette is .Some(_) { palette = .Some(bw.solid.Palette.of(kept)?) }
+            bw.solid.section(met.parts, at, way)?.draw(title: m.file.clone(), names: met.names.clone(), marks: marks, palette: palette, zoom: zoom, width: wide, height: high_)
+        } else {
+            let cut: Option<(bw.solid.V3, bw.solid.V3)> = .None
+            if args.last("--cut") is .Some(text) { cut = .Some(read_plane(text, "--cut")?) }
+            // Unless it is said otherwise, a part that is cut open is seen from the open side.
+            let from = if args.last("--from") is .Some(text) { read_view(text)? } else if cut is .Some((_, way)) { way.scale(1.3).add(bw.solid.v3(0.5, -0.4, 0.45)) } else { read_view("iso")? }
+            bw.solid.shaded(some.parts, title: m.file.clone(), names: m.names(), marks: marks, palette: palette, from: from, cut: cut, zoom: zoom, width: wide, height: high_)?
+        }
+    } catch {
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => fail called_wrong("it cannot be drawn: $message", "check the plane against the size that `bw inspect` gives")
+        bw.solid.Error.Empty => fail called_wrong("there is nothing to draw there", "check the plane against the size that `bw inspect` gives")
+        e => fail e
+    }
+}

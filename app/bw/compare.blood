@@ -1,0 +1,286 @@
+/// `bw compare`: what changed between two files?
+namespace bw
+
+/// What became of one face.
+@derive(std.Json)
+struct FaceChange {
+    face: str
+    /// moved, resized, reshaped (it lies on the surface it had, but reaches further or less far), new or gone
+    change: str
+    /// How far the face lies from the other part's surface at most, mm.
+    by_mm: f64
+    text: str
+}
+
+@derive(std.Json)
+struct PartChange {
+    part: str
+    /// same, changed, moved, new or gone
+    change: str
+    volume_before_mm3: f64
+    volume_after_mm3: f64
+    @std.Json(omit_empty)
+    added_mm3: Option<f64>
+    @std.Json(omit_empty)
+    removed_mm3: Option<f64>
+    /// The place of one surface that is farthest from the other, and how far.
+    @std.Json(omit_empty)
+    largest_mm: Option<f64>
+    @std.Json(omit_empty)
+    largest_at: Vec<f64> = []
+    /// How far the whole part went, if that is all that happened.
+    @std.Json(omit_empty)
+    moved_by: Vec<f64> = []
+    @std.Json(omit_empty)
+    faces: Vec<FaceChange> = []
+}
+
+@derive(std.Json)
+struct CompareReport {
+    command: str = "compare"
+    before: str
+    after: str
+    /// SAME, DIFFERENT, or INCOMPLETE when nothing differs but something could not be compared.
+    verdict: str
+    /// Surfaces that are this close count as the same, mm.
+    tolerance_mm: f64
+    parts: Vec<PartChange>
+    not_checked: Vec<Unchecked>
+}
+
+fn compare_spec() -> CommandSpec {
+    CommandSpec {
+        name: "compare", usage: "bw compare BEFORE AFTER [--part NAME] [--json]"
+        about: "Says what changed from one file to the next: volume added and removed, faces that moved or changed size, and the\nlargest distance between the two surfaces. Parts are matched by name; two files of one part each are matched as they are."
+        flags: [PART_FLAG, TOLERANCE_FLAG, Flag { name: "--all", help: "every part and face, not only the first 20" }, JSON_FLAG]
+        examples: ["bw compare bracket-v1.step bracket-v2.step"]
+        exits: "0 the same, 1 different, 2 called wrongly, 3 something could not be compared, 4 a file is damaged or holds no sound solid"
+    }
+}
+
+fn compare_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
+    let c = compare_spec()
+    let args = c.read(words)?
+    let operands = args.operands_of(c, 2)?
+    let (a, b) = (read_parts(operands[0], args)?, read_parts(operands[1], args)?)
+    let r = compare(a, b, args.size("--tolerance")? ?? 0.01)
+    let shown = r.clone()
+    if !args.has("--all") {
+        shown.parts.truncate(20)
+        if args.has("--json") { for p in mut shown.parts { p.faces.truncate(20) } }
+    }
+    std.sys.Stdio.write_out(if args.has("--json") { "${std.json.encode(shown)}\n" } else { shown.text(r.parts.len(), args.has("--all")) })?
+    match r.verdict { "SAME" => 0, "DIFFERENT" => FOUND_FAULTS, _ => NOT_ALL_CHECKED }
+}
+
+/// Places on a triangle, no further apart than `step`, its corners among them.
+fn places_on(a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3, step: f64) -> Vec<bw.solid.V3> {
+    let longest = b.sub(a).length().max(c.sub(a).length()).max(c.sub(b).length())
+    let n = std.f64.ceil(longest / step).max(1.0).min(60.0).to_u64()
+    let out: Vec<bw.solid.V3> = []
+    for i in 0..n + 1 {
+        for j in 0..n + 1 - i {
+            let (u, v) = (i.to_f64() / n.to_f64(), j.to_f64() / n.to_f64())
+            out.push(a.add(b.sub(a).scale(u)).add(c.sub(a).scale(v)))
+        }
+    }
+    out
+}
+
+/// How far each face of `a` lies from the surface of `b` at most, and where that is.
+fn face_distances(a: bw.solid.Solid, b: Probe) -> Vec<(f64, bw.solid.V3)> {
+    let (lo, hi) = a.mesh().bounds()
+    let step = hi.sub(lo).length() / 60.0
+    let out: Vec<(f64, bw.solid.V3)> = [(0.0, bw.solid.ORIGIN) for _ in a.faces]
+    for i in 0..a.tris.len() {
+        let (x, y, z) = corners_of(a, i)
+        for p in places_on(x, y, z, step) {
+            let far = b.nearest(p).far
+            if far > out[a.face[i]].0 { out[a.face[i]] = (far, p) }
+        }
+    }
+    out
+}
+
+fn compare(a: PartFile, b: PartFile, tolerance: f64) -> CompareReport needs { std.tasks.Tasks } {
+    // Both surfaces are made of facets, each as far off as the tolerance at most.
+    let room = (3.0 * tolerance).max(1e-3)
+    let r = CompareReport { before: a.file.clone(), after: b.file.clone(), verdict: "SAME", tolerance_mm: room, parts: [], not_checked: [] }
+    for x in a.left_out { r.not_checked.push(Unchecked { check: "reading ${a.file}", part: "", why: x.clone(), next: "export it as a solid if it matters" }) }
+    for x in b.left_out { r.not_checked.push(Unchecked { check: "reading ${b.file}", part: "", why: x.clone(), next: "export it as a solid if it matters" }) }
+    let alone = a.parts.len() == 1 && b.parts.len() == 1
+    for p in a.parts {
+        let k: Option<u64> = if alone { .Some(0) } else { b.parts.find_index({ q => q.name == p.name }) }
+        if k is .Some(k) { r.compare_part(p, b.parts[k], room) }
+        else {
+            let v = tidy(p.solid.mesh().volume())
+            r.parts.push(PartChange { part: p.name.clone(), change: "gone", volume_before_mm3: v, volume_after_mm3: 0.0, added_mm3: .None, removed_mm3: .Some(v), largest_mm: .None })
+        }
+    }
+    if !alone {
+        for q in b.parts {
+            if a.parts.any({ p => p.name == q.name }) { continue }
+            let v = tidy(q.solid.mesh().volume())
+            r.parts.push(PartChange { part: q.name.clone(), change: "new", volume_before_mm3: 0.0, volume_after_mm3: v, added_mm3: .Some(v), removed_mm3: .None, largest_mm: .None })
+        }
+    }
+    r.verdict = if r.parts.any({ p => p.change != "same" }) { "DIFFERENT" } else if r.not_checked.is_empty() { "SAME" } else { "INCOMPLETE" }
+    r
+}
+
+fn CompareReport.compare_part(mut r: CompareReport, a: NamedPart, b: NamedPart, room: f64) needs { std.tasks.Tasks } {
+    let (va, vb) = (a.solid.mesh().volume(), b.solid.mesh().volume())
+    let out = PartChange { part: b.name.clone(), change: "same", volume_before_mm3: tidy(va), volume_after_mm3: tidy(vb), added_mm3: .None, removed_mm3: .None, largest_mm: .None }
+    if is_copy(a, b) {
+        let shift = b.lo.sub(a.lo)
+        if shift.length() > 1e-6 {
+            out.change = "moved"
+            out.moved_by = three(shift)
+        }
+        r.parts.push(out)
+        return
+    }
+    let (pa, pb) = (Probe.of(a.solid), Probe.of(b.solid))
+    let (gone, new) = (face_distances(a.solid, pb), face_distances(b.solid, pa))
+    let (far, at) = (0.0f64, bw.solid.ORIGIN)
+    for some in [gone.view_of(), new.view_of()] {
+        for (d, p) in some {
+            if d > far {
+                far = d
+                at = p
+            }
+        }
+    }
+    out.largest_mm = .Some(tidy(far))
+    out.largest_at = three(at)
+    out.faces = face_changes(a.solid, b.solid, gone, new, room)
+    if far > room || !out.faces.is_empty() { out.change = "changed" }
+    if a.lo.x < b.hi.x && b.lo.x < a.hi.x && a.lo.y < b.hi.y && b.lo.y < a.hi.y && a.lo.z < b.hi.z && b.lo.z < a.hi.z {
+        match try a.solid.clearance(b.solid) {
+            .Ok(c) => {
+                let shared = if c.state == .Overlapping { c.shared_volume } else { 0.0 }
+                out.added_mm3 = .Some(tidy((vb - shared).max(0.0)))
+                out.removed_mm3 = .Some(tidy((va - shared).max(0.0)))
+            }
+            .Err(e) => r.not_checked.push(Unchecked { check: "added and removed volume", part: b.name.clone(), why: why(e), next: "go by the two volumes and by the faces" })
+        }
+    } else {
+        out.added_mm3 = .Some(tidy(vb))
+        out.removed_mm3 = .Some(tidy(va))
+    }
+    r.parts.push(out)
+}
+
+/// How far apart the middles of two faces are.
+fn apart(x: TrueFace, y: TrueFace) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0u64..3 {
+        let d = (x.lo[k] + x.hi[k] - y.lo[k] - y.hi[k]) * 0.5
+        sum += d * d
+    }
+    sum.sqrt()
+}
+
+/// Which face of `b` each face of `a` has become: of its name and kind, the nearest that is still free. The nearest pairs go first.
+fn partners(fa: Vec<(u64, TrueFace)>, fb: Vec<(u64, TrueFace)>) -> Vec<Option<u64>> {
+    let pairs: Vec<(f64, u64, u64)> = []
+    for i in 0..fa.len() { for j in 0..fb.len() { if fa[i].1.name == fb[j].1.name && fa[i].1.kind == fb[j].1.kind { pairs.push((apart(fa[i].1, fb[j].1), i, j)) } } }
+    pairs.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else if x.1 != y.1 { x.1.cmp(y.1) } else { x.2.cmp(y.2) } }
+    let out: Vec<Option<u64>> = [.None for _ in fa]
+    let used = Vec.filled<bool>(fb.len(), false)
+    for (_, i, j) in pairs {
+        if out[i] is .None && !used[j] {
+            out[i] = .Some(j)
+            used[j] = true
+        }
+    }
+    out
+}
+
+/// Whether two cylinders lie on one another, however long they are.
+fn is_same_round(a: bw.solid.Surface, b: bw.solid.Surface) -> bool {
+    if a.kind is .Cylinder { origin: o, axis: u, radius: r } && b.kind is .Cylinder { origin: p, axis: v, radius: q } {
+        return (r - q).abs() < 1e-6 && u.cross(v).length() < 1e-9 && p.sub(o).cross(u).length() < 1e-6
+    }
+    false
+}
+
+/// What has no partner is new or gone, unless it lies on the other surface: then it only has another name.
+fn face_changes(a: bw.solid.Solid, b: bw.solid.Solid, gone: Vec<(f64, bw.solid.V3)>, new: Vec<(f64, bw.solid.V3)>, room: f64) -> Vec<FaceChange> {
+    let out: Vec<FaceChange> = []
+    let (fa, fb) = (faces_of(a), faces_of(b))
+    let partner = partners(fa, fb)
+    let used = Vec.filled<bool>(fb.len(), false)
+    for k in 0..fa.len() {
+        let i = fa[k].0
+        let x = fa[k].1.clone()
+        let .Some(to) = partner[k] else {
+            if gone[i].0 > room { out.push(FaceChange { face: x.name.clone(), change: "gone", by_mm: tidy(gone[i].0), text: x.text() }) }
+            continue
+        }
+        used[to] = true
+        let j = fb[to].0
+        let y = fb[to].1.clone()
+        let far = gone[i].0.max(new[j].0)
+        if x.diameter is .Some(d) && y.diameter is .Some(e) && (d - e).abs() > 1e-4 {
+            out.push(FaceChange { face: x.name.clone(), change: "resized", by_mm: tidy(far), text: "\"${x.name}\" from diameter ${said(d)} to ${said(e)}" })
+        } else if x.half_angle_deg is .Some(d) && y.half_angle_deg is .Some(e) && (d - e).abs() > 1e-3 {
+            out.push(FaceChange { face: x.name.clone(), change: "resized", by_mm: tidy(far), text: "\"${x.name}\" from ${said(d)} to ${said(e)} degrees" })
+        } else if far > room {
+            let change = "moved"
+            let words = "\"${x.name}\", now up to ${said(far)} mm from where it was"
+            if a.faces[i].kind is .Plane { normal: n, offset: d } && b.faces[j].kind is .Plane { normal: m, offset: e } && n.sub(m).length() < 1e-9 {
+                if (e - d).abs() > 1e-6 { words = "\"${x.name}\" by ${said(e - d)} mm along ${said_at(n)}" }
+                else {
+                    change = "reshaped"
+                    words = "\"${x.name}\" in its own plane, from ${said(x.area_mm2)} to ${said(y.area_mm2)} mm2"
+                }
+            }
+            if is_same_round(a.faces[i], b.faces[j]) && x.length is .Some(l) && y.length is .Some(m) && (l - m).abs() > 1e-4 {
+                change = "reshaped"
+                words = "\"${x.name}\" on its own axis, from ${said(l)} to ${said(m)} long"
+            }
+            out.push(FaceChange { face: x.name.clone(), change, by_mm: tidy(far), text: words })
+        }
+    }
+    for k in 0..fb.len() {
+        let j = fb[k].0
+        if !used[k] && new[j].0 > room { out.push(FaceChange { face: fb[k].1.name.clone(), change: "new", by_mm: tidy(new[j].0), text: fb[k].1.text() }) }
+    }
+    out.sort_by { x, y => if x.by_mm > y.by_mm { .Less } else if x.by_mm < y.by_mm { .Greater } else { .Equal } }
+    out
+}
+
+fn CompareReport.text(r: CompareReport, count: u64, all: bool) -> str {
+    let out = "${r.verdict}  ${r.before} -> ${r.after}\n"
+    let same: u64 = 0
+    for p in r.parts {
+        if p.change == "same" {
+            same += 1
+            continue
+        }
+        out.push("\n${p.part}: ${p.change}\n  volume  ${said(p.volume_before_mm3)} -> ${said(p.volume_after_mm3)} mm3")
+        if p.added_mm3 is .Some(x) { out.push(", added ${said(x)}") }
+        if p.removed_mm3 is .Some(x) { out.push(", removed ${said(x)}") }
+        out.push("\n")
+        if !p.moved_by.is_empty() { out.push("  the whole part went ${said_three(p.moved_by)}\n") }
+        if p.largest_mm is .Some(x) { out.push("  largest distance between the surfaces ${said(x)} mm, at ${said_three(p.largest_at)}\n") }
+        // Eight holes that all became wider are one line.
+        let lines: Vec<(str, u64)> = []
+        for f in p.faces {
+            let line = "  ${padded(f.change, 8)}  ${f.text}"
+            if lines.find_index({ l => l.0 == line }) is .Some(k) { lines[k].1 += 1 } else { lines.push((line, 1)) }
+        }
+        for k in 0..lines.len() {
+            if k == 15 && !all {
+                out.push("  and ${lines.len() - k} more kinds of change; --all lists them\n")
+                break
+            }
+            out.push(if lines[k].1 > 1 { "${lines[k].0}  (${lines[k].1} times)\n" } else { "${lines[k].0}\n" })
+        }
+    }
+    if same > 0 { out.push("\n${counted(same, "part")} the same, to ${said(r.tolerance_mm)} mm\n") }
+    if count > r.parts.len() { out.push("\n${count - r.parts.len()} more parts; --all lists them\n") }
+    for u in r.not_checked { out.push("\nNOT CHECKED  ${u.check}${if u.part.is_empty() { "" } else { " of ${u.part}" }}\n  ${u.why}\n  next: ${u.next}\n") }
+    out
+}
