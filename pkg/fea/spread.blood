@@ -1,0 +1,207 @@
+/// Loads as forces on the nodes that do the same work, so that their sum and their torque are those of the load on any mesh.
+namespace bw.fea
+
+/// Standard gravity in m/s2.
+const GRAVITY: f64 = 9.80665
+
+/// One place of a covered face: which triangle, how each of its nodes counts there, the outward unit normal and the area. The area is
+/// negative where a bulge is taken away.
+priv struct Touchpoint { tri: u64, weight: [f64; 6], place: bw.solid.V3, normal: bw.solid.V3, area: f64 }
+
+priv fn touchpoints(m: ElementMesh, c: Cover) -> Vec<Touchpoint> {
+    let out: Vec<Touchpoint> = []
+    for k in 0..c.tris.len() {
+        let six = six_of(m, c.tris[k])
+        for d in c.dabs[k] {
+            let n = bw.tet.tangent_normal(six, d.at)
+            let weight: [f64; 6] = if m.skin_per == 6 { six_weights(d.at) } else { [d.at[0], d.at[1], d.at[2], 0.0, 0.0, 0.0] }
+            out.push(Touchpoint { tri: c.tris[k], weight, place: place_in(six, d.at), normal: n.unit(), area: n.length() * 0.5 * d.part })
+        }
+    }
+    out
+}
+
+/// Adds a pull per area, given for each place, to the nodes.
+priv fn pull_with(m: ElementMesh, at: Vec<Touchpoint>, pull: Vec<bw.solid.V3>, mut force: Vec<bw.solid.V3>) -> () {
+    for k in 0..at.len() {
+        let t = at[k]
+        for j in 0..m.skin_per {
+            let i = m.skin[t.tri * m.skin_per + j]
+            force[i] = force[i].add(pull[k].scale(t.weight[j] * t.area))
+        }
+    }
+}
+
+priv fn sum_of(at: Vec<Touchpoint>, pull: Vec<bw.solid.V3>) -> bw.solid.V3 {
+    let out = bw.solid.ORIGIN
+    for k in 0..at.len() { out = out.add(pull[k].scale(at[k].area)) }
+    out
+}
+
+priv fn whole_area(at: Vec<Touchpoint>) -> f64 {
+    let area: f64 = 0.0
+    for t in at { area += t.area }
+    area
+}
+
+/// The face, the part of it, and the numbers of a load that acts on one.
+priv fn face_of(l: Load) -> Option<(str, Option<Spot>)> {
+    match l {
+        .Pressure { face, within, .. } => .Some((face.clone(), within.clone()))
+        .Force { face, within, .. } => .Some((face.clone(), within.clone()))
+        .Torque { face, within, .. } => .Some((face.clone(), within.clone()))
+        .Bearing { face, within, .. } => .Some((face.clone(), within.clone()))
+        .Weight { .. } => .None
+        .Turning { .. } => .None
+    }
+}
+
+priv fn not_a_number(v: f64) -> () fails { StressError } { if !v.is_finite() { fail StressError.BadLoad { message: "a load is not a number" } } }
+
+/// Any load on a face.
+priv fn add_load(m: ElementMesh, load: Load, mut force: Vec<bw.solid.V3>) -> () fails { StressError } {
+    match load {
+        .Pressure { face, mpa, within } => {
+            not_a_number(mpa)?
+            if within is .None { return add_even(m, face, mpa, bw.solid.ORIGIN, mut force)? }
+            let at = touchpoints(m, cover_of(m, face, within)?)
+            pull_with(m, at, [t.normal.scale(0.0 - mpa) for t in at], mut force)
+        }
+        .Force { face, total, within } => {
+            not_a_number(total.x + total.y + total.z)?
+            if within is .None { return add_even(m, face, 0.0, total, mut force)? }
+            let at = touchpoints(m, cover_of(m, face, within)?)
+            pull_with(m, at, Vec.filled(at.len(), total.scale(1.0 / whole_area(at))), mut force)
+        }
+        .Torque { face, total, within } => {
+            not_a_number(total.x + total.y + total.z)?
+            let at = touchpoints(m, cover_of(m, face, within)?)
+            pull_with(m, at, twist_of(at, face, total)?, mut force)
+        }
+        .Bearing { face, total, within } => {
+            not_a_number(total.x + total.y + total.z)?
+            let at = touchpoints(m, cover_of(m, face, within)?)
+            pull_with(m, at, bearing_of(at, face, total)?, mut force)
+        }
+        .Weight { .. } => {}
+        .Turning { .. } => {}
+    }
+}
+
+/// The pull w x (p - middle) whose torque is `total`. About the middle of the area it adds up to no force.
+priv fn twist_of(at: Vec<Touchpoint>, face: str, total: bw.solid.V3) -> Vec<bw.solid.V3> fails { StressError } {
+    let area = whole_area(at)
+    let middle = bw.solid.ORIGIN
+    for t in at { middle = middle.add(t.place.scale(t.area / area)) }
+    // The torque of w x q is the area's own inertia times w.
+    let inertia: Vec<f64> = Vec.filled(9, 0.0)
+    for t in at {
+        let q = t.place.sub(middle)
+        let (v, far) = ([q.x, q.y, q.z], q.dot(q))
+        for a in 0u64..3 { for b in 0u64..3 { inertia[3 * a + b] += t.area * ((if a == b { far } else { 0.0 }) - v[a] * v[b]) } }
+    }
+    let e = bw.math.symmetric_eigen(3, inertia) catch { _ => fail StressError.BadLoad { message: "the area of '$face' could not be measured" } }
+    if !(e.values[2] > 1e-9 * e.values[0]) { fail StressError.BadLoad { message: "the area of '$face' is too narrow to be twisted" } }
+    let w = by_ways(e, total, 0.0)
+    [w.cross(t.place.sub(middle)) for t in at]
+}
+
+/// A v = f for a symmetric A, from its ways. Ways weaker than `least` of the strongest are left out.
+priv fn by_ways(e: bw.math.Eigen, f: bw.solid.V3, least: f64) -> bw.solid.V3 {
+    let out = bw.solid.ORIGIN
+    for k in 0u64..3 {
+        if !(e.values[k] > least * e.values[0]) { continue }
+        let way = bw.solid.v3(e.vectors[3 * k], e.vectors[3 * k + 1], e.vectors[3 * k + 2])
+        out = out.add(way.scale(way.dot(f) / e.values[k]))
+    }
+    out
+}
+
+/// Presses square on the face by v . m where that is positive, with m pointing into the part. On a round that is the cosine about the
+/// direction of v. The v that gives the total is found by Newton's method: it makes a convex function least.
+priv fn bearing_of(at: Vec<Touchpoint>, face: str, total: bw.solid.V3) -> Vec<bw.solid.V3> fails { StressError } {
+    let size = total.length()
+    if size == 0.0 { return Vec.filled(at.len(), bw.solid.ORIGIN) }
+    let wrong = "a pin or a seat cannot press on '$face' that way: it only pushes square to the face, not along it and not away from it"
+    let v = total.scale(2.0 / whole_area(at))
+    let got = push_of(at, v)
+    for _ in 0..60 {
+        if sum_of(at, got).sub(total).length() <= 1e-13 * size { break }
+        let stiff: Vec<f64> = Vec.filled(9, 0.0)
+        for t in at {
+            if v.dot(t.normal) >= 0.0 { continue }
+            let n = [t.normal.x, t.normal.y, t.normal.z]
+            for a in 0u64..3 { for b in 0u64..3 { stiff[3 * a + b] += t.area * n[a] * n[b] } }
+        }
+        let e = bw.math.symmetric_eigen(3, stiff) catch { _ => fail StressError.BadLoad { message: wrong.clone() } }
+        if !(e.values[0] > 0.0) { fail StressError.BadLoad { message: wrong } }
+        // On a straight round nothing pushes along the axis: what rounding shows there is left out.
+        let step = by_ways(e, total.sub(sum_of(at, got)), 1e-5)
+        let left = sum_of(at, got).sub(total).length()
+        let part: f64 = 1.0
+        while part > 1e-6 {
+            let next = v.add(step.scale(part))
+            let push = push_of(at, next)
+            if sum_of(at, push).sub(total).length() < left || part < 2e-6 {
+                v = next
+                got = push
+                break
+            }
+            part *= 0.5
+        }
+        if step.length() <= 1e-14 * v.length() { break }
+    }
+    // The normals of the mesh are not quite those of the true round. What that leaves over is spread evenly.
+    let rest = total.sub(sum_of(at, got))
+    if !(rest.length() <= 1e-3 * size) { fail StressError.BadLoad { message: wrong } }
+    let even = rest.scale(1.0 / whole_area(at))
+    [p.add(even) for p in got]
+}
+
+priv fn push_of(at: Vec<Touchpoint>, v: bw.solid.V3) -> Vec<bw.solid.V3> { [t.normal.scale(v.dot(t.normal).min(0.0)) for t in at] }
+
+/// How much each node of a tetrahedron counts at a place.
+priv fn node_weights(quadratic: bool, at: [f64; 4]) -> [f64; 10] {
+    let out: [f64; 10] = [0.0; 10]
+    for i in 0u64..4 { out[i] = if quadratic { at[i] * (2.0 * at[i] - 1.0) } else { at[i] } }
+    if !quadratic { return out }
+    for k in 0u64..6 { out[4 + k] = 4.0 * at[bw.tet.EDGES[k].0] * at[bw.tet.EDGES[k].1] }
+    out
+}
+
+priv fn place_of(m: ElementMesh, t: u64, weight: [f64; 10]) -> bw.solid.V3 {
+    let out = bw.solid.ORIGIN
+    for i in 0..m.per { out = out.add(m.nodes[m.elems[t * m.per + i]].scale(weight[i])) }
+    out
+}
+
+/// Weight and turning, which pull on every mm3. Any other load is left alone.
+priv fn add_body_load(m: ElementMesh, mix: Mix, load: Load, mut force: Vec<bw.solid.V3>) -> () fails { StressError } {
+    // In N on each mm3 of a material of 1 kg/m3: a pull that is the same everywhere, or one that grows from an axis.
+    let (even, at, axis, grows) = match load {
+        .Weight { down, times } => {
+            not_a_number(times)?
+            (unit_of(down, "the weight")?.scale(1e-9 * GRAVITY * times), bw.solid.ORIGIN, bw.solid.ORIGIN, 0.0f64)
+        }
+        .Turning { at, axis, rpm } => {
+            not_a_number(rpm + at.x + at.y + at.z)?
+            let speed = rpm * std.f64.PI / 30.0
+            (bw.solid.ORIGIN, at, unit_of(axis, "the axis to turn about")?, 1e-12 * speed * speed)
+        }
+        _ => return
+    }
+    for t in 0..m.elems.len() / m.per {
+        let heavy = mix.made[part_of(mix, t)].density_kg_m3
+        if !(heavy > 0.0) || !heavy.is_finite() { fail StressError.BadMaterial { message: "${mix.made[part_of(mix, t)].name}: weight and turning need a density" } }
+        for k in 0u64..14 {
+            let p = fine_sample(k)
+            let weight = node_weights(m.per == 10, p.at)
+            let q = place_of(m, t, weight).sub(at)
+            let pull = even.add(q.sub(axis.scale(q.dot(axis))).scale(grows)).scale(heavy * p.part * element_slopes(m, t, p.at).volume)
+            for i in 0..m.per {
+                let node = m.elems[t * m.per + i]
+                force[node] = force[node].add(pull.scale(weight[i]))
+            }
+        }
+    }
+}

@@ -1,0 +1,244 @@
+/// Reading an answer: what each support and bond carries, whether a peak can be trusted, and the largest stress away from false ones.
+namespace bw.fea
+
+/// Everything the equations are made of.
+priv struct Model { mesh: ElementMesh, mix: Mix, holds: Holds, force: Vec<bw.solid.V3>, ties: Ties, held: Vec<Held> }
+
+/// The forces of the supports, one for each. `inner` is what the nodes ask for altogether, springs included.
+priv fn grips_of(x: Model, inner: Vec<bw.solid.V3>, moved: Vec<bw.solid.V3>) -> Vec<Grip> {
+    let out: Vec<Grip> = [Grip { face: h.face.clone(), at: h.middle, area_mm2: h.area, force: bw.solid.ORIGIN, torque: bw.solid.ORIGIN } for h in x.held]
+    if out.is_empty() { return out }
+    let h = x.holds
+    for i in 0..x.mesh.nodes.len() {
+        let gap = inner[i].sub(x.force[i])
+        for a in 3 * i..3 * i + 3 { if h.held[a] { add_grip(mut out[h.owner[a].to_u64()], x.mesh.nodes[i], h.axes[a].scale(h.axes[a].dot(gap))) } }
+    }
+    for k in 0..x.ties.cushions.len() {
+        let (ids, pull) = (tie_ids(x.mesh, x.ties, k), tie_pull(x.mesh, x.mix, x.ties, k, moved))
+        for i in 0..ids.len() { add_grip(mut out[x.ties.cushions[k].support], x.mesh.nodes[ids[i]], pull[i].scale(-1.0)) }
+    }
+    out
+}
+
+priv fn add_grip(mut g: Grip, at: bw.solid.V3, force: bw.solid.V3) -> () {
+    g.force = g.force.add(force)
+    g.torque = g.torque.add(at.sub(g.at).cross(force))
+}
+
+priv fn joints_of(x: Model, bonds: Vec<Bond>, moved: Vec<bw.solid.V3>) -> Vec<JointForce> {
+    let m = x.mesh
+    let out: Vec<JointForce> = [JointForce { a: b.a.clone(), b: b.b.clone(), at: bw.solid.ORIGIN, area_mm2: 0.0, force: bw.solid.ORIGIN, torque: bw.solid.ORIGIN, pressure: 0.0, pulled: 0.0, sheared: 0.0 } for b in bonds]
+    for s in x.ties.seams { for q in s.stitches {
+        let p = place_of(m, s.a, node_weights(m.per == 10, q.at_a))
+        let area = out[s.bond].area_mm2 + q.area
+        out[s.bond].at = out[s.bond].at.add(p.sub(out[s.bond].at).scale(q.area / area))
+        out[s.bond].area_mm2 = area
+    } }
+    for s in x.ties.seams { for q in s.stitches {
+        let at = place_of(m, s.a, node_weights(m.per == 10, q.at_a)).sub(out[s.bond].at)
+        let (pull, _) = stitch_pull(m, s, q, seam_nodes(m, x.mix, s, q), moved)
+        let square = pull.dot(q.normal)
+        out[s.bond].force = out[s.bond].force.add(pull.scale(q.area))
+        out[s.bond].torque = out[s.bond].torque.add(at.cross(pull.scale(q.area)))
+        out[s.bond].pressure -= square * q.area / out[s.bond].area_mm2
+        out[s.bond].pulled = out[s.bond].pulled.max(square)
+        out[s.bond].sheared = out[s.bond].sheared.max(pull.sub(q.normal.scale(square)).length())
+    } }
+    out
+}
+
+/// An edge of the skin: its nodes, the triangle on each side, and by how much the skin turns outwards there, in degrees. Below 0 it is an
+/// inner corner.
+@derive(Copy)
+priv struct SkinEdge { a: u64, b: u64, middle: Option<u64>, one: u64, two: u64, turn: f64 }
+
+priv fn skin_edges(m: ElementMesh) -> Vec<SkinEdge> {
+    let first: Map<u64, (u64, u64)> = Map.new()
+    let out: Vec<SkinEdge> = []
+    for i in 0..m.face.len() {
+        let ids = m.skin[i * m.skin_per..(i + 1) * m.skin_per]
+        for k in 0u64..3 {
+            let (a, b) = (ids[k], ids[(k + 1) % 3])
+            let key = bw.tet.edge_key(a, b)
+            let .Some((other, side)) = first.lookup(key) else {
+                first.insert(key, (i, k))
+                continue
+            }
+            let (n, o) = (edge_normal(m, i, k), edge_normal(m, other, side))
+            let turn = n.cross(o).dot(m.nodes[b].sub(m.nodes[a]).unit()).atan2(n.dot(o)) * 180.0 / std.f64.PI
+            out.push(SkinEdge { a, b, middle: if m.skin_per == 6 { .Some(ids[3 + k]) } else { .None }, one: other, two: i, turn })
+        }
+    }
+    out
+}
+
+/// The normal of a skin triangle at the middle of one of its edges.
+priv fn edge_normal(m: ElementMesh, i: u64, k: u64) -> bw.solid.V3 {
+    let at: [f64; 3] = [0.5, 0.5, 0.5]
+    at[(k + 2) % 3] = 0.0
+    bw.tet.tangent_normal(six_of(m, i), at).unit()
+}
+
+/// Edges where the model has no true largest stress, node by node. `rims` holds the outlines of what is held rigidly, loaded or bonded.
+priv struct Edges { why: Vec<Option<u32>>, all: Vec<Suspect>, rims: Vec<bw.tet.Facet>, areas: Vec<bw.tet.Facet>, names: Vec<str> }
+
+priv fn note(mut e: Edges, node: u64, why: u64) -> () { if e.why[node] is .None { e.why[node] = .Some(why.to_u32()) } }
+
+/// Up to this the corner of a held or loaded face counts as square, where a rest and a load leave the stress bounded.
+const SQUARE: f64 = 80.0
+
+/// A skin that turns inwards by more than this has a sharp corner there and not a fillet, whose flats turn by little.
+const SHARP: f64 = -20.0
+
+priv fn edges_of(x: Model, loads: Vec<Load>, bonds: Vec<Bond>) -> Edges fails { StressError } {
+    let m = x.mesh
+    let skin = skin_edges(m)
+    let out = Edges { why: Vec.filled(m.nodes.len(), .None), all: [], rims: [], areas: [], names: [] }
+    // At the cut of a symmetric part a face goes on, on the other side.
+    let is_cut = Vec.filled<bool>(m.face.len(), false)
+    for h in x.held { if h.way == .Rest { for i in h.cover.tris { is_cut[i] = true } } }
+    for h in x.held {
+        let why = out.all.len()
+        out.all.push(.HeldEdge { face: h.face.clone() })
+        if h.way != .Rest {
+            for f in h.cover.flats { out.areas.push(f.clone()) }
+            out.names.push("the support on \"${h.face}\"")
+        }
+        if h.way != .Springs { mark(mut out, m, skin, is_cut, h.cover, why, if h.way == .Rest { SQUARE } else { 360.0 }) }
+    }
+    for k in 0..bonds.len() {
+        let why = out.all.len()
+        out.all.push(.JointEdge { a: bonds[k].a.clone(), b: bonds[k].b.clone() })
+        out.names.push("the joint between \"${bonds[k].a}\" and \"${bonds[k].b}\"")
+        mark_joint(mut out, x, skin, is_cut, k, why)
+    }
+    for l in loads {
+        let .Some((face, within)) = face_of(l) else { continue }
+        let why = out.all.len()
+        out.all.push(.LoadEdge { face: face.clone() })
+        out.names.push("the edge of the load on \"$face\"")
+        let cover = cover_of(m, face, within)?
+        for f in cover.rim { out.rims.push(f.clone()) }
+        mark(mut out, m, skin, is_cut, cover, why, SQUARE)
+        if within is .None { add_rim(mut out, m, skin, is_cut, cover) }
+    }
+    let known: Map<(u64, u64), u64> = Map.new()
+    for e in skin {
+        if e.turn > SHARP { continue }
+        let key = (m.face[e.one], m.face[e.two])
+        let why = known.lookup(key) ?? out.all.len()
+        if why == out.all.len() {
+            known.insert(key, why)
+            out.all.push(.InnerCorner { a: m.faces[key.0].clone(), b: m.faces[key.1].clone() })
+        }
+        note_edge(mut out, e, why)
+    }
+    out
+}
+
+priv fn note_edge(mut out: Edges, e: SkinEdge, why: u64) -> () {
+    note(mut out, e.a, why)
+    note(mut out, e.b, why)
+    if e.middle is .Some(k) { note(mut out, k, why) }
+}
+
+/// Which skin triangles a cover has.
+priv fn has_tri(m: ElementMesh, c: Cover) -> Vec<bool> {
+    let out = Vec.filled<bool>(m.face.len(), false)
+    for i in c.tris { out[i] = true }
+    out
+}
+
+/// Whether an edge bounds the covered triangles, other than at a cut.
+priv fn is_rim(e: SkinEdge, covered: Vec<bool>, is_cut: Vec<bool>) -> bool { covered[e.one] != covered[e.two] && !is_cut[if covered[e.one] { e.two } else { e.one }] }
+
+/// Notes the nodes on the outline of what is covered, where the skin turns by less than `below`.
+priv fn mark(mut out: Edges, m: ElementMesh, skin: Vec<SkinEdge>, is_cut: Vec<bool>, c: Cover, why: u64, below: f64) -> () {
+    for i in c.crossed { for k in m.skin[i * m.skin_per..(i + 1) * m.skin_per] { note(mut out, k, why) } }
+    if !c.rim.is_empty() { return }
+    let covered = has_tri(m, c)
+    for e in skin { if e.turn < below && is_rim(e, covered, is_cut) { note_edge(mut out, e, why) } }
+}
+
+priv fn add_rim(mut out: Edges, m: ElementMesh, skin: Vec<SkinEdge>, is_cut: Vec<bool>, c: Cover) -> () {
+    let covered = has_tri(m, c)
+    for e in skin { if is_rim(e, covered, is_cut) { out.rims.push(bw.tet.Facet { a: m.nodes[e.a], b: m.nodes[e.b], c: m.nodes[e.b], face: 0 }) } }
+}
+
+/// The skin triangles on both sides of a bond. Its edge runs along those that it covers only in part, and along the edges of the others.
+priv fn mark_joint(mut out: Edges, x: Model, skin: Vec<SkinEdge>, is_cut: Vec<bool>, bond: u64, why: u64) -> () {
+    let m = x.mesh
+    let share: Map<u64, f64> = Map.new()
+    for s in x.ties.seams {
+        if s.bond != bond { continue }
+        let area: f64 = 0.0
+        for q in s.stitches { area += q.area }
+        share.insert(s.a, (share.lookup(s.a) ?? 0.0) + area)
+        share.insert(s.b, (share.lookup(s.b) ?? 0.0) + area)
+    }
+    let names = out.all[why].clone()
+    let .JointEdge { a, b } = names else { return }
+    let tris: Vec<u64> = [i for i in 0..m.face.len() if m.faces[m.face[i]] == a || m.faces[m.face[i]] == b]
+    let behind = tets_behind(m, tris)
+    let covered = Vec.filled<bool>(m.face.len(), false)
+    for k in 0..tris.len() {
+        let .Some(area) = share.lookup(behind[k]) else { continue }
+        let f = facet_of(m, tris[k])
+        covered[tris[k]] = true
+        // Curved triangles are a little larger than flat ones, and their neighbours cover them a little less than wholly.
+        if area < 0.98 * f.b.sub(f.a).cross(f.c.sub(f.a)).length() * 0.5 { for i in m.skin[tris[k] * m.skin_per..(tris[k] + 1) * m.skin_per] { note(mut out, i, why) } }
+        out.areas.push(f)
+    }
+    for e in skin { if is_rim(e, covered, is_cut) { note_edge(mut out, e, why) } }
+}
+
+/// For every node, why its stress is not to be trusted: because of an edge at the node itself or on a tetrahedron around it.
+priv fn tainted(m: ElementMesh, why_at: Vec<Option<u32>>) -> Vec<Option<u32>> {
+    let out = why_at.clone()
+    for t in 0..m.elems.len() / m.per {
+        let ids = m.elems[t * m.per..(t + 1) * m.per]
+        let why: Option<u32> = for k in ids { if why_at[k] is .Some(w) { break .Some(w) } } else { .None }
+        if why is .None { continue }
+        for k in ids { if out[k] is .None { out[k] = why } }
+    }
+    out
+}
+
+/// A largest stress is no worse for lying on an edge when a place without one has as much.
+const AS_MUCH: f64 = 0.99
+
+/// Whether the largest of some stresses is to be trusted, given the largest of those of them that lie at no such edge.
+priv fn suspect_of(e: Edges, taint: Vec<Option<u32>>, peak: Peak, sound: f64) -> Option<Suspect> {
+    if sound >= AS_MUCH * peak.value { return .None }
+    if taint[peak.node] is .Some(k) { .Some(e.all[k.to_u64()].clone()) } else { .None }
+}
+
+priv fn clear_stress(x: Model, e: Edges, distance: f64, r: StressResult) -> ClearStress fails { StressError } {
+    let from = e.areas.clone()
+    for f in e.rims { from.push(f.clone()) }
+    let near = bw.tet.Tree.of(from)
+    let out = ClearStress { distance, left_out: e.names.clone(), skipped: 0, most_stressed: Peak { value: 0.0, node: 0, place: r.nodes[0] }, safety_factor: .None, suspect: .None }
+    // The other edges are left out already.
+    let corners: Vec<Option<u32>> = Vec.filled(e.why.len(), .None)
+    for i in 0..corners.len() { if e.why[i] is .Some(k) && e.all[k.to_u64()] is .InnerCorner { .. } { corners[i] = e.why[i] } }
+    let taint = tainted(x.mesh, corners)
+    let (is_found, sound) = (false, 0.0f64)
+    for i in 0..r.nodes.len() {
+        if near.nearest_facet(r.nodes[i]) is .Some(f) {
+            if f.nearest(r.nodes[i]).sub(r.nodes[i]).length() <= distance {
+                out.skipped += 1
+                continue
+            }
+        }
+        if !is_found || r.von_mises[i] > out.most_stressed.value { out.most_stressed = Peak { value: r.von_mises[i], node: i, place: r.nodes[i] } }
+        is_found = true
+        if taint[i] is .None { sound = sound.max(r.von_mises[i]) }
+        if r.von_mises[i] > 0.0 {
+            let safety = x.mix.made[r.part[i]].yield_strength_mpa / r.von_mises[i]
+            if out.safety_factor is .None || safety < (out.safety_factor ?? safety) { out.safety_factor = .Some(safety) }
+        }
+    }
+    if !is_found { fail StressError.BadLoad { message: "no place on the part is further than $distance mm from its supports, joints and the edges of its loads" } }
+    out.suspect = suspect_of(e, taint, out.most_stressed, sound)
+    out
+}

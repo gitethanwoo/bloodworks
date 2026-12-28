@@ -1,116 +1,40 @@
 /// How a solid deforms, and how hard it is stressed, under loads that do not move or yield it.
 namespace bw.fea
 
-/// Holds a face still. Faces go by their names in `TetMesh.faces`; a name that several faces share means all of them.
-pub enum Support {
-    Fixed { face: str }
-    /// Held only along `direction`, free to slide across it. With a flat face's own normal this is a frictionless rest or
-    /// the cut of a part that is symmetric.
-    Along { face: str, direction: bw.solid.V3 }
-}
-
-pub enum Load {
-    /// MPa pressing on the face, square to it. Negative pulls.
-    Pressure { face: str, mpa: f64 }
-    /// A force in N, spread evenly over the area of the face.
-    Force { face: str, total: bw.solid.V3 }
-}
-
-pub struct StressStudy {
-    pub material: Material
-    pub supports: Vec<Support>
-    pub loads: Vec<Load>
-    pub order: Order = .Quadratic
-}
-
-pub enum StressError {
-    BadMesh { message: str }
-    /// A stiffness, Poisson's ratio or yield strength that no elastic solid has.
-    BadMaterial { message: str }
-    NoFace { name: str }
-    /// A direction without length, or a load that is not a number, or none at all.
-    BadLoad { message: str }
-    /// The supports leave the part, or a separate piece of it, free to move.
-    Loose { message: str }
-    /// The equations were not solved closely enough, usually because of very thin tetrahedra.
-    NotSolved { message: str }
-}
-
-impl std.Show for StressError {
-    fn show(e: StressError, mut out: str) {
-        match e {
-            .BadMesh { message } | .BadMaterial { message } | .BadLoad { message } | .Loose { message } | .NotSolved { message } => out.push(message)
-            .NoFace { name } => out.push("the mesh has no face \"$name\"")
-        }
-    }
-}
-
-/// A largest value and where it is.
-@derive(Copy)
-pub struct Peak { pub value: f64, pub node: u64, pub place: bw.solid.V3 }
-
-/// All per-node lists run along `nodes`: first those of the `TetMesh`, in its order, then with ten-node tetrahedra the middles
-/// of the edges. The stress at a node is the average of what the tetrahedra around it say, by volume.
-/// At a sharp inner corner or the rim of a fixed face the true elastic stress has no limit, so a peak there only grows as
-/// the mesh gets finer, and `safety_factor` with it means little.
-pub struct StressResult {
-    pub nodes: Vec<bw.solid.V3>
-    /// Displacement in mm.
-    pub moved: Vec<bw.solid.V3>
-    pub stress: Vec<Stress>
-    /// MPa, one per node, to colour a picture with.
-    pub von_mises: Vec<f64>
-    /// The force in N with which the supports hold each node.
-    pub reactions: Vec<bw.solid.V3>
-    /// The outside as triangles between these nodes, four to a ten-node tetrahedron's side, to draw a picture of.
-    pub skin: Vec<bw.solid.Tri>
-    /// All loads and all reactions added up. They cancel.
-    pub load: bw.solid.V3
-    pub reaction: bw.solid.V3
-    pub most_moved: Peak
-    pub most_stressed: Peak
-    /// Largest pull and strongest squeeze (the lowest number) in any direction.
-    pub most_pulled: Peak
-    pub most_squeezed: Peak
-    /// Yield strength over the largest von Mises stress. None when nothing is stressed.
-    pub safety_factor: Option<f64>
-    pub unknowns: u64
-    pub steps: u64
-    pub residual: f64
-}
-
-/// Linear and static: small displacements, one even material that springs back. On one thread; where there are more,
-/// `solve_stress_parallel` is much faster.
+/// Linear and static: small displacements, materials that spring back and are the same all through and every way. On one thread;
+/// where there are more, `solve_stress_parallel` is much faster.
 pub fn solve_stress(mesh: bw.tet.TetMesh, study: StressStudy) -> StressResult fails { StressError } {
-    let (m, holds, force) = laid_out(mesh, study)?
-    solve_held(m, study.material, holds, force)?
+    let x = laid_out(mesh, study)?
+    read_all(x, study, solve_tied(x)?)?
 }
 
 /// Like `solve_stress`, on as many threads as there are. How many does not change a single bit of the answer.
 pub fn solve_stress_parallel(mesh: bw.tet.TetMesh, study: StressStudy) -> StressResult needs { std.tasks.Tasks } fails { StressError } {
-    let (m, holds, force) = laid_out(mesh, study)?
-    solve_held_parallel(m, study.material, holds, force)?
+    let x = laid_out(mesh, study)?
+    read_all(x, study, solve_tied_parallel(x)?)?
 }
 
-/// The study on the nodes of the mesh: what holds each, and what pushes on it.
-priv fn laid_out(mesh: bw.tet.TetMesh, study: StressStudy) -> (ElementMesh, Holds, Vec<bw.solid.V3>) fails { StressError } {
+/// The study on the nodes of the mesh: what holds each, what pushes on it, and what is tied to it.
+priv fn laid_out(mesh: bw.tet.TetMesh, study: StressStudy) -> Model fails { StressError } {
     check_material(study.material)?
-    let m = element_mesh(mesh, study.order)?
-    let holds = holds_none(m.nodes.len())
-    for s in study.supports {
-        match s {
-            .Fixed { face } => for i in nodes_on(m, face)? { hold_all(mut holds, i, bw.solid.ORIGIN) }
-            .Along { face, direction } => {
-                let size = direction.length()
-                if !(size > 0.0) || !size.is_finite() { fail StressError.BadLoad { message: "the support on '$face' has no direction" } }
-                for i in nodes_on(m, face)? { hold(mut holds, i, direction.scale(1.0 / size), 0.0) }
-            }
-        }
+    for j in study.joined { check_material(j.material)? }
+    let made: Vec<Material> = [study.material.clone()]
+    for j in study.joined { made.push(j.material.clone()) }
+    let alone: Vec<u64> = [mesh.tets.len()]
+    let (m, ends) = if study.joined.is_empty() { (element_mesh(mesh, study.order)?, alone) } else {
+        let (all, ends) = gathered(mesh, study.joined)
+        (element_mesh(all, study.order)?, ends)
     }
+    let x = Model { mix: mix_of(made, ends), holds: holds_none(m.nodes.len()), force: Vec.filled(m.nodes.len(), bw.solid.ORIGIN), mesh: m, ties: no_ties(), held: [] }
+    for k in 0..study.supports.len() { x.held.push(put_support(x.mesh, study.supports[k], k, mut x.holds, mut x.ties.cushions)?) }
+    for k in 0..study.bonds.len() { for s in seams_of(x.mesh, x.mix, study.bonds[k], k)? { x.ties.seams.push(s.clone()) } }
+    if !x.ties.seams.is_empty() { join_pieces(mut x.mesh, x.ties.seams) }
     if study.loads.is_empty() { fail StressError.BadLoad { message: "there are no loads" } }
-    let force = Vec.filled<bw.solid.V3>(m.nodes.len(), bw.solid.ORIGIN)
-    for l in study.loads { add_load(m, l, mut force)? }
-    (m, holds, force)
+    for l in study.loads {
+        add_load(x.mesh, l, mut x.force)?
+        add_body_load(x.mesh, x.mix, l, mut x.force)?
+    }
+    x
 }
 
 priv fn check_material(mat: Material) -> () fails { StressError } {
@@ -162,13 +86,9 @@ priv fn skin_shares(m: ElementMesh, i: u64) -> Vec<(bw.solid.V3, f64)> {
     out
 }
 
-/// A pressure or an even pull, as the forces on the nodes that do the same work on them.
-priv fn add_load(m: ElementMesh, load: Load, mut force: Vec<bw.solid.V3>) -> () fails { StressError } {
-    let (tris, pressure, pull) = match load {
-        .Pressure { face, mpa } => (skin_of(m, face)?, mpa, bw.solid.ORIGIN)
-        .Force { face, total } => (skin_of(m, face)?, 0.0f64, total)
-    }
-    if !(pressure + pull.x + pull.y + pull.z).is_finite() { fail StressError.BadLoad { message: "a load is not a number" } }
+/// A pressure or an even pull on a whole face, as the forces on the nodes that do the same work on them.
+priv fn add_even(m: ElementMesh, face: str, pressure: f64, pull: bw.solid.V3, mut force: Vec<bw.solid.V3>) -> () fails { StressError } {
+    let tris = skin_of(m, face)?
     let shares: Vec<Vec<(bw.solid.V3, f64)>> = [skin_shares(m, i) for i in tris]
     let area: f64 = 0.0
     for of in shares { for s in of { area += s.1 } }
@@ -211,56 +131,73 @@ priv fn turn_node(h: Holds, node: u64, at: u64, side: u64, mut local: Vec<f64>) 
     }
 }
 
-priv fn check_held(m: ElementMesh, h: Holds) -> () fails { StressError } {
+priv fn check_held(x: Model) -> () fails { StressError } {
+    let m = x.mesh
+    let leans = leans_of(m, x.ties.cushions)
     for piece in 0..m.pieces {
-        let ways = loose_motions(m, h, piece) catch { _ => fail StressError.NotSolved { message: "the supports could not be judged" } }
+        let ways = loose_motions(m, x.holds, leans, piece) catch { _ => fail StressError.NotSolved { message: "the supports could not be judged" } }
         if ways.is_empty() { continue }
         let who = if m.pieces == 1 { "the part" } else { "piece ${piece + 1} of ${m.pieces}" }
         fail StressError.Loose { message: "$who can still ${std.text.join(ways, ", ")}" }
     }
 }
 
-/// How the material answers to swelling and to shear (Lame's constants), in MPa.
-priv fn Material.lame(mat: Material) -> (f64, f64) {
-    let (e, nu) = (mat.youngs_modulus_mpa, mat.poisson_ratio)
-    (e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)), 0.5 * e / (1.0 + nu))
-}
-
 /// The weight of a held direction's own row, which touches no other. It is of the size of the others', so that it does not upset the
 /// solver.
 priv fn held_weight(m: ElementMesh, mat: Material) -> f64 { mat.youngs_modulus_mpa * m.nodes[m.elems[0]].sub(m.nodes[m.elems[1]]).length() }
 
-/// `force` is what acts on each node besides the supports.
-priv fn solve_held(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>) -> StressResult fails { StressError } {
-    check_held(m, h)?
-    let (lambda, mu) = mat.lame()
+/// Adds a small matrix that belongs to the nodes `ids`, turned into the directions they are held in, and what given moves push.
+priv fn put_in(h: Holds, ids: [u64], mut local: Vec<f64>, mut k: bw.math.Sparse, mut right: Vec<f64>) -> () fails { bw.math.LinearError } {
+    let side = 3 * ids.len()
+    for i in 0..ids.len() { if h.turned[ids[i]] { turn_node(h, ids[i], 3 * i, side, mut local) } }
+    for q in 0..side {
+        let col = 3 * ids[q / 3] + q % 3
+        if !h.held[col] { continue }
+        let by = h.given[col]
+        for p in 0..side {
+            let row = 3 * ids[p / 3] + p % 3
+            if !h.held[row] { right[row] -= local[p * side + q] * by }
+            local[p * side + q] = 0.0
+            local[q * side + p] = 0.0
+        }
+    }
+    k.add_group(ids, local)?
+}
+
+/// The tetrahedra as groups of nodes, and for each pair that a bond joins the four ways to take half of either, so that every two nodes of
+/// the pair meet in one group.
+priv fn groups_of(m: ElementMesh, seams: Vec<Seam>) -> Vec<u64> {
+    let out = m.elems.clone()
+    let half = m.per / 2
+    for s in seams { for from_a in [0u64, half] { for from_b in [0u64, half] {
+        for i in 0..half { out.push(m.elems[s.a * m.per + from_a + i]) }
+        for i in 0..half { out.push(m.elems[s.b * m.per + from_b + i]) }
+    } } }
+    out
+}
+
+priv fn solve_tied(x: Model) -> StressResult fails { StressError } {
+    check_held(x)?
+    let m = x.mesh
+    let h = x.holds
     let n = m.nodes.len()
     let count = m.elems.len() / m.per
-    let side = 3 * m.per
     let trouble = "the mesh does not fit together"
-    let k = bw.math.Sparse.linking(n, 3, m.elems, m.per) catch { _ => fail StressError.NotSolved { message: trouble } }
+    let k = bw.math.Sparse.linking(n, 3, groups_of(m, x.ties.seams), m.per) catch { _ => fail StressError.NotSolved { message: trouble } }
 
     let right: Vec<f64> = []
-    for i in 0..n { for a in 0..3u64 { right.push(h.axes[3 * i + a].dot(force[i])) } }
-    let weight = held_weight(m, mat)
+    for i in 0..n { for a in 0..3u64 { right.push(h.axes[3 * i + a].dot(x.force[i])) } }
+    let weight = held_weight(m, x.mix.made[0])
     let rise: Vec<bw.solid.V3> = []
     let local: Vec<f64> = []
     for t in 0..count {
+        let (lambda, mu) = x.mix.lames[part_of(x.mix, t)]
         element_stiffness(m, t, lambda, mu, mut rise, mut local)
-        let ids = m.elems[t * m.per..(t + 1) * m.per]
-        for i in 0..m.per { if h.turned[ids[i]] { turn_node(h, ids[i], 3 * i, side, mut local) } }
-        for q in 0..side {
-            let col = 3 * ids[q / 3] + q % 3
-            if !h.held[col] { continue }
-            let by = h.given[col]
-            for p in 0..side {
-                let row = 3 * ids[p / 3] + p % 3
-                if !h.held[row] { right[row] -= local[p * side + q] * by }
-                local[p * side + q] = 0.0
-                local[q * side + p] = 0.0
-            }
-        }
-        k.add_group(ids, local) catch { _ => fail StressError.NotSolved { message: trouble } }
+        put_in(h, m.elems[t * m.per..(t + 1) * m.per], mut local, mut k, mut right) catch { _ => fail StressError.NotSolved { message: trouble } }
+    }
+    for i in 0..tie_count(x.ties) {
+        let tied = tie_stiffness(m, x.mix, x.ties, i)
+        put_in(h, tie_ids(m, x.ties, i), mut tied, mut k, mut right) catch { _ => fail StressError.NotSolved { message: trouble } }
     }
     let only: Vec<f64> = Vec.filled(9, 0.0)
     for i in 0..n {
@@ -274,8 +211,8 @@ priv fn solve_held(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.
     let got = k.solve_pcg(right, bw.math.PcgOptions { tol: 1e-12 }) catch { e => fail not_solved(e) }
     let moved = moves_of(m, h, got.x)
     let sums = Sums.new(n)
-    for t in 0..count { sums.add(m, t, element_says(m, t, lambda, mu, moved)) }
-    finish(m, mat, h, force, moved, sums, got.steps, got.residual)?
+    for t in 0..count { sums.add(m, t, element_says(m, t, x.mix, moved)) }
+    finish(x, moved, sums, got.steps, got.residual)?
 }
 
 priv fn not_solved(e: bw.math.LinearError) -> StressError {
@@ -285,11 +222,12 @@ priv fn not_solved(e: bw.math.LinearError) -> StressError {
     }
 }
 
-/// `solve_held` on many threads.
-priv fn solve_held_parallel(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>) -> StressResult needs { std.tasks.Tasks } fails { StressError } {
-    check_held(m, h)?
-    let (lambda, mu) = mat.lame()
-    let (k, right) = stiffness_of(m, h, force, lambda, mu, held_weight(m, mat))?
+/// `solve_tied` on many threads.
+priv fn solve_tied_parallel(x: Model) -> StressResult needs { std.tasks.Tasks } fails { StressError } {
+    check_held(x)?
+    let m = x.mesh
+    let h = x.holds
+    let (k, right) = stiffness_of(x, held_weight(m, x.mix.made[0]))?
     let plan = plan_of(m, h)?
     let got = k.solve_layered(right, plan, bw.math.PcgOptions { tol: 1e-12 }) catch { e => fail not_solved(e) }
     let moved = moves_of(m, h, got.x)
@@ -305,11 +243,11 @@ priv fn solve_held_parallel(m: ElementMesh, mat: Material, h: Holds, force: Vec<
             done += 128
         }
         done = end
-        let said = std.tasks.par_map_dynamic(firsts, 1, { from => [element_says(m, t, lambda, mu, moved) for t in from..bw.solid.least(from + 128, end)] })
+        let said = std.tasks.par_map_dynamic(firsts, 1, { from => [element_says(m, t, x.mix, moved) for t in from..bw.solid.least(from + 128, end)] })
         // Added up in the same order as on one thread.
         for g in 0..firsts.len() { for q in 0..said[g].len() { sums.add(m, firsts[g] + q, said[g][q]) } }
     }
-    finish(m, mat, h, force, moved, sums, got.steps, got.residual)?
+    finish(x, moved, sums, got.steps, got.residual)?
 }
 
 /// How far each node moves, from the solution along the directions it is held in.
@@ -326,7 +264,8 @@ priv fn moves_of(m: ElementMesh, h: Holds, x: Vec<f64>) -> Vec<bw.solid.V3> {
 /// What one tetrahedron says of its nodes: how it pulls on each, and the stress there.
 struct Said { volume: f64, pull: Vec<bw.solid.V3>, stress: Vec<Stress> }
 
-priv fn element_says(m: ElementMesh, t: u64, lambda: f64, mu: f64, moved: Vec<bw.solid.V3>) -> Said {
+priv fn element_says(m: ElementMesh, t: u64, x: Mix, moved: Vec<bw.solid.V3>) -> Said {
+    let (lambda, mu) = x.lames[part_of(x, t)]
     let quadratic = m.per == 10
     let out = Said { volume: 0.0, pull: Vec.filled(m.per, bw.solid.ORIGIN), stress: [] }
     let rise: Vec<bw.solid.V3> = []
@@ -369,8 +308,19 @@ priv fn Sums.add(mut s: Sums, m: ElementMesh, t: u64, by: Said) -> () {
 }
 
 /// Stresses, reactions and largest values from the displacements.
-priv fn finish(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>, move moved: Vec<bw.solid.V3>, sums: Sums, steps: u64, residual: f64) -> StressResult fails { StressError } {
+priv fn finish(x: Model, move moved: Vec<bw.solid.V3>, move sums: Sums, steps: u64, residual: f64) -> StressResult fails { StressError } {
+    let m = x.mesh
+    let h = x.holds
+    let force = x.force
     let n = m.nodes.len()
+    let springs: Vec<bw.solid.V3> = if x.ties.cushions.is_empty() { [] } else { Vec.filled(n, bw.solid.ORIGIN) }
+    for k in 0..tie_count(x.ties) {
+        let (ids, pull) = (tie_ids(m, x.ties, k), tie_pull(m, x.mix, x.ties, k, moved))
+        for i in 0..ids.len() {
+            sums.inner[ids[i]] = sums.inner[ids[i]].add(pull[i])
+            if k < x.ties.cushions.len() { springs[ids[i]] = springs[ids[i]].sub(pull[i]) }
+        }
+    }
     let free: u64 = 0
     for is_held in h.held { if !is_held { free += 1 } }
     let first = Peak { value: 0.0, node: 0, place: m.nodes[0] }
@@ -379,11 +329,15 @@ priv fn finish(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>,
         load: bw.solid.ORIGIN, reaction: bw.solid.ORIGIN
         most_moved: first, most_stressed: first, most_pulled: first, most_squeezed: first
         safety_factor: .None, unknowns: free, steps, residual
+        part: Vec.filled(n, 0)
     }
+    if x.mix.made.len() > 1 { for t in 0..m.elems.len() / m.per { for k in m.elems[t * m.per..(t + 1) * m.per] { out.part[k] = part_of(x.mix, t) } } }
+    out.grips = grips_of(x, sums.inner, out.moved)
     for i in 0..n {
         let hold = bw.solid.ORIGIN
         let gap = sums.inner[i].sub(force[i])
         for a in 3 * i..3 * i + 3 { if h.held[a] { hold = hold.add(h.axes[a].scale(h.axes[a].dot(gap))) } }
+        if !springs.is_empty() { hold = hold.add(springs[i]) }
         out.reactions.push(hold)
         out.reaction = out.reaction.add(hold)
         out.load = out.load.add(force[i])
@@ -399,6 +353,23 @@ priv fn finish(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>,
         if i == 0 || p.first > out.most_pulled.value { out.most_pulled = Peak { value: p.first, ..here } }
         if i == 0 || p.third < out.most_squeezed.value { out.most_squeezed = Peak { value: p.third, ..here } }
     }
-    if out.most_stressed.value > 0.0 { out.safety_factor = .Some(mat.yield_strength_mpa / out.most_stressed.value) }
+    if out.most_stressed.value > 0.0 { out.safety_factor = .Some(x.mix.made[out.part[out.most_stressed.node]].yield_strength_mpa / out.most_stressed.value) }
+    // The largest stress need not be in the weakest material.
+    if x.mix.made.len() > 1 { for i in 0..n { if out.von_mises[i] > 0.0 && out.safety_factor is .Some(s) { out.safety_factor = .Some(s.min(x.mix.made[out.part[i]].yield_strength_mpa / out.von_mises[i])) } } }
     out
+}
+
+/// Adds what is told about the supports, the joints and the peaks.
+priv fn read_all(x: Model, study: StressStudy, move r: StressResult) -> StressResult fails { StressError } {
+    if !study.bonds.is_empty() { r.joints = joints_of(x, study.bonds, r.moved) }
+    let edges = edges_of(x, study.loads, study.bonds)?
+    let taint = tainted(x.mesh, edges.why)
+    let sound: f64 = 0.0
+    for i in 0..r.nodes.len() { if taint[i] is .None { sound = sound.max(r.von_mises[i]) } }
+    r.suspect = suspect_of(edges, taint, r.most_stressed, sound)
+    if study.clear_of is .Some(distance) {
+        if !(distance > 0.0) || !distance.is_finite() { fail StressError.BadLoad { message: "`clear_of` must be more than 0 mm" } }
+        r.clear = .Some(clear_stress(x, edges, distance, r)?)
+    }
+    r
 }

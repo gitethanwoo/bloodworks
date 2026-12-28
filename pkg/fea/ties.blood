@@ -1,0 +1,155 @@
+/// Stiffness that belongs to no single tetrahedron: springs under a face, and bonds between two solids.
+namespace bw.fea
+
+/// What each tetrahedron is made of. `ends` says at which tetrahedron each solid stops.
+priv struct Mix { made: Vec<Material>, lames: Vec<(f64, f64)>, ends: Vec<u64> }
+
+priv fn mix_of(move made: Vec<Material>, move ends: Vec<u64>) -> Mix { Mix { lames: [lame_of(x) for x in made], made, ends } }
+
+priv fn part_of(x: Mix, tet: u64) -> u64 {
+    let k: u64 = 0
+    while k + 1 < x.ends.len() && tet >= x.ends[k] { k += 1 }
+    k
+}
+
+/// How the material answers to swelling and to shear (Lame's constants), in MPa.
+priv fn lame_of(mat: Material) -> (f64, f64) {
+    let (e, nu) = (mat.youngs_modulus_mpa, mat.poisson_ratio)
+    (e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)), 0.5 * e / (1.0 + nu))
+}
+
+/// A place on a bond: the shares of the corners of both tetrahedra there, the unit normal out of the first solid, and the area.
+priv struct Stitch { at_a: [f64; 4], at_b: [f64; 4], normal: bw.solid.V3, area: f64 }
+
+/// Two tetrahedra of different solids whose sides lie on each other. `lean` is how much the stress of the first counts for that in
+/// the bond, and `stiff` holds the two together, in MPa per mm.
+priv struct Seam { bond: u64, a: u64, b: u64, lean: f64, stiff: f64, stitches: Vec<Stitch> }
+
+priv struct Ties { cushions: Vec<Cushion>, seams: Vec<Seam> }
+
+priv fn no_ties() -> Ties { Ties { cushions: [], seams: [] } }
+priv fn tie_count(t: Ties) -> u64 { t.cushions.len() + t.seams.len() }
+
+/// The nodes that a tie joins.
+priv fn tie_ids(m: ElementMesh, t: Ties, i: u64) -> Vec<u64> {
+    if i < t.cushions.len() {
+        let at = t.cushions[i].tri * m.skin_per
+        return m.skin.view_of()[at..at + m.skin_per].to_vec()
+    }
+    let s = t.seams[i - t.cushions.len()]
+    let out: Vec<u64> = []
+    for e in [s.a, s.b] { for k in m.elems[e * m.per..(e + 1) * m.per] { out.push(k) } }
+    out
+}
+
+/// The stiffness of a tie, three rows and columns to a node.
+priv fn tie_stiffness(m: ElementMesh, x: Mix, t: Ties, i: u64) -> Vec<f64> {
+    if i < t.cushions.len() { cushion_stiffness(m, t.cushions[i]) } else { seam_stiffness(m, x, t.seams[i - t.cushions.len()]) }
+}
+
+/// How a tie pulls on each of its nodes.
+priv fn tie_pull(m: ElementMesh, x: Mix, t: Ties, i: u64, moved: Vec<bw.solid.V3>) -> Vec<bw.solid.V3> {
+    if i < t.cushions.len() { cushion_pull(m, t.cushions[i], moved) } else { seam_pull(m, x, t.seams[i - t.cushions.len()], moved) }
+}
+
+priv fn cushion_places(m: ElementMesh, c: Cushion) -> Vec<Touchpoint> {
+    touchpoints(m, Cover { tris: [c.tri], dabs: [c.dabs.clone()], crossed: [], flats: [], rim: [] })
+}
+
+priv fn cushion_stiffness(m: ElementMesh, c: Cushion) -> Vec<f64> {
+    let side = 3 * m.skin_per
+    let local: Vec<f64> = Vec.filled(side * side, 0.0)
+    for t in cushion_places(m, c) {
+        let n = [t.normal.x, t.normal.y, t.normal.z]
+        for i in 0..m.skin_per { for j in 0..m.skin_per {
+            let both = t.weight[i] * t.weight[j] * t.area
+            for a in 0u64..3 { for b in 0u64..3 {
+                local[(3 * i + a) * side + 3 * j + b] += both * ((c.press - c.shear) * n[a] * n[b] + (if a == b { c.shear } else { 0.0 }))
+            } }
+        } }
+    }
+    local
+}
+
+priv fn cushion_pull(m: ElementMesh, c: Cushion, moved: Vec<bw.solid.V3>) -> Vec<bw.solid.V3> {
+    let out = Vec.filled(m.skin_per, bw.solid.ORIGIN)
+    let ids = m.skin[c.tri * m.skin_per..(c.tri + 1) * m.skin_per]
+    for t in cushion_places(m, c) {
+        let u = bw.solid.ORIGIN
+        for i in 0..m.skin_per { u = u.add(moved[ids[i]].scale(t.weight[i])) }
+        let pull = u.scale(c.shear).add(t.normal.scale((c.press - c.shear) * u.dot(t.normal))).scale(t.area)
+        for i in 0..m.skin_per { out[i] = out[i].add(pull.scale(t.weight[i])) }
+    }
+    out
+}
+
+/// At one stitch, for each node of both tetrahedra: how much it counts for the gap (the first solid's move less the second's), how fast its
+/// weight rises, and which constants its stress has, already weighted for the bond.
+@derive(Copy)
+priv struct SeamNode { gap: f64, rise: bw.solid.V3, lambda: f64, mu: f64 }
+
+priv fn seam_nodes(m: ElementMesh, x: Mix, s: Seam, q: Stitch) -> Vec<SeamNode> {
+    let out: Vec<SeamNode> = []
+    let rise: Vec<bw.solid.V3> = []
+    for (t, at, sign, part) in [(s.a, q.at_a, 1.0f64, s.lean), (s.b, q.at_b, -1.0f64, 1.0 - s.lean)] {
+        let (lambda, mu) = x.lames[part_of(x, t)]
+        weights_rise(element_slopes(m, t, at), m.per == 10, at, mut rise)
+        let weight = node_weights(m.per == 10, at)
+        for i in 0..m.per { out.push(SeamNode { gap: sign * weight[i], rise: rise[i], lambda: part * lambda, mu: part * mu }) }
+    }
+    out
+}
+
+/// The pull across the bond that a node's move along each axis makes: row by row what acts along x, y and z.
+priv fn cut_pull(k: SeamNode, n: bw.solid.V3) -> [f64; 9] {
+    let (g, v) = ([k.rise.x, k.rise.y, k.rise.z], [n.x, n.y, n.z])
+    let along = k.mu * k.rise.dot(n)
+    let out: [f64; 9] = [0.0; 9]
+    for a in 0u64..3 { for b in 0u64..3 { out[3 * a + b] = k.lambda * v[a] * g[b] + k.mu * g[a] * v[b] + (if a == b { along } else { 0.0 }) } }
+    out
+}
+
+/// Nitsche's method: the stress at the bond does its work on the gap, both ways round so that the matrix stays symmetric, and `stiff`
+/// makes the gap cost enough to keep it positive. Unlike springs alone it lets an even stress through unchanged, however the two
+/// meshes lie on each other.
+priv fn seam_stiffness(m: ElementMesh, x: Mix, s: Seam) -> Vec<f64> {
+    let side = 6 * m.per
+    let local: Vec<f64> = Vec.filled(side * side, 0.0)
+    for q in s.stitches {
+        let nodes = seam_nodes(m, x, s, q)
+        let cuts = [cut_pull(k, q.normal) for k in nodes]
+        for i in 0..nodes.len() { for j in 0..nodes.len() {
+            let both = s.stiff * nodes[i].gap * nodes[j].gap
+            for a in 0u64..3 { for b in 0u64..3 {
+                local[(3 * i + a) * side + 3 * j + b] += q.area * ((if a == b { both } else { 0.0 }) - nodes[i].gap * cuts[j][3 * a + b] - nodes[j].gap * cuts[i][3 * b + a])
+            } }
+        } }
+    }
+    local
+}
+
+/// What the second solid does to the first at a stitch, in MPa, and the gap there.
+priv fn stitch_pull(m: ElementMesh, s: Seam, q: Stitch, nodes: Vec<SeamNode>, moved: Vec<bw.solid.V3>) -> (bw.solid.V3, bw.solid.V3) {
+    let (cut, gap) = (bw.solid.ORIGIN, bw.solid.ORIGIN)
+    for i in 0..nodes.len() {
+        let u = moved[m.elems[if i < m.per { s.a * m.per + i } else { s.b * m.per + i - m.per }]]
+        let c = cut_pull(nodes[i], q.normal)
+        cut = cut.add(bw.solid.v3(c[0] * u.x + c[1] * u.y + c[2] * u.z, c[3] * u.x + c[4] * u.y + c[5] * u.z, c[6] * u.x + c[7] * u.y + c[8] * u.z))
+        gap = gap.add(u.scale(nodes[i].gap))
+    }
+    (cut.sub(gap.scale(s.stiff)), gap)
+}
+
+priv fn seam_pull(m: ElementMesh, x: Mix, s: Seam, moved: Vec<bw.solid.V3>) -> Vec<bw.solid.V3> {
+    let out = Vec.filled(2 * m.per, bw.solid.ORIGIN)
+    for q in s.stitches {
+        let nodes = seam_nodes(m, x, s, q)
+        let (pull, gap) = stitch_pull(m, s, q, nodes, moved)
+        for i in 0..nodes.len() {
+            let c = cut_pull(nodes[i], q.normal)
+            let back = bw.solid.v3(c[0] * gap.x + c[3] * gap.y + c[6] * gap.z, c[1] * gap.x + c[4] * gap.y + c[7] * gap.z, c[2] * gap.x + c[5] * gap.y + c[8] * gap.z)
+            out[i] = out[i].add(pull.scale(nodes[i].gap).add(back).scale(0.0 - q.area))
+        }
+    }
+    out
+}
