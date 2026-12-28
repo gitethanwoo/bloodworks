@@ -32,6 +32,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `enclosure` | `app/enclosure` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A two-piece bolted box for a circuit board, printed or milled from one source, that checks its fit, tolerances, making and strength |
 | `planetary` | `app/planetary` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A printed planetary gear stage of 46 parts on bought bearings, that checks its fits, order of assembly, full turn and tooth strength |
 | `actuator` | `app/actuator` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A robot actuator of 99 parts for 15 N m: NEMA 17 or 5010 motor, two planetary stages, printed or milled housing, that checks fits, order of assembly, a full turn, play, cables, making and strength |
+| `fan` | `app/fan` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A USB desk fan of 31 parts after one product photo, put together by 60 mates, that checks its mates, fits, order of assembly, full turn, printing, strength and balance |
 | `bw` | `app/bw` | `.Fs`, `.Env`, `.Stdio`, `.Process`, `.Scheduler` | Native CLI with `--params --json`, live `--set KEY=VALUE` sweeps without recompiling, and `bw oracle` (including `--live` SolidWorks/Parasolid differential verification) |
 
 ## Quickstart
@@ -81,6 +82,13 @@ Build the planetary stage and turn it through 360 degrees, which takes about a m
 ```sh
 blood build planetary.main --release -o ./target/planetary-stage
 ./target/planetary-stage ./output/planetary
+```
+
+Build the desk fan, check it and draw it, which takes about a minute. `--params` lists the sizes, and `--no-pictures` is quicker. `mates.json` lists the mates, which STEP cannot hold:
+
+```sh
+blood build fan.main --release -o ./target/fan
+./target/fan ./output/fan --set blades=5
 ```
 
 Build the sconce, check it and draw it:
