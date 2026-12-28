@@ -1,0 +1,130 @@
+/// Corners on the true surfaces.
+///
+/// `combine` works on facets, so a corner that it makes on a round face lies on a flat: inside the true surface by up to the
+/// tolerance the facets were made with. `Solid.settled` moves every corner onto all the true surfaces that meet there.
+///
+/// It is a step of its own and not part of `combine`, for two reasons. Faces of two solids that are made of the same facets fit
+/// each other to the last digit, and stay so through any number of cuts: a plug fills its hole, a boss sits on its rod. And the
+/// facets of a hole lie outside the true circle on purpose, so that a rod of the same size enters (`Facets.Over`). Moved corners
+/// break both, so moving is for the end, when the part is measured, meshed or written.
+///
+/// The faces, parts, holes and hollows stay the same. To keep the facets in order, edges inside a face may be turned over, and corners
+/// in the middle of a round face may slide along it. A move that would still turn a triangle over, or let the surface run into itself,
+/// is not made. Such corners stay where they are and are listed.
+namespace bw.solid
+
+@derive(Copy, Eq)
+pub enum LeftReason {
+    /// The surfaces do not meet in one point near the corner.
+    Apart
+    /// The place where they meet is further away than the facets there reach.
+    Far
+    /// Moving it would fold the facets or make them cross.
+    Tight
+}
+
+/// A corner that is not on all of its surfaces. `off` is how far it is off the worst of them, in mm, nothing when that is not known.
+pub struct LeftCorner { pub at: V3, pub vert: u64, pub faces: Vec<u64>, pub off: Option<f64>, pub reason: LeftReason }
+
+/// `moved` counts the corners that moved and `furthest` is the longest move, in mm. That can be more than the tolerance of the facets
+/// where surfaces meet at a flat angle, or where a corner slid along its face.
+pub struct Settled { pub solid: Solid, pub moved: u64, pub furthest: f64, pub left: Vec<LeftCorner> }
+
+/// A corner may move this share of the longest edge that it is on.
+const SETTLED_REACH: f64 = 0.5
+
+/// Corners in one place, with the surfaces around all of them.
+struct SettledPoint { verts: Vec<u64>, faces: Vec<u64>, flats: Vec<TrueSurface>, long: f64 = 0.0 }
+
+/// Moves every corner of round faces onto all the true surfaces that meet there. Do it once, at the end: see the top of this file.
+/// Every corner that is not listed in `left` is within 0.000001 mm of its surfaces. A face that is `.Free` without a patch has no true
+/// surface, and its facets count as that. A hole made with `Facets.Over` gets its corners on the circle, so its flats then reach inside.
+pub fn Solid.settled(s: Solid) -> Settled fails { Error } {
+    let mates = chk_gate(s, "the solid")?
+    let all = [TrueSurface.of(f) for f in s.faces]
+    let points = s.settled_points(all)
+    let verts = s.verts.clone()
+    let out = Settled { solid: s.clone(), moved: 0, furthest: 0.0, left: [] }
+    // Which point has moved each corner, to take it back.
+    let owner = Vec.filled<Option<u64>>(verts.len(), .None)
+    // Which points were not in place from the start, and how far off they were.
+    let astray = Vec.filled<bool>(points.len(), false)
+    let offs = Vec.filled<Option<f64>>(points.len(), .None)
+    for k in 0..points.len() {
+        let p = points[k]
+        let on = p.flats.clone()
+        let close: f64 = OFFSET_NONE
+        for f in p.faces {
+            if all[f].is_unknown() { continue }
+            on.push(all[f].clone())
+            close = close.max(all[f].close())
+        }
+        let from = s.verts[p.verts[0]]
+        let spots = Vec.filled<Option<(f64, f64)>>(on.len(), .None)
+        let off = offset_worst(on, from, mut spots)
+        if off is .Some(x) && x <= close { continue }
+        offs[k] = off
+        astray[k] = true
+        let reason: LeftReason = .Far
+        if offset_meeting(on, from, SETTLED_REACH * p.long) is .Some((to, rest)) {
+            if rest <= OFFSET_MEET {
+                for v in p.verts {
+                    verts[v] = to
+                    owner[v] = .Some(k)
+                }
+                continue
+            }
+            reason = .Apart
+        }
+        out.left.push(LeftCorner { at: from, vert: p.verts[0], faces: p.faces.clone(), off, reason })
+    }
+    let net = SettledNet.of(s, mates, points, all)
+    let held = net.hold(mut verts, mut owner, points)
+    for k in held {
+        // One that only made room was right where it was.
+        if !astray[k] { continue }
+        let p = points[k]
+        out.left.push(LeftCorner { at: s.verts[p.verts[0]], vert: p.verts[0], faces: p.faces.clone(), off: offs[k], reason: .Tight })
+    }
+    for v in 0..verts.len() {
+        if owner[v] is .None { continue }
+        out.moved += 1
+        out.furthest = out.furthest.max(verts[v].sub(s.verts[v]).length())
+    }
+    out.solid.verts = move verts
+    out.solid.tris = [Tri { a: net.ends[3 * t], b: net.ends[3 * t + 1], c: net.ends[3 * t + 2] } for t in 0..s.tris.len()]
+    out
+}
+
+/// Every place with a corner on a round face.
+fn Solid.settled_points(s: Solid, all: Vec<TrueSurface>) -> Vec<SettledPoint> {
+    let place = pln_places(s.verts)
+    let point = Vec.filled<Option<u64>>(s.verts.len(), .None)
+    let out: Vec<SettledPoint> = []
+    for t in 0..s.tris.len() {
+        if all[s.face[t]].is_flat() || all[s.face[t]].is_unknown() { continue }
+        for v in chk_corners(s.tris[t]) {
+            if point[place[v]] is .Some(_) { continue }
+            point[place[v]] = .Some(out.len())
+            out.push(SettledPoint { verts: [], faces: [], flats: [] })
+        }
+    }
+    for v in 0..s.verts.len() { if point[place[v]] is .Some(k) { out[k].verts.push(v) } }
+    for t in 0..s.tris.len() {
+        let c = chk_corners(s.tris[t])
+        let f = s.face[t]
+        for i in 0..3 {
+            let .Some(k) = point[place[c[i]]] else { continue }
+            let at = s.verts[c[i]]
+            let (one, two) = (s.verts[c[(i + 1) % 3]].sub(at), s.verts[c[(i + 2) % 3]].sub(at))
+            out[k].long = out[k].long.max(one.length()).max(two.length())
+            if !out[k].faces.contains(f) { out[k].faces.push(f) }
+            // Of a surface that nobody knows, the facet is all there is.
+            if all[f].is_unknown() {
+                let normal = pln_fine_cross(one, two).unit()
+                out[k].flats.push(TrueSurface { kind: .Plane { normal, offset: normal.dot(at) } })
+            }
+        }
+    }
+    out
+}

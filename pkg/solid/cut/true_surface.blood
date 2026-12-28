@@ -1,0 +1,201 @@
+/// The true surfaces that the facets of a solid stand for: how far a point is off one, and the place where several of them
+/// meet. `settled.blood` moves corners there.
+namespace bw.solid
+
+/// How far a point is off a surface, and the direction in which that grows.
+@derive(Copy)
+struct Offset { by: f64, way: V3 }
+
+/// Closer to a surface than this a point is on it, in mm. A patch is itself only this true to the shape it follows.
+const OFFSET_NONE: f64 = 1e-9
+const OFFSET_PATCH: f64 = 5e-7
+
+/// Surfaces meet in a point when it is no further than this off any of them, in mm. Those of a file are only as exact as its digits.
+const OFFSET_MEET: f64 = 1e-6
+
+/// A surface ready to be read: axes and normals exactly 1 long.
+struct TrueSurface { kind: SurfaceKind, patch: Option<Patch> = .None, round_u: bool = false, round_v: bool = false }
+
+fn TrueSurface.of(s: Surface) -> TrueSurface {
+    let kind: SurfaceKind = match s.kind {
+        .Plane { normal, offset } => .Plane { normal: normal.unit(), offset: offset / normal.length() }
+        .Cylinder { origin, axis, radius } => .Cylinder { origin, axis: axis.unit(), radius }
+        .Cone { apex, axis, slope } => .Cone { apex, axis: axis.unit(), slope: slope * axis.length() }
+        k => k
+    }
+    let .Some(patch) = s.patch else { return TrueSurface { kind } }
+    if !(kind is .Free) { return TrueSurface { kind } }
+    // Whether the patch comes back to where it started, along u and along v.
+    let row = patch.row()
+    let last = patch.net.len() - row
+    let (round_u, round_v) = (true, true)
+    for j in 0..row { if patch.net[j].sub(patch.net[last + j]).length() > OFFSET_NONE { round_u = false } }
+    for i in 0..patch.net.len() / row { if patch.net[i * row].sub(patch.net[(i + 1) * row - 1]).length() > OFFSET_NONE { round_v = false } }
+    TrueSurface { kind, patch: .Some(patch.clone()), round_u, round_v }
+}
+
+/// Only its facets say where it is.
+fn TrueSurface.is_unknown(s: TrueSurface) -> bool { s.kind is .Free && s.patch is .None }
+
+fn TrueSurface.is_flat(s: TrueSurface) -> bool { s.kind is .Plane { .. } }
+
+/// How far off it a point may be and still count as on it.
+fn TrueSurface.close(s: TrueSurface) -> f64 { if s.kind is .Free { OFFSET_PATCH } else { OFFSET_NONE } }
+
+/// Reads a point against a surface. `spot` is where on a patch the last reading ended, and is there to start the next from.
+/// None when the surface is unknown, or when the point is beside the end of a patch and not over it.
+fn TrueSurface.offset(s: TrueSurface, p: V3, mut spot: Option<(f64, f64)>) -> Option<Offset> {
+    match s.kind {
+        .Plane { normal, offset } => .Some(Offset { by: normal.dot(p) - offset, way: normal })
+        .Cylinder { origin, axis, radius } => {
+            let (_, r, out) = offset_about(origin, axis, p)
+            .Some(Offset { by: r - radius, way: out })
+        }
+        .Cone { apex, axis, slope } => {
+            let (h, r, out) = offset_about(apex, axis, p)
+            let long = (1.0 + slope * slope).sqrt()
+            .Some(Offset { by: (r - slope * h) / long, way: out.sub(axis.scale(slope)).scale(1.0 / long) })
+        }
+        .Sphere { centre, radius } => {
+            let q = p.sub(centre)
+            .Some(Offset { by: q.length() - radius, way: q.unit() })
+        }
+        .Torus { centre, spin, radius } => {
+            let (_, _, out) = offset_about(centre, spin.unit(), p)
+            let q = p.sub(centre.add(out.scale(spin.length())))
+            .Some(Offset { by: q.length() - radius, way: q.unit() })
+        }
+        .Free => {
+            let .Some(patch) = s.patch else { return .None }
+            let start = if spot is .Some(at) { at } else { patch.nearest_joint(p) }
+            let (at, off) = patch.offset_at(p, start, (s.round_u, s.round_v))
+            spot = .Some(at)
+            off
+        }
+    }
+}
+
+/// Height along an axis of length 1, distance from it, and the direction straight out from it.
+fn offset_about(origin: V3, axis: V3, p: V3) -> (f64, f64, V3) {
+    let q = p.sub(origin)
+    let h = q.dot(axis)
+    let flat = q.sub(axis.scale(h))
+    (h, flat.length(), flat.unit())
+}
+
+fn Patch.nearest_joint(s: Patch, p: V3) -> (f64, f64) {
+    let best = std.f64.INFINITY
+    let out: (f64, f64) = (s.us[0], s.vs[0])
+    let row = s.row()
+    for i in 0..s.us.len() {
+        for j in 0..s.vs.len() {
+            let gap = s.net[3 * i * row + 3 * j].sub(p)
+            let far = gap.dot(gap)
+            if far < best {
+                best = far
+                out = (s.us[i], s.vs[j])
+            }
+        }
+    }
+    out
+}
+
+/// Goes downhill to the nearest place on a patch. `round` says whether it closes along u and along v.
+fn Patch.offset_at(s: Patch, p: V3, start: (f64, f64), round: (bool, bool)) -> ((f64, f64), Option<Offset>) {
+    let (u, v) = start
+    let (lo_u, hi_u) = patch_reach(s.us)
+    let (lo_v, hi_v) = patch_reach(s.vs)
+    for _ in 0..60 {
+        let at = s.at(u, v)
+        let gap = p.sub(at.p)
+        let (uu, vv, uv) = (at.du.dot(at.du), at.dv.dot(at.dv), at.du.dot(at.dv))
+        // The little extra keeps the step finite at a pole, where one direction has no length.
+        let little = 1e-13 * (uu + vv)
+        let det = (uu + little) * (vv + little) - uv * uv
+        let (a, b) = (at.du.dot(gap), at.dv.dot(gap))
+        let next_u = u + ((vv + little) * a - uv * b) / det
+        let next_v = v + ((uu + little) * b - uv * a) / det
+        let moved = (next_u - u).abs() * uu.sqrt() + (next_v - v).abs() * vv.sqrt()
+        // A patch that closes goes on from its other end.
+        u = if round.0 { patch_wrapped(s.us, next_u) } else { next_u.clamp(lo_u, hi_u) }
+        v = if round.1 { patch_wrapped(s.vs, next_v) } else { next_v.clamp(lo_v, hi_v) }
+        if moved < 1e-13 { break }
+    }
+    let at = s.at(u, v)
+    let way = at.du.cross(at.dv)
+    if way.length() <= 1e-6 * at.dv.dot(at.dv) {
+        // At a pole: look a little further in.
+        let near = s.at(u, v + ((s.vs[0] + s.vs[s.vs.len() - 1]) * 0.5 - v) * 1e-3)
+        way = near.du.cross(near.dv)
+    }
+    way = way.unit()
+    let gap = p.sub(at.p)
+    let by = gap.dot(way)
+    if gap.sub(way.scale(by)).length() > OFFSET_PATCH { return ((u, v), .None) }
+    ((u, v), .Some(Offset { by, way }))
+}
+
+/// A facet's corner may lie a little beyond the end of the true surface.
+fn patch_reach(at: Vec<f64>) -> (f64, f64) {
+    let n = at.len()
+    (at[0] - 0.3 * (at[1] - at[0]), at[n - 1] + 0.3 * (at[n - 1] - at[n - 2]))
+}
+
+fn patch_wrapped(at: Vec<f64>, x: f64) -> f64 { at[0] + (x - at[0]).rem_euclid(at[at.len() - 1] - at[0]) }
+
+/// How far a point is off the worst of these surfaces. None when it is not over one of them.
+fn offset_worst(on: Vec<TrueSurface>, p: V3, mut spots: Vec<Option<(f64, f64)>>) -> Option<f64> {
+    let worst: f64 = 0.0
+    for k in 0..on.len() {
+        let .Some(off) = on[k].offset(p, mut spots[k]) else { return .None }
+        worst = worst.max(off.by.abs())
+    }
+    .Some(worst)
+}
+
+/// The place near `from` where all these surfaces meet, and how far that is off the worst of them. It goes the shortest way, and
+/// where surfaces touch it does not slide along the touch. Surfaces that meet at a flat angle are first taken to touch, and only
+/// when that does not bring the point onto both does it slide. None when it would go further than `reach`.
+fn offset_meeting(on: Vec<TrueSurface>, from: V3, reach: f64) -> Option<(V3, f64)> {
+    let best: Option<(V3, f64)> = .None
+    for touching in [1e-4f64, 1e-7, 1e-10] {
+        let .Some((p, off)) = offset_pulled(on, from, touching, reach) else { continue }
+        let better = if best is .Some(so_far) { off < so_far.1 } else { true }
+        if better { best = .Some((p, off)) }
+        if off <= OFFSET_NONE { break }
+    }
+    best
+}
+
+/// Newton's method. Each step goes the shortest way that is square to every surface in turn. Directions whose share that is not
+/// yet dealt with is smaller than the root of `touching` count as dealt with.
+fn offset_pulled(on: Vec<TrueSurface>, from: V3, touching: f64, reach: f64) -> Option<(V3, f64)> {
+    let spots = Vec.filled<Option<(f64, f64)>>(on.len(), .None)
+    let p = from
+    for _ in 0..40 {
+        let left: Vec<Offset> = []
+        for k in 0..on.len() {
+            let .Some(off) = on[k].offset(p, mut spots[k]) else { return .None }
+            left.push(off)
+        }
+        let step = ORIGIN
+        for _ in 0..3 {
+            let k: u64 = 0
+            for j in 1..left.len() { if left[j].way.dot(left[j].way) > left[k].way.dot(left[k].way) + 1e-12 { k = j } }
+            let long = left[k].way.length()
+            if long * long <= touching { break }
+            let way = left[k].way.scale(1.0 / long)
+            let by = left[k].by / long
+            step = step.add(way.scale(by))
+            for x in mut left {
+                let share = x.way.dot(way)
+                x = Offset { by: x.by - share * by, way: x.way.sub(way.scale(share)) }
+            }
+        }
+        p = p.sub(step)
+        if !(p.sub(from).length() <= reach) { return .None }
+        if step.length() < 1e-13 { break }
+    }
+    let .Some(off) = offset_worst(on, p, mut spots) else { return .None }
+    .Some((p, off))
+}
