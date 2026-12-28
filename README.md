@@ -25,12 +25,14 @@ Parts are Blood programs in `app/` that call the engine.
 | `bw.shell` | `pkg/shell` | `caps: []` | Hollows a solid to one wall thickness, inward or outward, with chosen faces open |
 | `bw.mass` | `pkg/mass` | `caps: []` | Volume, area, centre and inertia from the true faces, with the doubt of each |
 | `bw.reuse` | `pkg/reuse` | `caps: []` | Keeps finished work under a name made of all that went into it, so that a change makes new only what it touches |
+| `bw.report` | `pkg/report` | `caps: []` | What a program checked, beside the limit of each, and numbers as people read them |
 | `bw.parts` | `pkg/parts` | `caps: []` | Metric screws, bearings, inserts and gears, and the holes and seats that fit them |
 | `bw.kin` | `pkg/kin` | `caps: []` | Sketch constraints solved to exact outlines, mates between named surfaces, gears and threads, sweeps of a joint with proven gaps, play, and tolerance stacks |
 | `bw.dfm` | `pkg/dfm` | `caps: []` | Layer 5: Checks for printing (FDM, SLA, SLS) and three-axis milling, with the faces, place and value of every finding |
 | `bw.tet` | `pkg/tet` | `caps: []` | Fills a solid with tetrahedra for the stress solver |
 | `bw.fea` | `pkg/fea` | `caps: []` | Layer 6: Prefab material library (PLA, PETG-CF, PA12, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V) & multi-element Euler-Bernoulli FEM verified vs. Roark's beam theory; mass, centre and inertia of any solid, and beam sections measured on it; 3D stress in tetrahedra with loads by face name, held against NAFEMS LE1 and LE10 |
 | `bw.flow` | `pkg/flow` | `caps: []` | [Laminar flow](docs/flow-references.md), [3D incompressible flow with optional WALE](docs/flow-3d.md), [actuator disks](docs/fan01.md) and [moving blades](docs/moving-blades.md) |
+| `bw.teeth` | `pkg/teeth` | `caps: []` | How strong a gear tooth is: its true shape under the force of the other gear, and by Lewis |
 | `bw.io` | `pkg/io` | `caps: []` | Layer 7: 3MF 1.2.3 writer, text STL writer, and audits of 3MF, binary STL and STEP files |
 | `sconce` | `app/sconce` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A brass wall sconce of 26 parts with its acceptance checks, drawings, and STL and STEP files |
 | `enclosure` | `app/enclosure` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A two-piece bolted box for a circuit board, printed or milled from one source, that checks its fit, tolerances, making and strength |

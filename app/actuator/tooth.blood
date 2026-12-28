@@ -1,145 +1,10 @@
-/// How strong the teeth are: the true shape of the tooth, filled with tetrahedra, under the force of the other gear.
-///
-/// The model is a slice of a few teeth, 2 mm wide and held so that it cannot swell sideways, as deep inside a wide gear. The planet has its
-/// true rim, and nothing backs it: the bush would. The force of a tooth is laid on a narrow strip of the flank.
+/// How strong the teeth of the actuator are: every gear with the load at its worst places.
 namespace actuator
 
-/// Where on the flank the force acts.
-@derive(Copy, Eq)
-pub enum Contact {
-    /// The highest place at which one tooth carries alone, when the teeth are as even as drawn.
-    Alone
-    /// The tip: all of the force there, as if the tooth behind did not carry yet, because it was printed short.
-    Tip
-}
-
-/// One stress model and what came out.
-pub struct ToothStress {
-    pub stress: bw.fea.StressResult
-    /// The largest von Mises stress at the root and in the rim under it, MPa, and where.
-    pub peak: f64
-    pub place: bw.solid.V3
-    /// The radius of the middle of the strip, and the force on a whole tooth, N.
-    pub radius: f64
-    pub force: f64
-}
-
-pub enum StrengthError { Failed { message: str } }
-
-/// The teeth of one gear that are looked at.
-/// `bore` is the diameter of the hole, 0 for none.
-pub struct Tooth { pub gear: bw.parts.Gear, pub bore: f64, pub alone: f64, pub tip: f64, pub material: bw.fea.Material }
-
-/// The radius of the highest place at which one tooth of `a` carries alone against the outer gear `b`: one base pitch above the place where
-/// the tip of `b` takes hold.
-fn alone_radius(a: bw.parts.Gear, b: bw.parts.Gear, distance: f64) -> f64 fails { bw.solid.Error } {
-    let (ra, rb) = (a.base_diameter()? * 0.5, b.base_diameter()? * 0.5)
-    let line = (distance * distance - (ra + rb) * (ra + rb)).sqrt()
-    let tip = b.tip_diameter()? * 0.5
-    let start = line - (tip * tip - rb * rb).sqrt()
-    let pitch = 2.0 * PI * ra / a.teeth.to_f64()
-    let along = start.max(0.0) + pitch
-    (ra * ra + along * along).sqrt()
-}
-
-const SLICE: f64 = 2.0
-const LOAD_FACE: str = "load strip"
-
-/// A few teeth around tooth 1, cut out of the gear, with a strip of the flank as a face of its own. Gives the radius of the strip.
-fn Tooth.slice(t: Tooth, at: f64) -> (bw.solid.Solid, f64) fails { bw.solid.Error } {
-    // Five teeth, or the three that a small sun has within a quarter turn.
-    let half = (900.0 / t.gear.teeth.to_f64()).min(45.0) * PI / 180.0
-    let far = t.gear.tip_diameter()? / half.cos().max(0.3)
-    // Inside the hole over the whole angle, so that the hole itself is the inner side of the slice.
-    let near = if t.bore > 0.0 { 0.45 * t.bore * half.cos() } else { t.gear.root_diameter()? * 0.5 - 2.5 * t.gear.module }
-    let sector = bw.solid.Sketch.start(near, 0.0 - near * half.tan()).line(far, 0.0 - far * half.tan(), name: "low cut").line(far, far * half.tan(), name: "beyond")
-        .line(near, near * half.tan(), name: "high cut").line(near, 0.0 - near * half.tan(), name: "inner cut")
-        .extrude(height: SLICE, name: "slice")?
-    let gear = bw.parts.Gear { width: SLICE + 2.0, bore: if t.bore > 0.0 { .Some(t.bore) } else { .None }, ..t.gear.clone() }
-    let out = gear.solid(at: on_axis(-1.0))?.common(sector)?
-    // The strip is the facets whose middle lies nearest to the place, on one flank.
-    let .Some(flank) = out.faces.find_index({ f => f.name.ends_with("tooth 1 left flank") }) else { fail refusal("the slice has lost the flank of its tooth") }
-    let wide = 0.12 * t.gear.module
-    let (count, sum, area) = (0u64, 0.0f64, 0.0f64)
-    let strip = out.faces.len()
-    let face = bw.solid.Surface { name: LOAD_FACE, ..out.faces[flank].clone() }
-    for i in 0..out.tris.len() {
-        if out.face[i] != flank { continue }
-        let (a, b, c) = (out.verts[out.tris[i].a], out.verts[out.tris[i].b], out.verts[out.tris[i].c])
-        let (low, high) = (across(a).min(across(b)).min(across(c)), across(a).max(across(b)).max(across(c)))
-        let middle = 0.5 * (low + high)
-        if middle < at - wide || middle > at + wide { continue }
-        let size = b.sub(a).cross(c.sub(a)).length()
-        out.face[i] = strip
-        count += 1
-        sum += size * (across(a) + across(b) + across(c)) / 3.0
-        area += size
-    }
-    if count == 0 { fail refusal("no facet of the flank lies at a radius of ${fixed(at, 2)} mm") }
-    out.faces.push(face)
-    (out, sum / area)
-}
-
-fn across(v: bw.solid.V3) -> f64 { (v.x * v.x + v.y * v.y).sqrt() }
-
-/// Presses on tooth 1 with the force of a whole tooth and gives the stress. `size` is the edge of the tetrahedra, in modules.
-pub fn Tooth.pressed(t: Tooth, contact: Contact, force: f64, size: f64) -> ToothStress needs { std.tasks.Tasks } fails { StrengthError } {
-    try {
-        // At the tip the strip ends at the edge.
-        let at = if contact == .Alone { t.alone } else { t.tip - 0.1 * t.gear.module }
-        let (solid, radius) = t.slice(at)?
-        let m = t.gear.module
-        let mesh = bw.tet.TetMesh.fill(solid, size: size * m, finest: .Some(size * m * 0.15)) catch { e => fail StrengthError.Failed { message: "$e" } }
-        // The line of action touches the base circle. On the left flank, at +y, the force points to -y and into the tooth.
-        let base = t.gear.base_diameter()? * 0.5
-        let lean = (base / radius).clamp(0.0, 1.0).acos()
-        let place = flank_place(solid)
-        let turn = place.y.atan2(place.x)
-        let way = bw.solid.v3(0.0 - (lean - turn).sin(), 0.0 - (lean - turn).cos(), 0.0)
-        let part = force * SLICE / t.gear.width
-        let supports: Vec<bw.fea.Support> = [.Fixed { face: "slice low cut" }, .Fixed { face: "slice high cut" }, .Along { face: "slice base", direction: bw.solid.V3.Z }, .Along { face: "slice top", direction: bw.solid.V3.Z }]
-        if t.bore == 0.0 { supports.push(.Fixed { face: "slice inner cut" }) }
-        let r = bw.fea.solve_stress_parallel(mesh, bw.fea.StressStudy { material: t.material.clone(), supports, loads: [.Force { face: LOAD_FACE, total: way.scale(part) }] }) catch { e => fail StrengthError.Failed { message: "$e" } }
-        // Only the root of tooth 1 and the rim under it: the strip and the cuts have peaks of their own that mean nothing.
-        let limit = t.gear.pitch_diameter()? * 0.5 - 0.3 * m
-        let reach = 1.2 * PI / t.gear.teeth.to_f64()
-        let (peak, spot) = (0.0f64, bw.solid.ORIGIN)
-        for i in 0..r.nodes.len() {
-            let v = r.nodes[i]
-            if across(v) > limit || v.y.atan2(v.x).abs() > reach || r.von_mises[i] <= peak { continue }
-            peak = r.von_mises[i]
-            spot = v
-        }
-        ToothStress { stress: r, peak, place: spot, radius, force }
-    } catch {
-        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => fail StrengthError.Failed { message }
-        bw.solid.Error.Empty => fail StrengthError.Failed { message: "nothing is left of the slice" }
-        StrengthError.Failed { message } => fail StrengthError.Failed { message }
-    }
-}
-
-/// The middle of the strip.
-fn flank_place(s: bw.solid.Solid) -> bw.solid.V3 {
-    let (sum, area) = (bw.solid.ORIGIN, 0.0f64)
-    for i in 0..s.tris.len() {
-        if s.faces[s.face[i]].name != LOAD_FACE { continue }
-        let (a, b, c) = (s.verts[s.tris[i].a], s.verts[s.tris[i].b], s.verts[s.tris[i].c])
-        let size = b.sub(a).cross(c.sub(a)).length()
-        sum = sum.add(a.add(b).add(c).scale(size / 3.0))
-        area += size
-    }
-    sum.scale(1.0 / area)
-}
-
 /// The sun and the planet of the stage at the output. The planet meets the ring too, but lower on its flank, with the same force.
-fn Actuator.teeth(s: Actuator) -> (Tooth, Tooth) fails { bw.solid.Error } {
+fn Actuator.teeth(s: Actuator) -> (bw.teeth.Tooth, bw.teeth.Tooth) fails { bw.solid.Error } {
     let g = s.layout.second.clone()
-    let fine = g.sun.module * 0.0005
-    let (sun, planet) = (bw.parts.Gear { tolerance: fine, ..g.sun.clone() }, bw.parts.Gear { tolerance: fine, ..g.planet.clone() })
-    (
-        Tooth { gear: sun, bore: 0.0, alone: alone_radius(g.sun, g.planet, g.reach)?, tip: g.sun.tip_diameter()? * 0.5, material: sun_steel() },
-        Tooth { gear: planet, bore: BUSH, alone: alone_radius(g.planet, g.sun, g.reach)?, tip: g.planet.tip_diameter()? * 0.5, material: sun_steel() }
-    )
+    (bw.teeth.Tooth.of(g.sun, g.planet, g.reach, 0.0, sun_steel())?, bw.teeth.Tooth.of(g.planet, g.sun, g.reach, BUSH, sun_steel())?)
 }
 
 /// The edge of the tetrahedra for the first and the second mesh, in modules.
@@ -147,15 +12,15 @@ const COARSE: f64 = 0.5
 const FINER: f64 = 0.3
 
 @derive(Copy)
-struct ToothJob { planet: bool, contact: Contact, size: f64 }
+struct ToothJob { planet: bool, contact: bw.teeth.Contact, size: f64 }
 
 /// The stress in sun and planet with the load where one tooth carries alone and at the tip, each on two meshes. Gives the worst, for a picture.
-fn Report.check_teeth(mut r: Report, s: Actuator, c: Loads) -> Option<ToothStress> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+fn Report.check_teeth(mut r: Report, s: Actuator, c: Loads) -> Option<bw.teeth.ToothStress> needs { std.tasks.Tasks } fails { bw.solid.Error } {
     let (sun, planet) = s.teeth()?
     let jobs: Vec<ToothJob> = []
-    for contact in [Contact.Alone, Contact.Tip] { for wheel in [false, true] { for size in [COARSE, FINER] { jobs.push(ToothJob { planet: wheel, contact, size }) } } }
+    for contact in [bw.teeth.Contact.Alone, bw.teeth.Contact.Tip] { for wheel in [false, true] { for size in [COARSE, FINER] { jobs.push(ToothJob { planet: wheel, contact, size }) } } }
     let done = [(if j.planet { planet } else { sun }).pressed_or_why(j.contact, c.second_tooth, j.size) for j in jobs]
-    let worst: Option<ToothStress> = .None
+    let worst: Option<bw.teeth.ToothStress> = .None
     let p = Params { ..s.params.clone() }
     let by: Vec<Lever> = [p.lever("second_width", .Power(1.0)), p.lever("module", .Grows), p.lever("ring_teeth", .Grows), p.lever("torque", .Power(-1.0))]
     let first: Vec<Lever> = [p.lever("first_width", .Power(1.0)), p.lever("module", .Grows), p.lever("ring_teeth", .Grows), p.lever("torque", .Power(-1.0))]
@@ -166,7 +31,7 @@ fn Report.check_teeth(mut r: Report, s: Actuator, c: Loads) -> Option<ToothStres
         for k in 0..2 { if !done[2 * i + k].1.is_empty() { r.yes("strength", what, false, done[2 * i + k].1, "a stress", by) } }
         let (.Some(coarse), .Some(fine)) = (done[2 * i].0.clone(), done[2 * i + 1].0.clone()) else { continue }
         let factor = sun_steel().yield_strength_mpa / fine.peak
-        r.at_least("strength", "$what: ${fixed(fine.peak, 0)} MPa, safety factor", factor, SAFETY, 2, by)
+        r.at_least("strength", "$what: ${bw.report.fixed(fine.peak, 0)} MPa, safety factor", factor, SAFETY, 2, by)
         r.between("strength", "$what: finer mesh over coarse", fine.peak / coarse.peak, 0.95, 1.05)
         if factor < least {
             least = factor
@@ -177,13 +42,8 @@ fn Report.check_teeth(mut r: Report, s: Actuator, c: Loads) -> Option<ToothStres
     let (one, two) = (s.layout.first.clone(), s.layout.second.clone())
     if one.teeth == two.teeth {
         let share = c.first_tooth / s.params.first_width / (c.second_tooth / s.params.second_width)
-        r.at_least("strength", "teeth of the first stage: the same shape under ${fixed(share * 100.0, 0)}% of the load per mm, safety factor", least / share, SAFETY, 2, first)
-    } else { r.at_least("strength", "teeth of the first stage by Lewis, safety factor", sun_steel().yield_strength_mpa / lewis_stress(c.first_tooth, one.planet)?, 1.5 * SAFETY, 2, first) }
-    r.notes.push("strength: ${fixed(c.second_tooth, 0)} N on a tooth of the second stage. This is yielding once, not fatigue: the teeth of a planet are bent both ways in every turn. The teeth of the ring were judged by their flanks only; they are thicker at the root than those of the planets.")
+        r.at_least("strength", "teeth of the first stage: the same shape under ${bw.report.fixed(share * 100.0, 0)}% of the load per mm, safety factor", least / share, SAFETY, 2, first)
+    } else { r.at_least("strength", "teeth of the first stage by Lewis, safety factor", sun_steel().yield_strength_mpa / bw.teeth.lewis_stress(c.first_tooth, one.planet)?, 1.5 * SAFETY, 2, first) }
+    r.notes.push("strength: ${bw.report.fixed(c.second_tooth, 0)} N on a tooth of the second stage. This is yielding once, not fatigue: the teeth of a planet are bent both ways in every turn. The teeth of the ring were judged by their flanks only; they are thicker at the root than those of the planets.")
     worst
-}
-
-/// `pressed` for a list: a stress, or why there is none.
-fn Tooth.pressed_or_why(t: Tooth, contact: Contact, force: f64, size: f64) -> (Option<ToothStress>, str) needs { std.tasks.Tasks } {
-    try { (.Some(t.pressed(contact, force, size)?), "") } catch { StrengthError.Failed { message } => (.None, message) }
 }

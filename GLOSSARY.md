@@ -26,6 +26,8 @@
 - `Clearance` — Whether two solids are `Apart`, `Touching` or `Overlapping`, and by how much
 - `Seating` — How a pin sits in a hole: how deep it gets, how much room is left, and whether a wall surrounds it
 - `Landing` — What the pin meets first
+- `Report` — What a program checked: a `Finding` for each measurement and its limit, and notes; `bw.report`
+- `Tooth` — One tooth of a gear as it is loaded: at the tip, or where it carries alone; `bw.teeth`
 - `Group` — Parts and their names in one order, for every check that takes a list
 - `Palette` — The colours of the parts in a drawing
 - `Handle` — A hole in one closed surface; `Health.holes` adds them up without the voids
