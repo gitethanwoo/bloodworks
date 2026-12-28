@@ -1,0 +1,108 @@
+/// Steady heat conduction on the same nodes as a stress study.
+namespace bw.fea
+
+/// Each name selects the whole face, including every triangle with that name. Unlisted faces are insulated.
+pub enum HeatBoundary {
+    Temperature { face: str, celsius: f64 }
+    /// Positive into the solid, negative out of it.
+    Flux { face: str, inward_w_m2: f64 }
+    /// Heat leaves the face at h times the difference between its temperature and the surroundings.
+    Convection { face: str, h_w_m2_k: f64, ambient_c: f64 }
+}
+
+pub struct HeatStudy {
+    /// One isotropic material throughout, W/(m K).
+    pub conductivity_w_m_k: f64
+    /// Heat produced per cubic metre throughout the solid. Negative removes heat.
+    pub source_w_m3: f64 = 0.0
+    pub boundaries: Vec<HeatBoundary>
+}
+
+pub struct HeatResult {
+    /// In mesh node order, for Thermal.temperature_c on this same mesh.
+    pub temperature_c: Vec<f64>
+    /// Fourier heat flux vector in each tetrahedron, in mesh order.
+    pub flux_w_m2: Vec<bw.solid.V3>
+    /// Power needed at each prescribed node to hold its temperature, positive into the solid. Zero on free nodes.
+    pub supplied_w: Vec<f64>
+    /// Relative residual of the free equations.
+    pub residual: f64
+}
+
+/// Straight four-node tetrahedra. Every connected piece needs at least one temperature or convection boundary.
+pub fn solve_heat(mesh: bw.tet.TetMesh, study: HeatStudy) -> HeatResult fails { StressError } {
+    let k = study.conductivity_w_m_k
+    if !k.is_finite() || !(k > 0.0) { fail StressError.BadMaterial { message: "thermal conductivity must be finite and positive" } }
+    if !study.source_w_m3.is_finite() { fail StressError.BadLoad { message: "the heat source is not finite" } }
+    let m = element_mesh(mesh, .Linear)?
+    let n = m.nodes.len()
+    let fixed = Vec.filled<Option<f64>>(n, .None)
+    let anchored = Vec.filled<bool>(m.pieces, false)
+    for b in study.boundaries {
+        match b {
+            .Temperature { face, celsius } => {
+                if !celsius.is_finite() { fail StressError.BadLoad { message: "temperature on '$face' is not finite" } }
+                for i in nodes_on(m, face)? {
+                    if fixed[i] is .Some(t) && t != celsius { fail StressError.BadLoad { message: "two temperatures prescribed at node $i on '$face'" } }
+                    fixed[i] = .Some(celsius)
+                    anchored[m.piece[i]] = true
+                }
+            }
+            .Convection { face, h_w_m2_k, ambient_c } => {
+                if !h_w_m2_k.is_finite() || !(h_w_m2_k > 0.0) || !ambient_c.is_finite() { fail StressError.BadLoad { message: "convection on '$face' needs positive h and a finite ambient temperature" } }
+                for i in nodes_on(m, face)? { anchored[m.piece[i]] = true }
+            }
+            .Flux { face, inward_w_m2 } => {
+                if !inward_w_m2.is_finite() { fail StressError.BadLoad { message: "heat flux on '$face' is not finite" } }
+                let _ = skin_of(m, face)?
+            }
+        }
+    }
+    if anchored.contains(false) { fail StressError.Loose { message: "a piece has neither a temperature nor convection to set its temperature" } }
+    let a = bw.math.Sparse.linking(n, 1, m.elems, 4) catch { e => fail not_solved(e) }
+    let right = Vec.filled<f64>(n, 0.0)
+    let local = Vec.filled<f64>(16, 0.0)
+    for t in 0..mesh.tets.len() {
+        let s = element_slopes(m, t, [0.25, 0.25, 0.25, 0.25])
+        let ids = m.elems[t * 4..t * 4 + 4]
+        // mm gradients and mm³ volume give mm. Conductivity uses metres.
+        for i in 0..4 {
+            right[ids[i]] += 0.25e-9 * study.source_w_m3 * s.volume
+            for j in 0..4 { local[4 * i + j] = 0.001 * k * s.volume * s.of[i].dot(s.of[j]) }
+        }
+        a.add_group(ids, local) catch { e => fail not_solved(e) }
+    }
+    for b in study.boundaries {
+        let (name, h, q) = match b {
+            .Temperature { .. } => continue
+            .Flux { face, inward_w_m2 } => (face.clone(), 0.0f64, inward_w_m2)
+            .Convection { face, h_w_m2_k, ambient_c } => (face.clone(), h_w_m2_k, h_w_m2_k * ambient_c)
+        }
+        for f in skin_of(m, name)? {
+            let ids = m.skin[f * 3..f * 3 + 3]
+            let p = m.nodes[ids[0]]
+            let area = 0.5e-6 * m.nodes[ids[1]].sub(p).cross(m.nodes[ids[2]].sub(p)).length()
+            for i in ids { right[i] += q * area / 3.0 }
+            // Exact integral of h N_i N_j on a triangle, including along fixed edges.
+            if h > 0.0 {
+                let c = h * area / 12.0
+                a.add_group(ids, [2.0*c, c, c, c, 2.0*c, c, c, c, 2.0*c]) catch { e => fail not_solved(e) }
+            }
+        }
+    }
+    let answer = a.solve_fixed(right, fixed, bw.math.PcgOptions { tol: 1e-12 }) catch { _ => fail StressError.NotSolved { message: "the heat balance did not converge" } }
+    let supplied: Vec<f64> = []
+    a.times(answer.x, mut supplied)
+    for i in 0..n {
+        supplied[i] = if fixed[i] is .Some(_) { supplied[i] - right[i] } else { 0.0 }
+        if !answer.x[i].is_finite() || !supplied[i].is_finite() { fail StressError.NotSolved { message: "nonfinite heat balance at node $i" } }
+    }
+    let flux: Vec<bw.solid.V3> = []
+    for t in 0..mesh.tets.len() {
+        let s = element_slopes(m, t, [0.25, 0.25, 0.25, 0.25])
+        let grad = bw.solid.ORIGIN
+        for i in 0..4 { grad = grad.add(s.of[i].scale(answer.x[m.elems[4 * t + i]])) }
+        flux.push(grad.scale(-1000.0 * k))
+    }
+    HeatResult { temperature_c: answer.x, supplied_w: supplied, flux_w_m2: flux, residual: answer.residual }
+}

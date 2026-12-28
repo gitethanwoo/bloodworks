@@ -1,0 +1,299 @@
+/// Free vibration about the unloaded, held shape of one elastic solid.
+namespace bw.fea
+
+pub struct ModalStudy {
+    pub material: Material
+    pub supports: Vec<Support>
+    /// How many of the lowest frequencies to find, from 1 to 16.
+    pub count: u64
+    pub order: Order = .Quadratic
+}
+
+pub struct Mode {
+    pub frequency_hz: f64
+    /// Displacement at each node, scaled to a largest length of one. Sign is arbitrary.
+    pub shape: Vec<bw.solid.V3>
+    /// Norm of K u - omega^2 M u divided by the norm of omega^2 M u on free directions.
+    pub residual: f64
+}
+
+pub struct ModalResult {
+    pub nodes: Vec<bw.solid.V3>
+    pub skin: Vec<bw.solid.Tri>
+    /// In rising order of frequency. Repeated frequencies can share any basis of their space.
+    pub modes: Vec<Mode>
+    pub steps: u64
+}
+
+/// Undamped natural frequencies and shapes. The supports must stop every rigid motion.
+/// Uses a direct factorization for modest meshes. Refuses an oversized band or an unsettled mode.
+pub fn solve_modes(mesh: bw.tet.TetMesh, study: ModalStudy) -> ModalResult fails { StressError } {
+    if study.count == 0 || study.count > 16 { fail StressError.BadLoad { message: "ask for 1 to 16 modes" } }
+    check_material(study.material)?
+    let rho = study.material.density_kg_m3
+    if !(rho > 0.0) || !rho.is_finite() { fail StressError.BadMaterial { message: "vibration needs a positive density" } }
+    let m = element_mesh(mesh, study.order)?
+    let x = Model {
+        mix: mix_of([study.material.clone()], [mesh.tets.len()]), holds: holds_none(m.nodes.len())
+        force: [], mesh: m, ties: no_ties(), held: []
+    }
+    for i in 0..study.supports.len() {
+        x.held.push(put_support(x.mesh, study.supports[i], i, mut x.holds, mut x.ties.cushions)?)
+    }
+    check_held(x)?
+    let a = layout_modes(x, study.count)?
+    // With K in N/mm, the unit of M is N s^2/mm. One mm^3 holds rho * 1e-9 kg.
+    let (stiff, mass) = mode_matrices(x, a, rho * 1e-12)
+    let lower = factor_modes(a, stiff)?
+    let (modes, steps) = lowest_modes(x, a, lower, stiff, mass, study.count)?
+    let skin = skin_tris(x.mesh)
+    ModalResult { nodes: x.mesh.nodes, skin, modes, steps }
+}
+
+/// Store the lower triangle from the first neighbour to the diagonal of each free row.
+/// Cholesky elimination adds entries only inside that span.
+priv struct Profile {
+    row: Vec<u64>
+    free: Vec<u64>
+    first: Vec<u64>
+    start: Vec<u64>
+}
+
+priv fn mode_profile(x: Model, along: bw.solid.V3) -> Profile {
+    let m = x.mesh
+    let ids: Vec<u64> = [i for i in 0..m.nodes.len()]
+    ids.sort_by_key({ i => m.nodes[i].dot(along) })
+    let free: Vec<u64> = []
+    let row: Vec<u64> = Vec.filled(3 * ids.len(), 0)
+    for i in ids { for d in 3 * i..3 * i + 3 {
+        if !x.holds.held[d] {
+            row[d] = free.len()
+            free.push(d)
+        }
+    } }
+    let first: Vec<u64> = [i for i in 0..free.len()]
+    for t in 0..m.elems.len() / m.per {
+        let nodes = m.elems[t * m.per..(t + 1) * m.per]
+        // Soft supports couple nodes of one outer triangle, a subset of a tetrahedron.
+        let lo = free.len()
+        for k in nodes { for d in 3 * k..3 * k + 3 {
+            if !x.holds.held[d] { lo = std.num.min(lo, row[d]) }
+        } }
+        for k in nodes { for d in 3 * k..3 * k + 3 {
+            if !x.holds.held[d] { first[row[d]] = std.num.min(first[row[d]], lo) }
+        } }
+    }
+    let start: Vec<u64> = [0]
+    for i in 0..free.len() { start.push(start[i] + i + 1 - first[i]) }
+    Profile { row, free, first, start }
+}
+
+priv fn layout_modes(x: Model, count: u64) -> Profile fails { StressError } {
+    let best = mode_profile(x, bw.solid.V3.X)
+    let n = best.free.len()
+    if n < count { fail StressError.BadLoad { message: "only $n directions are free" } }
+    for axis in [bw.solid.V3.Y, bw.solid.V3.Z] {
+        let next = mode_profile(x, axis)
+        if next.start[n] < best.start[n] { best = next }
+    }
+    if best.start[n] > 8_000_000 { fail StressError.NotSolved { message: "too much fill for vibration, try a coarser mesh" } }
+    best
+}
+
+/// Mass needs products of shape functions, of degree two for TET4 and four for straight TET10.
+/// On curved edges the fourteen points approximate the additional variation of the Jacobian.
+priv fn element_mass(m: ElementMesh, t: u64, density: f64) -> Vec<f64> {
+    let side = 3 * m.per
+    let local: Vec<f64> = Vec.filled(side * side, 0.0)
+    let quadratic = m.per == 10
+    let samples: u64 = if quadratic { 14 } else { 4 }
+    for k in 0..samples {
+        let p = if quadratic { fine_sample(k) } else { Sample { at: SAMPLES[k], part: 0.25 } }
+        let amount = density * p.part * element_slopes(m, t, p.at).volume
+        let w = node_weights(quadratic, p.at)
+        for i in 0..m.per { for j in 0..m.per {
+            let v = amount * w[i] * w[j]
+            for d in 0u64..3 { local[(3 * i + d) * side + 3 * j + d] += v }
+        } }
+    }
+    local
+}
+
+/// Eliminate supported directions from both matrices so no spurious support modes appear.
+priv fn add_modes(a: Profile, h: Holds, ids: [u64], mut local: Vec<f64>, mut out: Vec<f64>) -> () {
+    let side = 3 * ids.len()
+    for i in 0..ids.len() { if h.turned[ids[i]] { turn_node(h, ids[i], 3 * i, side, mut local) } }
+    for p in 0..side {
+        let d = 3 * ids[p / 3] + p % 3
+        if h.held[d] { continue }
+        let i = a.row[d]
+        for q in 0..side {
+            let e = 3 * ids[q / 3] + q % 3
+            if !h.held[e] && a.row[e] <= i { out[a.start[i] + a.row[e] - a.first[i]] += local[p * side + q] }
+        }
+    }
+}
+
+priv fn mode_matrices(x: Model, a: Profile, density: f64) -> (Vec<f64>, Vec<f64>) {
+    let m = x.mesh
+    let (lambda, mu) = x.mix.lames[0]
+    let size = a.start[a.free.len()]
+    let stiff: Vec<f64> = Vec.filled(size, 0.0)
+    let mass: Vec<f64> = Vec.filled(size, 0.0)
+    let local: Vec<f64> = []
+    let rise: Vec<bw.solid.V3> = []
+    for t in 0..m.elems.len() / m.per {
+        let ids = m.elems[t * m.per..(t + 1) * m.per]
+        element_stiffness(m, t, lambda, mu, mut rise, mut local)
+        add_modes(a, x.holds, ids, mut local, mut stiff)
+        let inertia = element_mass(m, t, density)
+        add_modes(a, x.holds, ids, mut inertia, mut mass)
+    }
+    for i in 0..tie_count(x.ties) {
+        let spring = tie_stiffness(m, x.mix, x.ties, i)
+        add_modes(a, x.holds, tie_ids(m, x.ties, i), mut spring, mut stiff)
+    }
+    (stiff, mass)
+}
+
+priv fn factor_modes(a: Profile, stiff: Vec<f64>) -> Vec<f64> fails { StressError } {
+    let l = stiff.clone()
+    for i in 0..a.free.len() {
+        let end = a.start[i + 1] - 1
+        for j in a.first[i]..i + 1 {
+            let slot = end + j - i
+            let diag = a.start[j + 1] - 1
+            let sum = l[slot]
+            for p in 0..j - std.num.max(a.first[i], a.first[j]) {
+                sum -= l[slot - p - 1] * l[diag - p - 1]
+            }
+            if i == j {
+                if !(sum > 0.0) || !sum.is_finite() { fail StressError.NotSolved { message: "the stiffness is not positive definite" } }
+                l[slot] = sum.sqrt()
+            } else { l[slot] = sum / l[diag] }
+        }
+    }
+    l
+}
+
+priv fn mode_times(a: Profile, matrix: Vec<f64>, x: Vec<f64>) -> Vec<f64> {
+    let y: Vec<f64> = []
+    for i in 0..a.free.len() {
+        let sum = matrix[a.start[i + 1] - 1] * x[i]
+        for j in a.first[i]..i {
+            let v = matrix[a.start[i] + j - a.first[i]]
+            sum += v * x[j]
+            y[j] += v * x[i]
+        }
+        y.push(sum)
+    }
+    y
+}
+
+/// Solve L^T u = q, then optionally L b = M u, where K = L L^T.
+priv fn mode_back(a: Profile, l: Vec<f64>, x: Vec<f64>) -> Vec<f64> {
+    let y = x.clone()
+    for k in 0..y.len() {
+        let i = y.len() - k - 1
+        y[i] /= l[a.start[i + 1] - 1]
+        for j in a.first[i]..i { y[j] -= l[a.start[i] + j - a.first[i]] * y[i] }
+    }
+    y
+}
+
+priv fn mode_inverse(a: Profile, l: Vec<f64>, mass: Vec<f64>, x: Vec<f64>) -> Vec<f64> {
+    let y = mode_times(a, mass, mode_back(a, l, x))
+    for i in 0..y.len() {
+        let sum = y[i]
+        for j in a.first[i]..i { sum -= l[a.start[i] + j - a.first[i]] * y[j] }
+        y[i] = sum / l[a.start[i + 1] - 1]
+    }
+    y
+}
+
+/// Start each column independently, with no symmetry about the mesh axes.
+priv fn initial_modes(n: u64, size: u64) -> Vec<Vec<f64>> {
+    let seed: u64 = 1
+    let out: Vec<Vec<f64>> = []
+    for _ in 0..size {
+        let q: Vec<f64> = []
+        for _ in 0..n {
+            seed = (48271 * seed) % 2147483647
+            q.push(seed.to_f64() / 2147483647.0 - 0.5)
+        }
+        out.push(q)
+    }
+    out
+}
+
+/// Two passes of modified Gram-Schmidt keep close and repeated modes distinct.
+priv fn orthogonal_modes(move vectors: Vec<Vec<f64>>) -> Vec<Vec<f64>> fails { StressError } {
+    let basis: Vec<Vec<f64>> = []
+    for v in move vectors {
+        for _ in 0..2 { for q in basis {
+            let c = bw.math.vec_dot(q, v)
+            for i in 0..v.len() { v[i] -= c * q[i] }
+        } }
+        let length = bw.math.vec_dot(v, v).sqrt()
+        if !(length > 0.0) || !length.is_finite() { fail StressError.NotSolved { message: "the vibration basis lost rank" } }
+        for y in mut v { y /= length }
+        basis.push(v)
+    }
+    basis
+}
+
+priv fn read_mode(x: Model, a: Profile, stiff: Vec<f64>, mass: Vec<f64>, v: Vec<f64>, value: f64) -> Mode fails { StressError } {
+    let k = mode_times(a, stiff, v)
+    let m = mode_times(a, mass, v)
+    let (error, norm) = (0.0f64, 0.0f64)
+    let all: Vec<f64> = Vec.filled(x.holds.held.len(), 0.0)
+    for i in 0..v.len() {
+        let force = m[i] / value
+        let diff = k[i] - force
+        error += diff * diff
+        norm += force * force
+        all[a.free[i]] = v[i]
+    }
+    let shape = moves_of(x.mesh, x.holds, all)
+    let peak: f64 = 0.0
+    for u in shape { peak = peak.max(u.length()) }
+    let residual = (error / norm).sqrt()
+    let frequency_hz = 1.0 / (std.f64.TAU * value.sqrt())
+    if !(peak > 0.0 && frequency_hz > 0.0) || !(frequency_hz + residual + peak).is_finite() {
+        fail StressError.NotSolved { message: "the vibration mode has no finite frequency or shape" }
+    }
+    for u in mut shape { u = u.scale(1.0 / peak) }
+    Mode { frequency_hz, shape, residual }
+}
+
+/// Block inverse iteration with extra columns to separate nearby frequencies.
+/// B = L^-1 M L^-T is symmetric. Its largest eigenvalues are the smallest omega^2 inverted.
+/// Check Ritz pairs against the original K and M, independently of the factorization.
+priv fn lowest_modes(x: Model, a: Profile, lower: Vec<f64>, stiff: Vec<f64>, mass: Vec<f64>, count: u64) -> (Vec<Mode>, u64) fails { StressError } {
+    let n = a.free.len()
+    let size = std.num.min(count + 5, n)
+    let vectors = initial_modes(n, size)
+    let worst: f64 = 0.0
+    for step in 1u64..81 {
+        let q = orthogonal_modes(vectors)?
+        let next: Vec<Vec<f64>> = [mode_inverse(a, lower, mass, v) for v in q]
+        let small: Vec<f64> = []
+        for u in q { for v in next { small.push(bw.math.vec_dot(u, v)) } }
+        let r = bw.math.symmetric_eigen(size, small) catch { e => fail not_solved(e) }
+        let modes: Vec<Mode> = []
+        worst = 0.0
+        for j in 0..count {
+            let v: Vec<f64> = Vec.filled(n, 0.0)
+            for k in 0..size {
+                let c = r.vectors[j * size + k]
+                for i in 0..n { v[i] += c * q[k][i] }
+            }
+            let mode = read_mode(x, a, stiff, mass, mode_back(a, lower, v), r.values[j])?
+            worst = worst.max(mode.residual)
+            modes.push(mode)
+        }
+        if worst <= 1e-6 { return (modes, step) }
+        vectors = next
+    }
+    fail StressError.NotSolved { message: "vibration did not settle in 80 steps, largest relative residual $worst" }
+}

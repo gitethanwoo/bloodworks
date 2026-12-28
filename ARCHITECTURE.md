@@ -37,6 +37,7 @@ A new part gets a folder in `app/` and uses `bw.solid`.
 - **Oracle:** Exact expansion identities on nearly-collinear/coplanar perturbations (`1e-15` offsets), linear solver residual `||Ax - b|| < 1e-11`, `Mat3 * Mat3.inv() == I`.
 
 ### Layer 1 — Analytic & NURBS Curves/Surfaces (`pkg/solid`, `pkg/step`)
+- **[Freeform editing](docs/freeform.md).** `bw.solid.Nurbs` represents editable clamped rational surfaces of degree 1–3. Use exact knot insertion, splitting, isocurves and profile lofts before conversion to kernel patches. `surface_edges` diagnoses boundaries, `Nurbs.continuity` samples G0/G1/G2 and `sew` checks a closed shell of compatible faces.
 - **Scope (implemented):** Planes, cylinders, cones, balls, rings and `Patch`es of cubic pieces; distance and direction to each; the line, circle, ellipse or spline in which two of them meet.
 - **Next:** rational B-splines.
 - **Oracle:** Analytic derivatives vs. autodiff/finite-difference; SSI curves satisfy both implicit surface equations `< 1e-12`.
@@ -118,6 +119,8 @@ A new part gets a folder in `app/` and uses `bw.solid`.
 - **Oracle:** Synthetic golden parts with known intentional defects and exact expected defect coordinates.
 
 ### Layer 6 — Physics & Structural FEA (`pkg/fea`, `bw.fea`)
+- **Heat and expansion.** [Steady heat conduction](docs/heat.md) returns temperatures in mesh order. [Thermal stress](docs/thermal.md) consumes them with a separate expansion coefficient and stress-free temperature for each part.
+- **Free vibration.** [Modal analysis](docs/vibration.md) solves the undamped modes of one supported solid. `bw fea-test` runs the plate, cylinder and beam benchmarks on two meshes.
 - **Scope (v0 implemented):** Prefab engineering material library (PLA, PETG-CF, PA12-SLS, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V); multi-element Euler-Bernoulli beam FEM solver (`solve_cantilever_fem`) with global stiffness assembly, Dirichlet BCs, deflection, bending moment, peak bending stress, and safety factor; Roark's analytical verifier; mass, centre and inertia of any solid; beam sections measured on the solid.
 - **3D stress (implemented):** `solve_stress` takes a `TetMesh`, with supports and loads by face name, and returns displacement, stress, reactions and largest values. Four or ten nodes per tetrahedron. It refuses a bad mesh and a part that can still move. `solve_stress_parallel` gives the same answer much faster: it solves ever coarser layers of the same problem to guide the full one (`bw.math.BlockMatrix`), so it needs tens of steps at any mesh size, and every bit is the same on any number of threads. Use it wherever tasks can run.
 - **Loads and supports (implemented):** force, pressure, torque, bearing load, own weight and steady turning. Loads and supports can take a part of a face (`Spot`), and the total force is exact whatever the mesh. Supports can hold, slide, turn or give (`Soft`). Solids of different materials can be bonded without matching meshes (`JoinedPart`, `Bond`); a bond never opens or slips and leaves out press-fit stress. The result has the force and torque at every support and bond, warns when the peak lies where it grows with a finer mesh, and gives on request the stress a stated distance away from there.

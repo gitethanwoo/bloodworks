@@ -1,0 +1,76 @@
+/// Small-strain isotropic thermal expansion at a given temperature field.
+namespace bw.fea
+
+/// Temperatures in °C, one per original TetMesh node, in mesh order. The temperature varies linearly in the
+/// four corner weights, even where displacement is quadratic. Each solid has its own stress-free temperature
+/// and constant linear expansion coefficient in 1/K. A negative coefficient gives contraction on heating.
+pub struct Thermal {
+    pub expansion_per_k: f64
+    pub reference_c: f64
+    pub temperature_c: Vec<f64>
+}
+
+/// If held in all directions, each material develops a pressure of 3 K alpha (T - T0), with K the bulk modulus.
+priv fn thermal_nodes(field: Option<Thermal>, mat: Material, n: u64, mut pressure: Vec<f64>) -> () fails { StressError } {
+    let .Some(f) = field else {
+        for _ in 0..n { pressure.push(0.0) }
+        return
+    }
+    if f.temperature_c.len() != n { fail StressError.BadLoad { message: "expected one temperature per node of ${mat.name} ($n)" } }
+    if !f.expansion_per_k.is_finite() { fail StressError.BadMaterial { message: "the expansion coefficient of ${mat.name} must be finite" } }
+    if !f.reference_c.is_finite() { fail StressError.BadLoad { message: "the stress-free temperature must be finite" } }
+    let scale = mat.youngs_modulus_mpa * f.expansion_per_k / (1.0 - 2.0 * mat.poisson_ratio)
+    for i in 0..n {
+        let p = scale * (f.temperature_c[i] - f.reference_c)
+        if !p.is_finite() { fail StressError.BadLoad { message: "no finite thermal pressure at node $i of ${mat.name}" } }
+        pressure.push(p)
+    }
+}
+
+priv fn thermal_at(m: ElementMesh, pressure: Vec<f64>, t: u64, at: [f64; 4]) -> f64 {
+    let p: f64 = 0.0
+    for k in 0u64..4 { p += at[k] * pressure[m.elems[t * m.per + k]] }
+    p
+}
+
+/// The same weighted traction as in the stiffness across a bond, evaluated for the stress subtracted from Hooke's law.
+priv fn thermal_cut(m: ElementMesh, pressure: Vec<f64>, s: Seam, q: Stitch) -> bw.solid.V3 {
+    q.normal.scale(s.lean * thermal_at(m, pressure, s.a, q.at_a) + (1.0 - s.lean) * thermal_at(m, pressure, s.b, q.at_b))
+}
+
+/// The virtual work of expansion is pressure times the volume change, less the work on the gap in each bond.
+priv fn add_expansion(mesh: bw.tet.TetMesh, study: StressStudy, mut x: Model) -> () fails { StressError } {
+    thermal_nodes(study.thermal, study.material, mesh.nodes.len(), mut x.thermal)?
+    for j in study.joined { thermal_nodes(j.thermal, j.material, j.mesh.nodes.len(), mut x.thermal)? }
+    for f in x.force { x.applied = x.applied.add(f) }
+    let m = x.mesh
+    while x.thermal.len() < m.nodes.len() { x.thermal.push(0.0) }
+    let rise: Vec<bw.solid.V3> = []
+    for t in 0..m.elems.len() / m.per {
+        let ids = m.elems[t * m.per..(t + 1) * m.per]
+        if m.per == 10 {
+            for i in 0u64..6 {
+                let (a, b) = bw.tet.EDGES[i]
+                x.thermal[ids[4 + i]] = 0.5 * x.thermal[ids[a]] + 0.5 * x.thermal[ids[b]]
+            }
+        }
+        let k: u64 = 0
+        while sample_of(m, t, k) is .Some(q) {
+            let s = element_slopes(m, t, q.at)
+            weights_rise(s, m.per == 10, q.at, mut rise)
+            let by = thermal_at(m, x.thermal, t, q.at) * s.volume * q.part
+            for i in 0..m.per { x.force[ids[i]] = x.force[ids[i]].add(rise[i].scale(by)) }
+            k += 1
+        }
+    }
+    for s in x.ties.seams { for q in s.stitches {
+        let cut = thermal_cut(m, x.thermal, s, q).scale(q.area)
+        for (t, at, sign) in [(s.a, q.at_a, -1.0f64), (s.b, q.at_b, 1.0f64)] {
+            let weight = node_weights(m.per == 10, at)
+            for k in 0..m.per {
+                let i = m.elems[t * m.per + k]
+                x.force[i] = x.force[i].add(cut.scale(sign * weight[k]))
+            }
+        }
+    } }
+}

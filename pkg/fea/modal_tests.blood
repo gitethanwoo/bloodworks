@@ -1,0 +1,107 @@
+/// Natural frequencies against an independent solid solve and beam theory.
+namespace bw.fea
+
+/// J. Bleyer, Modal analysis of an elastic structure (see docs/vibration.md).
+priv fn vibrating_beam(n: u64) -> ModalResult fails { StressError } {
+    let mesh = bw.tet.TetMesh.block(bw.solid.v3(20000.0, 500.0, 1000.0), (n, n / 8, n / 8))
+    let material = Material { youngs_modulus_mpa: 0.1, density_kg_m3: 0.001, poisson_ratio: 0.0, ..Material.steel_304() }
+    solve_modes(mesh, ModalStudy { material, supports: [.Fixed { face: "left" }], count: 4 })?
+}
+
+test "modal cantilever tracks both bending axes and converges to the FEniCS reference band" {
+    let coarse = vibrating_beam(8)?
+    let middle = vibrating_beam(16)?
+    let fine = vibrating_beam(32)?
+    // Euler-Bernoulli beam and the separate 3D linear element computation at Nx = 400.
+    let beam = [2.01925f64, 4.03850, 12.65443, 25.30886]
+    let solid = [2.04991f64, 4.04854, 12.81504, 25.12717]
+    for i in 0u64..4 {
+        let f = fine.modes[i].frequency_hz
+        let b = middle.modes[i].frequency_hz
+        let c = coarse.modes[i].frequency_hz
+        assert f < b && b < c && b - f < 0.25 * (c - b)
+        assert off(f, beam[i]) < 0.012
+        assert off(f, solid[i]) < 0.016
+        assert fine.modes[i].residual <= 1e-6
+        let peak: f64 = 0.0
+        for j in 0..fine.nodes.len() {
+            let p = fine.nodes[j]
+            let u = fine.modes[i].shape[j]
+            if p.x == 0.0 { assert u.length() == 0.0 }
+            if p.x == 20000.0 {
+                if i % 2 == 0 { assert u.y.abs() > 0.95 } else { assert u.z.abs() > 0.95 }
+            }
+            peak = peak.max(u.length())
+        }
+        assert (peak - 1.0).abs() < 1e-12
+    }
+}
+
+priv fn one_corner() -> bw.tet.TetMesh {
+    bw.tet.TetMesh {
+        nodes: [bw.solid.ORIGIN, bw.solid.V3.X, bw.solid.V3.Y, bw.solid.V3.Z]
+        tets: [bw.tet.Tet { a: 0, b: 1, c: 2, d: 3 }]
+        faces: ["base", "other"]
+        skin: [
+            bw.tet.Skin { a: 0, b: 2, c: 1, face: 0 }, bw.tet.Skin { a: 0, b: 1, c: 3, face: 1 }
+            bw.tet.Skin { a: 1, b: 2, c: 3, face: 1 }, bw.tet.Skin { a: 0, b: 3, c: 2, face: 1 }
+        ]
+    }
+}
+
+test "modal TET4 has two identical shear frequencies and one axial frequency" {
+    // Only the apex moves. Its shape function is z, with integral of z squared equal to volume / 10.
+    let mesh = one_corner()
+    let study = ModalStudy { material: metal(), order: .Linear, supports: [.Fixed { face: "base" }], count: 3 }
+    let modes = solve_modes(mesh, study)?.modes
+    let (lambda, mu) = lame_of(study.material)
+    for i in 0u64..3 {
+        let modulus = if i < 2 { mu } else { lambda + 2.0 * mu }
+        let want = (modulus * 1e13 / study.material.density_kg_m3).sqrt() / std.f64.TAU
+        assert off(modes[i].frequency_hz, want) < 1e-12
+        assert modes[i].residual < 1e-12
+        for j in 0..i { assert modes[i].shape[3].dot(modes[j].shape[3]).abs() < 1e-12 }
+    }
+}
+
+test "modal refuses loose parts invalid densities and excessive requests" {
+    let mesh = one_corner()
+    let study = ModalStudy { material: metal(), order: .Linear, supports: [.Fixed { face: "base" }], count: 3 }
+    for i in 0u64..4 {
+        let trial = study.clone()
+        if i == 0 { trial.supports.clear() }
+        if i == 1 { trial.material.density_kg_m3 = 0.0 }
+        if i == 2 { trial.count = 4 }
+        if i == 3 { trial.count = 0 }
+        let _ = solve_modes(mesh, trial) catch { e => {
+            if i == 0 { assert e is .Loose { .. } }
+            if i == 1 { assert e is .BadMaterial { .. } }
+            if i > 1 { assert e is .BadLoad { .. } }
+            continue
+        } }
+        assert false
+    }
+}
+
+test "modal guided rod has the exact quarter-wave 3D longitudinal branch" {
+    // Poisson ratio zero makes u = (sin(k x), 0, 0) exact in 3D. The guides remove bending.
+    // cos(k L) = 0 at the free end. Wave speed sqrt(E / rho) = 5000 m/s.
+    let material = Material { density_kg_m3: 4000.0, youngs_modulus_mpa: 100000.0, poisson_ratio: 0.0, ..metal() }
+    let supports: Vec<Support> = [
+        .Fixed { face: "left" }
+        .Along { face: "front", direction: bw.solid.V3.Y }, .Along { face: "rear", direction: bw.solid.V3.Y }
+        .Along { face: "base", direction: bw.solid.V3.Z }, .Along { face: "top", direction: bw.solid.V3.Z }
+    ]
+    let mesh = bw.tet.TetMesh.block(bw.solid.v3(100.0, 10.0, 10.0), (16, 1, 1))
+    let r = solve_modes(mesh, ModalStudy { material, supports, count: 3 })?
+    for i in 0u64..3 {
+        let odd = (2 * i + 1).to_f64()
+        let m = r.modes[i]
+        assert off(m.frequency_hz, odd * 12500.0) < 0.0001
+        let sign = if m.shape[1].x > 0.0 { 1.0f64 } else { -1.0f64 }
+        for j in 0..r.nodes.len() {
+            let exact = sign * (odd * std.f64.HALF_PI * r.nodes[j].x / 100.0).sin()
+            assert m.shape[j].sub(bw.solid.v3(exact, 0.0, 0.0)).length() < 0.003
+        }
+    }
+}

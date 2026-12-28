@@ -1,0 +1,128 @@
+/// Thermal stress in a restrained bar and a tube whose bore runs hot.
+namespace bw.fea
+
+priv fn even_heat(mesh: bw.tet.TetMesh, c: f64) -> Option<Thermal> {
+    .Some(Thermal { expansion_per_k: 1e-5, reference_c: 20.0, temperature_c: Vec.filled(mesh.nodes.len(), c) })
+}
+
+test "thermal expansion can be free, stopped lengthwise, or combined with a force" {
+    let m = uneven_block(bw.solid.v3(20.0, 8.0, 6.0), (4, 2, 2))
+    for order in [Order.Linear, Order.Quadratic] {
+        let study = StressStudy { material: stiff(), supports: rests(X, Y, Z), loads: [], order, thermal: even_heat(m, 70.0) }
+        let free = solve_stress(m, study)?
+        for i in 0..free.nodes.len() {
+            assert free.moved[i].sub(free.nodes[i].scale(0.0005)).length() < 1e-11
+            assert largest_part(free.stress[i]) < 1e-7
+        }
+        study.loads.push(.Force { face: "right", total: X.scale(4800.0) })
+        let pulled = solve_stress(m, study)?
+        for s in pulled.stress { assert (s.xx - 100.0).abs() < 1e-7 }
+        assert pulled.load.sub(X.scale(4800.0)).length() < 1e-8 && pulled.load.add(pulled.reaction).length() < 1e-6
+        study.loads.clear()
+        study.supports.push(.Along { face: "right", direction: X })
+        for (c, stress) in [(70.0f64, -105.0f64), (-30.0f64, 105.0f64)] {
+            study.thermal = even_heat(m, c)
+            let held = solve_stress(m, study)?
+            for s in held.stress {
+                assert (s.xx - stress).abs() < 1e-7 && s.yy.abs() < 1e-7 && s.zz.abs() < 1e-7
+            }
+            assert held.load.length() == 0.0 && held.reaction.length() < 1e-6
+            assert held.grips[3].force.sub(X.scale(48.0 * stress)).length() < 1e-6
+            provide { std.tasks.PoolTasks } { assert differ(solve_stress_parallel(m, study)?, held) < 1e-8 }
+        }
+    }
+}
+
+test "thermal pressure in a confined solid is hydrostatic even on curved elements" {
+    let m = warped_block()
+    let r = solve_stress(m, StressStudy {
+        material: stiff(), supports: [.Fixed { face: name.clone() } for name in m.faces], loads: [], thermal: even_heat(m, 70.0)
+    })?
+    assert r.most_moved.value < 1e-11 && r.most_stressed.value < 1e-7
+    assert (r.most_squeezed.value + 262.5).abs() < 1e-7 && (r.most_pulled.value + 262.5).abs() < 1e-7
+}
+
+test "thermal expansion of one side alone carries compression across a bond between different meshes" {
+    // Zero Poisson's ratio. Half the length heats and the ends cannot move. Constrain both transverse
+    // strains too, so there is no displacement jump on the interface at any height.
+    let a = placed(uneven_block(bw.solid.v3(12.0, 8.0, 6.0), (3, 2, 2)), "a", bw.solid.ORIGIN)
+    let b = placed(uneven_block(bw.solid.v3(12.0, 8.0, 6.0), (3, 3, 2)), "b", X.scale(12.0))
+    let mat = Material { poisson_ratio: 0.0, ..stiff() }
+    let held: Vec<Support> = [.Along { face: "a left", direction: X }, .Along { face: "b right", direction: X }]
+    for name in ["a", "b"] {
+        for face in ["front", "rear"] { held.push(.Along { face: "$name $face", direction: Y }) }
+        for face in ["base", "top"] { held.push(.Along { face: "$name $face", direction: Z }) }
+    }
+    let study = StressStudy {
+        material: mat.clone(), joined: [JoinedPart { thermal: even_heat(b, 70.0), mesh: b, material: mat }]
+        supports: held, loads: [], bonds: [Bond { a: "a right", b: "b left" }]
+    }
+    let r = solve_stress(a, study)?
+    assert (r.joints[0].pressure - 52.5).abs() < 1e-6 && r.joints[0].sheared < 1e-6
+    for s in r.stress { assert (s.xx + 52.5).abs() < 1e-6 }
+    assert r.grips[0].force.sub(X.scale(52.5 * 48.0)).length() < 1e-5
+}
+
+test "thermal field must cover all original nodes and be finite" {
+    let mesh = bw.tet.TetMesh.block(bw.solid.v3(8.0, 8.0, 8.0), (1, 1, 1))
+    for ts in [Vec.filled(7u64, 30.0f64), Vec.filled(8u64, std.f64.INFINITY)] {
+        let study = StressStudy {
+            material: stiff(), supports: rests(X, Y, Z), loads: []
+            thermal: .Some(Thermal { expansion_per_k: 1e-5, reference_c: 20.0, temperature_c: ts.clone() })
+        }
+        assert (try solve_stress(mesh, study)).err() is .Some(.BadLoad(_))
+    }
+}
+
+/// Nowacki's thick cylinder, as in the FLAC3D verification example. In mm and MPa, with the axis along Z.
+priv fn hot_bore(m: bw.tet.TetMesh, move temperatures: Vec<f64>) -> StressResult fails { StressError } {
+    let (bulk, shear) = (48000.0f64, 28000.0f64)
+    let mat = Material {
+        name: "cylinder", youngs_modulus_mpa: 9.0 * bulk * shear / (3.0 * bulk + shear)
+        poisson_ratio: (3.0 * bulk - 2.0 * shear) / (6.0 * bulk + 2.0 * shear), density_kg_m3: 2000.0, ..metal()
+    }
+    solve_stress(m, StressStudy {
+        material: mat, loads: [], thermal: .Some(Thermal { expansion_per_k: 5.4e-6, reference_c: 0.0, temperature_c: temperatures })
+        supports: [
+            .Along { face: "front", direction: Y }, .Along { face: "rear", direction: X }
+            .Along { face: "base", direction: Z }, .Along { face: "top", direction: Z }
+        ]
+    })?
+}
+
+/// Exact radial, hoop and axial stresses. The scale m G T_a uses the prescribed bulk and shear moduli.
+priv fn nowacki(r: f64) -> bw.solid.V3 {
+    let scale = -3.0f64 * 48000.0 * 5.4e-6 * 28000.0 * 100.0 / (48000.0 + 4.0 * 28000.0 / 3.0)
+    let nu = (3.0f64 * 48.0 - 2.0 * 28.0) / (6.0 * 48.0 + 2.0 * 28.0)
+    let q = 2000.0 / r
+    let d = 2.0f64.ln()
+    bw.solid.v3(q.ln() / d - (q * q - 1.0) / 3.0, (q.ln() - 1.0) / d + (q * q + 1.0) / 3.0, (2.0 * q.ln() - nu) / d + 2.0 * nu / 3.0).scale(scale)
+}
+
+priv fn radius_of(p: bw.solid.V3) -> f64 { (p.x * p.x + p.y * p.y).sqrt() }
+
+test "thermal stresses in Nowacki's hollow cylinder converge to the radial, hoop and axial profiles" {
+    let coarse = bw.solid.ORIGIN
+    for n in [6u64, 12u64] {
+        let m = quarter_tube(1000.0, 2000.0, 100.0, (n, n * 3, 1))
+        let r = hot_bore(m, [100.0 * (2000.0 / radius_of(p)).ln() / 2.0f64.ln() for p in m.nodes])?
+        let (err, peak) = (bw.solid.ORIGIN, bw.solid.ORIGIN)
+        for i in 0..m.nodes.len() {
+            let p = m.nodes[i]
+            let s = r.stress[i]
+            let radial = bw.solid.v3(p.x, p.y, 0.0).unit()
+            let t = Z.cross(radial)
+            let target = nowacki(radius_of(p))
+            let delta = bw.solid.v3(s.across(radial).dot(radial), s.across(t).dot(t), s.zz).sub(target)
+            err = bw.solid.v3(err.x.max(delta.x.abs()), err.y.max(delta.y.abs()), err.z.max(delta.z.abs()))
+            peak = bw.solid.v3(peak.x.max(target.x.abs()), peak.y.max(target.y.abs()), peak.z.max(target.z.abs()))
+        }
+        // Worst error over all corner nodes divided by that component's largest absolute reference value.
+        let relative = bw.solid.v3(err.x / peak.x, err.y / peak.y, err.z / peak.z)
+        if n == 6 { coarse = relative } else {
+            assert relative.x < 0.02 && relative.y < 0.005 && relative.z < 0.001
+            assert relative.x < coarse.x * 0.5 && relative.y < coarse.y * 0.5 && relative.z < coarse.z * 0.75
+            assert off(r.stress[0].yy, -31.2296360317) < 0.005 && off(r.stress[0].zz, -45.9647906128) < 0.001
+        }
+    }
+}

@@ -10,6 +10,8 @@
 - **Moment / Torque:** `N·mm` (`n_mm`)
 - **Stress / Modulus:** Megapascals (`MPa` = `N/mm²`, `mpa`)
 - **Density:** `kg/m³` (`kg_m3`)
+- **Heat** — temperature in °C, expansion in 1/K, conductivity in W/(m K), convection coefficient in W/(m² K), surface flux in W/m², volume source in W/m³
+- **Vibration** — frequency in Hz, mode shapes scaled to unit peak displacement
 - **Flow** — dynamic viscosity in Pa·s (`viscosity_pa_s`), pressure in Pa (`pa`), pressure drop per metre in Pa/m (`gradient_pa_m`), velocity in m/s (`m_s`), flow rate in m³/s (`flow_m3_s`)
 - **Mass:** grams (`g`, `grams`)
 - **Angles:** radians (`rad`) in solvers; degrees (`deg`) explicitly suffixed in DFM options
@@ -17,6 +19,9 @@
 ## Core Domain Nouns
 - `Solid` — Closed triangle mesh in which every triangle names its true `Surface`
 - `Surface` — Named plane, cylinder, cone, ball, ring or free form that triangles lie on
+- `Spline` — Clamped rational B-spline profile in 3D
+- `Nurbs` — Editable freeform surface with a rectangular control net, knots and optional weights
+- `Border` — One of the four edges of an untrimmed parametric surface
 - `Patch` — Smooth surface of cubic pieces that a free form follows
 - `Brep` — A solid as its true faces, edges and corners, without facets; made by `bw.step.trace`
 - `PatchRow` — A ball round some joints of a patch, by which a search passes over what is too far away

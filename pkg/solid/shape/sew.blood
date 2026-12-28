@@ -1,0 +1,223 @@
+/// Join complete NURBS faces into a solid. Inspect the edges of an open polysurface first to find gaps and ambiguous seams.
+namespace bw.solid
+
+@derive(Copy, Eq)
+pub struct FaceEdge { pub face: u64, pub edge: Border }
+
+/// A shared boundary, and whether increasing parameters run opposite ways.
+@derive(Copy)
+pub struct SurfaceJoin { pub a: FaceEdge, pub b: FaceEdge, pub reversed: bool }
+
+/// Topology of untrimmed surfaces, identified by input order. An edge without a mate is naked.
+/// More than one possible mate is ambiguous. Both prevent sewing.
+pub struct SurfaceEdges {
+    pub joins: Vec<SurfaceJoin>
+    pub naked: Vec<FaceEdge>
+    pub ambiguous: Vec<FaceEdge>
+}
+
+priv struct SewFace { patch: Patch, name: str }
+
+priv fn sheets(faces: Vec<(str, Nurbs)>) -> Vec<SewFace> fails { Error } {
+    if faces.is_empty() || faces.len() > 256 { fail seam_error("supply 1 to 256 named surfaces") }
+    let out: Vec<SewFace> = []
+    for (name, s) in faces {
+        if name.trim().is_empty() || out.any({ f => f.name == name }) { fail seam_error("each surface needs a unique, nonempty name") }
+        out.push(SewFace { name: name.clone(), patch: s.patch()? })
+    }
+    out
+}
+
+/// Include every boundary of every span, also when reversed. The same fractions on every edge
+/// keep the mesh conforming even if a neighbour has more knots or needs more subdivisions.
+priv fn fractions(all: Vec<SewFace>, tolerance: Option<f64>) -> Vec<f64> fails { Error } {
+    let cuts: Vec<f64> = [0.0, 1.0]
+    for s in all {
+        let p = s.patch
+        let (a, b) = if tolerance is .Some(t) { p.steps(t)? } else { (1u64, 1u64) }
+        for (knots, n) in [(p.us.clone(), a), (p.vs.clone(), b)] {
+            let width = knots[knots.len()-1] - knots[0]
+            if n * (knots.len()-1) > 4096 { fail seam_error("too many divisions to sew, simplify the surface") }
+            for i in 0..knots.len()-1 {
+                for j in 0..n {
+                    let x = knots[i] - knots[0] + (knots[i+1] - knots[i]) * j.to_f64() / n.to_f64()
+                    let f = x / width
+                    cuts.push(f)
+                    cuts.push(1.0 - f)
+                }
+            }
+        }
+    }
+    cuts.sort()
+    let grid: Vec<f64> = [0.0]
+    for t in cuts { if t > grid[grid.len()-1] + 1e-13 && t < 1.0 - 1e-13 { grid.push(t) } }
+    grid.push(1.0)
+    for i in 0..grid.len() {
+        if (grid[i] + grid[grid.len()-1-i] - 1.0).abs() > 1e-12 { fail seam_error("the seam grid is ill-conditioned") }
+    }
+    grid
+}
+
+priv fn on_sheet(p: Patch, u: f64, v: f64) -> V3 {
+    p.at(p.us[0] + u * (p.us[p.us.len()-1] - p.us[0]), p.vs[0] + v * (p.vs[p.vs.len()-1] - p.vs[0])).p
+}
+
+priv fn on_border(p: Patch, e: Border, t: f64) -> V3 {
+    let end = if e.high_end() { 1.0f64 } else { 0.0f64 }
+    if e.across_u() { on_sheet(p, end, t) } else { on_sheet(p, t, end) }
+}
+
+/// On each shared interval the difference of the two boundaries is cubic. Recover its four
+/// Bernstein coefficients from evaluations at thirds. The convex hull bounds the entire gap.
+priv fn matches(p: Patch, x: Border, q: Patch, y: Border, reversed: bool, grid: Vec<f64>, gap: f64) -> bool {
+    let d: [V3; 4] = [ORIGIN, ORIGIN, ORIGIN, ORIGIN]
+    for i in 1..grid.len() {
+        for k in 0u64..4 {
+            let t = grid[i-1] + (grid[i] - grid[i-1]) * k.to_f64() / 3.0
+            d[k] = on_border(p, x, t).sub(on_border(q, y, if reversed { 1.0-t } else { t }))
+            if !(d[k].length() <= gap) { return false }
+        }
+        let a = d[1].scale(27.0).sub(d[0].scale(8.0)).sub(d[3])
+        let b = d[2].scale(27.0).sub(d[3].scale(8.0)).sub(d[0])
+        if !(a.scale(2.0).sub(b).length() <= 18.0*gap && b.scale(2.0).sub(a).length() <= 18.0*gap) { return false }
+    }
+    true
+}
+
+priv fn links_of(all: Vec<SewFace>, grid: Vec<f64>, gap: f64) -> SurfaceEdges fails { Error } {
+    if !(gap > 0.0 && gap.is_finite()) { fail seam_error("edge gap must be finite and positive in mm") }
+    let edges: Vec<FaceEdge> = []
+    let starts: Vec<V3> = []
+    let ends: Vec<V3> = []
+    for face in 0..all.len() {
+        for edge in [Border.UMin, .UMax, .VMin, .VMax] {
+            edges.push(FaceEdge { face, edge })
+            starts.push(on_border(all[face].patch, edge, 0.0))
+            ends.push(on_border(all[face].patch, edge, 1.0))
+        }
+    }
+    let count = Vec.filled<u64>(edges.len(), 0)
+    let out = SurfaceEdges { joins: [], naked: [], ambiguous: [] }
+    for i in 0..edges.len() { for j in i+1..edges.len() {
+        let (a, b) = (edges[i], edges[j])
+        if a.face == b.face { continue }
+        for reversed in [false, true] {
+            let (lo, hi) = if reversed { (ends[j], starts[j]) } else { (starts[j], ends[j]) }
+            if starts[i].sub(lo).length() > gap || ends[i].sub(hi).length() > gap { continue }
+            if matches(all[a.face].patch, a.edge, all[b.face].patch, b.edge, reversed, grid, gap) {
+                count[i] += 1
+                count[j] += 1
+                out.joins.push(SurfaceJoin { a, b, reversed })
+            }
+        }
+    } }
+    for i in 0..edges.len() {
+        if count[i] == 0 { out.naked.push(edges[i]) }
+        if count[i] > 1 { out.ambiguous.push(edges[i]) }
+    }
+    out
+}
+
+/// Find naked and non-manifold edges before sewing a NURBS polysurface. Compares the cubic
+/// representations over the full edge, allowing reversed or rescaled parameter domains.
+pub fn surface_edges(faces: Vec<(str, Nurbs)>, gap_mm: f64 = 1e-5) -> SurfaceEdges fails { Error } {
+    let all = sheets(faces)?
+    links_of(all, fractions(all, .None)?, gap_mm)?
+}
+
+/// Traversing a face counter-clockwise goes along +v at UMax and +u at VMin.
+priv fn positive_edge(e: Border) -> bool { e == .UMax || e == .VMin }
+
+priv fn turn_faces(joins: Vec<SurfaceJoin>, n: u64) -> Vec<bool> fails { Error } {
+    let seen = Vec.filled<bool>(n, false)
+    let flip = Vec.filled<bool>(n, false)
+    seen[0] = true
+    let todo: Vec<u64> = [0]
+    while !todo.is_empty() {
+        let i = todo.pop() ?? 0
+        for j in joins {
+            if j.a.face != i && j.b.face != i { continue }
+            let next = if j.a.face == i { j.b.face } else { j.a.face }
+            let same = positive_edge(j.a.edge) == positive_edge(j.b.edge)
+            let turn = flip[i] != (same != j.reversed)
+            if !seen[next] {
+                seen[next] = true
+                flip[next] = turn
+                todo.push(next)
+            } else if flip[next] != turn { fail seam_error("cannot consistently orient these faces") }
+        }
+    }
+    if seen.contains(false) { fail seam_error("sew one connected shell at a time") }
+    flip
+}
+
+priv fn border_index(e: FaceEdge, n: u64, k: u64) -> u64 {
+    let last = if e.edge.high_end() { n-1 } else { 0 }
+    e.face*n*n + (if e.edge.across_u() { last*n+k } else { k*n+last })
+}
+
+priv fn sew_root(parent: Vec<u64>, i: u64) -> u64 {
+    let k = i
+    while parent[k] != k { k = parent[k] }
+    k
+}
+
+/// Sew named NURBS surfaces into one closed solid, preserving face names. The whole of each edge must
+/// pair with one neighbouring edge at equal or reversed fractions of their parameter ranges. No T junctions,
+/// trims, collapsed edges or periodic self-seams. Refuses open, ambiguous or intersecting meshes.
+/// Mesh tolerance is in mm. Mating cubic boundaries must agree within 0.00001 mm.
+pub fn sew(faces: Vec<(str, Nurbs)>, tolerance: f64 = 0.02) -> Solid needs { std.tasks.Tasks } fails { Error } {
+    if !(tolerance >= 0.0001 && tolerance.is_finite()) { fail seam_error("mesh tolerance must be finite and at least 0.0001 mm") }
+    let all = sheets(faces)?
+    let grid = fractions(all, .Some(tolerance - 0.000011))?
+    let n = grid.len()
+    let size = n*n*all.len()
+    if size > 500000 { fail seam_error("too many points on the shared mesh, simplify or increase tolerance") }
+    let links = links_of(all, grid, 1e-5)?
+    if !links.ambiguous.is_empty() {
+        let e = links.ambiguous[0]
+        fail seam_error("${all[e.face].name} ${e.edge} has multiple neighbours")
+    }
+    if !links.naked.is_empty() {
+        let e = links.naked[0]
+        fail seam_error("${all[e.face].name} ${e.edge} has no matching edge")
+    }
+    let flip = turn_faces(links.joins, all.len())?
+    let parent: Vec<u64> = [i for i in 0..size]
+    for j in links.joins { for k in 0..n {
+        let a = sew_root(parent, border_index(j.a, n, k))
+        let b = sew_root(parent, border_index(j.b, n, if j.reversed { n-1-k } else { k }))
+        parent[std.num.max(a,b)] = std.num.min(a,b)
+    } }
+    let out = Solid { verts: [], tris: [], face: [], faces: [] }
+    let place: Vec<u64> = []
+    for face in 0..all.len() {
+        let s = all[face]
+        out.faces.push(Surface { name: s.name.clone(), kind: .Free, patch: .Some(s.patch.clone()) })
+        for u in grid { for v in grid {
+            let i = place.len()
+            let root = sew_root(parent, i)
+            let p = on_sheet(s.patch, u, v)
+            if i == root {
+                place.push(out.verts.len())
+                out.verts.push(p)
+            } else {
+                if !(p.sub(out.verts[place[root]]).length() <= 1e-5) { fail seam_error("shared corner on ${s.name} exceeds the edge tolerance") }
+                place.push(place[root])
+            }
+        } }
+        for i in 0..n-1 { for j in 0..n-1 {
+            let k = face*n*n + i*n + j
+            let (a, c) = (place[k], place[k+n+1])
+            let (b, d) = if flip[face] { (place[k+1], place[k+n]) } else { (place[k+n], place[k+1]) }
+            out.tris.push(Tri { a, b, c })
+            out.tris.push(Tri { a, b: c, c: d })
+            out.face.push(face)
+            out.face.push(face)
+        } }
+    }
+    if out.mesh().volume() < 0.0 { for t in mut out.tris { t = Tri { a: t.a, b: t.c, c: t.b } } }
+    let health = out.inspect()
+    if !health.sound || health.bodies != 1 || health.touches != 0 { fail seam_error("sewn surface does not enclose one sound body, check folds and crossings") }
+    out
+}

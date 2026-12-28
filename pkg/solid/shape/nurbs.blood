@@ -1,0 +1,338 @@
+/// NURBS surfaces built from a control net. Edit the net, insert knots without changing shape, or split off a region.
+/// Keep this definition for further edits. A solid made from it uses the usual Bloodworks cubic patches.
+namespace bw.solid
+
+@derive(Copy, Eq)
+pub enum Param { U, V }
+
+/// Clamped B-spline knots in full notation: repeat both ends degree + 1 times. Degrees 1 through 3.
+pub struct Knots { pub degree: u64, pub values: Vec<f64> }
+
+/// Number of controls along this direction. Zero for an incomplete vector.
+pub fn Knots.count(k: Knots) -> u64 {
+    if k.values.len() <= k.degree { 0 } else { k.values.len() - k.degree - 1 }
+}
+
+pub fn Knots.low(k: Knots) -> f64 requires !k.values.is_empty() { k.values[0] }
+pub fn Knots.high(k: Knots) -> f64 requires !k.values.is_empty() { k.values[k.values.len() - 1] }
+
+/// Even spans on [0, 1], including a single Bezier span when count = degree + 1.
+pub fn Knots.uniform(degree: u64, count: u64) -> Knots fails { Error } {
+    if degree < 1 || degree > 3 || count <= degree || count > 100000 {
+        fail shapes_bad("NURBS: degree must be 1 to 3 and control count must exceed it, at most 100000")
+    }
+    let values = Vec.filled<f64>(degree, 0.0)
+    for i in 0..count - degree + 1 { values.push(i.to_f64() / (count - degree).to_f64()) }
+    for _ in 0..degree { values.push(1.0) }
+    Knots { degree, values }
+}
+
+priv fn Knots.check(k: Knots, axis: str) fails { Error } {
+    let p = k.degree
+    if p < 1 || p > 3 || k.count() <= p { fail shapes_bad("NURBS $axis: need degree 1 to 3 and at least twice degree + 2 knots") }
+    let width = k.high() - k.low()
+    if !(width > 0.0 && width.is_finite()) { fail shapes_bad("NURBS $axis: knots must span a finite interval") }
+    let run: u64 = 0
+    for i in 0..k.values.len() {
+        let x = k.values[i]
+        if !x.is_finite() || (i > 0 && x < k.values[i - 1]) { fail shapes_bad("NURBS $axis: knots must be finite and increasing or equal") }
+        if (i <= p && x != k.low()) || (i >= k.count() && x != k.high()) {
+            fail shapes_bad("NURBS $axis: repeat each end ${p + 1} times")
+        }
+        run = if i > 0 && x == k.values[i - 1] { run + 1 } else { 1 }
+        if run > p + 1 || (run > p && x != k.low() && x != k.high()) { fail shapes_bad("NURBS $axis: too many copies of knot $x") }
+    }
+}
+
+/// An editable freeform NURBS surface (non-uniform rational B-spline). The point at (i, j) is net[i * v.count() + j], in mm.
+/// Use ordinary Cartesian controls. An empty weights vector means all weights equal one.
+pub struct Nurbs { pub u: Knots, pub v: Knots, pub net: Vec<V3>, pub weights: Vec<f64> = [] }
+
+pub fn Nurbs.check(s: Nurbs) fails { Error } {
+    s.u.check("u")?
+    s.v.check("v")?
+    if s.net.len() != s.u.count() * s.v.count() { fail shapes_bad("NURBS: expected ${s.u.count()} rows of ${s.v.count()} points") }
+    if !s.weights.is_empty() && s.weights.len() != s.net.len() { fail shapes_bad("NURBS: need one weight per point or none") }
+    for w in s.weights { if !(w > 0.0 && w.is_finite()) { fail shapes_bad("NURBS: weights must be finite and positive") } }
+    for p in s.net {
+        if !(p.x.abs() < SHAPES_FAR && p.y.abs() < SHAPES_FAR && p.z.abs() < SHAPES_FAR) {
+            fail shapes_bad("NURBS: give finite control points in mm within 100 m of the origin")
+        }
+    }
+}
+
+fn Knots.span(k: Knots, x: f64) -> u64 {
+    if x == k.high() { return k.count() - 1 }
+    std.slice.partition_point(k.values, { t => t <= x }) - 1
+}
+
+@derive(Copy)
+priv struct Basis { value: f64 = 0.0, first: f64 = 0.0, second: f64 = 0.0 }
+
+/// The nonzero basis functions of one span. Differentiate the Cox-de Boor recurrence itself.
+/// An explicit span selects the correct one-sided derivative at a repeated knot.
+priv fn Knots.basis(k: Knots, x: f64, span: u64) -> [Basis; 4] {
+    let out = [Basis { value: 1.0 }, Basis {}, Basis {}, Basis {}]
+    for d in 1..k.degree + 1 {
+        let carry = Basis {}
+        for j in 0..d {
+            let a = k.values[span + 1 + j - d]
+            let b = k.values[span + 1 + j]
+            let by = 1.0 / (b - a)
+            let r = out[j]
+            let right = Basis {
+                value: r.value * (x - a) * by
+                first: (r.first * (x - a) + r.value) * by
+                second: (r.second * (x - a) + 2.0 * r.first) * by
+            }
+            out[j] = Basis {
+                value: carry.value + r.value * (b - x) * by
+                first: carry.first + (r.first * (b - x) - r.value) * by
+                second: carry.second + (r.second * (b - x) - 2.0 * r.first) * by
+            }
+            carry = right
+        }
+        out[d] = carry
+    }
+    out
+}
+
+@derive(Copy)
+struct Weighted { xyz: V3 = ORIGIN, w: f64 = 0.0 }
+
+priv fn Weighted.add(mut a: Weighted, p: V3, by: f64) {
+    a.xyz = a.xyz.add(p.scale(by))
+    a.w += by
+}
+
+struct Jet { p: V3, du: V3, dv: V3, duu: V3, dvv: V3, duv: V3 }
+
+priv fn Nurbs.weight(s: Nurbs, k: u64) -> f64 { if s.weights.is_empty() { 1.0 } else { s.weights[k] } }
+
+/// Derivatives of (w p, w) before division by w.
+struct Lift { p: Weighted, u: Weighted, v: Weighted, uu: Weighted, vv: Weighted, uv: Weighted }
+
+fn Nurbs.lift(s: Nurbs, u: f64, v: f64, i: u64, j: u64) -> Lift {
+    let a = s.u.basis(u, i)
+    let b = s.v.basis(v, j)
+    let h = Lift { p: Weighted {}, u: Weighted {}, v: Weighted {}, uu: Weighted {}, vv: Weighted {}, uv: Weighted {} }
+    for m in 0..s.u.degree + 1 {
+        for n in 0..s.v.degree + 1 {
+            let k = (i - s.u.degree + m) * s.v.count() + j - s.v.degree + n
+            let w = s.weight(k)
+            let p = s.net[k]
+            h.p.add(p, w * a[m].value * b[n].value)
+            h.u.add(p, w * a[m].first * b[n].value)
+            h.v.add(p, w * a[m].value * b[n].first)
+            h.uu.add(p, w * a[m].second * b[n].value)
+            h.vv.add(p, w * a[m].value * b[n].second)
+            h.uv.add(p, w * a[m].first * b[n].first)
+        }
+    }
+    h
+}
+
+fn Lift.project(h: Lift) -> Jet fails { Error } {
+    let f = 1.0 / h.p.w
+    let p = h.p.xyz.scale(f)
+    let du = h.u.xyz.sub(p.scale(h.u.w)).scale(f)
+    let dv = h.v.xyz.sub(p.scale(h.v.w)).scale(f)
+    let duu = h.uu.xyz.sub(p.scale(h.uu.w)).sub(du.scale(2.0*h.u.w)).scale(f)
+    let dvv = h.vv.xyz.sub(p.scale(h.vv.w)).sub(dv.scale(2.0*h.v.w)).scale(f)
+    let duv = h.uv.xyz.sub(p.scale(h.uv.w)).sub(du.scale(h.v.w)).sub(dv.scale(h.u.w)).scale(f)
+    for q in [p, du, dv, duu, dvv, duv] {
+        if !q.dot(q).is_finite() { fail shapes_bad("NURBS: weights or knot spacing exceed numerical range") }
+    }
+    Jet { p, du, dv, duu, dvv, duv }
+}
+
+fn Nurbs.jet(s: Nurbs, u: f64, v: f64) -> Jet fails { Error } {
+    s.check()?
+    if !(u >= s.u.low() && u <= s.u.high() && v >= s.v.low() && v <= s.v.high()) { fail shapes_bad("NURBS: point outside the knot domain") }
+    s.lift(u, v, s.u.span(u), s.v.span(v)).project()?
+}
+
+/// Exact rational position and partial derivatives. At an interior knot the right side is used.
+pub fn Nurbs.at(s: Nurbs, u: f64, v: f64) -> PatchSpot fails { Error } {
+    let q = s.jet(u, v)?
+    PatchSpot { p: q.p, du: q.du, dv: q.dv }
+}
+
+/// Replace one control point, optionally reweighting it.
+pub fn Nurbs.edited(s: Nurbs, i: u64, j: u64, point: V3, weight: Option<f64> = .None) -> Nurbs fails { Error } {
+    s.check()?
+    if i >= s.u.count() || j >= s.v.count() { fail shapes_bad("NURBS: control index outside the net") }
+    let out = s.clone()
+    let k = i * s.v.count() + j
+    out.net[k] = point
+    if weight is .Some(w) {
+        if out.weights.is_empty() { out.weights = Vec.filled(out.net.len(), 1.0) }
+        out.weights[k] = w
+    }
+    out.check()?
+    out
+}
+
+priv fn Nurbs.transposed(s: Nurbs) -> Nurbs {
+    let t = Nurbs { u: s.v.clone(), v: s.u.clone(), net: [] }
+    for j in 0..s.v.count() { for i in 0..s.u.count() {
+        let k = i * s.v.count() + j
+        t.net.push(s.net[k])
+        if !s.weights.is_empty() { t.weights.push(s.weights[k]) }
+    } }
+    t
+}
+
+priv fn Knots.multiplicity(k: Knots, x: f64) -> u64 fails { Error } {
+    if !(x > k.low() && x < k.high()) { fail shapes_bad("NURBS: knot must be strictly inside the domain") }
+    let n: u64 = 0
+    for t in k.values { if t == x { n += 1 } }
+    n
+}
+
+/// Refine the net without changing the surface. Blends the weighted controls in four dimensions.
+pub fn Nurbs.insert(s: Nurbs, along: Param, knot: f64) -> Nurbs fails { Error } {
+    s.check()?
+    if along == .V { return s.transposed().insert(.U, knot)?.transposed() }
+    let times = s.u.multiplicity(knot)?
+    if times >= s.u.degree { fail shapes_bad("NURBS: this knot already has full multiplicity") }
+    let k = s.u.span(knot)
+    let out = Nurbs { u: Knots { degree: s.u.degree, values: [] }, v: s.v.clone(), net: [] }
+    for i in 0..s.u.values.len() {
+        out.u.values.push(s.u.values[i])
+        if i == k { out.u.values.push(knot) }
+    }
+    let row = s.v.count()
+    for i in 0..s.u.count() + 1 {
+        let next = i > k - times
+        let blend = !next && i > k - s.u.degree
+        for j in 0..row {
+            let a = if next { (i - 1) * row + j } else { i * row + j }
+            let w = s.weight(a)
+            let point = s.net[a]
+            if blend {
+                let t = (knot - s.u.values[i]) / (s.u.values[i + s.u.degree] - s.u.values[i])
+                let left = (1.0 - t) * s.weight(a - row)
+                let right = t * w
+                w = left + right
+                point = s.net[a - row].scale(left / w).add(point.scale(right / w))
+            }
+            out.net.push(point)
+            if !s.weights.is_empty() { out.weights.push(w) }
+        }
+    }
+    out.check()?
+    out
+}
+
+/// Two surfaces sharing the cut row and keeping their original parameter ranges.
+pub fn Nurbs.split(s: Nurbs, along: Param, knot: f64) -> (Nurbs, Nurbs) fails { Error } {
+    s.check()?
+    if along == .V {
+        let (a, b) = s.transposed().split(.U, knot)?
+        return (a.transposed(), b.transposed())
+    }
+    let t = s.clone()
+    for _ in s.u.multiplicity(knot)?..s.u.degree { t = t.insert(.U, knot)? }
+    let row = t.v.count()
+    let end = t.u.span(knot)
+    let shared = end - t.u.degree
+    let a = Nurbs { u: Knots { degree: t.u.degree, values: t.u.values[0..end + 1].to_vec() }, v: t.v.clone(), net: t.net[0..(shared+1)*row].to_vec() }
+    a.u.values.push(knot)
+    let b = Nurbs { u: Knots { degree: t.u.degree, values: [knot] }, v: t.v.clone(), net: t.net[shared*row..t.net.len()].to_vec() }
+    for i in shared + 1..t.u.values.len() { b.u.values.push(t.u.values[i]) }
+    if !t.weights.is_empty() {
+        a.weights = t.weights[0..(shared+1)*row].to_vec()
+        b.weights = t.weights[shared*row..t.weights.len()].to_vec()
+    }
+    (a, b)
+}
+
+/// A rational B-spline profile in 3D. Make a ruled surface between two profiles or a smooth loft through three or four.
+pub struct Spline { pub knots: Knots, pub points: Vec<V3>, pub weights: Vec<f64> = [] }
+
+priv fn Spline.check(c: Spline) fails { Error } {
+    c.knots.check("profile")?
+    if c.points.len() != c.knots.count() || (!c.weights.is_empty() && c.weights.len() != c.points.len()) {
+        fail shapes_bad("NURBS profile: need one point per control and one weight per point or none")
+    }
+    for p in c.points { shapes_need([shapes_point_fault("NURBS profile", "point", p)])? }
+    for w in c.weights { if !(w > 0.0 && w.is_finite()) { fail shapes_bad("NURBS profile: use finite positive weights") } }
+}
+
+priv fn Spline.control(c: Spline, i: u64) -> Weighted {
+    let w = if c.weights.is_empty() { 1.0f64 } else { c.weights[i] }
+    Weighted { xyz: c.points[i].scale(w), w }
+}
+
+pub fn Spline.at(c: Spline, t: f64) -> V3 fails { Error } {
+    c.check()?
+    if !(t >= c.knots.low() && t <= c.knots.high()) { fail shapes_bad("NURBS profile: parameter outside the knot domain") }
+    let span = c.knots.span(t)
+    let basis = c.knots.basis(t, span)
+    let h = Weighted {}
+    for i in 0..c.knots.degree+1 {
+        let q = c.control(span - c.knots.degree + i)
+        h.xyz = h.xyz.add(q.xyz.scale(basis[i].value))
+        h.w += q.w * basis[i].value
+    }
+    let p = h.xyz.scale(1.0 / h.w)
+    if !p.dot(p).is_finite() { fail shapes_bad("NURBS profile: weights exceed numerical range") }
+    p
+}
+
+/// Extract an exact isocurve at fixed u or v. Use an endpoint to duplicate an edge for the next surface.
+pub fn Nurbs.isocurve(s: Nurbs, fixed: Param, t: f64) -> Spline fails { Error } {
+    s.check()?
+    if fixed == .V { return s.transposed().isocurve(.U, t)? }
+    if !(t >= s.u.low() && t <= s.u.high()) { fail shapes_bad("NURBS: isocurve outside the knot domain") }
+    let span = s.u.span(t)
+    let basis = s.u.basis(t, span)
+    let out = Spline { knots: s.v.clone(), points: [] }
+    for j in 0..s.v.count() {
+        let h = Weighted {}
+        for i in 0..s.u.degree+1 {
+            let k = (span - s.u.degree + i) * s.v.count() + j
+            h.add(s.net[k], basis[i].value * s.weight(k))
+        }
+        out.points.push(h.xyz.scale(1.0 / h.w))
+        if !s.weights.is_empty() { out.weights.push(h.w) }
+    }
+    out.check()?
+    out
+}
+
+/// A ruled loft through two curves, quadratic through three or cubic through four, at equally spaced
+/// v stations from 0 to 1. Give profiles in the same direction with the same full u knot vector.
+/// Interpolates in homogeneous coordinates. Rejects a fit that needs nonpositive control weights.
+pub fn Nurbs.loft(profiles: Vec<Spline>) -> Nurbs fails { Error } {
+    let n = profiles.len()
+    if n < 2 || n > 4 { fail shapes_bad("loft through two to four profiles") }
+    let u = profiles[0].knots.clone()
+    for c in profiles {
+        c.check()?
+        if c.knots.degree != u.degree || c.knots.values != u.values { fail shapes_bad("loft profiles must share their degree and knots") }
+    }
+    let rational = profiles.any({ c => !c.weights.is_empty() })
+    let out = Nurbs { u, v: Knots.uniform(n-1, n)?, net: [] }
+    for i in 0..out.u.count() {
+        for j in 0..n {
+            let p = profiles[j].control(i)
+            if j > 0 && j+1 < n {
+                // Inverse of the Bernstein collocation matrix at 0, 1/(n-1), ..., 1.
+                let coeff: Vec<f64> = if n == 3 { [-0.5, 2.0, -0.5] } else { [-5.0/6.0, 3.0, -1.5, 1.0/3.0] }
+                p = Weighted {}
+                for k in 0..n {
+                    let q = profiles[if j == 1 { k } else { n-1-k }].control(i)
+                    p.xyz = p.xyz.add(q.xyz.scale(coeff[k]))
+                    p.w += q.w*coeff[k]
+                }
+            }
+            if !(p.w > 0.0 && p.w.is_finite()) { fail shapes_bad("loft needs nonpositive or nonfinite weights, split it into shorter lofts") }
+            out.net.push(p.xyz.scale(1.0/p.w))
+            if rational { out.weights.push(p.w) }
+        }
+    }
+    out.check()?
+    out
+}

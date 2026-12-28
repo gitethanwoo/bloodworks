@@ -1,0 +1,117 @@
+/// Compare two untrimmed NURBS edges before joining surfaces. Equal fractions of the knot domains must correspond.
+namespace bw.solid
+
+/// The parameter held at its lower or upper endpoint. On UMin and UMax the edge runs along v.
+@derive(Copy, Eq, Show)
+pub enum Border { UMin, UMax, VMin, VMax }
+
+/// Largest sampled gap, angle between tangent planes and normal curvature mismatch along an edge.
+/// Check them in that order for G0, G1 and G2. Each location is a fraction of the first edge from 0 to 1.
+/// The curvature difference is meaningful only for tangent surfaces. Sampling cannot certify a maximum.
+@derive(Copy)
+pub struct Continuity {
+    pub gap_mm: f64 = 0.0
+    pub gap_at: f64 = 0.0
+    pub angle_deg: f64 = 0.0
+    pub angle_at: f64 = 0.0
+    pub curvature_per_mm: f64 = 0.0
+    pub curvature_at: f64 = 0.0
+    pub reversed: bool
+}
+
+fn Border.across_u(e: Border) -> bool { e == .UMin || e == .UMax }
+fn Border.high_end(e: Border) -> bool { e == .UMax || e == .VMax }
+
+fn fraction_in(k: Knots, t: f64) -> f64 {
+    if t <= 0.0 { k.low() } else if t >= 1.0 { k.high() } else { (k.low() + t * (k.high() - k.low())).clamp(k.low(), k.high()) }
+}
+
+fn border_spans(s: Nurbs, e: Border, reverse: bool, mut cuts: Vec<f64>) {
+    let k = if e.across_u() { s.v } else { s.u }
+    for x in k.values {
+        let t = (x - k.low()) / (k.high() - k.low())
+        cuts.push(if reverse { 1.0 - t } else { t })
+    }
+}
+
+
+fn edge_reversed(a: Nurbs, x: Border, b: Nurbs, y: Border) -> bool fails { Error } {
+    let (p, q) = (border_jet(a, x, 0.0, 0.0)?.p, border_jet(a, x, 1.0, 1.0)?.p)
+    let (r, s) = (border_jet(b, y, 0.0, 0.0)?.p, border_jet(b, y, 1.0, 1.0)?.p)
+    p.sub(s).length() + q.sub(r).length() < p.sub(r).length() + q.sub(s).length()
+}
+
+/// Orthonormal frame, with the first direction along the seam and the second crossing it from A to B.
+/// Use the reciprocal basis to express the second fundamental form in this frame even on skewed nets.
+priv struct Bend { normal: V3, along: V3, xx: f64, xy: f64, yy: f64 }
+
+priv fn bend_at(j: Jet, edge: Border, second: bool, reversed: bool) -> Bend fails { Error } {
+    let (line, across) = if edge.across_u() { (j.dv, j.du) } else { (j.du, j.dv) }
+    let along = if reversed { line.unit().scale(-1.0) } else { line.unit() }
+    let outward = if edge.high_end() != second { across } else { across.scale(-1.0) }
+    let raw = j.du.cross(j.dv)
+    let area = raw.length()
+    if !(area > 1e-12 * j.du.length() * j.dv.length()) || !area.is_finite() {
+        fail seam_error("surface continuity needs regular tangent planes on both edges")
+    }
+    let normal = along.cross(outward).unit()
+    let side = normal.cross(along)
+    let u = j.dv.cross(raw.unit()).scale(1.0 / area)
+    let v = raw.unit().cross(j.du).scale(1.0 / area)
+    let (a, b, c, d) = (along.dot(u), along.dot(v), side.dot(u), side.dot(v))
+    let (l, m, n) = (normal.dot(j.duu), normal.dot(j.duv), normal.dot(j.dvv))
+    Bend {
+        normal, along
+        xx: a*a*l + 2.0*a*b*m + b*b*n
+        xy: a*c*l + (a*d + b*c)*m + b*d*n
+        yy: c*c*l + 2.0*c*d*m + d*d*n
+    }
+}
+
+priv fn between_deg(a: V3, b: V3) -> f64 { a.cross(b).length().atan2(a.dot(b)) * 180.0 / std.f64.PI }
+
+/// Edge continuity on NURBS surfaces. Checks position, tangency and curvature at each knot from both sides
+/// and at interior points per span. Chooses the direction by the endpoints. A fold back onto the same side
+/// reads as 180 degrees. Different parameter speeds along matching curves can produce a nonzero gap.
+pub fn Nurbs.continuity(a: Nurbs, edge: Border, b: Nurbs, other: Border, divisions: u64 = 8) -> Continuity fails { Error } {
+    a.check()?
+    b.check()?
+    if divisions < 2 || divisions > 1024 { fail seam_error("use 2 to 1024 divisions per knot span") }
+    let reversed = edge_reversed(a, edge, b, other)?
+    let cuts: Vec<f64> = []
+    border_spans(a, edge, false, mut cuts)
+    border_spans(b, other, reversed, mut cuts)
+    cuts.sort()
+    let out = Continuity { reversed }
+    for i in 1..cuts.len() {
+        let (lo, hi) = (cuts[i - 1], cuts[i])
+        if hi <= lo { continue }
+        let mid = 0.5 * (lo + hi)
+        for k in 0..divisions + 1 {
+            let t = if k == divisions { hi } else { lo + (hi - lo) * k.to_f64() / divisions.to_f64() }
+            let p = border_jet(a, edge, t, mid)?
+            let q = border_jet(b, other, if reversed { 1.0 - t } else { t }, if reversed { 1.0 - mid } else { mid })?
+            let x = bend_at(p, edge, false, false)?
+            let y = bend_at(q, other, true, reversed)?
+            let gap = p.p.sub(q.p).length()
+            let angle = between_deg(x.normal, y.normal).max(between_deg(x.along, y.along))
+            // Largest absolute eigenvalue of the symmetric 2x2 difference, over all tangent directions.
+            let (d, e, f) = (x.xx - y.xx, x.xy - y.xy, x.yy - y.yy)
+            let change = 0.5 * ((d + f).abs() + ((d - f)*(d - f) + 4.0*e*e).sqrt())
+            if !(gap + angle + change).is_finite() { fail seam_error("surface edge derivatives exceed numerical range") }
+            if gap > out.gap_mm { out.gap_mm = gap; out.gap_at = t }
+            if angle > out.angle_deg { out.angle_deg = angle; out.angle_at = t }
+            if change > out.curvature_per_mm { out.curvature_per_mm = change; out.curvature_at = t }
+        }
+    }
+    out
+}
+
+fn seam_error(move message: str) -> Error { Error.BadInput { message } }
+
+/// Select the span by an interior point, so both sides of a multiple knot are checked.
+fn border_jet(s: Nurbs, e: Border, t: f64, inside: f64) -> Jet fails { Error } {
+    let end = if e.high_end() { 1.0f64 } else { 0.0f64 }
+    let (u, v, i, j) = if e.across_u() { (end, t, end, inside) } else { (t, end, inside, end) }
+    s.lift(fraction_in(s.u, u), fraction_in(s.v, v), s.u.span(fraction_in(s.u, i)), s.v.span(fraction_in(s.v, j))).project()?
+}
