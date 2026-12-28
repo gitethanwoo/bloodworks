@@ -1,0 +1,321 @@
+/// Drives one joint through its range and finds the least gap between every two parts on the way, and any collision.
+///
+/// What is guaranteed: the motion between two solved positions is bounded by a proof on the equations of the mates (see `Track`), so no
+/// part can go anywhere in between without its being counted. Every stretch of the way gets one exact gap, from `Solid.clearance`, and a
+/// bound on how much of it the parts can use up there (see `span_floor`). Stretches are halved until none can hide a gap smaller than the
+/// smallest one found by more than `accuracy`, so an obstacle thinner than a step is found like any other. The depth of a collision is
+/// found to 2% or `accuracy`, whichever is more. Not counted: how far the facets of a solid are from its true surface, features thinner
+/// than `accuracy` on parts that slide on each other, and rounding, below a millionth of a mm.
+namespace bw.kin
+
+pub struct SweepOptions {
+    /// The gap reported is at most this much more than the true least gap, in mm. Half of it takes about twice the checks.
+    pub accuracy: f64 = 0.01
+    /// Pairs that never come nearer than this are only listed, in mm.
+    pub near: f64 = 2.0
+    /// Pairs to leave out, such as a press fit or a screw in its thread, which overlap on purpose.
+    pub skip: Vec<(str, str)> = []
+    /// The most positions to measure for one pair.
+    pub checks: u64 = 5000
+}
+
+/// A stretch that is not settled yet. The one with the least floor comes out of a heap first.
+@derive(Copy)
+priv struct Open { floor: f64, span: Span }
+
+impl std.Eq for Open { fn eq(a: Open, b: Open) -> bool { a.floor == b.floor } }
+
+impl std.Ord for Open {
+    fn cmp(a: Open, b: Open) -> Ordering { if a.floor < b.floor { .Greater } else if a.floor > b.floor { .Less } else { .Equal } }
+    fn unordered(v: Open) -> bool { false }
+}
+
+/// Checks spent on a rounder answer once the promised accuracy is there.
+priv const FINISH: u64 = 50
+
+/// One measured position. `low` is the gap, or less than 0 for the most that the parts may overlap.
+priv struct Look { at: f64, low: f64, c: bw.solid.Clearance }
+
+/// Drives `joint`, an angle or distance mate by its name, from one size to another, in degrees or mm, and looks at the `parts` on the way.
+/// They are the solids of the assembly under the same names, as they were given to `part`; a group with fewer looks only at those. An
+/// angle that goes all the way round needs `about`, and may go on for several turns.
+pub fn Assembly.sweep(a: Assembly, parts: bw.solid.Group, joint: str, from: f64, to: f64, o: SweepOptions = SweepOptions {}) -> SweepReport needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    if a.refusal.clone() is .Some(e) { fail e }
+    if !a.fault.is_empty() { fail Error.BadInput { message: a.fault.clone() } }
+    let .Some(mate) = a.names.find_index({ n => n == joint }) else { fail Error.BadInput { message: "sweep: there is no mate \"$joint\"; there are ${quoted(a.names)}" } }
+    let .Some(_) = asked_size(a.mates[mate]) else { fail Error.BadInput { message: "sweep: \"$joint\" has no size to drive; use an angle or a distance" } }
+    if !(o.accuracy >= 1e-4) || !(o.near > o.accuracy) || o.checks < 16 { fail Error.BadInput { message: "sweep: accuracy must be at least 0.0001 mm, near more than that, and checks at least 16" } }
+    if !is_length(from) || !is_length(to) || (to - from).abs() < 1e-6 { fail Error.BadInput { message: "sweep: \"$joint\" cannot go from ${plain(from)} to ${plain(to)}" } }
+    for size in [from, to] { if outside_limit(a, joint, size) is .Some(e) { fail e } }
+    let known: Vec<str> = [p.name.clone() for p in a.parts]
+    for name in parts.names { if !known.contains(name) { fail Error.BadInput { message: "sweep: there is no part \"$name\" in the assembly; there are ${quoted(known)}" } } }
+    for pair in o.skip {
+        for name in [pair.0.clone(), pair.1.clone()] { if !known.contains(name) { fail Error.BadInput { message: "sweep: skip names a part \"$name\" that is not in the assembly; there are ${quoted(known)}" } } }
+    }
+    let start = a.clone()
+    // Beyond its limits a gauge is a finding here and no refusal.
+    start.limits = []
+    start.set(joint, from)
+    let solved = start.solve()?
+    let there = solved.assembly()
+    there.limits = a.limits.clone()
+    let turned = there.mates[mate].bonds.any({ b => (b is .Angle { .. }) || (b is .Turn { .. }) })
+    let unit = if turned { std.f64.PI / 180.0 } else { 1.0 / linkage_of_parts(there).size }
+    let size = linkage_of_parts(there).size
+    let t = try { tracked(there, mate, from * unit, to * unit, 0.1 * o.accuracy / size)? } catch { Stopped { at } => fail Error.DeadCentre { name: joint.clone(), at: at / unit } }
+    let report = SweepReport {
+        joint: joint.clone(), from, to, pairs: [], clear: [], skipped: [], near: o.near, accuracy: o.accuracy,
+        gauges: [], breaks: [], loose: solved.report.loose.clone(), knots: t.knots.len(),
+    }
+    read_gauges(mut report, mut t, there, unit)
+    let cells: Vec<Vec<Cell>> = [cells_of(p) for p in parts.parts]
+    let slides: Vec<Vec<Slide>> = [slides_of(p) for p in parts.parts]
+    for i in 0..parts.names.len() {
+        for k in (i + 1)..parts.names.len() {
+            let (one, two) = (parts.names[i].clone(), parts.names[k].clone())
+            if o.skip.any({ s => (s.0 == one && s.1 == two) || (s.0 == two && s.1 == one) }) {
+                report.skipped.push((one, two))
+                continue
+            }
+            // Seen from the one that stands still.
+            let (x, y) = if t.s.slots[known.find_index({ n => n == two }) ?? 0].is_none() { (k, i) } else { (i, k) }
+            let p = Pairing {
+                a: known.find_index({ n => n == parts.names[x] }) ?? 0, b: known.find_index({ n => n == parts.names[y] }) ?? 0
+                solid_a: parts.parts[x].to_owned(), solid_b: parts.parts[y].to_owned(), moved: parts.parts[y].to_owned()
+                cells_a: cells[x].clone(), cells_b: cells[y].clone(), slides_a: slides[x].clone(), slides_b: slides[y].clone()
+            }
+            match sweep_pair(mut t, there, mut p, o, unit)? {
+                .Some(gap) => report.pairs.push(gap)
+                .None => report.clear.push((one, two))
+            }
+        }
+    }
+    report.pairs.sort_by { p, q => (if pair_low(p) < pair_low(q) { Ordering.Less } else if pair_low(p) > pair_low(q) { Ordering.Greater } else { Ordering.Equal }) }
+    report
+}
+
+priv fn pair_low(p: PairGap) -> f64 { p.gap - p.depth }
+
+/// A position near the middle of a stretch, and best one that is solved already.
+priv fn middle_of(t: Track, s: Span) -> f64 {
+    let half = 0.5 * (s.from + s.to)
+    let at = t.knots[knot_before(t, half)].at
+    if at > s.from + 0.25 * (s.to - s.from) { at } else { half }
+}
+
+/// Measures the gap where the drive has the size `at`.
+priv fn look_at(mut t: Track, a: Assembly, mut p: Pairing, at: f64) -> Look needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let pose = seen_pose(t, a, track_at(mut t, at), p)
+    for i in 0..p.solid_b.verts.len() { p.moved.verts[i] = pose.point(p.solid_b.verts[i]) }
+    let c = p.solid_a.clearance(p.moved)?
+    let low = match c.state {
+        .Apart => c.gap
+        .Touching => 0.0 - bw.solid.TOUCH
+        .Overlapping => 0.0 - c.depth_limit.max(bw.solid.TOUCH)
+    }
+    Look { at, low, c }
+}
+
+/// The least gap of one pair, or None when it stays more than `near` apart.
+priv fn sweep_pair(mut t: Track, a: Assembly, mut p: Pairing, o: SweepOptions, unit: f64) -> Option<PairGap> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let (from, to) = (t.knots[0].at, t.end)
+    // One part could lie wholly inside the other. Boxes far from each other show only that the surfaces do not meet, so the start is measured
+    // in any case: clear there, the parts cannot get into each other without the surfaces meeting.
+    let start = look_at(mut t, a, mut p, from)?
+    let boxes = start.c.state != .Overlapping
+    let floor = start.low
+    let best: Option<Look> = .Some(start)
+    let checks: u64 = 1
+    let open: std.BinaryHeap<Open> = std.BinaryHeap.new()
+    let next: Vec<Span> = [Span { from: to, to }]
+    let whole: Vec<Span> = [Span { from: from + (to - from) * k.to_f64() / 16.0, to: from + (to - from) * (k + 1).to_f64() / 16.0 } for k in 0..16]
+    for span in whole { next.push(span) }
+    let (settled, again) = (true, false)
+    let done: Option<u64> = .None
+    loop {
+        for span in next {
+            let middle = middle_of(t, span)
+            // Often the boxes alone show that the parts are far from each other.
+            let goal = pair_goal(best, o, o.accuracy)
+            if boxes {
+                let rough = span_floor(mut t, a, p, span, middle, .None, goal)
+                if rough >= goal {
+                    floor = floor.min(rough)
+                    continue
+                }
+            }
+            let look = look_at(mut t, a, mut p, middle)?
+            checks += 1
+            if boxes && look.c.state == .Overlapping {
+                // From here on the boxes say nothing, and what they said before may be wrong further inside. Begin again without them.
+                boxes = false
+                floor = std.f64.INFINITY
+                open = std.BinaryHeap.new()
+                again = true
+                best = .Some(look)
+                break
+            }
+            let low = look.low
+            let better = if best is .Some(b) { low < b.low } else { true }
+            if better { best = .Some(look.clone()) }
+            let kept = kept_over(mut t, a, p, span, look, pair_goal(best, o, 0.1 * o.accuracy))
+            open.push(Open { floor: kept, span })
+        }
+        next.clear()
+        if again {
+            again = false
+            for span in whole { next.push(span) }
+            continue
+        }
+        let .Some(first) = open.pop() else { break }
+        // Near enough. A few more checks still make the answer rounder.
+        if done is .None && first.floor >= pair_goal(best, o, o.accuracy) { done = .Some(checks) }
+        if first.floor >= pair_goal(best, o, 0.1 * o.accuracy) || checks >= (done ?? o.checks) + (if done is .None { 0 } else { FINISH }) {
+            settled = first.floor >= pair_goal(best, o, o.accuracy)
+            floor = floor.min(first.floor)
+            break
+        }
+        let middle = middle_of(t, first.span)
+        next.push(Span { from: first.span.from, to: middle })
+        next.push(Span { from: middle, to: first.span.to })
+    }
+    let .Some(worst) = best else { return .None }
+    if worst.low > o.near { return .None }
+    let first_hit: Option<f64> = .None
+    if worst.c.state == .Overlapping {
+        let limit = 0.0 - bw.solid.TOUCH - o.accuracy
+        if worst.low < limit { first_hit = first_overlap(mut t, a, mut p, Span { from, to }, limit, o.checks, mut checks)? } else { first_hit = .Some(worst.at) }
+    }
+    if worst.c.state != .Touching {
+        worst = polished(mut t, a, mut p, worst, (to - from) / 1024.0)?
+    }
+    let home = pose_in(t, a, track_at(mut t, worst.at), p.a)
+    let back = if t.down { -1.0 } else { 1.0 }
+    .Some(PairGap {
+        a: a.parts[p.a].name.clone(), b: a.parts[p.b].name.clone(), state: worst.c.state, gap: worst.c.gap, depth: worst.c.depth
+        position: worst.at * back / unit
+        face_a: p.solid_a.faces[worst.c.on_a.face].name.clone(), face_b: p.solid_b.faces[worst.c.on_b.face].name.clone()
+        at_a: home.point(worst.c.on_a.at), at_b: home.point(worst.c.on_b.at)
+        floor: floor.min(worst.low), settled, first_hit: if first_hit is .Some(at) { .Some(at * back / unit) } else { .None }, checks
+    })
+}
+
+/// The gap that is kept over a span with a measured position in it. Where the parts are in each other, boxes and slides say nothing about
+/// how deep, and only the way counts.
+priv fn kept_over(mut t: Track, a: Assembly, p: Pairing, span: Span, look: Look, goal: f64) -> f64 {
+    span_floor(mut t, a, p, span, look.at, .Some(look.low), if look.c.state == .Overlapping { std.f64.NEG_INFINITY } else { goal })
+}
+
+/// A stretch whose floor is above this holds nothing worse than what has been found. For a deep overlap a fiftieth of it is near enough.
+priv fn pair_goal(best: Option<Look>, o: SweepOptions, slack: f64) -> f64 {
+    let .Some(b) = best else { return o.near }
+    if b.low >= o.near { o.near } else { b.low - slack.max(0.02 * (0.0 - b.low)) }
+}
+
+/// The first position at which the parts overlap by more than `limit` says, from the start on: stretches that cannot hold one are passed over,
+/// the others halved, the earlier half first.
+priv fn first_overlap(mut t: Track, a: Assembly, mut p: Pairing, all: Span, limit: f64, most: u64, mut checks: u64) -> Option<f64> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if look_at(mut t, a, mut p, all.from)?.low < limit { return .Some(all.from) }
+    let todo: Vec<Span> = [all]
+    let used: u64 = 0
+    while (try todo.pop()).ok() is .Some(span) {
+        let middle = middle_of(t, span)
+        if span_floor(mut t, a, p, span, middle, .None, limit) >= limit { continue }
+        if used >= most { return .None }
+        used += 1
+        checks += 1
+        let look = look_at(mut t, a, mut p, middle)?
+        let kept = kept_over(mut t, a, p, span, look, limit)
+        if kept >= limit { continue }
+        // So short a stretch that its middle says it all.
+        if look.c.state == .Overlapping && look.low - kept <= 0.5 * (0.0 - limit) { return .Some(middle) }
+        todo.push(Span { from: middle, to: span.to })
+        todo.push(Span { from: span.from, to: middle })
+    }
+    .None
+}
+
+/// Goes down the dip in which the least gap or the deepest overlap was found. It only makes the answer rounder: the floor stands without it.
+priv fn polished(mut t: Track, a: Assembly, mut p: Pairing, move best: Look, move step: f64) -> Look needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let same = false
+    for _ in 0..40 {
+        let at = (best.at + step).clamp(t.knots[0].at, t.end)
+        let look = look_at(mut t, a, mut p, at)?
+        if look.c.state == best.c.state && look.low < best.low {
+            best = look
+            same = false
+        } else if same {
+            // Neither side is better.
+            step = -0.4 * step
+            same = false
+        } else {
+            step = -step
+            same = true
+        }
+    }
+    best
+}
+
+/// Follows all gauges, and those with limits against them.
+priv fn read_gauges(mut r: SweepReport, mut t: Track, a: Assembly, unit: f64) {
+    if a.gauges.is_empty() { return }
+    let back = if t.down { -1.0 } else { 1.0 }
+    let from = t.knots[0].at
+    let times: Vec<f64> = if t.knots.len() >= 720 { [k.at for k in t.knots] } else { [from + (t.end - from) * k.to_f64() / 720.0 for k in 0..720] }
+    times.push(t.end)
+    for i in 0..a.gauges.len() {
+        let limit = a.limits.find({ l => l.name == a.gauge_names[i] })
+        let readings: Vec<f64> = []
+        for at in times {
+            // A reading is followed from the one before, so that an angle does not jump by a turn.
+            let near = if limit is .Some(l) { 0.5 * (l.least + l.most) } else if readings.is_empty() { 0.0 } else { readings[readings.len() - 1] }
+            readings.push(gauge_at(mut t, a, i, at, near))
+        }
+        let (low, high) = (0u64, 0u64)
+        for k in 0..readings.len() {
+            if readings[k] < readings[low] { low = k }
+            if readings[k] > readings[high] { high = k }
+        }
+        let (least_at, least) = gauge_peak(mut t, a, i, times, low, readings[low], -1.0)
+        let (most_at, most) = gauge_peak(mut t, a, i, times, high, readings[high], 1.0)
+        let name = a.gauge_names[i].clone()
+        r.gauges.push(GaugeRange { name: name.clone(), least, least_at: least_at * back / unit, most, most_at: most_at * back / unit })
+        let .Some(l) = limit else { continue }
+        if outside_limit(a, name, least).is_none() && outside_limit(a, name, most).is_none() { continue }
+        let (worst_at, worst) = if l.least - least > most - l.most { (least_at, least) } else { (most_at, most) }
+        // The first position outside, or the peak itself when it is only just outside between two readings.
+        let first = worst_at
+        if readings.find_index({ v => outside_limit(a, name, v).is_some() }) is .Some(k) {
+            first = times[k]
+            let inside = times[if k > 0 { k - 1 } else { 0 }]
+            for _ in 0..30 {
+                let middle = 0.5 * (inside + first)
+                if outside_limit(a, name, gauge_at(mut t, a, i, middle, readings[k])).is_some() { first = middle } else { inside = middle }
+            }
+        }
+        r.breaks.push(LimitBreak { name, position: first * back / unit, worst, worst_at: worst_at * back / unit, least: l.least, most: l.most })
+    }
+}
+
+priv fn gauge_at(mut t: Track, a: Assembly, gauge: u64, at: f64, near: f64) -> f64 {
+    let x = track_at(mut t, at)
+    // What has no size stays at 0; `gauge_angle` and `gauge_distance` make none of those.
+    size_at(t.s, x, scaled_mate(a, resized(a.gauges[gauge], near), t.s.size), near) ?? near
+}
+
+/// The highest reading near the one at `k`, or the lowest for a `sign` of -1, and where it is (golden section).
+priv fn gauge_peak(mut t: Track, a: Assembly, gauge: u64, times: [f64], k: u64, found: f64, sign: f64) -> (f64, f64) {
+    let (low, high) = (times[if k > 0 { k - 1 } else { 0 }], times[bw.solid.least(k + 1, times.len() - 1)])
+    let (at, best) = (times[k], found)
+    for _ in 0..36 {
+        let right = high - at > at - low
+        let other = if right { at + 0.382 * (high - at) } else { at - 0.382 * (at - low) }
+        let v = gauge_at(mut t, a, gauge, other, found)
+        if v * sign > best * sign {
+            if right { low = at } else { high = at }
+            at = other
+            best = v
+        } else if right { high = other } else { low = other }
+    }
+    (at, best)
+}

@@ -1,0 +1,358 @@
+/// A bound from below on the gap between two parts over a whole span of a motion, from one exact gap in its middle.
+///
+/// Every part is cut into small boxes of triangles. A box of the moving part keeps the gap less the way it goes, seen from the other part.
+/// That is little where two gears roll on each other, although their far sides move fast. Where parts slide on each other, by a flat face
+/// or about an axis, the height over the face and the distance from the axis do not change at all, and that bounds the gap better.
+namespace bw.kin
+
+/// A box around some triangles of a part, in the coordinates of the part.
+priv struct Cell { middle: bw.solid.V3, half: bw.solid.V3, tris: Vec<u64> }
+
+/// Something that changes by no more than the way a point goes: its height along `way`, or its distance from an axis.
+@derive(Copy)
+priv enum Slide {
+    Level { way: bw.solid.V3 }
+    Round { at: bw.solid.V3, way: bw.solid.V3 }
+}
+
+/// Two parts that may meet. All is seen from part `a`, which is the fixed one if there is one.
+priv struct Pairing {
+    a: u64
+    b: u64
+    solid_a: bw.solid.Solid
+    solid_b: bw.solid.Solid
+    /// `solid_b` where it stands, seen from a.
+    moved: bw.solid.Solid
+    cells_a: Vec<Cell>
+    cells_b: Vec<Cell>
+    slides_a: Vec<Slide>
+    slides_b: Vec<Slide>
+}
+
+/// A stretch of the motion and a solved position in it.
+@derive(Copy)
+priv struct Span { from: f64, to: f64 }
+
+priv const MOST_CELLS: u64 = 64
+
+/// More directions than this are not looked at. Real parts have a few.
+priv const MOST_SLIDES: u64 = 24
+
+priv fn cells_of(s: bw.solid.Solid) -> Vec<Cell> {
+    let open: Vec<Vec<u64>> = [[i for i in 0..s.tris.len()]]
+    let out: Vec<Cell> = []
+    let few = bw.solid.most(4, s.tris.len() / MOST_CELLS)
+    while (try open.pop()).ok() is .Some(tris) {
+        let (lo, hi) = tri_bounds(s, tris)
+        let half = hi.sub(lo).scale(0.5)
+        let middle = lo.add(half)
+        if tris.len() <= few {
+            out.push(Cell { middle, half, tris })
+            continue
+        }
+        let axis: u64 = if half.x >= half.y && half.x >= half.z { 0 } else if half.y >= half.z { 1 } else { 2 }
+        let sorted: Vec<(f64, u64)> = []
+        for i in tris {
+            let t = s.tris[i]
+            sorted.push((part_of(s.verts[t.a].add(s.verts[t.b]).add(s.verts[t.c]), axis), i))
+        }
+        sorted.sort_by { x, y => if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater } else { x.1.cmp(y.1) } }
+        let cut = sorted.len() / 2
+        open.push([sorted[i].1 for i in 0..cut])
+        open.push([sorted[i].1 for i in cut..sorted.len()])
+    }
+    out
+}
+
+priv fn tri_bounds(s: bw.solid.Solid, tris: Vec<u64>) -> (bw.solid.V3, bw.solid.V3) {
+    let lo = s.verts[s.tris[tris[0]].a]
+    let hi = lo
+    for i in tris {
+        for v in [s.verts[s.tris[i].a], s.verts[s.tris[i].b], s.verts[s.tris[i].c]] {
+            lo = bw.solid.v3(lo.x.min(v.x), lo.y.min(v.y), lo.z.min(v.z))
+            hi = bw.solid.v3(hi.x.max(v.x), hi.y.max(v.y), hi.z.max(v.z))
+        }
+    }
+    (lo, hi)
+}
+
+/// The directions and axes in which a part may slide: those of its faces, each once.
+priv fn slides_of(s: bw.solid.Solid) -> Vec<Slide> {
+    let out: Vec<Slide> = []
+    for f in s.faces {
+        let slide: Option<Slide> = match f.kind {
+            .Plane { normal, .. } => .Some(.Level { way: normal.unit() })
+            .Cylinder { origin, axis, .. } => .Some(.Round { at: origin, way: axis.unit() })
+            .Cone { apex, axis, .. } => .Some(.Round { at: apex, way: axis.unit() })
+            .Torus { centre, spin, .. } => .Some(.Round { at: centre, way: spin.unit() })
+            _ => .None
+        }
+        let .Some(one) = slide else { continue }
+        if out.len() < MOST_SLIDES && !out.any({ o => same_slide(o, one) }) { out.push(one) }
+    }
+    out
+}
+
+priv fn same_slide(a: Slide, b: Slide) -> bool {
+    match (a, b) {
+        (.Level { way: u }, .Level { way: v }) => u.cross(v).length() < 1e-9
+        (.Round { at: p, way: u }, .Round { at: q, way: v }) => u.cross(v).length() < 1e-9 && q.sub(p).cross(u).length() < 1e-7
+        _ => false
+    }
+}
+
+/// The same slide after its part has moved.
+priv fn slide_at(s: Slide, p: Pose) -> Slide {
+    match s {
+        .Level { way } => .Level { way: p.direction(way) }
+        .Round { at, way } => .Round { at: p.point(at), way: p.direction(way) }
+    }
+}
+
+/// The least and greatest value of a slide on the triangles of a cell.
+priv fn slide_range(f: Slide, s: bw.solid.Solid, c: Cell, p: Pose) -> (f64, f64) {
+    let (low, high) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for i in c.tris {
+        let t = s.tris[i]
+        let corners: [bw.solid.V3; 3] = [p.point(s.verts[t.a]), p.point(s.verts[t.b]), p.point(s.verts[t.c])]
+        match f {
+            .Level { way } => {
+                for v in corners {
+                    low = low.min(v.dot(way))
+                    high = high.max(v.dot(way))
+                }
+            }
+            .Round { at, way } => {
+                let flat: Vec<bw.solid.V3> = [off_axis(v, at, way) for v in corners]
+                for v in flat { high = high.max(v.length()) }
+                low = low.min(flat_nearest(flat, way))
+            }
+        }
+    }
+    (low, high)
+}
+
+priv fn off_axis(v: bw.solid.V3, at: bw.solid.V3, way: bw.solid.V3) -> bw.solid.V3 {
+    let w = v.sub(at)
+    w.sub(way.scale(w.dot(way)))
+}
+
+/// How near a flat triangle, square to `way`, comes to the origin. Less counts as nothing where the origin may lie in it.
+priv fn flat_nearest(t: Vec<bw.solid.V3>, way: bw.solid.V3) -> f64 {
+    let (left, right) = (0u64, 0u64)
+    let near = std.f64.INFINITY
+    for i in 0..3 {
+        let (p, q) = (t[i], t[(i + 1) % 3])
+        let d = q.sub(p)
+        if way.dot(p.cross(q)) >= 0.0 { left += 1 } else { right += 1 }
+        let long = d.dot(d)
+        let part = if long > 0.0 { (0.0 - p.dot(d) / long).clamp(0.0, 1.0) } else { 0.0 }
+        near = near.min(p.add(d.scale(part)).length())
+    }
+    if left == 3 || right == 3 { 0.0 } else { near }
+}
+
+/// By how much a slide can change at most for the points of a cell, when their part goes from pose `p` to pose `q`.
+priv fn slide_change(f: Slide, p: Pose, q: Pose, c: Cell) -> f64 {
+    match f {
+        .Level { way } => {
+            let one = p.turn
+            let other = q.turn
+            let sum = q.point(c.middle).sub(p.point(c.middle)).dot(way).abs()
+            for i in 0..3 { sum += other.apply(WAYS[i]).sub(one.apply(WAYS[i])).dot(way).abs() * part_of(c.half, i) }
+            sum
+        }
+        .Round { at, way } => {
+            // The part stays and the axis moves the other way.
+            let back = q.inverse().then(p)
+            let (to, along) = (back.point(at), back.direction(way))
+            let middle = p.point(c.middle)
+            let far = middle.sub(at).length() + c.half.length() + to.sub(at).length()
+            off_axis(to, at, way).length() + far * along.cross(way).length()
+        }
+    }
+}
+
+/// What a change of pose does to points: its columns, how long those are, and the shift.
+priv struct Change { x: bw.solid.V3, y: bw.solid.V3, z: bw.solid.V3, sizes: bw.solid.V3, shift: bw.solid.V3 }
+
+priv fn change_between(p: Pose, q: Pose) -> Change {
+    let x = q.direction(bw.solid.V3.X).sub(p.direction(bw.solid.V3.X))
+    let y = q.direction(bw.solid.V3.Y).sub(p.direction(bw.solid.V3.Y))
+    let z = q.direction(bw.solid.V3.Z).sub(p.direction(bw.solid.V3.Z))
+    Change { x, y, z, sizes: bw.solid.v3(x.length(), y.length(), z.length()), shift: q.shift.sub(p.shift) }
+}
+
+/// How far the points of a cell go at most.
+priv fn cell_way(d: Change, c: Cell) -> f64 {
+    let m = c.middle
+    d.shift.add(d.x.scale(m.x)).add(d.y.scale(m.y)).add(d.z.scale(m.z)).length() + d.sizes.dot(c.half)
+}
+
+/// The distance between a box and a turned box, or a little less.
+priv fn cell_gap(a: Cell, middle: bw.solid.V3, half: bw.solid.V3) -> f64 {
+    let d = middle.sub(a.middle)
+    bw.solid.v3(
+        (d.x.abs() - a.half.x - half.x).max(0.0),
+        (d.y.abs() - a.half.y - half.y).max(0.0),
+        (d.z.abs() - a.half.z - half.z).max(0.0),
+    ).length()
+}
+
+/// Where a part stands, in mm.
+priv fn pose_in(t: Track, a: Assembly, x: [f64], part: u64) -> Pose {
+    if t.s.slots[part].is_none() { return a.parts[part].pose }
+    let on = stand_of(t.s, x, part)
+    let turn = quat_unit(on.turn)
+    Pose { turn, shift: on.middle.scale(t.s.size).sub(turn.apply(a.parts[part].middle)) }
+}
+
+/// The pose of the second part of a pair as seen from the first.
+priv fn seen_pose(t: Track, a: Assembly, x: [f64], p: Pairing) -> Pose { pose_in(t, a, x, p.b).then(pose_in(t, a, x, p.a).inverse()) }
+
+/// The gap that is kept over the whole span, at least; less than 0 for the most that the parts can overlap. `now` is the signed gap at the
+/// position `middle` of the span, if it is known. Where a bound is enough for `goal`, no better one is looked for.
+///
+/// A gap above 0 between boxes shows that these pieces of surface do not meet, and nothing about how deep the parts are in each other
+/// if they do. So for a goal below 0 there are only two ways: the gap in the middle less the way, or one slide for all pieces that may meet.
+/// There, all of one part's pieces stay on one side of a level and all of the other's on the other side, and so no part can enter the other
+/// but by a feature thinner than the overlap that is allowed.
+priv fn span_floor(mut t: Track, a: Assembly, p: Pairing, span: Span, middle: f64, now: Option<f64>, goal: f64) -> f64 {
+    let at = seen_pose(t, a, track_at(mut t, middle), p)
+    // Solved positions in the span, and between which knots they are.
+    let times: Vec<f64> = [span.from]
+    let first = knot_before(t, span.from)
+    let k = first + 1
+    while k < t.knots.len() && t.knots[k].at < span.to {
+        if t.knots[k].at > span.from { times.push(t.knots[k].at) }
+        k += 1
+    }
+    times.push(span.to)
+    let poses: Vec<Pose> = [seen_pose(t, a, track_at(mut t, v), p) for v in times]
+    let changes: Vec<Change> = [change_between(at, q) for q in poses]
+    // A point can be deeper inside than the surface has gone, by the share that the turning adds.
+    let turned: f64 = 0.0
+    for d in changes { turned = turned.max(d.sizes.length()) }
+    let deeper = if turned < 0.5 { 1.0 / (1.0 - turned) } else { std.f64.INFINITY }
+    let floor = std.f64.INFINITY
+    // Above this, pieces of surface are clear of each other.
+    let clear = goal.abs()
+    let ranges: Map<(u64, u64), (f64, f64)> = []
+    let slides: Vec<Slide> = p.slides_a.clone()
+    if now.is_some() { for f in p.slides_b { slides.push(slide_at(f, at)) } }
+    let ways: Vec<CellWay> = []
+    // The pieces that may meet, and the bound on them without a slide.
+    let near: Vec<(u64, u64)> = []
+    let near_kept = std.f64.INFINITY
+    for j in 0..p.cells_b.len() {
+        let c = p.cells_b[j]
+        let w = way_of(t, a, p, c, at, changes, times)
+        ways.push(w)
+        let kept = if now is .Some(g) { g - w.way - w.stray } else { std.f64.NEG_INFINITY }
+        if kept < 0.0 { kept *= deeper }
+        if kept >= goal {
+            floor = floor.min(kept)
+            continue
+        }
+        let slid: Vec<Option<f64>> = Vec.filled<Option<f64>>(slides.len(), .None)
+        let (mid, half) = (at.point(c.middle), turned_half(at, c.half))
+        for i in 0..p.cells_a.len() {
+            let one = cell_gap(p.cells_a[i], mid, half) - w.way - w.stray
+            if one < clear && now.is_some() {
+                for n in 0..slides.len() {
+                    let (la, ha) = range_for(mut ranges, (n * 2, i), slides[n], p.solid_a, p.cells_a[i], Pose.STILL)
+                    let (lb, hb) = range_for(mut ranges, (n * 2 + 1, j), slides[n], p.solid_b, c, at)
+                    let room = (lb - ha).max(la - hb)
+                    if room <= one { continue }
+                    let change = slid[n] ?? slide_most(slides[n], at, poses, c)
+                    slid[n] = .Some(change)
+                    one = one.max(room - change - w.stray - w.dip(slides[n], ha, lb, change))
+                    if one >= clear { break }
+                }
+            }
+            if one >= clear { floor = floor.min(one) } else if goal >= 0.0 { floor = floor.min(kept.max(if one > 0.0 { one } else { std.f64.NEG_INFINITY })) } else {
+                near.push((i, j))
+                near_kept = near_kept.min(kept)
+            }
+        }
+    }
+    if near.is_empty() { return floor }
+    let best = near_kept
+    if now.is_some() {
+        for n in 0..slides.len() {
+            let (la, ha, lb, hb) = (std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.INFINITY, std.f64.NEG_INFINITY)
+            for (i, j) in near {
+                let (l, h) = range_for(mut ranges, (n * 2, i), slides[n], p.solid_a, p.cells_a[i], Pose.STILL)
+                let (l2, h2) = range_for(mut ranges, (n * 2 + 1, j), slides[n], p.solid_b, p.cells_b[j], at)
+                la = la.min(l)
+                ha = ha.max(h)
+                lb = lb.min(l2)
+                hb = hb.max(h2)
+                if (lb - ha).max(la - hb) <= best { break }
+            }
+            let room = (lb - ha).max(la - hb)
+            if room <= best { continue }
+            let most: f64 = 0.0
+            let last = p.cells_b.len()
+            for (_, j) in near {
+                if j == last { continue }
+                last = j
+                let change = slide_most(slides[n], at, poses, p.cells_b[j])
+                most = most.max(change + ways[j].stray + ways[j].dip(slides[n], ha, lb, change))
+            }
+            best = best.max(room - most)
+            if best >= goal { break }
+        }
+    }
+    floor.min(best)
+}
+
+/// How far the points of a cell go from the middle of a span at most, how far they can be off the straight ways between the solved
+/// positions, and the longest of those ways, in mm.
+@derive(Copy)
+priv struct CellWay { way: f64, stray: f64, run: f64 }
+
+priv fn way_of(t: Track, a: Assembly, p: Pairing, c: Cell, at: Pose, changes: [Change], times: [f64]) -> CellWay {
+    let size = t.s.size
+    let out = c.half.length()
+    let far = (c.middle.sub(a.parts[p.b].middle).length() + out) / size
+    let way: f64 = 0.0
+    for d in changes { way = way.max(cell_way(d, c)) }
+    let apart = (at.point(c.middle).sub(a.parts[p.a].middle).length() + out + way) / size
+    let (stray, run) = (0.0f64, 0.0f64)
+    for n in 0..(times.len() - 1) {
+        let knot = t.knots[knot_before(t, times[n])]
+        let step = times[n + 1] - times[n]
+        let (one, two) = (knot.paces[p.a], knot.paces[p.b])
+        let speed = two.shift + two.turn * far + one.shift
+        // Seen from part a: its own turning bends the way of a point, and more so the further away and the faster that is.
+        let bend = (knot.bends[p.a].turn + 1.5 * one.turn * one.turn) * (apart + speed * step) + 2.0 * one.turn * speed + point_bend(knot, p.b, far) + knot.bends[p.a].shift
+        stray = stray.max(0.125 * step * step * bend * size)
+        run = run.max(step * (speed + one.turn * (apart + speed * step)) * size)
+    }
+    CellWay { way, stray, run }
+}
+
+/// Between two positions at one distance from an axis the straight way comes nearer to it. That counts for a part outside a round one.
+priv fn CellWay.dip(w: CellWay, f: Slide, inner: f64, outer: f64, change: f64) -> f64 {
+    if !(f is .Round { .. }) || outer < inner - w.run { return 0.0 }
+    if change + w.stray < 0.5 * outer { 0.25 * w.run * w.run / outer } else { std.f64.INFINITY }
+}
+
+priv fn slide_most(f: Slide, at: Pose, poses: [Pose], c: Cell) -> f64 {
+    let most: f64 = 0.0
+    for q in poses { most = most.max(slide_change(f, at, q, c)) }
+    most
+}
+
+priv fn turned_half(p: Pose, half: bw.solid.V3) -> bw.solid.V3 {
+    let (x, y, z) = (p.direction(bw.solid.V3.X).scale(half.x), p.direction(bw.solid.V3.Y).scale(half.y), p.direction(bw.solid.V3.Z).scale(half.z))
+    bw.solid.v3(x.x.abs() + y.x.abs() + z.x.abs(), x.y.abs() + y.y.abs() + z.y.abs(), x.z.abs() + y.z.abs() + z.z.abs())
+}
+
+priv fn range_for(mut known: Map<(u64, u64), (f64, f64)>, key: (u64, u64), f: Slide, s: bw.solid.Solid, c: Cell, p: Pose) -> (f64, f64) {
+    if known.lookup(key) is .Some(r) { return r }
+    let r = slide_range(f, s, c, p)
+    known.insert(key, r)
+    r
+}

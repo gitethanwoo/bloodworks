@@ -1,0 +1,236 @@
+/// Sweeps against formulas: least gaps and where they are, thin obstacles, and joints that cannot go on.
+namespace bw.kin
+
+/// An axle along z at the origin, a dial that shows angles, and a disc of 10 mm radius whose middle is 3 mm off the axle, on the side of +x.
+priv fn off_centre() -> (Assembly, bw.solid.Solid, bw.solid.Solid) fails { bw.solid.Error } {
+    let axle = bw.solid.Solid.cylinder(radius: 2.0, height: 6.0, at: bw.solid.v3(0.0, 0.0, -1.0), name: "axle", tolerance: 0.004)?
+    let cam = bw.solid.Sketch.circle(radius: 10.0, at: (3.0, 0.0), name: "rim")
+        .hole(bw.solid.Sketch.rect(width: 2.0, depth: 2.0, at: (8.0, 0.0)))
+        .hole(bw.solid.Sketch.circle(radius: 2.1, name: "eye"))
+        .extrude(height: 4.0, name: "cam", tolerance: 0.004)?
+    let a = Assembly.new()
+    a.part("axle", axle, fixed: true)
+    a.part("cam", cam)
+    a.concentric("axle: axle side", "cam: cam eye")
+    a.distance("axle: axle base", "cam: cam base", -1.0, facing: .Flush)
+    (a, axle, cam)
+}
+
+test "sweep: an off-centre disc and a wall, by the formula" {
+    provide { std.tasks.PoolTasks } {
+        let (a, axle, cam) = off_centre()?
+        // A wall that faces the axle from 14.2 mm away in the direction of 137 degrees.
+        let towards = Pose.turned(degrees: 137.0)
+        let wall = towards.place(bw.solid.Solid.block(width: 2.0, depth: 30.0, height: 8.0, at: bw.solid.v3(15.2, 0.0, -2.0), name: "wall")?)?
+        let dial = bw.solid.Solid.block(width: 1.0, depth: 1.0, height: 1.0, at: bw.solid.v3(0.0, 0.0, -30.0), name: "dial")?
+        a.part("wall", wall, fixed: true)
+        a.part("dial", dial, fixed: true)
+        a.angle("dial: dial +x side", "cam: cam hole 1 side 1", 0.0, about: "axle: axle side", name: "turn")
+        let g = bw.solid.Group.new()
+        g.add("axle", axle)?
+        g.add("cam", cam)?
+        g.add("wall", wall)?
+        let off = turned_on(0.0, a.solve()?.pose("cam")?)
+        for (from, to) in [(180.0f64, 270.0f64), (240.0f64, 215.0f64)] {
+            let r = a.sweep(g, "turn", from, to)?
+            let .Some(p) = r.pair("wall", "cam") else { fail std.NotFound {} }
+            // The disc lies inside its true circle by up to 0.004 mm. Within 3 degrees of the place the gap differs by less than that.
+            assert p.state == .Apart && p.gap >= 1.2 - 1e-9 && p.gap < 1.2 + 0.005 && wrapped(p.position + off - 137.0, 360.0).abs() < 4.0
+            assert p.settled && p.floor <= 1.2 + 1e-9 && p.floor >= 1.2 - 0.0101 && p.first_hit.is_none()
+            assert p.face_a == "wall -x side" && p.face_b.starts_with("cam ") && near(p.at_a.sub(p.at_b).length(), p.gap)
+            // The axle turns in its eye with 0.1 mm of room, and that takes few checks although no position is like another.
+            let .Some(q) = r.pair("cam", "axle") else { fail std.NotFound {} }
+            assert (q.gap - 0.1).abs() < 0.005 && q.floor > 0.09 && q.checks < 200
+            assert r.clear == [("axle", "wall")] && r.keeps(1.0) == false && r.collisions().is_empty()
+        }
+        assert a.sweep(g, "turn", 220.0, 230.0, skip: [("cam", "axle")])?.keeps(1.18)
+    }
+}
+
+/// Crank of 20 mm, rod of 60 mm and a slider of 20 mm along x, with a wall 0.7 mm behind its furthest place.
+priv fn slider_crank(push: bool) -> (Assembly, Vec<bw.solid.Solid>) fails { bw.solid.Error } {
+    let slider = bw.solid.Solid.block(width: 20.0, depth: 14.0, height: 4.0, name: "slider")?
+        .cut(bw.solid.Solid.cylinder(radius: 2.0, height: 20.0, at: bw.solid.v3(0.0, 0.0, -5.0), name: "bore")?)?
+    let wall = bw.solid.Solid.block(width: 4.0, depth: 30.0, height: 40.0, at: bw.solid.v3(92.7, 0.0, 0.0), name: "wall")?
+    let axle = bw.solid.Solid.cylinder(radius: 1.9, height: 4.0, name: "axle")?
+    let frame = bw.solid.Solid.block(width: 2.0, depth: 14.0, height: 2.0, at: bw.solid.v3(0.0, 0.0, -20.0), name: "frame")?
+    let parts: Vec<bw.solid.Solid> = [frame, axle, link(20.0)?, link(60.0)?, slider, wall]
+    let a = Assembly.new()
+    a.part("frame", parts[0], fixed: true)
+    a.part("axle", parts[1], fixed: true)
+    a.part("crank", parts[2])
+    a.part("rod", parts[3], pose: Pose.moved(bw.solid.v3(20.0, 0.0, 4.0)))
+    a.part("slider", parts[4], pose: Pose.moved(bw.solid.v3(80.0, 0.0, 8.0)))
+    a.part("wall", parts[5], fixed: true)
+    a.concentric("axle: axle side", "crank: link near")
+    a.coincident("axle: axle base", "crank: link base", facing: .Flush)
+    a.concentric("crank: link far", "rod: link near")
+    a.coincident("crank: link top", "rod: link base")
+    a.concentric("rod: link far", "slider: bore side")
+    a.coincident("rod: link top", "slider: slider base")
+    a.coincident("frame: frame +y side", "slider: slider +y side", facing: .Flush)
+    if push {
+        a.distance("frame: frame +x side", "slider: slider +x side", 84.0, facing: .Flush, name: "push")
+        return (a, parts)
+    }
+    a.angle("frame: frame +y side", "crank: link side 1", 0.0, about: "axle: axle side", name: "turn")
+    a.gauge_distance("frame: frame +x side", "slider: slider +x side", facing: .Flush, name: "reach")
+    (a, parts)
+}
+
+priv fn as_group(a: Assembly, parts: view Vec<bw.solid.Solid>) -> bw.solid.Group from { parts } fails { bw.solid.Error } {
+    let g = bw.solid.Group.new()
+    for i in 0..parts.len() { g.add(a.parts[i].name, parts[i])? }
+    g
+}
+
+test "sweep: a slider-crank against its formula, with gauges, limits and a wall" {
+    provide { std.tasks.PoolTasks } {
+        let (a, parts) = slider_crank(false)?
+        let off = turned_on(0.0, a.solve()?.pose("crank")?)
+        let there = a.solve()?.assembly()
+        for k in 0..24 {
+            let at = (off + 15.0 * k.to_f64()) * (std.f64.PI / 180.0)
+            there.set("turn", 15.0 * k.to_f64())
+            let r = there.solve()?
+            let want = 20.0 * at.cos() + (3600.0 - 400.0 * at.sin() * at.sin()).sqrt()
+            // From the frame's face at x = 1 to the slider's, 10 mm in front of its bore.
+            assert near(r.size("reach")?, want + 9.0)
+            there = r.assembly()
+        }
+        a.limit("reach", 50.0, 88.0)
+        let g = as_group(a, parts)?
+        let r = a.sweep(g, "turn", 0.0 - off - 30.0, 12.0 - off)?
+        let .Some(p) = r.pair("slider", "wall") else { fail std.NotFound {} }
+        assert (p.gap - 0.7).abs() < 1e-5 && (p.position + off).abs() < 0.1 && p.settled && p.floor > 0.69
+        // 20 cos t + sqrt(3600 - 400 sin^2 t) = 79 where cos t = (79^2 + 400 - 3600) / (40 * 79).
+        assert r.breaks.len() == 1 && r.gauges.len() == 1
+        let edge = ((79.0f64 * 79.0 - 3200.0) / 3160.0).acos() * (180.0 / std.f64.PI)
+        assert r.breaks[0].name == "reach" && near(r.breaks[0].worst, 89.0) && (r.breaks[0].position + off + edge).abs() < 1e-5
+        // Rod on crank, slider on rod: they slide face on face, which is no collision.
+        assert r.collisions().is_empty() && (r.pair("crank", "rod") ?? p).state == bw.solid.Contact.Touching
+        assert (r.pair("crank", "rod") ?? p).settled && r.loose.is_empty()
+    }
+}
+
+/// An arm of 20 mm that turns about the axle, and what it may meet.
+priv fn arm_and(other: bw.solid.Solid) -> (Assembly, Vec<bw.solid.Solid>) fails { bw.solid.Error } {
+    let hub = bw.solid.Solid.cylinder(radius: 1.0, height: 4.0, at: bw.solid.v3(0.0, 0.0, -20.0), name: "hub")?
+    let dial = bw.solid.Solid.block(width: 1.0, depth: 1.0, height: 1.0, at: bw.solid.v3(0.0, 0.0, -30.0), name: "dial")?
+    let arm = bw.solid.Solid.block(width: 20.0, depth: 2.0, height: 4.0, at: bw.solid.v3(10.0, 0.0, 0.0), name: "arm")?
+    let pin = bw.solid.Solid.cylinder(radius: 1.0, height: 4.0, at: bw.solid.v3(0.0, 0.0, 3.5), name: "pin")?
+    let whole = arm.join(pin)?
+    let a = Assembly.new()
+    let parts: Vec<bw.solid.Solid> = [hub, dial, whole, other.clone()]
+    a.part("hub", parts[0], fixed: true)
+    a.part("dial", parts[1], fixed: true)
+    a.part("arm", parts[2])
+    a.part("other", parts[3], fixed: true)
+    a.concentric("hub: hub side", "arm: pin side")
+    a.distance("hub: hub base", "arm: arm base", -20.0, facing: .Flush)
+    a.angle("dial: dial +x side", "arm: arm +x side", 0.0, about: "hub: hub side", name: "turn")
+    (a, parts)
+}
+
+test "sweep: a foil that is far thinner than a step is caught, and one that is just clear is proven clear" {
+    provide { std.tasks.PoolTasks } {
+        // A foil of 0.02 mm at 200 degrees, first 0.5 mm into the way of the arm and then 0.05 mm out of it.
+        for (from, hits) in [(19.5f64, true), ((401.0f64).sqrt() + 0.05, false)] {
+            let foil = Pose.turned(degrees: 200.0).place(bw.solid.Solid.block(width: 5.0, depth: 0.02, height: 6.0, at: bw.solid.v3(from + 2.5, 0.0, -1.0), name: "foil")?)?
+            let (a, parts) = arm_and(foil)?
+            let r = a.sweep(as_group(a, parts)?, "turn", 90.0, 360.0)?
+            let .Some(p) = r.pair("arm", "other") else { fail std.NotFound {} }
+            assert p.settled && (p.state == .Overlapping) == hits && p.first_hit.is_some() == hits
+            if p.first_hit is .Some(at) {
+                // The inner corner of the foil, 19.5 mm out and 0.01 mm before its middle, meets the front of the arm, 1 mm before its middle.
+                // A hit counts from about 0.01 mm of overlap, 0.03 degrees later.
+                let out = (19.5f64).hypot(0.01)
+                let first = 200.0 - ((1.0f64 / out).asin() + (0.01f64 / out).asin()) * (180.0 / std.f64.PI)
+                assert at > first && at < first + 0.06
+            } else {
+                // The corners of the arm pass at the root of 401 from the axis.
+                assert p.gap > 0.0499 && p.gap < 0.051 && p.floor > 0.0399 && r.keeps(0.039)
+            }
+        }
+    }
+}
+
+test "sweep: a part that goes right through another is found at its deepest" {
+    provide { std.tasks.PoolTasks } {
+        let big = bw.solid.Solid.block(width: 10.0, depth: 10.0, height: 10.0, name: "big")?
+        let small = bw.solid.Solid.block(width: 2.0, depth: 2.0, height: 2.0, at: bw.solid.v3(0.0, 0.0, 4.0), name: "small")?
+        let a = Assembly.new()
+        a.part("big", big, fixed: true)
+        a.part("small", small, pose: Pose.moved(bw.solid.v3(-30.0, 0.0, 0.0)))
+        a.distance("big: big +y side", "small: small +y side", -4.0, facing: .Flush)
+        a.distance("big: big top", "small: small top", -4.0, facing: .Flush)
+        a.distance("big: big +x side", "small: small +x side", -20.0, facing: .Flush, name: "way")
+        let g = bw.solid.Group.new()
+        g.add("big", big)?
+        g.add("small", small)?
+        let r = a.sweep(g, "way", -20.0, 20.0)?
+        assert r.collisions().len() == 1
+        // The deepest that a point can be is 5 mm, in the middle of the big cube. An end of the small one passes there at -5 and at -3.
+        let p = r.pairs[0].clone()
+        assert (p.depth - 5.0).abs() < 0.05 && p.floor <= -5.0 && p.floor > -5.2 && (p.position + 4.0).abs() - 1.0 < 0.01
+        assert ((p.first_hit ?? 0.0) + 10.0).abs() < 0.03
+    }
+}
+
+test "sweep: the floor of a stretch holds for two parts that both move" {
+    provide { std.tasks.PoolTasks } {
+        let (a, parts) = slider_crank(false)?
+        let there = a.solve()?.assembly()
+        let mate = there.names.find_index({ n => n == "turn" }) ?? 0
+        let t = tracked(there, mate, 0.0, 1.5, 1e-5)?
+        let rng = std.rand.seeded(11)
+        // Crank and slider, frame and rod: far apart, so that the way counts and not the start.
+        for (one, two) in [(2u64, 4u64), (3u64, 0u64), (2u64, 5u64)] {
+            let p = Pairing {
+                a: one, b: two, solid_a: parts[one].clone(), solid_b: parts[two].clone(), moved: parts[two].clone()
+                cells_a: cells_of(parts[one]), cells_b: cells_of(parts[two]), slides_a: slides_of(parts[one]), slides_b: slides_of(parts[two])
+            }
+            for _ in 0..6 {
+                let from = 1.2 * rng.unit()
+                let span = Span { from, to: from + 0.3 * rng.unit() }
+                let look = look_at(mut t, there, mut p, 0.5 * (span.from + span.to))?
+                let floor = kept_over(mut t, there, p, span, look, std.f64.INFINITY)
+                let rough = span_floor(mut t, there, p, span, look.at, .None, std.f64.INFINITY)
+                let least = std.f64.INFINITY
+                for k in 0..=6 { least = least.min(look_at(mut t, there, mut p, span.from + (span.to - span.from) * k.to_f64() / 6.0)?.low) }
+                assert floor <= least + 1e-9 && rough <= least + 1e-9 && floor > least - 40.0 * (span.to - span.from) - 1e-6
+            }
+        }
+    }
+}
+
+/// What a sweep says when it is refused.
+priv fn swept(a: Assembly, g: bw.solid.Group, joint: str, from: f64, to: f64, skip: Vec<(str, str)>) -> str needs { std.tasks.Tasks } fails { std.NotFound } {
+    try {
+        let _ = a.sweep(g, joint, from, to, skip: skip.clone())?
+        "swept"
+    } catch {
+        Error.BadInput { message } => message
+        Error.OutOfRange { name, size, least, most } => "$name $size $least $most"
+        Error.DeadCentre { name, at } => "dead centre: $name ${plain(at)}"
+        bw.solid.Error.BadInput { .. } => "a solid was refused"
+        _ => fail std.NotFound {}
+    }
+}
+
+test "sweep: a joint that cannot go on, and wishes that make no sense, are refused by name" {
+    provide { std.tasks.PoolTasks } {
+        // Driven by its slider, the crank stops where it is stretched: the slider's face cannot be further out than 89 mm.
+        let (a, parts) = slider_crank(true)?
+        let g = as_group(a, parts)?
+        let told = swept(a, g, "push", 84.0, 95.0, [])?
+        assert told.starts_with("dead centre: push 89")
+        a.limit("push", 80.0, 86.0)
+        told = swept(a, g, "push", 84.0, 87.0, [])?
+        assert told == "push 87.0 80.0 86.0"
+        told = swept(a, g, "pull", 84.0, 85.0, [])?
+        assert told.starts_with("sweep: there is no mate \"pull\"; there are ")
+        told = swept(a, g, "push", 84.0, 85.0, [("rod", "crnk")])?
+        assert told.contains("\"crnk\"")
+    }
+}
