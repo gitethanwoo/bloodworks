@@ -79,8 +79,21 @@ pub struct StressResult {
     pub residual: f64
 }
 
-/// Linear and static: small displacements, one even material that springs back.
+/// Linear and static: small displacements, one even material that springs back. On one thread; where there are more,
+/// `solve_stress_parallel` is much faster.
 pub fn solve_stress(mesh: bw.tet.TetMesh, study: StressStudy) -> StressResult fails { StressError } {
+    let (m, holds, force) = laid_out(mesh, study)?
+    solve_held(m, study.material, holds, force)?
+}
+
+/// Like `solve_stress`, on as many threads as there are. How many does not change a single bit of the answer.
+pub fn solve_stress_parallel(mesh: bw.tet.TetMesh, study: StressStudy) -> StressResult needs { std.tasks.Tasks } fails { StressError } {
+    let (m, holds, force) = laid_out(mesh, study)?
+    solve_held_parallel(m, study.material, holds, force)?
+}
+
+/// The study on the nodes of the mesh: what holds each, and what pushes on it.
+priv fn laid_out(mesh: bw.tet.TetMesh, study: StressStudy) -> (ElementMesh, Holds, Vec<bw.solid.V3>) fails { StressError } {
     check_material(study.material)?
     let m = element_mesh(mesh, study.order)?
     let holds = holds_none(m.nodes.len())
@@ -97,7 +110,7 @@ pub fn solve_stress(mesh: bw.tet.TetMesh, study: StressStudy) -> StressResult fa
     if study.loads.is_empty() { fail StressError.BadLoad { message: "there are no loads" } }
     let force = Vec.filled<bw.solid.V3>(m.nodes.len(), bw.solid.ORIGIN)
     for l in study.loads { add_load(m, l, mut force)? }
-    solve_held(m, study.material, holds, force)?
+    (m, holds, force)
 }
 
 priv fn check_material(mat: Material) -> () fails { StressError } {
@@ -198,28 +211,38 @@ priv fn turn_node(h: Holds, node: u64, at: u64, side: u64, mut local: Vec<f64>) 
     }
 }
 
-/// `force` is what acts on each node besides the supports.
-priv fn solve_held(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>) -> StressResult fails { StressError } {
+priv fn check_held(m: ElementMesh, h: Holds) -> () fails { StressError } {
     for piece in 0..m.pieces {
         let ways = loose_motions(m, h, piece) catch { _ => fail StressError.NotSolved { message: "the supports could not be judged" } }
         if ways.is_empty() { continue }
         let who = if m.pieces == 1 { "the part" } else { "piece ${piece + 1} of ${m.pieces}" }
         fail StressError.Loose { message: "$who can still ${std.text.join(ways, ", ")}" }
     }
+}
+
+/// How the material answers to swelling and to shear (Lame's constants), in MPa.
+priv fn Material.lame(mat: Material) -> (f64, f64) {
     let (e, nu) = (mat.youngs_modulus_mpa, mat.poisson_ratio)
-    let lambda = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
-    let mu = 0.5 * e / (1.0 + nu)
+    (e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu)), 0.5 * e / (1.0 + nu))
+}
+
+/// The weight of a held direction's own row, which touches no other. It is of the size of the others', so that it does not upset the
+/// solver.
+priv fn held_weight(m: ElementMesh, mat: Material) -> f64 { mat.youngs_modulus_mpa * m.nodes[m.elems[0]].sub(m.nodes[m.elems[1]]).length() }
+
+/// `force` is what acts on each node besides the supports.
+priv fn solve_held(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>) -> StressResult fails { StressError } {
+    check_held(m, h)?
+    let (lambda, mu) = mat.lame()
     let n = m.nodes.len()
     let count = m.elems.len() / m.per
     let side = 3 * m.per
     let trouble = "the mesh does not fit together"
     let k = bw.math.Sparse.linking(n, 3, m.elems, m.per) catch { _ => fail StressError.NotSolved { message: trouble } }
 
-    // A held direction keeps a row of its own that touches no other. Its weight is of the size
-    // of the others', so that it does not upset the solver.
     let right: Vec<f64> = []
     for i in 0..n { for a in 0..3u64 { right.push(h.axes[3 * i + a].dot(force[i])) } }
-    let weight = e * m.nodes[m.elems[0]].sub(m.nodes[m.elems[1]]).length()
+    let weight = held_weight(m, mat)
     let rise: Vec<bw.solid.V3> = []
     let local: Vec<f64> = []
     for t in 0..count {
@@ -239,81 +262,132 @@ priv fn solve_held(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.
         }
         k.add_group(ids, local) catch { _ => fail StressError.NotSolved { message: trouble } }
     }
-    let free: u64 = 0
     let only: Vec<f64> = Vec.filled(9, 0.0)
     for i in 0..n {
         for a in 0..3u64 {
             only[4 * a] = if h.held[3 * i + a] { weight } else { 0.0 }
             // Zero for now and the given amount afterwards, so that a large one does not loosen the solver's stopping point.
-            if h.held[3 * i + a] { right[3 * i + a] = 0.0 } else { free += 1 }
+            if h.held[3 * i + a] { right[3 * i + a] = 0.0 }
         }
         k.add_group([i], only) catch { _ => fail StressError.NotSolved { message: trouble } }
     }
-    let got = k.solve_pcg(right, bw.math.PcgOptions { tol: 1e-12 }) catch {
-        bw.math.LinearError.NonConvergent => fail StressError.NotSolved { message: "the solver did not settle" }
-        _ => fail StressError.NotSolved { message: "the stiffness is not positive" }
+    let got = k.solve_pcg(right, bw.math.PcgOptions { tol: 1e-12 }) catch { e => fail not_solved(e) }
+    let moved = moves_of(m, h, got.x)
+    let sums = Sums.new(n)
+    for t in 0..count { sums.add(m, t, element_says(m, t, lambda, mu, moved)) }
+    finish(m, mat, h, force, moved, sums, got.steps, got.residual)?
+}
+
+priv fn not_solved(e: bw.math.LinearError) -> StressError {
+    match e {
+        .NonConvergent => StressError.NotSolved { message: "the solver did not settle" }
+        _ => StressError.NotSolved { message: "the stiffness is not positive" }
     }
+}
+
+/// `solve_held` on many threads.
+priv fn solve_held_parallel(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>) -> StressResult needs { std.tasks.Tasks } fails { StressError } {
+    check_held(m, h)?
+    let (lambda, mu) = mat.lame()
+    let (k, right) = stiffness_of(m, h, force, lambda, mu, held_weight(m, mat))?
+    let plan = plan_of(m, h)?
+    let got = k.solve_layered(right, plan, bw.math.PcgOptions { tol: 1e-12 }) catch { e => fail not_solved(e) }
+    let moved = moves_of(m, h, got.x)
+    let sums = Sums.new(m.nodes.len())
+    let count = m.elems.len() / m.per
+    let done: u64 = 0
+    while done < count {
+        // So many at a time, because what they say takes far more room than the mesh.
+        let firsts: Vec<u64> = []
+        let end = bw.solid.least(count, done + 65536)
+        while done < end {
+            firsts.push(done)
+            done += 128
+        }
+        done = end
+        let said = std.tasks.par_map_dynamic(firsts, 1, { from => [element_says(m, t, lambda, mu, moved) for t in from..bw.solid.least(from + 128, end)] })
+        // Added up in the same order as on one thread.
+        for g in 0..firsts.len() { for q in 0..said[g].len() { sums.add(m, firsts[g] + q, said[g][q]) } }
+    }
+    finish(m, mat, h, force, moved, sums, got.steps, got.residual)?
+}
+
+/// How far each node moves, from the solution along the directions it is held in.
+priv fn moves_of(m: ElementMesh, h: Holds, x: Vec<f64>) -> Vec<bw.solid.V3> {
     let moved: Vec<bw.solid.V3> = []
-    for i in 0..n {
+    for i in 0..m.nodes.len() {
         let u = bw.solid.ORIGIN
-        for a in 3 * i..3 * i + 3 { u = u.add(h.axes[a].scale(if h.held[a] { h.given[a] } else { got.x[a] })) }
+        for a in 3 * i..3 * i + 3 { u = u.add(h.axes[a].scale(if h.held[a] { h.given[a] } else { x[a] })) }
         moved.push(u)
     }
-    let out = recover(m, mat, h, force, move moved, lambda, mu)?
-    out.unknowns = free
-    out.steps = got.steps
-    out.residual = got.residual
+    moved
+}
+
+/// What one tetrahedron says of its nodes: how it pulls on each, and the stress there.
+struct Said { volume: f64, pull: Vec<bw.solid.V3>, stress: Vec<Stress> }
+
+priv fn element_says(m: ElementMesh, t: u64, lambda: f64, mu: f64, moved: Vec<bw.solid.V3>) -> Said {
+    let quadratic = m.per == 10
+    let out = Said { volume: 0.0, pull: Vec.filled(m.per, bw.solid.ORIGIN), stress: [] }
+    let rise: Vec<bw.solid.V3> = []
+    let k: u64 = 0
+    while sample_of(m, t, k) is .Some(p) {
+        let s = element_slopes(m, t, p.at)
+        weights_rise(s, quadratic, p.at, mut rise)
+        let stress = element_stress(m, t, lambda, mu, rise, moved)
+        for i in 0..m.per { out.pull[i] = out.pull[i].add(stress.across(rise[i]).scale(p.part * s.volume)) }
+        out.volume += p.part * s.volume
+        k += 1
+    }
+    for i in 0..m.per {
+        let at: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        if i < 4 { at[i] = 1.0 } else {
+            at[bw.tet.EDGES[i - 4].0] = 0.5
+            at[bw.tet.EDGES[i - 4].1] = 0.5
+        }
+        weights_rise(element_slopes(m, t, at), quadratic, at, mut rise)
+        out.stress.push(element_stress(m, t, lambda, mu, rise, moved))
+    }
     out
 }
 
-/// Stresses, reactions and largest values from the displacements.
-priv fn recover(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>, move moved: Vec<bw.solid.V3>, lambda: f64, mu: f64) -> StressResult fails { StressError } {
-    let n = m.nodes.len()
-    let quadratic = m.per == 10
+/// What the tetrahedra around each node say, added up. `inner` is their pull on it, which the loads and the supports together must match.
+struct Sums { stress: Vec<Stress>, around: Vec<f64>, inner: Vec<bw.solid.V3> }
+
+priv fn Sums.new(n: u64) -> Sums {
     let zero = Stress { xx: 0.0, yy: 0.0, zz: 0.0, xy: 0.0, yz: 0.0, zx: 0.0 }
-    let sum = Vec.filled<Stress>(n, zero)
-    let around: Vec<f64> = Vec.filled(n, 0.0)
-    // The pull of the stressed tetrahedra on each node. The loads and the supports together must match it.
-    let inner = Vec.filled<bw.solid.V3>(n, bw.solid.ORIGIN)
-    let rise: Vec<bw.solid.V3> = []
-    for t in 0..m.elems.len() / m.per {
-        let ids = m.elems[t * m.per..(t + 1) * m.per]
-        let (k, volume): (u64, f64) = (0, 0.0)
-        while sample_of(m, t, k) is .Some(p) {
-            let s = element_slopes(m, t, p.at)
-            weights_rise(s, quadratic, p.at, mut rise)
-            let stress = element_stress(m, t, lambda, mu, rise, moved)
-            for i in 0..m.per { inner[ids[i]] = inner[ids[i]].add(stress.across(rise[i]).scale(p.part * s.volume)) }
-            volume += p.part * s.volume
-            k += 1
-        }
-        for i in 0..m.per {
-            let at: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-            if i < 4 { at[i] = 1.0 } else {
-                at[bw.tet.EDGES[i - 4].0] = 0.5
-                at[bw.tet.EDGES[i - 4].1] = 0.5
-            }
-            weights_rise(element_slopes(m, t, at), quadratic, at, mut rise)
-            let stress = element_stress(m, t, lambda, mu, rise, moved)
-            sum[ids[i]] = sum[ids[i]].add(stress.scale(volume))
-            around[ids[i]] += volume
-        }
+    Sums { stress: Vec.filled(n, zero), around: Vec.filled(n, 0.0), inner: Vec.filled(n, bw.solid.ORIGIN) }
+}
+
+priv fn Sums.add(mut s: Sums, m: ElementMesh, t: u64, by: Said) -> () {
+    for i in 0..m.per {
+        let k = m.elems[t * m.per + i]
+        s.inner[k] = s.inner[k].add(by.pull[i])
+        s.stress[k] = s.stress[k].add(by.stress[i].scale(by.volume))
+        s.around[k] += by.volume
     }
+}
+
+/// Stresses, reactions and largest values from the displacements.
+priv fn finish(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>, move moved: Vec<bw.solid.V3>, sums: Sums, steps: u64, residual: f64) -> StressResult fails { StressError } {
+    let n = m.nodes.len()
+    let free: u64 = 0
+    for is_held in h.held { if !is_held { free += 1 } }
     let first = Peak { value: 0.0, node: 0, place: m.nodes[0] }
     let out = StressResult {
         nodes: m.nodes.clone(), moved, stress: [], von_mises: [], reactions: [], skin: skin_tris(m)
         load: bw.solid.ORIGIN, reaction: bw.solid.ORIGIN
         most_moved: first, most_stressed: first, most_pulled: first, most_squeezed: first
-        safety_factor: .None, unknowns: 0, steps: 0, residual: 0.0
+        safety_factor: .None, unknowns: free, steps, residual
     }
     for i in 0..n {
         let hold = bw.solid.ORIGIN
-        let gap = inner[i].sub(force[i])
+        let gap = sums.inner[i].sub(force[i])
         for a in 3 * i..3 * i + 3 { if h.held[a] { hold = hold.add(h.axes[a].scale(h.axes[a].dot(gap))) } }
         out.reactions.push(hold)
         out.reaction = out.reaction.add(hold)
         out.load = out.load.add(force[i])
-        let s = sum[i].scale(1.0 / around[i])
+        let s = sums.stress[i].scale(1.0 / sums.around[i])
         let vm = s.von_mises()
         let p = s.principal() catch { _ => fail StressError.NotSolved { message: "the stress at node $i is not a number" } }
         let far = out.moved[i].length()
