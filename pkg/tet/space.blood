@@ -1,0 +1,312 @@
+/// Space cut into tetrahedra that know their neighbours, grown one point at a time (Bowyer and Watson's method).
+/// Points on the part's skin go in first, inside a far larger box; `recover` then marks the sides that are the skin as
+/// walls, which later points never reach through.
+namespace bw.tet
+
+/// What lies beyond one side of a cell.
+@derive(Copy)
+enum Side {
+    Cell(u32)
+    /// Another cell, but through the part's skin; `face` is the surface.
+    Wall { cell: u32, face: u32 }
+    /// Nothing: the end of the box or, once the outside is thrown away, the skin itself.
+    Skin(u32)
+}
+
+/// A tetrahedron with positive volume. Side k is opposite corner k.
+@derive(Copy)
+struct Cell { v: [u32; 4], side: [Side; 4] }
+
+/// The corners of side k, counter-clockwise seen from outside.
+const TURNED: [[u64; 3]; 4] = [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]]
+
+struct Space {
+    /// Corners with their lift, see `within`.
+    points: Vec<Lifted>
+    cells: Vec<Cell>
+    live: Vec<bool>
+    /// Whether a cell is in the part. Only means something once the walls are known.
+    inside: Vec<bool>
+    /// A cell at each point.
+    home: Vec<u32>
+    spare: Vec<u32>
+    /// The question for which a cell was last looked at, and whether the answer was yes.
+    asked: Vec<u32>
+    yes: Vec<bool>
+    turn: u32
+    last: u32
+    hole: Vec<u32>
+    rim: Vec<Rim>
+    jitter: f64
+}
+
+/// A side of the hole that a new point makes: its corners as seen from outside, and what lies beyond.
+@derive(Copy)
+struct Rim { a: u32, b: u32, c: u32, beyond: Side, from: u32 }
+
+/// Why a point was not put in.
+@derive(Copy, Eq)
+enum Refused { Same(u32), Crowded }
+
+/// An empty box round (lo, hi), many times its size, in five cells. `jitter` is how much heights may be off, in mm².
+fn Space.around(lo: bw.solid.V3, hi: bw.solid.V3, jitter: f64) -> Space {
+    let far = hi.sub(lo).length() * 6.0
+    let mid = lo.add(hi).scale(0.5)
+    let out = Space {
+        points: [], cells: [], live: [], inside: [], home: [], spare: [], asked: [], yes: [], turn: 0, last: 0,
+        hole: [], rim: [], jitter,
+    }
+    for k in 0u64..8 {
+        let way = bw.solid.v3(if k & 1 == 0 { -1.0 } else { 1.0 }, if k & 2 == 0 { -1.0 } else { 1.0 }, if k & 4 == 0 { -1.0 } else { 1.0 })
+        out.points.push(Lifted { p: mid.add(way.scale(far)), h: 0.0 })
+        out.points[k].h = out.height(k, out.points[k].p)
+        out.home.push(0)
+    }
+    let five: [[u32; 4]; 5] = [[0, 1, 2, 4], [3, 2, 1, 7], [5, 4, 7, 1], [6, 7, 4, 2], [1, 2, 4, 7]]
+    for c in five {
+        let v = c
+        if above(out.at(v[0]), out.at(v[1]), out.at(v[2]), out.at(v[3])) < 0.0 { v = [c[1], c[0], c[2], c[3]] }
+        let id = out.new_cell()
+        out.cells[id].v = v
+        for k in v { out.home[k] = id.to_u32() }
+    }
+    for i in 0..5 {
+        for k in 0..4 {
+            let mine = corners_of(out.cells[i], k)
+            for j in 0..5 {
+                for m in 0..4 {
+                    if i != j && same_three(mine, corners_of(out.cells[j], m)) { out.cells[i].side[k] = .Cell(j.to_u32()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn corners_of(c: Cell, k: u64) -> [u32; 3] { [c.v[TURNED[k][0]], c.v[TURNED[k][1]], c.v[TURNED[k][2]]] }
+
+fn same_three(a: [u32; 3], b: [u32; 3]) -> bool {
+    for x in a { if x != b[0] && x != b[1] && x != b[2] { return false } }
+    true
+}
+
+fn Space.at(s: Space, v: u32) -> bw.solid.V3 { s.points[v.to_u64()].p }
+
+/// The lift of point number `n`: a tiny amount that differs from point to point keeps ties, which are everywhere on flat and
+/// round parts, from being decided differently in different places, and is the same on every run.
+fn Space.height(s: Space, n: u64, p: bw.solid.V3) -> f64 {
+    let x = (n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let y = (x ^ (x >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    p.dot(p) + s.jitter * ((y >> 40).to_f64() / 16777216.0)
+}
+
+fn Space.new_cell(mut s: Space) -> u64 {
+    if (try s.spare.pop()).ok() is .Some(i) {
+        s.live[i.to_u64()] = true
+        return i.to_u64()
+    }
+    s.cells.push(Cell { v: [0, 0, 0, 0], side: [.Skin(0), .Skin(0), .Skin(0), .Skin(0)] })
+    s.live.push(true)
+    s.inside.push(false)
+    s.asked.push(0)
+    s.yes.push(false)
+    s.cells.len() - 1
+}
+
+fn Space.drop_cell(mut s: Space, i: u32) {
+    s.live[i.to_u64()] = false
+    s.spare.push(i)
+}
+
+/// The cell beyond a side, if there is one.
+fn beyond(side: Side) -> Option<u32> {
+    match side {
+        .Cell(i) => .Some(i)
+        .Wall { cell, .. } => .Some(cell)
+        .Skin(_) => .None
+    }
+}
+
+/// Points the sides of `cell` that led to `old` at `new` instead, for the three corners given.
+fn Space.lead(mut s: Space, cell: u32, corners: [u32; 3], new: u32) {
+    let i = cell.to_u64()
+    for k in 0u64..4 {
+        if same_three(corners, corners_of(s.cells[i], k)) {
+            s.cells[i].side[k] = match s.cells[i].side[k] {
+                .Wall { face, .. } => .Wall { cell: new, face }
+                _ => .Cell(new)
+            }
+            return
+        }
+    }
+}
+
+/// The cell that holds p, found by walking towards it from the last one used.
+fn Space.locate(mut s: Space, p: bw.solid.V3) -> u64 {
+    let at = s.last.to_u64()
+    if !s.live[at] {
+        at = 0
+        while !s.live[at] { at += 1 }
+    }
+    let dice: u64 = 1
+    while true {
+        let c = s.cells[at]
+        let next: Option<u32> = .None
+        // Starting from a side picked at random, the same one on every run, keeps the walk from going round in circles.
+        dice = (dice * 1103515245 + 12345) & 0x7FFF_FFFF
+        for j in 0u64..4 {
+            let k = (j + (dice >> 16)) & 3
+            let f = corners_of(c, k)
+            if above(s.at(f[0]), s.at(f[1]), s.at(f[2]), p) > 0.0 {
+                next = beyond(c.side[k])
+                if next is .Some(_) { break }
+            }
+        }
+        let .Some(to) = next else { break }
+        at = to.to_u64()
+    }
+    s.last = at.to_u32()
+    at
+}
+
+fn Space.holds(mut s: Space, i: u32, e: Lifted) -> bool {
+    let k = i.to_u64()
+    if s.asked[k] == s.turn { return s.yes[k] }
+    s.asked[k] = s.turn
+    let v = s.cells[k].v
+    let is_in = within(s.points[v[0].to_u64()], s.points[v[1].to_u64()], s.points[v[2].to_u64()], s.points[v[3].to_u64()], e) > 0.0
+    s.yes[k] = is_in
+    is_in
+}
+
+/// Finds the hole that p would make: every cell whose ball holds it, reached from the one it lies in without crossing a wall.
+/// Afterwards `hole` lists the cells and `rim` their outer sides, all of which p sees from within.
+fn Space.dig(mut s: Space, e: Lifted) -> Result<u64, Refused> {
+    let start = s.locate(e.p)
+    for v in s.cells[start].v { if s.at(v).sub(e.p).length() == 0.0 { return .Err(.Same(v)) } }
+    s.turn += 1
+    s.asked[start] = s.turn
+    s.yes[start] = true
+    s.hole.clear()
+    s.hole.push(start.to_u32())
+    let next: u64 = 0
+    while next < s.hole.len() {
+        let c = s.cells[s.hole[next].to_u64()]
+        next += 1
+        for side in c.side {
+            if side is .Cell(j) && s.asked[j.to_u64()] != s.turn && s.holds(j, e) { s.hole.push(j) }
+        }
+    }
+    // With walls in the way, p may not see all of the rim. Then the cells behind go back.
+    while true {
+        s.rim.clear()
+        let bad: Option<u32> = .None
+        for i in s.hole {
+            let c = s.cells[i.to_u64()]
+            for k in 0u64..4 {
+                if c.side[k] is .Cell(j) && s.asked[j.to_u64()] == s.turn && s.yes[j.to_u64()] { continue }
+                let f = corners_of(c, k)
+                if above(s.at(f[0]), s.at(f[2]), s.at(f[1]), e.p) <= 0.0 { bad = .Some(i) }
+                s.rim.push(Rim { a: f[0], b: f[1], c: f[2], beyond: c.side[k], from: i })
+            }
+        }
+        let .Some(i) = bad else { break }
+        if i == start.to_u32() { return .Err(.Crowded) }
+        s.yes[i.to_u64()] = false
+        s.hole.retain { j => j != i }
+    }
+    // Every corner of the hole must be on its rim, or it would be lost.
+    if s.hole.len() > 1 {
+        for i in s.hole {
+            for v in s.cells[i.to_u64()].v {
+                let kept = for r in s.rim { if r.a == v || r.b == v || r.c == v { break true } } else { false }
+                if !kept { return .Err(.Crowded) }
+            }
+        }
+    }
+    .Ok(start)
+}
+
+/// Fills the hole that `dig` found with cells round the new point.
+fn Space.fill_hole(mut s: Space, e: Lifted) -> u32 {
+    let p = s.points.len().to_u32()
+    s.points.push(e)
+    s.home.push(0)
+    let is_inside = s.inside[s.hole[0].to_u64()]
+    for i in s.hole {
+        s.live[i.to_u64()] = false
+        s.spare.push(i)
+    }
+    // Sides between two new cells, waiting for the second one: the edge on the rim, and the cell and side.
+    let open: Vec<(u32, u32, u32, u32)> = []
+    for r in s.rim {
+        let id = s.new_cell()
+        let me = id.to_u32()
+        s.inside[id] = is_inside
+        s.cells[id] = Cell { v: [r.a, r.c, r.b, p], side: [.Skin(0), .Skin(0), .Skin(0), r.beyond] }
+        if beyond(r.beyond) is .Some(j) { s.lead(j, [r.a, r.b, r.c], me) }
+        for (u, v, k) in [(r.a, r.b, 1u32), (r.b, r.c, 0u32), (r.c, r.a, 2u32)] {
+            let twin = open.find_index { o => o.0 == v && o.1 == u }
+            if twin is .Some(t) {
+                let o = open[t]
+                s.cells[id].side[k.to_u64()] = .Cell(o.2)
+                s.cells[o.2.to_u64()].side[o.3.to_u64()] = .Cell(me)
+                open[t] = open[open.len() - 1]
+                open.truncate(open.len() - 1)
+            } else { open.push((u, v, me, k)) }
+        }
+        for v in [r.a, r.b, r.c, p] { s.home[v.to_u64()] = me }
+        s.last = me
+    }
+    p
+}
+
+/// Puts in a point and returns its number, or that of the point already there.
+fn Space.put(mut s: Space, p: bw.solid.V3) -> Option<u32> {
+    let e = Lifted { p, h: s.height(s.points.len(), p) }
+    match s.dig(e) {
+        .Ok(_) => .Some(s.fill_hole(e))
+        .Err(.Same(v)) => .Some(v)
+        .Err(.Crowded) => .None
+    }
+}
+
+/// All cells at a point.
+fn Space.star(mut s: Space, v: u32, mut out: Vec<u32>) {
+    out.clear()
+    s.turn += 1
+    let first = s.home[v.to_u64()]
+    out.push(first)
+    s.asked[first.to_u64()] = s.turn
+    let next: u64 = 0
+    while next < out.len() {
+        let c = s.cells[out[next].to_u64()]
+        next += 1
+        for k in 0u64..4 {
+            if c.v[k] == v { continue }
+            if beyond(c.side[k]) is .Some(j) && s.asked[j.to_u64()] != s.turn {
+                s.asked[j.to_u64()] = s.turn
+                out.push(j)
+            }
+        }
+    }
+}
+
+/// How many cells are wrong: not positive, or not known to a neighbour. For tests.
+fn Space.count_faults(s: Space) -> u64 {
+    let bad: u64 = 0
+    for i in 0..s.cells.len() {
+        if !s.live[i] { continue }
+        let c = s.cells[i]
+        if above(s.at(c.v[0]), s.at(c.v[1]), s.at(c.v[2]), s.at(c.v[3])) <= 0.0 { bad += 1 }
+        for k in 0u64..4 {
+            let .Some(j) = beyond(c.side[k]) else { continue }
+            let there = s.cells[j.to_u64()]
+            let known = for m in 0u64..4 {
+                if beyond(there.side[m]) is .Some(back) && back == i.to_u32() && same_three(corners_of(c, k), corners_of(there, m)) { break true }
+            } else { false }
+            if !known || !s.live[j.to_u64()] { bad += 1 }
+        }
+    }
+    bad
+}
