@@ -1,4 +1,119 @@
-/// The two-piece bolted enclosure of milestone M2.
+/// Makes the two-piece enclosure, for the printer or for the mill, checks it, and writes its files and pictures.
 namespace enclosure
 
-pub fn main() {}
+const USAGE: str = "usage: enclosure print|mill OUT_DIR [--set SIZE=VALUE]... [--no-pictures]\n       enclosure print|mill --params [--json]\n  Writes STEP, STL and 3MF of the base and the lid, the whole box as STEP, pictures, report.txt and report.json.\n  --set       another value for a size; --params lists them all, in mm and N\n  Ends with 0 only if every check was made and passed, and with 2 if it was called wrongly.\n"
+
+struct Job { p: Params, out: str, pictures: bool, list: bool, json: bool }
+
+/// None when the words make no sense.
+fn read_job(args: Vec<str>) -> Option<Job> {
+    if args.len() < 2 { return .None }
+    let process: Process = match args[0] { "print" => .Print, "mill" => .Mill, _ => return .None }
+    let job = Job { p: Params.of(process), out: "", pictures: true, list: false, json: false }
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i] {
+            "--params" => { job.list = true }
+            "--json" => { job.json = true }
+            "--no-pictures" => { job.pictures = false }
+            "--set" => {
+                i += 1
+                if i >= args.len() || !job.p.change(args[i]) { return .None }
+            }
+            _ => {
+                if args[i].starts_with("-") || job.out != "" { return .None }
+                job.out = args[i].clone()
+            }
+        }
+        i += 1
+    }
+    if job.list || job.out != "" { .Some(job) } else { .None }
+}
+
+/// Takes "size=value". False when there is no such size, or no such number.
+pub fn Params.change(mut p: Params, words: str) -> bool {
+    let at = words.find("=") catch { NotFound => return false }
+    let value = std.num.parse_f64(words[(at + 1)..words.len()].trim()) catch { std.Malformed { .. } => return false }
+    value.is_finite() && p.set(words[0..at].trim(), value)
+}
+
+/// All checks but those of the files, and the answers of the load check for the pictures.
+pub fn Report.check_all(mut r: Report, p: Params, e: Enclosure) -> Vec<Loaded> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    r.check_solids(e)
+    r.check_making(p, e)
+    r.check_bosses(p, e.solid("base"))?
+    r.check_fit(p, e)?
+    r.check_load(p, e.solid("lid"))?
+}
+
+fn write_parts(mut r: Report, p: Params, e: Enclosure, out: str) needs { std.sys.Fs, std.tasks.Tasks } fails { bw.solid.Error, std.sys.IoError } {
+    let items: Vec<bw.step.Item> = []
+    for q in e.pieces {
+        if q.kind != .Base && q.kind != .Lid {
+            items.push(bw.step.Item { name: q.name.clone(), solid: bw.step.trace(q.solid)?, colour: .Some(q.kind.colour(p)) })
+            continue
+        }
+        let (stl, threemf) = (std.bytes.Bytes.into_vec(q.solid.mesh().stl()), bw.io.encode_3mf(q.solid, q.name)?)
+        r.check_mesh_files(q, stl, threemf)
+        std.sys.Fs.write("$out/${q.name}.stl", stl)?
+        std.sys.Fs.write("$out/${q.name}.3mf", threemf)?
+        let .Some(b) = r.check_step(q) else { continue }
+        std.sys.Fs.write("$out/${q.name}.step", std.bytes.of_str(b.step(q.name)))?
+        items.push(bw.step.Item { name: q.name.clone(), solid: b, colour: .Some(q.kind.colour(p)) })
+    }
+    let count = items.len()
+    let text = bw.step.assembly("enclosure", items)
+    std.sys.Fs.write("$out/enclosure.step", std.bytes.of_str(text))?
+    let back = bw.step.read(text) catch { x => {
+        r.refused("files", "enclosure.step: read back", x.message)
+        return
+    } }
+    let whole: u64 = 0
+    for q in back.parts { if q.solid.inspect().sound { whole += 1 } }
+    r.note("files", "enclosure.step: sound parts when read back", whole == count && count == e.pieces.len(), "$whole", "$count")
+}
+
+fn run(job: Job) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bw.solid.Error, std.sys.IoError } {
+    let (p, out) = (job.p.clone(), job.out.clone())
+    let r = Report { version: match p.process { .Print => "printed from PETG-CF", .Mill => "milled from 6061-T6" } }
+    std.sys.Fs.make_dir_all(out)?
+    let e = Makes.of(p).build()?
+    write_parts(mut r, p, e, out)?
+    let loaded = r.check_all(p, e)?
+    std.sys.Fs.write("$out/report.txt", std.bytes.of_str(r.text()))?
+    std.sys.Fs.write("$out/report.json", std.bytes.of_str(r.json()))?
+    std.sys.Stdio.write_out(r.text())?
+    if job.pictures { for x in draw_all(p, e, loaded)? { std.sys.Fs.write("$out/${x.name}.png", x.image.png())? } }
+    r.exit_code()
+}
+
+fn list(job: Job) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let text = std.json.encode(job.p)
+    std.sys.Stdio.write_out("${if job.json { text } else { std.json.format_pretty(text)? }}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let .Some(job) = read_job(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    if job.list {
+        list(job) catch { std.sys.IoError { .. } | std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("cannot write the list of sizes")
+            return 1
+        } }
+        return 0
+    }
+    provide { std.tasks.PoolTasks } {
+        run(job) catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot write $path")
+                return 1
+            }
+            e => {
+                std.sys.Stdio.eprintln("the enclosure cannot be made: $e")
+                return 1
+            }
+        }
+    }
+}

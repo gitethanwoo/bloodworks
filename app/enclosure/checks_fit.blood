@@ -1,0 +1,136 @@
+/// Whether everything goes together, in nominal size and with every size that matters at its worst.
+namespace enclosure
+
+/// Whether two kinds are these two, in either order.
+fn is_pair(a: Kind, b: Kind, x: Kind, y: Kind) -> bool { a == x && b == y || a == y && b == x }
+
+/// How deep two parts may be in each other, for the fits that are meant to bite: an insert that is melted in, a screw in the
+/// thread that it is drawn over, and the cable that is squeezed.
+fn may_share(a: Kind, b: Kind, p: Params) -> f64 {
+    if is_pair(a, b, .Cable, .Base) || is_pair(a, b, .Cable, .Lid) { return 0.25 * p.cable }
+    if is_pair(a, b, .Base, .LidInsert) || is_pair(a, b, .Base, .BoardInsert) { return 0.5 * (insert().outside - insert().hole) + 0.01 }
+    if p.process == .Mill && (is_pair(a, b, .Base, .LidScrew) || is_pair(a, b, .Base, .BoardScrew)) { return p.thread_bite() }
+    0.0
+}
+
+/// No two parts are in the same place, but for the fits that are meant to bite.
+pub fn Report.check_overlaps(mut r: Report, check: str, p: Params, e: Enclosure) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let (pairs, wrong): (u64, u64) = (0, 0)
+    for i in 0..e.pieces.len() {
+        for j in (i + 1)..e.pieces.len() {
+            let c = e.pieces[i].solid.clearance(e.pieces[j].solid)?
+            pairs += 1
+            if !(c.state is .Overlapping) { continue }
+            let most = may_share(e.pieces[i].kind, e.pieces[j].kind, p)
+            if c.depth <= most { continue }
+            wrong += 1
+            r.at_most(check, "${e.pieces[i].name} and ${e.pieces[j].name} are in each other by", c.depth, most)
+        }
+    }
+    r.note(check, "pairs of parts in the same place that should not be", wrong == 0, "$wrong of $pairs", "0")
+}
+
+/// Every part is pushed straight down to its seat, in the order in which one builds the box. The cable is left out: it is laid
+/// in first, and gives way.
+pub fn Report.check_assembly(mut r: Report, check: str, p: Params, e: Enclosure) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let bite = 0.5 * (insert().outside - insert().hole) + 0.01
+    if p.process == .Print {
+        r.push_in(check, e, "lid insert 1", ["base"], bite)?
+        r.push_in(check, e, "board insert 1", ["base"], bite)?
+    }
+    r.push_in(check, e, "board", ["base"], TOUCH)?
+    let done = e.names([.Base, .Board, .BoardScrew, .BoardInsert, .LidInsert])
+    for k in 1..5 { r.push_in(check, e, "board screw $k", ["board"], TOUCH)? }
+    r.push_in(check, e, "lid", done, TOUCH)?
+    for k in 1..5 {
+        if p.washer() is .Some(_) { r.push_in(check, e, "washer $k", ["lid"], TOUCH)? }
+        let there: Vec<str> = if p.washer() is .Some(_) { ["lid", "washer $k"] } else { ["lid"] }
+        r.push_in(check, e, "lid screw $k", there, TOUCH)?
+        r.push_in(check, e, "lid screw $k", ["base"], p.thread_bite())?
+        r.push_in(check, e, "board screw $k", ["base"], p.thread_bite())?
+    }
+}
+
+/// How deep a screw bites into the base. It is drawn as thick as its thread, so in a tapped hole that is the depth of the thread.
+/// That also hides a tip that runs into the floor by as much, which the tolerance check of the tips finds. In a printed base the
+/// screw turns in its insert and touches nothing.
+fn Params.thread_bite(p: Params) -> f64 {
+    let m3 = bw.parts.Metric.M3.sizes()
+    if p.process == .Print { TOUCH } else { 0.5 * (m3.diameter - m3.tap_drill()) + 0.01 }
+}
+
+/// What still counts as sliding along, as in the engine's own checks.
+const TOUCH: f64 = 0.001
+
+fn Enclosure.names(e: Enclosure, kinds: [Kind]) -> Vec<str> { [q.name.clone() for q in e.pieces if kinds.any({ k => k == q.kind })] }
+
+fn Report.push_in(mut r: Report, check: str, e: Enclosure, name: str, others: [str], touch: f64) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let there: Vec<view bw.solid.Solid> = []
+    for o in others { there.push(e.solid(o)) }
+    let x = e.solid(name).insertion(bw.solid.V3.Z.scale(-1.0), there, .None, touch)?
+    let onto = if others.len() > 2 { "all that is in the base" } else if others.len() == 2 { "${others[0]} and ${others[1]}" } else { others[0].clone() }
+    r.note(check, "$name goes in, past $onto", x.seats, if x.seats { "to its seat" } else { "stops ${fixed(x.short, 3)} mm short" }, "to its seat")
+}
+
+/// Every fit over the tolerance. The arithmetic finds the worst sizes, and then the real parts are made with those sizes and
+/// measured: the arithmetic must not promise more room than there is.
+pub fn Report.check_stacks(mut r: Report, p: Params) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let plain = Makes.of(p)
+    for f in FITS {
+        let rule = f.rule(p)
+        let s = bw.kin.Stack.new()
+        for name in rule.sizes {
+            let x = plain.get(name) ?? 0.0
+            s.size(name, x, x - TOLERANCE, x + TOLERANCE)
+        }
+        let got = s.check({ z => .Some(f.sum(plain.with(rule.sizes, z))) }, least: .Some(rule.least), most: rule.most, samples: 1000) catch { e => {
+            r.refused("tolerance", rule.what, "$e")
+            continue
+        } }
+        let limit = if rule.most is .Some(x) { "${fixed(rule.least, 2)} to ${fixed(x, 2)}" } else { "at least ${fixed(rule.least, 2)}" }
+        r.note("tolerance", rule.what, got.holds(), "${fixed(got.nominal, 3)}, ${fixed(got.lowest.value, 3)} to ${fixed(got.highest.value, 3)}", limit)
+        let worst = plain.clone()
+        for c in got.lowest.sizes { let _ = worst.set(c.name, c.to) }
+        let .Some(real) = f.measured(worst, worst.build()?)? else { continue }
+        r.note("tolerance", "  the same on the parts made at their worst", real >= rule.least && real >= got.lowest.value - 0.02, fixed(real, 3), "at least ${fixed(got.lowest.value, 3)} less 0.02")
+    }
+}
+
+/// These makes with other sizes for some names.
+fn Makes.with(m: Makes, names: Vec<str>, z: bw.kin.Sizes) -> Makes {
+    let out = m.clone()
+    for n in names { if z.get(n) is .Some(x) { let _ = out.set(n, x) } }
+    out
+}
+
+/// Everything against the fit at once: the base with its walls and posts thick, the tongues far out, the holes small, the
+/// screws and the board large, and the hole patterns of the base and of what goes on it apart. `apart` says which way.
+pub fn worst_of_all(p: Params, apart: f64) -> Makes {
+    let m = Makes.of(p)
+    let off: Vec<(str, f64)> = [
+        ("base: wall", 1.0), ("base: post", 1.0), ("base: insert_room", -1.0), ("base: tap_depth", -1.0), ("base: cable", 1.0), ("base: cable_channel", -1.0)
+        ("base: cable_in_base", -1.0), ("lid: cable_in_lid", -1.0), ("lid: lip_gap", -1.0), ("lid: lip_end", -1.0), ("lid: lip_depth", 1.0), ("lid: lip", 1.0)
+        ("lid: screw_hole", -1.0), ("lid: sink_width", -1.0), ("lid: sink", -1.0), ("lid: lid_screw", 1.0), ("board: screw_hole", -1.0)
+        ("board: board_length", 1.0), ("board: board_width", 1.0), ("board: board_screw", 1.0), ("board: board", -1.0)
+        ("base: screw_x", apart), ("base: screw_y", apart), ("lid: screw_x", 0.0 - apart), ("lid: screw_y", 0.0 - apart)
+        ("base: board_screw_x", apart), ("base: board_screw_y", apart), ("board: board_screw_x", 0.0 - apart), ("board: board_screw_y", 0.0 - apart)
+    ]
+    for (name, way) in off { if m.get(name) is .Some(x) { let _ = m.set(name, x + way * TOLERANCE) } }
+    m
+}
+
+pub fn Report.check_fit(mut r: Report, p: Params, e: Enclosure) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    r.check_overlaps("fit, nominal", p, e)?
+    r.check_assembly("fit, nominal", p, e)?
+    r.check_stacks(p)?
+    for (name, apart) in [("fit, all at worst, base holes far out", 1.0f64), ("fit, all at worst, base holes far in", -1.0)] {
+        let bad = worst_of_all(p, apart).build()?
+        for q in bad.pieces {
+            if q.kind != .Base && q.kind != .Lid { continue }
+            let h = q.solid.inspect()
+            r.note(name, "${q.name} is sound and in one piece", h.sound && h.bodies == 1, "${h.flaw_count} flaws, ${h.bodies} bodies", "0 flaws, 1 body")
+        }
+        r.check_overlaps(name, p, bad)?
+        r.check_assembly(name, p, bad)?
+    }
+}

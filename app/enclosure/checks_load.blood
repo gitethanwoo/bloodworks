@@ -1,0 +1,87 @@
+/// Whether the lid holds when it is clamped and pushed on, and whether the answer depends on how finely it is reckoned.
+namespace enclosure
+
+/// One answer, with what is read from it.
+pub struct Loaded {
+    pub size: f64
+    pub result: bw.fea.StressResult
+    /// The largest stress away from the screws, in MPa.
+    pub away: f64
+}
+
+/// The sizes of the tetrahedra, coarse and fine.
+const MESHES: [f64; 2] = [5.0, 2.0]
+
+/// Whether tetrahedra fit where edges of the lid are close together hangs on small things, and the mesher gives up rather than
+/// return a wrong mesh. These are tried in turn: how large they are and the shortest edge, both as a share of the size asked
+/// for, and how far an edge may turn on a round face.
+const TRIES: [(f64, f64, f64); 8] = [
+    (1.0, 0.12, 30.0), (1.0, 0.08, 30.0), (0.95, 0.12, 24.0), (0.95, 0.06, 30.0), (0.9, 0.12, 30.0), (0.9, 0.09, 24.0), (0.85, 0.12, 24.0), (0.85, 0.07, 30.0)
+]
+
+/// Further than this from the axis of a screw, the stress no longer depends on how the head presses on its seat.
+fn Params.far(p: Params) -> f64 { 0.5 * p.sink_width + 1.0 }
+
+/// Solves the lid with tetrahedra of about this size.
+fn solve_lid(p: Params, half: bw.solid.Solid, size: f64) -> Loaded fails { bw.solid.Error } {
+    let why = ""
+    for (share, least, turn) in TRIES {
+        let z = size * share
+        let mesh = bw.tet.TetMesh.fill(half, size: z, turn: turn, finest: .Some(least * size)) catch { e => {
+            why = "$e"
+            continue
+        } }
+        let result = bw.fea.solve_stress(mesh, p.study()) catch { e => fail bw.solid.Error.Stuck { message: "$e" } }
+        let away: f64 = 0.0
+        for i in 0..result.nodes.len() {
+            let q = result.nodes[i]
+            let (x, y) = (q.x.abs() - p.screw_x, q.y.abs() - p.screw_y)
+            if (x * x + y * y).sqrt() > p.far() { away = away.max(result.von_mises[i]) }
+        }
+        return Loaded { size: z, result, away }
+    }
+    fail bw.solid.Error.Stuck { message: why }
+}
+
+/// The lid is held where it rests on the four posts. The screws pull on their seats, something pushes on a round patch in the
+/// middle, and the cable pushes back. The study has the peaks at the sharp edges of the seats in it, which only grow with a
+/// finer mesh; even so they stay under half the yield strength. The stress away from the screws is what has to settle.
+pub fn Report.check_load(mut r: Report, p: Params, lid: bw.solid.Solid) -> Vec<Loaded> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let half = lid_to_load(p, lid)?
+    let (whole, cut) = (lid.inspect().volume, half.inspect().volume)
+    r.note("load", "the half that is reckoned is half the lid", (2.0 * cut - whole).abs() < 1e-3 * whole, "${fixed(2.0 * cut, 1)} mm3", "${fixed(whole, 1)} mm3")
+    let yields = p.material().yield_strength_mpa
+    let all: Vec<Loaded> = []
+    for size in MESHES {
+        let x = solve_lid(p, half, size) catch { e => {
+            r.refused("load", "stress with tetrahedra of ${fixed(size, 1)} mm", "$e")
+            continue
+        } }
+        let s = x.result
+        let name = "tetrahedra of ${fixed(x.size, 2)} mm"
+        r.at_least("load", "$name: safety factor, sharp edges of the seats included", s.safety_factor ?? 1e9, 2.0)
+        r.at_least("load", "$name: safety factor away from the screws", yields / x.away, 2.0)
+        let off = s.load.add(s.reaction).length()
+        r.at_most("load", "$name: load that no support takes, N", off, 0.01 * p.bolt_n)
+        all.push(x)
+    }
+    if all.len() == 2 {
+        let (away, bend, count) = (all[0].away / all[1].away, all[0].result.most_moved.value / all[1].result.most_moved.value, all[1].result.unknowns.to_f64() / all[0].result.unknowns.to_f64())
+        r.at_most("load", "stress away from the screws changes with the finer mesh, %", 100.0 * (away - 1.0).abs(), 10.0)
+        r.at_most("load", "bending changes with the finer mesh, %", 100.0 * (bend - 1.0).abs(), 5.0)
+        r.at_least("load", "unknowns of the finer mesh for each of the coarser", count, 1.4)
+    }
+    r.at_most("load", "how far the lid gives, mm", if all.is_empty() { 1e9 } else { all[all.len() - 1].result.most_moved.value }, 0.2)
+    r.check_threads(p)
+    all
+}
+
+/// By hand: what the pull of one screw does to the thread, or to the plastic round the insert. The shear is taken as even over
+/// the length in the hole, and a material shears at 0.577 of its yield strength. Between printed layers it is half of that.
+fn Report.check_threads(mut r: Report, p: Params) {
+    let m = Makes.of(p)
+    let (round, long, share): (f64, f64, f64) = if p.process == .Print { (insert().hole, insert().length, 0.5) } else { (bw.parts.Metric.M3.sizes().tap_drill(), m.lid_screw_in(), 1.0) }
+    let shear = p.bolt_n / (std.f64.PI * round * long)
+    let what = if p.process == .Print { "insert against being pulled out, by hand" } else { "tapped thread against being stripped, by hand" }
+    r.at_least("load", "$what: safety factor", share * 0.577 * p.material().yield_strength_mpa / shear, 2.0)
+}
