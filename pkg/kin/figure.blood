@@ -1,0 +1,445 @@
+/// A drawing with constraints: draw it roughly, say what must hold, and `solve` finds the true shape.
+///
+/// Everything has a name, and constraints go by those names. Points come first, then the lines, circles and arcs on them.
+/// Lengths in mm, angles in degrees. Of all solutions you get the one nearest to what you drew, so draw every point roughly
+/// where it belongs: a triangle drawn with its tip up keeps it up. A mistake is reported by `solve`, and only the first one.
+///
+///     let f = Figure.new()
+///     f.point("a", 0.0, 0.0)
+///     f.point("b", 35.0, 2.0)
+///     f.point("c", 1.0, 25.0)
+///     f.line("base", "a", "b")
+///     f.line("side", "a", "c")
+///     f.line("slope", "b", "c")
+///     f.fix("a")
+///     f.horizontal("base")
+///     f.perpendicular("base", "side")
+///     f.distance("a", "b", 40.0)
+///     f.distance("a", "c", 30.0)
+///     let done = f.solve()?
+///     let wedge = done.sketch()?.extrude(height: 8.0, name: "wedge")?
+///
+/// Every constraint takes a `name:` for the diagnosis. Without one it is called after what it does, as in "horizontal base".
+namespace bw.kin
+
+pub struct Figure {
+    priv dots: Vec<Dot>
+    priv edges: Vec<Edge>
+    priv radii: Vec<f64>
+    priv rules: Vec<Rule>
+    priv names: Vec<str>
+    priv fault: str
+}
+
+priv struct Dot { name: str, x: f64, y: f64 }
+
+/// `guide` edges help the construction and stay out of the outline.
+priv struct Edge { name: str, form: Form, guide: bool }
+
+/// Points and radii by their numbers.
+@derive(Copy)
+priv enum Form {
+    Line { a: u64, b: u64 }
+    Circle { centre: u64, radius: u64 }
+    /// From `a` to `b`, counter-clockwise when `left`.
+    Arc { a: u64, b: u64, centre: u64, radius: u64, left: bool }
+}
+
+@derive(Copy)
+priv enum Rule {
+    Same { p: u64, q: u64 }
+    /// Equal x, or equal y when `level`.
+    Aligned { p: u64, q: u64, level: bool }
+    Fixed { p: u64, x: f64, y: f64 }
+    /// The line from `a` to `b` runs at the angle `turn`, either way round.
+    Heading { a: u64, b: u64, turn: f64 }
+    /// From the direction a to b to the direction c to d is the angle `turn`. Unless `whole`, half turns do not matter.
+    Turned { a: u64, b: u64, c: u64, d: u64, turn: f64, whole: bool }
+    Apart { p: u64, q: u64, far: f64 }
+    /// `far` is more than 0 when p is on the left of the line from a to b.
+    Beside { p: u64, a: u64, b: u64, far: f64 }
+    OnRound { p: u64, centre: u64, radius: u64 }
+    Radius { radius: u64, size: f64 }
+    EqualLength { a: u64, b: u64, c: u64, d: u64 }
+    EqualRadius { one: u64, two: u64 }
+    /// `side` is 1 when the centre is on the left of the line, else -1.
+    TouchLine { line: u64, round: u64, side: f64 }
+    TouchRound { one: u64, two: u64, outside: bool }
+    Mirrored { p: u64, q: u64, a: u64, b: u64 }
+    Halfway { p: u64, a: u64, b: u64 }
+}
+
+/// How two circles touch: from outside, or one inside the other. `Drawn` takes what the drawing is closest to.
+@derive(Copy, Eq)
+pub enum Touch { Drawn, Outside, Inside }
+
+/// A `guide` helps the construction and is no edge of the outline.
+@derive(Copy)
+pub struct Figure.Style { pub guide: bool = false }
+
+/// What the diagnosis calls a constraint. Without a name it is called after what it does.
+pub struct Figure.Label { pub name: str = "" }
+
+pub struct Figure.Tangent { pub touch: Touch = .Drawn, pub name: str = "" }
+
+/// What a name stands for.
+@derive(Copy)
+priv enum Named { Point { at: u64 }, Edge { at: u64 } }
+
+pub fn Figure.new() -> Figure { Figure { dots: [], edges: [], radii: [], rules: [], names: [], fault: "" } }
+
+// ------------------------------------------------------------------------------------------------------------- drawing
+
+pub fn Figure.point(mut f: Figure, name: str, x: f64, y: f64) {
+    if !is_length(x) || !is_length(y) { return f.blame("point \"$name\": ($x, $y) is not a usable position in mm") }
+    if f.can_name(name) { f.dots.push(Dot { name: name.clone(), x, y }) }
+}
+
+/// A straight line between two points.
+pub fn Figure.line(mut f: Figure, name: str, from: str, to: str, o: Figure.Style = Figure.Style {}) {
+    let what = "line \"$name\""
+    let .Some(a) = dot_named(mut f, what, from) else { return }
+    let .Some(b) = dot_named(mut f, what, to) else { return }
+    if a == b { return f.blame("$what: it starts and ends at \"$from\"") }
+    if f.can_name(name) { f.edges.push(Edge { name: name.clone(), form: .Line { a, b }, guide: o.guide }) }
+}
+
+/// A full circle around a point. `radius` is only how it is drawn; to keep it, constrain it with `f.radius`.
+pub fn Figure.circle(mut f: Figure, name: str, centre: str, radius: f64, o: Figure.Style = Figure.Style {}) {
+    let what = "circle \"$name\""
+    let .Some(c) = dot_named(mut f, what, centre) else { return }
+    if !is_size(radius) { return f.blame("$what: the radius must be more than 0 mm, got ${plain(radius)}") }
+    if !f.can_name(name) { return }
+    f.edges.push(Edge { name: name.clone(), form: .Circle { centre: c, radius: f.radii.len() }, guide: o.guide })
+    f.radii.push(radius)
+}
+
+/// An arc between two points that passes near the place `via`. Its centre is a new point, called after the arc: the centre of
+/// "nose" is "nose centre".
+pub fn Figure.arc(mut f: Figure, name: str, from: str, to: str, via: (f64, f64), o: Figure.Style = Figure.Style {}) {
+    let what = "arc \"$name\""
+    let .Some(a) = dot_named(mut f, what, from) else { return }
+    let .Some(b) = dot_named(mut f, what, to) else { return }
+    if a == b { return f.blame("$what: it starts and ends at \"$from\"; use circle") }
+    let (px, py) = (via.0 - f.dots[a].x, via.1 - f.dots[a].y)
+    let (qx, qy) = (f.dots[b].x - f.dots[a].x, f.dots[b].y - f.dots[a].y)
+    let twice = 2.0 * (px * qy - py * qx)
+    if !(twice.abs() > 1e-6 * px.hypot(py) * qx.hypot(qy)) { return f.blame("$what: its ends and via are on one straight line; use line, or move via") }
+    let (pp, qq) = (px * px + py * py, qx * qx + qy * qy)
+    let (dx, dy) = ((qy * pp - py * qq) / twice, (px * qq - qx * pp) / twice)
+    let middle = "$name centre"
+    if !f.can_name(name) || !f.can_name(middle) { return }
+    let centre = f.dots.len()
+    f.dots.push(Dot { name: middle, x: f.dots[a].x + dx, y: f.dots[a].y + dy })
+    f.edges.push(Edge { name: name.clone(), form: .Arc { a, b, centre, radius: f.radii.len(), left: twice > 0.0 }, guide: o.guide })
+    f.radii.push(dx.hypot(dy))
+}
+
+// --------------------------------------------------------------------------------------------------------- constraints
+
+/// Two points at the same place.
+pub fn Figure.coincident(mut f: Figure, a: str, b: str, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("coincident $a, $b", o.name)
+    let .Some(p) = dot_named(mut f, what, a) else { return }
+    let .Some(q) = dot_named(mut f, what, b) else { return }
+    if p == q { return f.blame("$what: that is one and the same point") }
+    f.rule(what, .Same { p, q })
+}
+
+/// A point on a line (or on its extension), on a circle, or on the circle of an arc.
+pub fn Figure.on(mut f: Figure, point: str, edge: str, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("on $point, $edge", o.name)
+    let .Some(p) = dot_named(mut f, what, point) else { return }
+    let .Some(e) = edge_named(mut f, what, edge) else { return }
+    match f.edges[e].form {
+        .Line { a, b } => {
+            if p == a || p == b { return f.blame("$what: \"$point\" is an end of that line already") }
+            f.rule(what, .Beside { p, a, b, far: 0.0 })
+        }
+        .Circle { centre, radius } => {
+            if p == centre { return f.blame("$what: \"$point\" is its centre") }
+            f.rule(what, .OnRound { p, centre, radius })
+        }
+        .Arc { a, b, centre, radius, .. } => {
+            if p == a || p == b || p == centre { return f.blame("$what: \"$point\" is an end or the centre of that arc") }
+            f.rule(what, .OnRound { p, centre, radius })
+        }
+    }
+}
+
+/// Keeps a point where it is drawn.
+pub fn Figure.fix(mut f: Figure, point: str, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("fix $point", o.name)
+    if dot_named(mut f, what, point) is .Some(p) { f.rule(what, .Fixed { p, x: f.dots[p].x, y: f.dots[p].y }) }
+}
+
+pub fn Figure.horizontal(mut f: Figure, line: str, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("horizontal $line", o.name)
+    if f.straight(what, line) is .Some((a, b)) { f.rule(what, .Heading { a, b, turn: 0.0 }) }
+}
+
+pub fn Figure.vertical(mut f: Figure, line: str, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("vertical $line", o.name)
+    if f.straight(what, line) is .Some((a, b)) { f.rule(what, .Heading { a, b, turn: std.f64.HALF_PI }) }
+}
+
+/// Two points at the same height: equal y.
+pub fn Figure.level(mut f: Figure, a: str, b: str, o: Figure.Label = Figure.Label {}) { f.aligned(f.title("level $a, $b", o.name), a, b, true) }
+
+/// Two points one above the other: equal x.
+pub fn Figure.plumb(mut f: Figure, a: str, b: str, o: Figure.Label = Figure.Label {}) { f.aligned(f.title("plumb $a, $b", o.name), a, b, false) }
+
+pub fn Figure.parallel(mut f: Figure, a: str, b: str, o: Figure.Label = Figure.Label {}) { f.turned(f.title("parallel $a, $b", o.name), a, b, 0.0, false) }
+
+pub fn Figure.perpendicular(mut f: Figure, a: str, b: str, o: Figure.Label = Figure.Label {}) {
+    f.turned(f.title("perpendicular $a, $b", o.name), a, b, std.f64.HALF_PI, false)
+}
+
+/// The angle between the directions of two lines, each from its first point to its second, 0 to 180. It opens to the side to
+/// which it is drawn. `corner` is often easier.
+pub fn Figure.angle(mut f: Figure, a: str, b: str, degrees: f64, o: Figure.Label = Figure.Label {}) {
+    f.turned(f.title("angle $a, $b = ${plain(degrees)}", o.name), a, b, degrees, true)
+}
+
+/// The angle at the point `at` between the ways to `a` and to `b`, 0 to 180. It needs no lines.
+pub fn Figure.corner(mut f: Figure, a: str, at: str, b: str, degrees: f64, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("corner $a, $at, $b = ${plain(degrees)}", o.name)
+    let .Some(p) = dot_named(mut f, what, a) else { return }
+    let .Some(tip) = dot_named(mut f, what, at) else { return }
+    let .Some(q) = dot_named(mut f, what, b) else { return }
+    if p == tip || q == tip || p == q { return f.blame("$what: it needs three different points") }
+    f.opening(what, (tip, p), (tip, q), degrees)
+}
+
+/// Two lines of one length, or two circles or arcs of one radius.
+pub fn Figure.equal(mut f: Figure, a: str, b: str, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("equal $a, $b", o.name)
+    let .Some(one) = edge_named(mut f, what, a) else { return }
+    let .Some(two) = edge_named(mut f, what, b) else { return }
+    if one == two { return f.blame("$what: that is one and the same edge") }
+    if f.edges[one].form is .Line { a: p, b: q } && f.edges[two].form is .Line { a: c, b: d } {
+        return f.rule(what, .EqualLength { a: p, b: q, c, d })
+    }
+    if round_of(f.edges[one].form) is .Some((_, r)) && round_of(f.edges[two].form) is .Some((_, s)) {
+        return f.rule(what, .EqualRadius { one: r, two: s })
+    }
+    f.blame("$what: a line cannot be equal to a circle or arc; give two lines, or two circles or arcs")
+}
+
+/// The distance between two points, or from a point square to a line. The point stays on the side of the line where it is drawn.
+pub fn Figure.distance(mut f: Figure, a: str, b: str, mm: f64, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("distance $a, $b = ${plain(mm)}", o.name)
+    if !is_size(mm) { return f.blame("$what: the distance must be more than 0 mm; for none use coincident or on") }
+    let .Some(one) = f.find(what, a) else { return }
+    let .Some(two) = f.find(what, b) else { return }
+    match (one, two) {
+        (.Point { at: p }, .Point { at: q }) => {
+            if p == q { return f.blame("$what: that is one and the same point") }
+            f.rule(what, .Apart { p, q, far: mm })
+        }
+        (.Point { at: p }, .Edge { at: e }) | (.Edge { at: e }, .Point { at: p }) => {
+            let .Line { a: from, b: to } = f.edges[e].form else {
+                return f.blame("$what: \"${f.edges[e].name}\" is round; measure to its centre, and set its radius")
+            }
+            if p == from || p == to { return f.blame("$what: the point is an end of that line") }
+            let side = if f.beside(p, from, to) < 0.0 { -1.0 } else { 1.0 }
+            f.rule(what, .Beside { p, a: from, b: to, far: mm * side })
+        }
+        _ => f.blame("$what: measure from a point; for two lines, make them parallel and give an end of one and the other line")
+    }
+}
+
+/// The radius of a circle or arc.
+pub fn Figure.radius(mut f: Figure, round: str, mm: f64, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("radius $round = ${plain(mm)}", o.name)
+    if !is_size(mm) { return f.blame("$what: the radius must be more than 0 mm") }
+    if round_named(mut f, what, round) is .Some((_, radius)) { f.rule(what, .Radius { radius, size: mm }) }
+}
+
+/// Circles or arcs around one centre.
+pub fn Figure.concentric(mut f: Figure, a: str, b: str, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("concentric $a, $b", o.name)
+    let .Some((p, _)) = round_named(mut f, what, a) else { return }
+    let .Some((q, _)) = round_named(mut f, what, b) else { return }
+    if p == q { return f.blame("$what: they are drawn around the same point already") }
+    f.rule(what, .Same { p, q })
+}
+
+/// A line that touches a circle or arc, or two of those that touch. The circle stays on the side of the line where it is drawn.
+/// Where a line and an arc meet end to end, they run smoothly into each other.
+pub fn Figure.tangent(mut f: Figure, a: str, b: str, o: Figure.Tangent = Figure.Tangent {}) {
+    let what = f.title("tangent $a, $b", o.name)
+    let .Some(one) = edge_named(mut f, what, a) else { return }
+    let .Some(two) = edge_named(mut f, what, b) else { return }
+    if f.edges[one].form is .Line { .. } {
+        let swap = one
+        one = two
+        two = swap
+    }
+    let .Some((p, r)) = round_of(f.edges[one].form) else { return f.blame("$what: one of them must be a circle or arc") }
+    match f.edges[two].form {
+        .Line { a: from, b: to } => {
+            if o.touch != .Drawn { return f.blame("$what: inside and outside are for two circles or arcs; a line has only the drawn side") }
+            f.rule(what, .TouchLine { line: two, round: one, side: if f.beside(p, from, to) < 0.0 { -1.0 } else { 1.0 } })
+        }
+        .Circle { centre: q, radius: s } | .Arc { centre: q, radius: s, .. } => {
+            if p == q { return f.blame("$what: they have the same centre, so they cannot touch") }
+            let far = (f.dots[p].x - f.dots[q].x).hypot(f.dots[p].y - f.dots[q].y)
+            let near = (f.radii[r] + f.radii[s] - far).abs() <= ((f.radii[r] - f.radii[s]).abs() - far).abs()
+            f.rule(what, .TouchRound { one, two, outside: o.touch == .Outside || (o.touch == .Drawn && near) })
+        }
+    }
+}
+
+/// Two points that mirror each other in a line.
+pub fn Figure.symmetric(mut f: Figure, a: str, b: str, about: str, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("symmetric $a, $b", o.name)
+    let .Some(p) = dot_named(mut f, what, a) else { return }
+    let .Some(q) = dot_named(mut f, what, b) else { return }
+    let .Some((from, to)) = f.straight(what, about) else { return }
+    if p == q { return f.blame("$what: that is one and the same point") }
+    f.rule(what, .Mirrored { p, q, a: from, b: to })
+}
+
+/// A point halfway along a line.
+pub fn Figure.midpoint(mut f: Figure, point: str, line: str, o: Figure.Label = Figure.Label {}) {
+    let what = f.title("midpoint $point, $line", o.name)
+    let .Some(p) = dot_named(mut f, what, point) else { return }
+    let .Some((a, b)) = f.straight(what, line) else { return }
+    if p == a || p == b { return f.blame("$what: \"$point\" is an end of that line") }
+    f.rule(what, .Halfway { p, a, b })
+}
+
+/// Gives a distance, radius or angle constraint a new size, to try other sizes of the same shape. Start from `done.figure()` to
+/// follow a shape step by step.
+pub fn Figure.set(mut f: Figure, constraint: str, size: f64) {
+    if !f.fault.is_empty() { return }
+    let .Some(i) = f.names.find_index({ n => n == constraint }) else {
+        return f.blame("set: there is no constraint \"$constraint\"; there are ${quoted(f.names)}")
+    }
+    let next: Option<Rule> = match f.rules[i] {
+        .Apart { p, q, .. } if is_size(size) => .Some(.Apart { p, q, far: size })
+        .Beside { p, a, b, far } if is_size(size) && far != 0.0 => .Some(.Beside { p, a, b, far: size.copysign(far) })
+        .Radius { radius, .. } if is_size(size) => .Some(.Radius { radius, size })
+        .Turned { a, b, c, d, turn, whole } if whole && size >= 0.0 && size <= 180.0 => {
+            .Some(.Turned { a, b, c, d, turn: (size * (std.f64.PI / 180.0)).copysign(turn), whole })
+        }
+        _ => .None
+    }
+    let .Some(rule) = next else { return f.blame("set: \"$constraint\" cannot have the size ${plain(size)}") }
+    f.rules[i] = rule
+}
+
+// ------------------------------------------------------------------------------------------------------ names and faults
+
+/// Nothing here is a hundred metres long: a larger number is a slip. This also refuses numbers that are none.
+priv fn is_length(x: f64) -> bool { x.abs() < 1e5 }
+priv fn is_size(x: f64) -> bool { x > 1e-6 && x < 1e5 }
+
+/// Keeps the first mistake, since later ones often follow from it.
+priv fn Figure.blame(mut f: Figure, move message: str) {
+    if f.fault.is_empty() { f.fault = message }
+}
+
+priv fn Figure.title(f: Figure, move plain: str, name: str) -> str { if name.is_empty() { plain } else { name.clone() } }
+
+priv fn Figure.can_name(mut f: Figure, name: str) -> bool {
+    if name.is_empty() { f.blame("a point, line, circle or arc needs a name") }
+    if f.lookup(name) is .Some(_) { f.blame("the name \"$name\" is used twice") }
+    f.fault.is_empty()
+}
+
+priv fn Figure.lookup(f: Figure, name: str) -> Option<Named> {
+    for i in 0..f.dots.len() {
+        if f.dots[i].name == name { return .Some(.Point { at: i }) }
+    }
+    for i in 0..f.edges.len() {
+        if f.edges[i].name == name { return .Some(.Edge { at: i }) }
+    }
+    .None
+}
+
+priv fn Figure.find(mut f: Figure, what: str, name: str) -> Option<Named> {
+    if !f.fault.is_empty() { return .None }
+    let found = f.lookup(name)
+    if found.is_none() {
+        let known: Vec<str> = [d.name.clone() for d in f.dots]
+        for e in f.edges { known.push(e.name.clone()) }
+        f.blame(if known.is_empty() { "$what: nothing is drawn yet; start with point" } else { "$what: there is no \"$name\"; there are ${quoted(known)}" })
+    }
+    found
+}
+
+priv fn dot_named(mut f: Figure, what: str, name: str) -> Option<u64> {
+    let .Some(found) = f.find(what, name) else { return .None }
+    if found is .Point { at } { return .Some(at) }
+    f.blame("$what: \"$name\" is not a point")
+    .None
+}
+
+priv fn edge_named(mut f: Figure, what: str, name: str) -> Option<u64> {
+    let .Some(found) = f.find(what, name) else { return .None }
+    if found is .Edge { at } { return .Some(at) }
+    f.blame("$what: \"$name\" is a point; give a line, circle or arc")
+    .None
+}
+
+priv fn Figure.straight(mut f: Figure, what: str, name: str) -> Option<(u64, u64)> {
+    let .Some(e) = edge_named(mut f, what, name) else { return .None }
+    if f.edges[e].form is .Line { a, b } { return .Some((a, b)) }
+    f.blame("$what: \"$name\" is not a straight line")
+    .None
+}
+
+/// The numbers of its centre and radius.
+priv fn round_named(mut f: Figure, what: str, name: str) -> Option<(u64, u64)> {
+    let .Some(e) = edge_named(mut f, what, name) else { return .None }
+    let found = round_of(f.edges[e].form)
+    if found.is_none() { f.blame("$what: \"$name\" is not a circle or arc") }
+    found
+}
+
+priv fn round_of(f: Form) -> Option<(u64, u64)> {
+    match f {
+        .Line { .. } => .None
+        .Circle { centre, radius } | .Arc { centre, radius, .. } => .Some((centre, radius))
+    }
+}
+
+/// How far a drawn point is to the left of a line.
+priv fn Figure.beside(f: Figure, p: u64, a: u64, b: u64) -> f64 {
+    let (dx, dy) = (f.dots[b].x - f.dots[a].x, f.dots[b].y - f.dots[a].y)
+    (dx * (f.dots[p].y - f.dots[a].y) - dy * (f.dots[p].x - f.dots[a].x)) / dx.hypot(dy).max(1e-12)
+}
+
+priv fn Figure.aligned(mut f: Figure, what: str, a: str, b: str, level: bool) {
+    let .Some(p) = dot_named(mut f, what, a) else { return }
+    let .Some(q) = dot_named(mut f, what, b) else { return }
+    if p == q { return f.blame("$what: that is one and the same point") }
+    f.rule(what, .Aligned { p, q, level })
+}
+
+/// `turn` is in degrees when `whole`, for an angle that the caller gave.
+priv fn Figure.turned(mut f: Figure, what: str, a: str, b: str, turn: f64, whole: bool) {
+    let .Some((p, q)) = f.straight(what, a) else { return }
+    let .Some((c, d)) = f.straight(what, b) else { return }
+    if a == b { return f.blame("$what: that is one and the same line") }
+    if whole { f.opening(what, (p, q), (c, d), turn) } else { f.rule(what, .Turned { a: p, b: q, c, d, turn, whole }) }
+}
+
+/// An angle between two directions, to the side to which it is drawn.
+priv fn Figure.opening(mut f: Figure, what: str, one: (u64, u64), two: (u64, u64), degrees: f64) {
+    if !(degrees >= 0.0 && degrees <= 180.0) { return f.blame("$what: the angle must be from 0 to 180 degrees") }
+    let (px, py) = (f.dots[one.1].x - f.dots[one.0].x, f.dots[one.1].y - f.dots[one.0].y)
+    let (qx, qy) = (f.dots[two.1].x - f.dots[two.0].x, f.dots[two.1].y - f.dots[two.0].y)
+    let left = px * qy - py * qx >= 0.0
+    let turn = degrees * (std.f64.PI / 180.0)
+    f.rule(what, .Turned { a: one.0, b: one.1, c: two.0, d: two.1, turn: if left { turn } else { 0.0 - turn }, whole: true })
+}
+
+priv fn Figure.rule(mut f: Figure, what: str, rule: Rule) {
+    if !f.fault.is_empty() { return }
+    if f.names.contains(what) { return f.blame("the constraint \"$what\" is there twice; if both are meant, give one another name:") }
+    f.rules.push(rule)
+    f.names.push(what.clone())
+}

@@ -1,0 +1,243 @@
+/// The equations of an assembly, with exact slopes. The unknowns of a part that is not fixed are its quaternion and its middle.
+namespace bw.kin
+
+/// An assembly in units of its own `size`. `slots[i]` is the number of the first unknown of part i, or none when it is fixed.
+priv struct AssemblyLinkage {
+    slots: Vec<Option<u64>>
+    /// Turn and middle of every part as it starts, for the fixed ones.
+    turns: Vec<Quat>
+    middles: Vec<bw.solid.V3>
+    /// Surfaces are seen from the middle of their part.
+    mates: Vec<Mate>
+    start: Vec<f64>
+    size: f64
+}
+
+/// A part as the unknowns put it.
+@derive(Copy)
+priv struct Stand { turn: Quat, middle: bw.solid.V3 }
+
+priv fn linkage_of_parts(a: Assembly) -> AssemblyLinkage {
+    let size: f64 = 1e-3
+    for p in a.parts { size = size.max(p.reach).max(p.pose.point(p.middle).length()) }
+    for m in a.mates {
+        for b in m.bonds {
+            if b is .Above { far } | .OffAxis { far } | .Apart { far } { size = size.max(far.abs()) }
+        }
+    }
+    let s = AssemblyLinkage { slots: [], turns: [], middles: [], mates: [], start: [], size }
+    for p in a.parts {
+        let middle = p.pose.point(p.middle).scale(1.0 / size)
+        s.turns.push(p.pose.turn)
+        s.middles.push(middle)
+        s.slots.push(if p.fixed { .None } else { .Some(s.start.len()) })
+        if !p.fixed {
+            for v in [p.pose.turn.w, p.pose.turn.x, p.pose.turn.y, p.pose.turn.z, middle.x, middle.y, middle.z] { s.start.push(v) }
+        }
+    }
+    for m in a.mates {
+        let bonds: Vec<Bond> = []
+        for b in m.bonds {
+            bonds.push(match b {
+                .Above { far } => .Above { far: far / size }
+                .OffAxis { far } => .OffAxis { far: far / size }
+                .Apart { far } => .Apart { far: far / size }
+                _ => b
+            })
+        }
+        s.mates.push(Mate { a: m.a, b: m.b, one: seen_from(m.one, a.parts[m.a].middle, size), two: seen_from(m.two, a.parts[m.b].middle, size), about: m.about, bonds })
+    }
+    s
+}
+
+priv fn seen_from(s: Shape, middle: bw.solid.V3, size: f64) -> Shape {
+    match s {
+        .Plane { at, way } => .Plane { at: at.sub(middle).scale(1.0 / size), way }
+        .Axis { at, way } => .Axis { at: at.sub(middle).scale(1.0 / size), way }
+        .Point { at } => .Point { at: at.sub(middle).scale(1.0 / size) }
+        .Free => .Free
+    }
+}
+
+priv fn stand_of(s: AssemblyLinkage, x: [f64], part: u64) -> Stand {
+    let .Some(k) = s.slots[part] else { return Stand { turn: s.turns[part], middle: s.middles[part] } }
+    Stand { turn: Quat { w: x[k], x: x[k + 1], y: x[k + 2], z: x[k + 3] }, middle: bw.solid.v3(x[k + 4], x[k + 5], x[k + 6]) }
+}
+
+/// The turning speeds that the four numbers of a quaternion give when each grows by 1.
+priv fn quat_spins(q: Quat) -> [bw.solid.V3; 4] {
+    let by = 2.0 / quat_square(q)
+    [
+        bw.solid.v3(0.0 - q.x, 0.0 - q.y, 0.0 - q.z).scale(by),
+        bw.solid.v3(q.w, q.z, 0.0 - q.y).scale(by),
+        bw.solid.v3(0.0 - q.z, q.w, q.x).scale(by),
+        bw.solid.v3(q.y, 0.0 - q.x, q.w).scale(by),
+    ]
+}
+
+/// Adds what a turn of the part does, when turning at speed w changes the gap by w times `twist`.
+priv fn add_twist(mut e: Equations, s: AssemblyLinkage, x: [f64], part: u64, twist: bw.solid.V3) {
+    let .Some(k) = s.slots[part] else { return }
+    let spins = quat_spins(stand_of(s, x, part).turn)
+    for i in 0..4 { add_slope(mut e, k + i, spins[i].dot(twist)) }
+}
+
+/// Adds the slope `g` of a direction `u` that is fixed to a part.
+priv fn add_way(mut e: Equations, s: AssemblyLinkage, x: [f64], part: u64, u: bw.solid.V3, g: bw.solid.V3) { add_twist(mut e, s, x, part, u.cross(g)) }
+
+/// Adds the slope `g` of a point `p` that is fixed to a part.
+priv fn add_spot(mut e: Equations, s: AssemblyLinkage, x: [f64], part: u64, p: bw.solid.V3, g: bw.solid.V3) {
+    let .Some(k) = s.slots[part] else { return }
+    add_twist(mut e, s, x, part, p.sub(stand_of(s, x, part).middle).cross(g))
+    add_slope(mut e, k + 4, g.x)
+    add_slope(mut e, k + 5, g.y)
+    add_slope(mut e, k + 6, g.z)
+}
+
+/// A surface where its part stands: a place on it, and its direction if it has one.
+priv fn stands(s: Shape, on: Stand) -> (bw.solid.V3, bw.solid.V3) {
+    match s {
+        .Plane { at, way } | .Axis { at, way } => (on.middle.add(on.turn.apply(at)), on.turn.apply(way))
+        .Point { at } => (on.middle.add(on.turn.apply(at)), bw.solid.V3.Z)
+        .Free => (on.middle, bw.solid.V3.Z)
+    }
+}
+
+/// Some direction square to `u`.
+priv fn across(u: bw.solid.V3) -> bw.solid.V3 { u.cross(if u.x.abs() < 0.6 { bw.solid.V3.X } else { bw.solid.V3.Y }).unit() }
+
+priv fn part_of(v: bw.solid.V3, i: u64) -> f64 { if i == 0 { v.x } else if i == 1 { v.y } else { v.z } }
+
+priv const WAYS: [bw.solid.V3; 3] = [bw.solid.V3.X, bw.solid.V3.Y, bw.solid.V3.Z]
+
+/// Adds the rows of one bond. Where two directions or places must agree, there are three rows although only two are independent:
+/// they stay smooth for every turn, and the count of freedoms is by rank.
+priv fn open_bond(mut e: Equations, s: AssemblyLinkage, x: [f64], owner: Option<u64>, m: Mate, bond: Bond) {
+    let (p, u) = stands(m.one, stand_of(s, x, m.a))
+    let (q, v) = stands(m.two, stand_of(s, x, m.b))
+    let w = q.sub(p)
+    match bond {
+        .Along { sense } => {
+            for i in 0..3 {
+                open_row(mut e, owner, part_of(v, i) - sense * part_of(u, i))
+                add_way(mut e, s, x, m.b, v, WAYS[i])
+                add_way(mut e, s, x, m.a, u, WAYS[i].scale(0.0 - sense))
+            }
+        }
+        .Square => {
+            open_row(mut e, owner, u.dot(v))
+            add_way(mut e, s, x, m.a, u, v)
+            add_way(mut e, s, x, m.b, v, u)
+        }
+        .Above { far } => {
+            open_row(mut e, owner, u.dot(w) - far)
+            add_spot(mut e, s, x, m.b, q, u)
+            add_spot(mut e, s, x, m.a, p, u.scale(-1.0))
+            add_way(mut e, s, x, m.a, u, w)
+        }
+        .OnAxis => {
+            let along = w.dot(u)
+            for i in 0..3 {
+                open_row(mut e, owner, part_of(w, i) - along * part_of(u, i))
+                let g = WAYS[i].sub(u.scale(part_of(u, i)))
+                add_spot(mut e, s, x, m.b, q, g)
+                add_spot(mut e, s, x, m.a, p, g.scale(-1.0))
+                add_way(mut e, s, x, m.a, u, WAYS[i].scale(0.0 - along).sub(w.scale(part_of(u, i))))
+            }
+        }
+        .OffAxis { far } => {
+            let along = w.dot(u)
+            let off = w.sub(u.scale(along))
+            let size = off.length()
+            let g = if size > 1e-12 { off.scale(1.0 / size) } else { across(u) }
+            open_row(mut e, owner, size - far)
+            add_spot(mut e, s, x, m.b, q, g)
+            add_spot(mut e, s, x, m.a, p, g.scale(-1.0))
+            add_way(mut e, s, x, m.a, u, g.scale(0.0 - along))
+        }
+        .Same => {
+            for i in 0..3 {
+                open_row(mut e, owner, part_of(w, i))
+                add_spot(mut e, s, x, m.b, q, WAYS[i])
+                add_spot(mut e, s, x, m.a, p, WAYS[i].scale(-1.0))
+            }
+        }
+        .Apart { far } => {
+            let size = w.length()
+            let g = if size > 1e-12 { w.scale(1.0 / size) } else { bw.solid.V3.X }
+            open_row(mut e, owner, size - far)
+            add_spot(mut e, s, x, m.b, q, g)
+            add_spot(mut e, s, x, m.a, p, g.scale(-1.0))
+        }
+        .Angle { turn } => {
+            let normal = u.cross(v)
+            let k = if normal.length() > 1e-12 { normal.unit() } else { across(u) }
+            open_row(mut e, owner, normal.length().atan2(u.dot(v)) - turn)
+            add_twist(mut e, s, x, m.b, k)
+            add_twist(mut e, s, x, m.a, k.scale(-1.0))
+        }
+        .Turn { turn } => {
+            let .Some((part, way)) = m.about else { return }
+            let k = stand_of(s, x, part).turn.apply(way)
+            let (ku, kv) = (k.dot(u), k.dot(v))
+            let sine = k.dot(u.cross(v))
+            let cosine = u.dot(v) - ku * kv
+            let whole = (sine * sine + cosine * cosine).max(1e-12)
+            open_row(mut e, owner, wrapped(sine.atan2(cosine) - turn, std.f64.TAU))
+            let (by_sine, by_cosine) = (cosine / whole, 0.0 - sine / whole)
+            add_way(mut e, s, x, m.a, u, v.cross(k).scale(by_sine).add(v.sub(k.scale(kv)).scale(by_cosine)))
+            add_way(mut e, s, x, m.b, v, k.cross(u).scale(by_sine).add(u.sub(k.scale(ku)).scale(by_cosine)))
+            add_way(mut e, s, x, part, k, u.cross(v).scale(by_sine).sub(v.scale(ku).add(u.scale(kv)).scale(by_cosine)))
+        }
+    }
+}
+
+impl Linkage for AssemblyLinkage {
+    fn equations(s: AssemblyLinkage, keep: [bool], x: [f64]) -> Equations {
+        let e = no_equations(s.start.len())
+        for slot in s.slots {
+            let .Some(k) = slot else { continue }
+            open_row(mut e, .None, (dot(x[k..k + 4], x[k..k + 4]) - 1.0) * 0.5)
+            for i in 0..4 { add_slope(mut e, k + i, x[k + i]) }
+        }
+        for i in 0..s.mates.len() {
+            if !keep[i] { continue }
+            for bond in s.mates[i].bonds { open_bond(mut e, s, x, .Some(i), s.mates[i], bond) }
+        }
+        e
+    }
+
+    /// No part turns by more than 60 degrees in one step.
+    fn allows(s: AssemblyLinkage, from: [f64], to: [f64]) -> bool {
+        for slot in s.slots {
+            let .Some(k) = slot else { continue }
+            let size = norm(to[k..k + 4])
+            if size < 0.5 || dot(from[k..k + 4], to[k..k + 4]) < 0.866 * size * norm(from[k..k + 4]) { return false }
+        }
+        true
+    }
+
+    fn drifts(s: AssemblyLinkage, x: [f64]) -> Vec<Vec<f64>> {
+        let out: Vec<Vec<f64>> = []
+        // A fixed part holds the whole in place.
+        if s.slots.any({ slot => slot.is_none() }) { return out }
+        for i in 0..3 {
+            let shift = Vec.filled<f64>(x.len(), 0.0)
+            let spin = Vec.filled<f64>(x.len(), 0.0)
+            for part in 0..s.slots.len() {
+                let k = s.slots[part] ?? 0
+                let on = stand_of(s, x, part)
+                shift[k + 4 + i] = 1.0
+                let turn = quat_times(Quat { w: 0.0, x: WAYS[i].x, y: WAYS[i].y, z: WAYS[i].z }, on.turn)
+                let by = WAYS[i].cross(on.middle)
+                let all: [f64; 7] = [turn.w * 0.5, turn.x * 0.5, turn.y * 0.5, turn.z * 0.5, by.x, by.y, by.z]
+                for n in 0..7 { spin[k + n] = all[n] }
+            }
+            out.push(shift)
+            out.push(spin)
+        }
+        out
+    }
+
+    fn vanished(s: AssemblyLinkage, x: [f64]) -> Option<str> { .None }
+}
