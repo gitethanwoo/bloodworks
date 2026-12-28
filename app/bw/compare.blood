@@ -44,6 +44,10 @@ struct CompareReport {
     verdict: str
     /// Surfaces that are this close count as the same, mm.
     tolerance_mm: f64
+    /// How many parts were compared, and how many of them are the same. `parts` may be cut short.
+    part_count: u64 = 0
+    same_count: u64 = 0
+    /// What changed comes first.
     parts: Vec<PartChange>
     not_checked: Vec<Unchecked>
 }
@@ -69,7 +73,7 @@ fn compare_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std
         shown.parts.truncate(20)
         if args.has("--json") { for p in mut shown.parts { p.faces.truncate(20) } }
     }
-    std.sys.Stdio.write_out(if args.has("--json") { "${std.json.encode(shown)}\n" } else { shown.text(r.parts.len(), args.has("--all")) })?
+    std.sys.Stdio.write_out(if args.has("--json") { "${std.json.encode(shown)}\n" } else { shown.text(args.has("--all")) })?
     match r.verdict { "SAME" => 0, "DIFFERENT" => FOUND_FAULTS, _ => NOT_ALL_CHECKED }
 }
 
@@ -102,28 +106,72 @@ fn face_distances(a: bw.solid.Solid, b: Probe) -> Vec<(f64, bw.solid.V3)> {
     out
 }
 
+/// Which part of `b` each part of `a` became, each at most once and the nearest first. A part that is just as it was
+/// goes first, then the name decides. Many programs number parts anew in every file, so what is left over may also be the same
+/// shape under another name, or lie in the same place under a name that differs only in its number.
+fn part_partners(a: Vec<NamedPart>, b: Vec<NamedPart>) -> Vec<Option<u64>> {
+    if a.len() == 1 && b.len() == 1 { return [.Some(0)] }
+    let mates: Vec<Option<u64>> = [.None for _ in a]
+    let taken = [false for _ in b]
+    for rule in 0..4 {
+        let pairs: Vec<(f64, u64, u64)> = []
+        for i in 0..a.len() {
+            if mates[i] is .Some(_) { continue }
+            for k in 0..b.len() {
+                if taken[k] { continue }
+                let fits = match rule {
+                    0 => b[k].lo.sub(a[i].lo).length() < 1e-6 && is_copy(a[i], b[k])
+                    1 => a[i].name == b[k].name
+                    2 => is_copy(a[i], b[k])
+                    _ => without_number(a[i].name) == without_number(b[k].name) && boxes_meet(a[i], b[k])
+                }
+                if fits { pairs.push((b[k].lo.sub(a[i].lo).length() + b[k].hi.sub(a[i].hi).length(), i, k)) }
+            }
+        }
+        pairs.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+        for (_, i, k) in pairs {
+            if mates[i] is .Some(_) || taken[k] { continue }
+            mates[i] = .Some(k)
+            taken[k] = true
+        }
+    }
+    mates
+}
+
+fn without_number(name: str) -> str {
+    let n = name.len()
+    while n > 0 && name.byte(n - 1) >= '0' && name.byte(n - 1) <= '9' { n -= 1 }
+    name[..n]
+}
+
+fn boxes_meet(a: NamedPart, b: NamedPart) -> bool {
+    a.lo.x < b.hi.x && b.lo.x < a.hi.x && a.lo.y < b.hi.y && b.lo.y < a.hi.y && a.lo.z < b.hi.z && b.lo.z < a.hi.z
+}
+
 fn compare(a: PartFile, b: PartFile, tolerance: f64) -> CompareReport needs { std.tasks.Tasks } {
     // Both surfaces are made of facets, each as far off as the tolerance at most.
     let room = (3.0 * tolerance).max(1e-3)
     let r = CompareReport { before: a.file.clone(), after: b.file.clone(), verdict: "SAME", tolerance_mm: room, parts: [], not_checked: [] }
     for x in a.left_out { r.not_checked.push(Unchecked { check: "reading ${a.file}", part: "", why: x.clone(), next: "export it as a solid if it matters" }) }
     for x in b.left_out { r.not_checked.push(Unchecked { check: "reading ${b.file}", part: "", why: x.clone(), next: "export it as a solid if it matters" }) }
-    let alone = a.parts.len() == 1 && b.parts.len() == 1
-    for p in a.parts {
-        let k: Option<u64> = if alone { .Some(0) } else { b.parts.find_index({ q => q.name == p.name }) }
-        if k is .Some(k) { r.compare_part(p, b.parts[k], room) }
+    let mates = part_partners(a.parts, b.parts)
+    for i in 0..a.parts.len() {
+        if mates[i] is .Some(k) { r.compare_part(a.parts[i], b.parts[k], room) }
         else {
-            let v = tidy(p.solid.mesh().volume())
-            r.parts.push(PartChange { part: p.name.clone(), change: "gone", volume_before_mm3: v, volume_after_mm3: 0.0, added_mm3: .None, removed_mm3: .Some(v), largest_mm: .None })
+            let v = tidy(a.parts[i].solid.mesh().volume())
+            r.parts.push(PartChange { part: a.parts[i].name.clone(), change: "gone", volume_before_mm3: v, volume_after_mm3: 0.0, added_mm3: .None, removed_mm3: .Some(v), largest_mm: .None })
         }
     }
-    if !alone {
-        for q in b.parts {
-            if a.parts.any({ p => p.name == q.name }) { continue }
-            let v = tidy(q.solid.mesh().volume())
-            r.parts.push(PartChange { part: q.name.clone(), change: "new", volume_before_mm3: 0.0, volume_after_mm3: v, added_mm3: .Some(v), removed_mm3: .None, largest_mm: .None })
-        }
+    for k in 0..b.parts.len() {
+        if mates.any({ m => m is .Some(j) && j == k }) { continue }
+        let v = tidy(b.parts[k].solid.mesh().volume())
+        r.parts.push(PartChange { part: b.parts[k].name.clone(), change: "new", volume_before_mm3: 0.0, volume_after_mm3: v, added_mm3: .Some(v), removed_mm3: .None, largest_mm: .None })
     }
+    let same = r.parts.filter({ p => p.change == "same" })
+    r.parts.retain({ p => p.change != "same" })
+    r.same_count = same.len()
+    for p in same { r.parts.push(p.clone()) }
+    r.part_count = r.parts.len()
     r.verdict = if r.parts.any({ p => p.change != "same" }) { "DIFFERENT" } else if r.not_checked.is_empty() { "SAME" } else { "INCOMPLETE" }
     r
 }
@@ -155,7 +203,7 @@ fn CompareReport.compare_part(mut r: CompareReport, a: NamedPart, b: NamedPart, 
     out.largest_at = three(at)
     out.faces = face_changes(a.solid, b.solid, gone, new, room)
     if far > room || !out.faces.is_empty() { out.change = "changed" }
-    if a.lo.x < b.hi.x && b.lo.x < a.hi.x && a.lo.y < b.hi.y && b.lo.y < a.hi.y && a.lo.z < b.hi.z && b.lo.z < a.hi.z {
+    if boxes_meet(a, b) {
         match try a.solid.clearance(b.solid) {
             .Ok(c) => {
                 let shared = if c.state == .Overlapping { c.shared_volume } else { 0.0 }
@@ -251,14 +299,12 @@ fn face_changes(a: bw.solid.Solid, b: bw.solid.Solid, gone: Vec<(f64, bw.solid.V
     out
 }
 
-fn CompareReport.text(r: CompareReport, count: u64, all: bool) -> str {
+fn CompareReport.text(r: CompareReport, all: bool) -> str {
     let out = "${r.verdict}  ${r.before} -> ${r.after}\n"
-    let same: u64 = 0
+    let told: u64 = 0
     for p in r.parts {
-        if p.change == "same" {
-            same += 1
-            continue
-        }
+        if p.change == "same" { continue }
+        told += 1
         out.push("\n${p.part}: ${p.change}\n  volume  ${said(p.volume_before_mm3)} -> ${said(p.volume_after_mm3)} mm3")
         if p.added_mm3 is .Some(x) { out.push(", added ${said(x)}") }
         if p.removed_mm3 is .Some(x) { out.push(", removed ${said(x)}") }
@@ -279,8 +325,9 @@ fn CompareReport.text(r: CompareReport, count: u64, all: bool) -> str {
             out.push(if lines[k].1 > 1 { "${lines[k].0}  (${lines[k].1} times)\n" } else { "${lines[k].0}\n" })
         }
     }
-    if same > 0 { out.push("\n${counted(same, "part")} the same, to ${said(r.tolerance_mm)} mm\n") }
-    if count > r.parts.len() { out.push("\n${count - r.parts.len()} more parts; --all lists them\n") }
+    let more = r.part_count - r.same_count - told
+    if more > 0 { out.push("\n${counted(more, "more part")} changed; --all lists them\n") }
+    if r.same_count > 0 { out.push("\n${counted(r.same_count, "part")} the same, to ${said(r.tolerance_mm)} mm\n") }
     for u in r.not_checked { out.push("\nNOT CHECKED  ${u.check}${if u.part.is_empty() { "" } else { " of ${u.part}" }}\n  ${u.why}\n  next: ${u.next}\n") }
     out
 }
