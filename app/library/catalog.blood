@@ -1,0 +1,102 @@
+/// Machine-local catalog of exchange documents. Store the STEP payload verbatim.
+namespace library
+
+const MAX_STEP_BYTES: u64 = 134217728
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS bloodworks_assets (name TEXT PRIMARY KEY, step BLOB NOT NULL CHECK(typeof(step) = 'blob' AND length(step) BETWEEN 14 AND 134217728 AND substr(step, 1, 13) = X'49534F2D31303330332D32313B'));"
+
+@derive(Show, Eq)
+pub enum Error {
+    InvalidName
+    InvalidStep
+    Missing { name: str }
+    Sqlite { detail: str }
+}
+
+/// Cast only ASCII hex generated here. Quotes, dot commands, and SQL supplied
+/// in a user value reach SQLite solely as data.
+priv fn sql_text(text: str) -> str {
+    let encoded = std.enc.hex_str(std.bytes.of_str(text))
+    "CAST(X'$encoded' AS TEXT)"
+}
+
+priv fn check_name(name: str) -> () fails { Error } {
+    if name.trim() == "" || name.len > 200 || std.bytes.of_str(name).contains(0u8) {
+        fail .InvalidName
+    }
+}
+
+/// Force filesystem interpretation for relative database names, including
+/// names that look like SQLite options, URI filenames, or in-memory databases.
+priv fn sql(db: str, script: str, read_only: bool) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let path = if db.starts_with("/") { db.clone() } else { "./$db" }
+    let command = std.sys.command("/usr/bin/sqlite3")
+    for arg in ["-batch", "-bail", "-init", "/dev/null", "-list", "-noheader"] {
+        std.sys.arg(mut command, arg)
+    }
+    if read_only { std.sys.arg(mut command, "-readonly") }
+    std.sys.arg(mut command, "--")
+    std.sys.arg(mut command, path)
+    let child = std.sys.spawn_stdin(command)?
+    try {
+        child.write_all(std.bytes.of_str(".timeout 5000\nPRAGMA trusted_schema = OFF;\n${script}\n"))?
+    } catch {
+        e => { child.abort(); fail e }
+    }
+    let out = child.close()?
+    if !(out.status is .Code { code } && code == 0u8) {
+        fail .Sqlite { detail: out.stderr.trim().clone() }
+    }
+    out.stdout
+}
+
+pub fn save(db: str, name: str, path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    check_name(name)?
+    let file = std.sys.Fs.stat(path)?
+    if file.kind != .File || file.len < 14 || file.len > MAX_STEP_BYTES { fail .InvalidStep }
+    let name_value = sql_text(name)
+    let source_value = sql_text(path)
+    let _ = sql(db, "$SCHEMA BEGIN IMMEDIATE; INSERT INTO bloodworks_assets VALUES ($name_value, readfile($source_value)); COMMIT;", false)?
+}
+
+@derive(std.Json)
+pub struct Entry {
+    pub name: str
+    pub bytes: u64
+}
+
+pub fn entries(db: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, std.Overflow, Error } {
+    if !std.sys.Fs.exists(db)? { return [] }
+    parse_rows(sql(db, "SELECT hex(name), length(step) FROM bloodworks_assets ORDER BY name;", true)?)?
+}
+
+priv fn parse_rows(rows: str) -> Vec<Entry> fails { std.Malformed, std.Overflow, Error } {
+    let results: Vec<Entry> = []
+    for row in rows.trim().split("\n") {
+        if row == "" { continue }
+        let cols = row.split("|")
+        if cols.len() != 2 { fail .Sqlite { detail: "unexpected catalog row" } }
+        let name: Vec<u8> = []
+        let _ = name.push_hex_decoded(cols[0])?
+        results.push(Entry { name: std.text.from_utf8_lossy(name), bytes: std.num.parse_u64(cols[1])? })
+    }
+    results
+}
+
+pub fn extract(db: str, name: str, path: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    check_name(name)?
+    if !std.sys.Fs.exists(db)? { fail .Missing { name: name.clone() } }
+    let staged = std.sys.AtomicFile.create(path, 384u32)?
+    let (temp, fd) = staged.into_parts()
+    std.sys.Fs.close_quiet(move fd)
+    defer { let _ = try std.sys.Fs.remove_os(temp) }
+    let dest = sql_text(temp.to_str_lossy())
+    let key = sql_text(name)
+    let wrote = sql(db, "SELECT length(step), writefile($dest, step) FROM bloodworks_assets WHERE name = $key;", true)?
+    if wrote.trim() == "" { fail .Missing { name: name.clone() } }
+    let sizes = wrote.trim().split("|")
+    let staged_size = std.sys.Fs.stat(temp.to_str_lossy())?.len
+    if sizes.len() != 2 || sizes[0] != sizes[1] || sizes[1] != "$staged_size" || staged_size < 14 {
+        fail .Sqlite { detail: "could not export the complete STEP payload" }
+    }
+    let _ = std.sys.Fs.copy_file_with(temp.to_str_lossy(), path, std.sys.CopyOptions { overwrite: .FailIfExists })?
+}
