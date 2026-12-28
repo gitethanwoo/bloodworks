@@ -69,7 +69,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 **Goal:** Graduate from 1D Euler-Bernoulli beam theory to arbitrary 3D solid structural verification directly on `bw.solid.Solid`.
 
 - [ ] **Exact mass properties & inertia tensor** on `bw.solid.Solid` (verified against SolidWorks mass properties `< 1e-5` on complex curved/hollow sconce parts).
-- [ ] **Watertight surface → 3D tetrahedral mesher** (constrained Delaunay / advancing-front tet mesh with quality/aspect-ratio guards, pure Blood `caps: []`).
+- [x] **Watertight surface → 3D tetrahedral mesher** (constrained Delaunay / advancing-front tet mesh with quality/aspect-ratio guards, pure Blood `caps: []`).
 - [ ] **Sparse linear algebra (`bw.math`):** CSR sparse matrix storage + Jacobi / Incomplete Cholesky Preconditioned Conjugate Gradient (`PCG`) + sparse Cholesky for fast 10k–100k DOF solves.
 - [x] **3D linear-elastic FEM solver (`bw.fea`):**
   - [x] 4-node (TET4) and 10-node quadratic (TET10) tetrahedral elements (essential to avoid shear locking in bending).
@@ -92,9 +92,9 @@ app/<next> (robotic actuator & hardware benchmarks)
 - [ ] **Shell / offset-solid** operation (constant-thickness hollowing of arbitrary solids with open faces).
 - [x] **2D Geometric Constraint Solver (`bw.kin` / `bw.solid`):** Levenberg-Marquardt / L-BFGS-B solver for coincident, tangent, concentric, parallel, perpendicular, distance, and angle constraints (with under/over-constrained diagnostics).
 - [ ] **Multi-process DFM rulebooks (`bw.dfm`):**
-  - [ ] **FDM/SLA/SLS:** overhangs, bridging spans, bed contact, min wall, clearance for print-in-place joints.
+  - [x] **FDM/SLA/SLS:** overhangs, bridging spans, bed contact, min wall, clearance for print-in-place joints.
   - [ ] **3-Axis CNC:** internal vertical corner radii vs. endmill diameter, deep pocket aspect ratio, tool accessibility / undercuts from setup directions (`+Z`, `-Z`, `±X`, `±Y`).
-  - [ ] **Fastener & Bearing Standard Library:** ISO metric (`M2`–`M12`) clearance/tap/counterbore/countersink holes, heat-set insert bosses, standard radial bearings (`608`, `6806`, `6708`, etc.) with H7/g6 press & slip fit tolerances.
+  - [x] **Fastener & Bearing Standard Library:** ISO metric (`M2`–`M12`) clearance/tap/counterbore/countersink holes, heat-set insert bosses, standard radial bearings (`608`, `6806`, `6708`, etc.) with H7/g6 press & slip fit tolerances.
 - [x] **STEP AP242 reader (`bw.step`):** Round-trip import of STEP files (enabling off-the-shelf vendor models like motors/bearings AND automated STEP round-trip tests).
 
 **Exit Gate (M2 Artifact — Two-Piece Bolted Clamping Enclosure):**
@@ -109,7 +109,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 - [ ] **3D Semantic Mate Solver (`bw.kin`):** Coincident, concentric, coaxial, distance, angle, gear ratio, and screw mates referencing semantic `Surface.name` selectors (zero fragile face IDs).
 - [ ] **Continuous Kinematic Sweep & Backlash Verification:** Evaluate assembly across full joint range (`0°..360°`), computing signed minimum clearance, swept collision envelopes, and worst-case contact backlash.
 - [ ] **Tolerance Stack-Up Engine:** Worst-case and Monte Carlo statistical stack-up across coupled dimensional tolerances (`blood test` / `verify` property shrinking to exact failing tolerance vector).
-- [ ] **Precision Gear & Mechanism Generators:** Exact involute spur/helical/internal ring gears (with profile shift & root fillets) and cycloidal disk/pin generators.
+- [x] **Precision Gear & Mechanism Generators:** Exact involute spur/helical/internal ring gears (with profile shift & root fillets) and cycloidal disk/pin generators.
 
 **Exit Gate (M3 Artifact — Working Planetary Gear Stage on Prefab Bearings):**
 - Sun, planet, ring gears + carrier + bearing seats (`608` / `6806`) generated 100% in Blood.

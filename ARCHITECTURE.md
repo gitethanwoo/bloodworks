@@ -42,8 +42,8 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### Reading STEP (`pkg/step`, `bw.step.read`)
 - **Scope (implemented):** AP203, AP214 and AP242 files with solids, assemblies, units, names and colours. Every face keeps its true surface, also when the file writes it as a spline, so a solid that was read can be cut and exported like any other. `inspect` passes every solid before it is returned.
-- **Refuses:** with the line and the entry. Swept and revolved surfaces, rings whose tube is wider than their radius, and shells whose faces contradict each other about which way is out.
-- **Oracle:** 279 files read and compared with Open CASCADE 8: 183 of our own and 96 that Open CASCADE wrote, in three schemas and units. It refused 19 for the reasons above. The rest agree to within what facets are off, at most 0.6 %, and to 0.003 % when written again.
+- **Refuses:** with the line and the entry. A face that reaches the part of a ring that passes through itself, a sharp crease in a spline surface, and shells whose faces cannot be made to agree which way is out. Where turning a few faces makes a shell agree, they are turned, with a note.
+- **Oracle:** 279 files read and compared with Open CASCADE 8: 183 of our own and 96 that Open CASCADE wrote, in three schemas and units. All read. Volumes agree to within what facets are off, at most 0.6 %, and to 0.003 % when written again. No file from another program has been tried yet.
 
 ### Fillets and chamfers (`pkg/blend`, `bw.blend`)
 - **Scope (implemented):** `fillet` rolls a ball along edges named by their two faces, or along all of them; `chamfer` cuts flats of one width. An edge that runs on smoothly is taken as a whole. The new faces are true rounds, rings, balls, cones or patches, and later steps can use their names. Facets elsewhere do not change.
@@ -51,6 +51,11 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Refuses:** a ball that does not fit, roundings that run into each other or into another face, an outer edge that meets an inner one, unequal mitres, and more than three edges at a corner. A chamfer must be flat, or a cone or cylinder.
 - **Oracle:** exact volumes for boxes, brackets and pockets, Pappus for rods, bosses and holes, and a separate integral for crossing rods. Open CASCADE 8 read all 42 sample shapes as valid solids, and agreed with the exact volume to 1e-4 mm³ on the nine that have one.
 - **Next:** a radius that changes along the edge.
+
+### Standard parts and gears (`pkg/parts`, `bw.parts`)
+- **Scope (implemented):** metric screws, nuts and washers M2 to M12 and the holes for them; heat-set inserts and their bosses; 52 ball bearings with press and slip seats; ISO 286 limits; involute gears, outer, ring and helical, and whether two of them mesh; a cycloidal disc.
+- **Limits:** shanks are plain, without a thread. Insert sizes are examples, not a maker's. The tables were written from memory. Rules confirm part of them; hold the rest against a catalogue before anything is made, first of all the counterbores of M2 and M2.5.
+- **Oracle:** volumes by formula. Open CASCADE 8 read all 181 sample parts as valid solids, and measured the play of three gear pairs on their true surfaces: 0.04698 mm where 0.04698 was asked (outer and ring), 0.04412 for 0.04415 (helical).
 
 ### Layer 3 — Feature & Boolean Engine (`pkg/solid`)
 - **Scope (implemented):** sketches, extrude, revolve, sweep, stacks, chamfers and exact Booleans, described above.
@@ -65,14 +70,18 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Oracle:** Analytical 4-bar & planetary gear kinematics; SolidWorks `Interference Detection` differential match.
 
 ### Layer 5 — Manufacturing & DFM Analyzers (`pkg/dfm`, `bw.dfm`)
-- **Scope (implemented):** 3D-print audit of any solid: bed seating, overhang, minimum wall and feature.
-- **Next:** Process rulebooks (FDM/SLA/SLS, 3/5-axis CNC, sheet metal, injection molding) + prefab fastener/bearing catalog (ISO metric, UTS, heat-set inserts, 608/6806 bearings). Checks: overhang angle, min wall thickness, internal corner radii / tool reachability, draft angles, undercuts.
+- **Scope (implemented):** `check_print` for FDM, SLA and SLS, and `check_cnc` for three-axis milling. Each finding names the rule, the faces, a place, the value and its limit. `Report.unseen` says what could not be judged, and a report with any of that does not pass. `audit_for_print` is the older, shorter audit.
+- **Known fault:** on solids read from STEP, `check_cnc` reports walls parallel to the tool as out of reach, in thousands of pieces: their facets lean a little across a round wall. Solids made here are not affected.
+- **Limits:** the tool is a line without thickness. Warping, clamping and tolerances are not looked at.
+- **Next:** five-axis milling, sheet metal, moulding with draft angles.
 - **Oracle:** Synthetic golden parts with known intentional defects and exact expected defect coordinates.
 
 ### Layer 6 — Physics & Structural FEA (`pkg/fea`, `bw.fea`)
 - **Scope (v0 implemented):** Prefab engineering material library (PLA, PETG-CF, PA12-SLS, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V); multi-element Euler-Bernoulli beam FEM solver (`solve_cantilever_fem`) with global stiffness assembly, Dirichlet BCs, deflection, bending moment, peak bending stress, and safety factor; Roark's analytical verifier; mass, centre and inertia of any solid; beam sections measured on the solid.
 - **3D stress (implemented):** `solve_stress` takes a `TetMesh`, with supports and loads by face name, and returns displacement, stress, reactions and largest values. Four or ten nodes per tetrahedron. It refuses a bad mesh and a part that can still move.
-- **Limits:** straight-edged tetrahedra, so round faces are flats. One even material, small displacements, no contact. At a sharp inner corner the peak grows with a finer mesh and the safety factor means little.
+- **Meshing (`pkg/tet`, implemented):** `TetMesh.fill` turns a solid into tetrahedra with its face names kept. It returns a sound mesh or refuses with the face and the place. All 26 sconce parts mesh at 2 mm.
+- **Together:** a bent bar, a pressed tube and a pulled strip with a hole, from solid to stress. Displacements come within 0.2 % of the formulas on fine meshes.
+- **Limits:** straight-edged tetrahedra, so round faces are flats. These meet at slight corners, which puts peak stress on a round face 1 to 2 % too high on fine meshes and 5 % on coarse ones. One even material, small displacements, no contact. At a sharp inner corner the peak grows with a finer mesh and the safety factor means little.
 - **Next:** curved tetrahedra, modal frequencies, steady-state thermal.
 - **Oracle:** **Roark's & NAFEMS benchmarks** (cantilever beam tip deflection & root stress `< 1e-9` for beam FEM, `< 2%` for 3D tet FEM vs. NAFEMS LE1/LE10). The LE10 result depends on how the mesh is graded: the test's mesh is within 1 %, others tried were still 2 to 3 % off at 34,000 unknowns.
 

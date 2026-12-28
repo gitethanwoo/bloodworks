@@ -45,6 +45,16 @@
 - `Inertia` — Tensor entries in g·mm², the mixed ones with the minus sign
 - `BeamSection` — Area, second moment and furthest fibre of a cut through a beam
 - `TetMesh` — A solid filled with tetrahedra: what the mesher makes and the stress solver takes
+- `TetMesh.Quality` — How well shaped the tetrahedra of a mesh are: their least and greatest angle and worst aspect ratio
+- `PrintRules`, `CncRules` — What a process allows; plain data with common shop defaults
+- `Finding` — One fault a manufacturing check found: its rule, faces, place, value, limit and what to do
+- `Metric` — An ISO metric thread size, and the parts and holes that go with it
+- `Limits` — The least and greatest deviation of a size, in mm
+- `Fit` — How a bearing sits in its seat: press, slip or an ISO zone
+- `Insert` — A heat-set threaded insert
+- `Gear` — An involute gear, outer or ring
+- `Meshing` — How two gears run together, with any faults named
+- `CycloidDisc` — The lobed disc of a cycloidal drive
 - `StressStudy` — What `solve_stress` is asked: a material, `Support`s and `Load`s on named faces, and the element `Order`
 - `StressResult` — Displacement, `Stress` and reactions at every node, with each largest value as a `Peak`
 - `Stress` — The six pulls and shears at a point; `Principal` has the three without shear
