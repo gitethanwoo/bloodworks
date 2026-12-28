@@ -1,0 +1,180 @@
+/// Builds the desk fan that was asked for with one product photo, checks it, and writes its files, pictures and report.
+namespace fan
+
+const USAGE: str = "usage: fan OUT_DIR [--set SIZE=VALUE]... [--no-pictures] [--fresh]\n       fan OUT_DIR --live [--set SIZE=VALUE]...\n       fan --params\n  Builds every part, checks it, and writes report.txt, report.json, STEP, STL and 3MF files, and pictures.\n  Ends with 0 only if every check was made and passed.\n  With --live it stays open, takes lines like \"lid=3.6 rpm=2600\" and answers each with the new shapes, then with what the checks find."
+
+/// `tell` is there when the live fan has this run check what it shows.
+struct Job { out: str, params: Params, pictures: bool = true, list: bool = false, fresh: bool = false, live: bool = false, tell: Option<Listener> = .None }
+
+/// None when the words make no sense. `first` are the sizes that hold where the words say nothing.
+fn read_job(args: Vec<str>, first: Params) -> Option<Job> {
+    let job = Job { out: "", params: first.clone() }
+    let i: u64 = 0
+    while i < args.len() {
+        match args[i] {
+            "--params" => { job.list = true }
+            "--fresh" => { job.fresh = true }
+            "--live" => { job.live = true }
+            "--tell" => {
+                if i + 2 >= args.len() { return .None }
+                let version = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } | std.Overflow => return .None }
+                job.tell = .Some(Listener { version, shapes: args[i + 2].clone() })
+                i += 2
+            }
+            "--no-pictures" => { job.pictures = false }
+            "--set" => {
+                i += 1
+                if i >= args.len() || !job.params.change(args[i]) { return .None }
+            }
+            _ => {
+                if args[i].starts_with("-") || job.out != "" { return .None }
+                job.out = args[i].clone()
+            }
+        }
+        i += 1
+    }
+    if job.list || job.out != "" { .Some(job) } else { .None }
+}
+
+/// Takes "size=value". False when there is no such size, or no such number.
+pub fn Params.change(mut p: Params, words: str) -> bool {
+    let at = words.find("=") catch { NotFound => return false }
+    let value = std.num.parse_f64(words[(at + 1)..words.len()].trim()) catch { std.Malformed { .. } => return false }
+    value.is_finite() && p.set(words[0..at].trim(), value)
+}
+
+@derive(Copy)
+enum Step { Files, Mates, Fits, Order, Turn, Print, Spin, Pull, Balance }
+
+fn Step.title(s: Step) -> str {
+    match s {
+        .Files => "files"
+        .Mates => "mates"
+        .Fits => "fits"
+        .Order => "order"
+        .Turn => "turn"
+        .Print => "print"
+        .Spin => "strength at speed"
+        .Pull => "strength of the stand"
+        .Balance => "balance"
+    }
+}
+
+struct Checked { report: Report, loaded: Vec<Loaded> = [] }
+
+/// One check by itself. What goes wrong with the disk or the mates is said like any other fault, so that all steps fail in one way.
+fn Fan.checked(f: Fan, step: Step, poses: Vec<bw.kin.Pose>, solids: Vec<bw.solid.Solid>, job: Job) -> Checked needs { bw.reuse.Shelf, std.sys.Fs, std.tasks.Tasks } fails { bw.solid.Error } {
+    let r = Report {}
+    let loaded: Vec<Loaded> = []
+    try {
+        match step {
+            .Files => r.write_files(f, solids, job.out)?
+            .Mates => r.check_mates(f)?
+            .Fits => r.check_fits(f, solids)?
+            .Order => r.check_order(f, solids)?
+            .Turn => r.check_turn(f)?
+            .Print => r.check_print(f)
+            .Spin => { if r.check_spin(f, job.pictures)? is .Some(x) { loaded.push(x) } }
+            .Pull => { if r.check_pull(f, job.pictures)? is .Some(x) { loaded.push(x) } }
+            .Balance => r.check_balance(f, poses)?
+        }
+    } catch {
+        bw.solid.Error.BadInput { message } => fail bw.solid.Error.BadInput { message }
+        bw.solid.Error.Stuck { message } => fail bw.solid.Error.Stuck { message }
+        bw.solid.Error.Empty => fail bw.solid.Error.Empty
+        std.sys.IoError { path, .. } => fail bw.solid.Error.Stuck { message: "cannot write $path" }
+        e => fail bw.solid.Error.Stuck { message: "the mates cannot be solved: $e" }
+    }
+    Checked { report: r, loaded }
+}
+
+fn run(job: Job, program: str) -> u8 needs { bw.reuse.Memory, bw.reuse.Shelf, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error, std.sys.IoError, std.json.Bad } {
+    let (p, out) = (job.params.clone(), job.out.clone())
+    let f = p.build()?
+    let poses = f.poses()?
+    let solids = f.put(poses)?
+    let r = Report {}
+    r.notes.push("only the shapes come from the photo. It has no scale: that the drum is ${fixed(2.0 * p.mouth_radius, 0)} mm wide is a choice, and so are the back, the motor and the foot, which it does not show.")
+    r.notes.push("the motor is an example, ${fixed(2.0 * p.motor_radius, 0)} mm wide and ${fixed(p.motor_length, 0)} mm long, with threads in its foot and bell. Set the sizes of the one you buy.")
+    std.sys.Fs.make_dir_all(out)?
+    // A report that stays behind when this run is stopped would speak of other files.
+    for old in ["$out/report.txt", "$out/report.json"] { if std.sys.Fs.exists(old)? { std.sys.Fs.remove(old)? } }
+    if job.tell is .Some(l) { if l.shapes != f.look(poses, program) {
+        r.asked("fresh", "shapes made from nothing are the ones that were shown", false, "others", "the same")
+        let _ = say(l.line("fresh", r))
+    } }
+    f.write_mates(out)?
+    // No check needs what another one found, so all run at once, and the report has them in this order.
+    let steps: Vec<Step> = [.Files, .Mates, .Fits, .Order, .Turn, .Print, .Spin, .Pull, .Balance]
+    let telling = std.sync.Mutex.new(0u8)
+    let done = std.tasks.par_map_dynamic(steps, 1) { step => {
+        let got: Result<Checked, bw.solid.Error> = try { f.checked(step, poses, solids, job)? }
+        if job.tell is .Some(l) { if got is .Ok(c) { telling.with { mut _ => { let _ = say(l.line(step.title(), c.report)) } } } }
+        got
+    } }
+    let _ = std.sync.Mutex.into_inner(move telling)
+    let loaded: Vec<Loaded> = []
+    for d in done {
+        let c = d.clone()?
+        r.add(c.report)
+        for x in c.loaded { loaded.push(x.clone()) }
+    }
+    r.note_air(p)
+    if job.pictures {
+        f.write_pictures(solids, out)?
+        for x in loaded { x.write(out)? }
+    }
+    std.sys.Fs.write("$out/report.txt", std.bytes.of_str(r.text()))?
+    std.sys.Fs.write("$out/report.json", std.bytes.of_str(std.json.format_pretty(std.json.encode(r))?))?
+    if job.tell.is_none() { std.sys.Stdio.write_out(r.text())? }
+    r.exit_code()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(job) = read_job(std.os.args(), Params {}) else { return stopped(USAGE) }
+    // The live fan goes on with the sizes that it showed last.
+    if job.live { job = read_job(std.os.args(), saved_sizes(job.out)) ?? job }
+    if job.list {
+        for (name, value) in job.params.values() { std.sys.Stdio.write_out("$name = $value\n") catch { std.sys.IoError { .. } => return stopped("cannot write the list of sizes") } }
+        return 0
+    }
+    // Results are kept beside what they belong to. Without the program itself to tell its version by, nothing is.
+    let kept = "${job.out}/.kept"
+    let program = if job.fresh { Option<str>.None } else { own_mark(kept) }
+    provide { std.tasks.PoolTasks } {
+        if job.live {
+            let .Some(mark) = program else { return stopped("the live fan needs to read its own program and to write in ${job.out}, without --fresh") }
+            provide { bw.reuse.Memory.Held, bw.reuse.Shelf.Folder(kept, mark.clone()), Shelf.Told } { live(job.out, job.params, mark) catch { std.sys.IoError { path, .. } => stopped("cannot write $path") } }
+        } else if program is .Some(mark) {
+            provide { bw.reuse.Memory.Empty, bw.reuse.Shelf.Folder(kept, mark.clone()), Shelf.Told } { answered(job, mark) }
+        } else {
+            if !job.fresh { std.sys.Stdio.eprintln("everything is made new: the program cannot read itself, or cannot keep results in $kept") }
+            provide { bw.reuse.Memory.Empty, bw.reuse.Shelf.Empty } { answered(job, "") }
+        }
+    }
+}
+
+/// The hash of this very program, so that a new version uses nothing of an old one. None when it or the folder for results cannot be had.
+fn own_mark(kept: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.text.from_utf8_lossy(std.sys.Env.arg0_bytes()?.view_of())
+    try {
+        let own = std.sys.Fs.read(path)?
+        bw.reuse.ready_folder(kept)?
+        .Some(bw.reuse.name_of(own))
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn answered(job: Job, program: str) -> u8 needs { bw.reuse.Memory, bw.reuse.Shelf, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    run(job, program) catch {
+        std.sys.IoError { path, .. } => stopped("cannot write $path")
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => stopped(message)
+        bw.solid.Error.Empty => stopped("nothing is left of a part")
+        std.json.Bad { .. } => stopped("the report cannot be written as JSON")
+        e => stopped("$e")
+    }
+}
+
+fn stopped(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    2
+}

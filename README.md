@@ -6,7 +6,7 @@ SolidWorks and traditional desktop CAD were built around a single human clicking
 
 ## Workspace Layout (Strict Compile-Time DAG)
 
-`bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.mass, bw.io, bw, sconce }`
+`bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.mass, bw.reuse, bw.io, bw, sconce }`
 
 `{ bw.math, bw.solid }` → `{ bw.dfm, bw.tet }`, `bw.solid` → `bw.kin`, `{ bw.math, bw.solid, bw.tet }` → `bw.fea`
 
@@ -24,6 +24,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `bw.blend` | `pkg/blend` | `caps: []` | Rolling-ball fillets, and chamfers, on edges named by their two faces |
 | `bw.shell` | `pkg/shell` | `caps: []` | Hollows a solid to one wall thickness, inward or outward, with chosen faces open |
 | `bw.mass` | `pkg/mass` | `caps: []` | Volume, area, centre and inertia from the true faces, with the doubt of each |
+| `bw.reuse` | `pkg/reuse` | `caps: []` | Keeps finished work under a name made of all that went into it, so that a change makes new only what it touches |
 | `bw.parts` | `pkg/parts` | `caps: []` | Metric screws, bearings, inserts and gears, and the holes and seats that fit them |
 | `bw.kin` | `pkg/kin` | `caps: []` | Sketch constraints solved to exact outlines, mates between named surfaces, gears and threads, sweeps of a joint with proven gaps, play, and tolerance stacks |
 | `bw.dfm` | `pkg/dfm` | `caps: []` | Layer 5: Checks for printing (FDM, SLA, SLS) and three-axis milling, with the faces, place and value of every finding |
@@ -35,6 +36,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `enclosure` | `app/enclosure` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A two-piece bolted box for a circuit board, printed or milled from one source, that checks its fit, tolerances, making and strength |
 | `planetary` | `app/planetary` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A printed planetary gear stage of 46 parts on bought bearings, that checks its fits, order of assembly, full turn and tooth strength |
 | `actuator` | `app/actuator` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A robot actuator of 99 parts for 15 N m: NEMA 17 or 5010 motor, two planetary stages, printed or milled housing, that checks fits, order of assembly, a full turn, play, cables, making and strength |
+| `fan` | `app/fan` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler`, `.Process` | A USB desk fan of 31 parts after one product photo, put together by 60 mates, that checks its mates, fits, order of assembly, full turn, printing, strength and balance |
 | `bw` | `app/bw` | `.Fs`, `.Env`, `.Stdio`, `.Process`, `.Scheduler` | Native CLI with `--params --json`, live `--set KEY=VALUE` sweeps without recompiling, and `bw oracle` (including `--live` SolidWorks/Parasolid differential verification) |
 
 ## Quickstart
@@ -124,6 +126,13 @@ Build the planetary stage and turn it through 360 degrees, which takes about a m
 ```sh
 blood build planetary.main --release -o ./target/planetary-stage
 ./target/planetary-stage ./output/planetary
+```
+
+Build the desk fan, check it and draw it. `--params` lists the sizes, and `--no-pictures` is much quicker: some 5 seconds the first time. Slow results stay in `.kept` in the output folder, and the next run says on the error stream what it had to make new; `--fresh` makes everything new. With `--live` it stays open: it reads lines like `lid=3.6 rpm=2600`, answers with the new shapes at once, and then with what each check finds, one line of JSON at a time. `mates.json` lists the mates, which STEP cannot hold:
+
+```sh
+blood build fan.main --release -o ./target/fan
+./target/fan ./output/fan --set blades=5
 ```
 
 Build the sconce, check it and draw it:

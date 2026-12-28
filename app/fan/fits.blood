@@ -1,0 +1,141 @@
+/// Whether everything goes together: no two parts in one place, every part can be brought to where it belongs, and the rotor runs free.
+namespace fan
+
+/// How deep an insert is melted into its hole all round.
+fn melted(i: bw.parts.Insert) -> f64 { 0.5 * (i.outside - i.hole) + 0.01 }
+
+@derive(Copy)
+struct Pair { a: u64, b: u64, depth: f64, gap: f64 }
+
+pub fn Report.check_fits(mut r: Report, f: Fan, solids: Vec<bw.solid.Solid>) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..solids.len() { for j in (i + 1)..solids.len() { pairs.push((i, j)) } }
+    let seen = std.tasks.par_map_dynamic(pairs, 1) { p => { let c: Result<bw.solid.Clearance, bw.solid.Error> = try solids[p.0].clearance(solids[p.1])
+        c } }
+    let wrong: u64 = 0
+    let bite = melted(insert(.M3)).max(melted(insert(.M2)))
+    for k in 0..pairs.len() {
+        let c = seen[k].clone()?
+        let (a, b) = (f.pieces[pairs[k].0].kind, f.pieces[pairs[k].1].kind)
+        let most = if (a == .Insert) != (b == .Insert) && (a == .Drum || a == .Stand || b == .Drum || b == .Stand) { bite } else { 1e-6 }
+        if !(c.state is .Overlapping) || c.depth <= most { continue }
+        wrong += 1
+        r.at_most("fits", "${f.pieces[pairs[k].0].name} and ${f.pieces[pairs[k].1].name} are in each other by", c.depth, most)
+    }
+    r.asked("fits", "pairs in the same place that should not be", wrong == 0, "$wrong of ${pairs.len()}", "0")
+    let rest = solids[f.find("drum")?].clearance(solids[f.find("stand")?])?
+    r.between("fits", "gap between drum and stand", rest.gap, 0.15, f.params.strap_gap + 0.01)
+}
+
+/// One step of the work: parts that go in together, along `along`, past all that is there by then. `bite` is how deep they may cut in.
+struct Move { what: str, parts: Vec<str>, onto: Vec<str>, along: bw.solid.V3, bite: f64 }
+
+const SLIDE: f64 = 0.001
+
+fn Fan.moves(f: Fan) -> Vec<Move> {
+    let p = f.params.clone()
+    let (forward, up) = (p.front(), bw.solid.V3.Z)
+    let (back, down) = (forward.scale(-1.0), up.scale(-1.0))
+    let out: Vec<Move> = []
+    let (motor, drum, stand): (Vec<str>, Vec<str>, Vec<str>) = (["stator"], ["drum"], ["stand"])
+    add(mut out, mut motor, "the motor onto the stator", ["motor foot", "motor bell"], back, SLIDE)
+    for k in 1..4 { add(mut out, mut motor, "motor screw $k from behind", ["motor screw $k"], forward, SLIDE) }
+    for k in 1..4 { add(mut out, mut drum, "melt ring insert $k into the drum", ["ring insert $k"], back, melted(insert(.M2))) }
+    for k in 0..2 { add(mut out, mut drum, "melt stud insert ${k + 1} into the drum", ["stud insert ${k + 1}"], p.hung().direction(around(-1.0, p.stud_at(k), 0.0)), melted(insert(.M3))) }
+    add(mut out, mut drum, "the stator with the motor into the drum", motor.clone(), back, SLIDE)
+    for k in 1..4 { add(mut out, mut drum, "ring screw $k", ["ring screw $k"], back, SLIDE) }
+    add(mut out, mut drum, "the rotor over the motor", ["rotor"], back, SLIDE)
+    for k in 1..4 { add(mut out, mut drum, "hub screw $k", ["hub screw $k"], back, SLIDE) }
+    for k in 1..4 { add(mut out, mut stand, "melt lid insert $k into the stand", ["lid insert $k"], up, melted(insert(.M3))) }
+    add(mut out, mut stand, "the head down into the stand", drum.clone(), down, SLIDE)
+    for k in 0..2 { add(mut out, mut stand, "stud ${k + 1}", ["stud ${k + 1}"], p.hung().direction(around(-1.0, p.stud_at(k), 0.0)), SLIDE) }
+    add(mut out, mut stand, "the lid", ["lid"], up, SLIDE)
+    for k in 1..4 { add(mut out, mut stand, "lid screw $k", ["lid screw $k"], up, SLIDE) }
+    out
+}
+
+fn add(mut out: Vec<Move>, mut there: Vec<str>, what: str, parts: Vec<str>, along: bw.solid.V3, bite: f64) {
+    out.push(Move { what: what.clone(), parts: parts.clone(), onto: there.clone(), along, bite })
+    for name in parts { there.push(name.clone()) }
+}
+
+/// What stops a move, or None when it goes all the way.
+fn Fan.stopped(f: Fan, m: Move, solids: Vec<bw.solid.Solid>) -> Option<str> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let others = bw.solid.Group.new()
+    for name in m.onto { others.add(name, solids[f.find(name)?])? }
+    for name in m.parts {
+        let got = solids[f.find(name)?].insertion(m.along, others.parts, .None, m.bite)?
+        if got.seats { continue }
+        let by = if got.bump is .Some(b) { m.onto[b.part].clone() } else { "something" }
+        return .Some("$name stops ${fixed(got.short, 3)} mm short at $by")
+    }
+    .None
+}
+
+pub fn Report.check_order(mut r: Report, f: Fan, solids: Vec<bw.solid.Solid>) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let moves = f.moves()
+    let stops = std.tasks.par_map_dynamic(moves, 1) { m => { let s: Result<Option<str>, bw.solid.Error> = try f.stopped(m, solids)
+        s } }
+    let used: Vec<str> = []
+    for i in 0..moves.len() {
+        let stop = stops[i].clone()?
+        r.asked("order", "${i + 1}. ${moves[i].what}", stop.is_none(), stop ?? "goes in", "goes in")
+        for name in moves[i].parts { used.push(name.clone()) }
+        for name in moves[i].onto { used.push(name.clone()) }
+    }
+    let missing = [q.name.clone() for q in f.pieces if !used.contains(q.name) && q.kind != .Cable]
+    r.asked("order", "parts that no move brings, but for the cables", missing.is_empty(), if missing.is_empty() { "none" } else { std.text.join(missing, ", ") }, "none")
+    r.notes.push("order: the cables bend, so they are threaded by hand and not checked for their way in.")
+}
+
+const DRIVE: str = "rotor angle"
+
+/// The rotor with the motor's bell through a full turn, in the head as it is drawn.
+pub fn Report.check_turn(mut r: Report, f: Fan) needs { bw.reuse.Shelf, std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error } {
+    // All that `swept` reads: the parts of the head, the cable as it lies there, and how long the drum is.
+    let cable = f.params.hung().inverse().place(f.pieces[f.find("motor cable")?].solid)?
+    let from = bw.reuse.Packer.about("turn")
+    let head: Vec<Piece> = [q.clone() for q in f.pieces if q.head]
+    for q in head {
+        from.text(q.name)
+        from.yes_no(q.kind == .Rotor || q.kind == .Bell)
+        from.solid(q.solid)
+    }
+    from.solid(cable)
+    from.number(f.params.length)
+    let what = "full turn of the rotor"
+    if r.recall(what, from) { return }
+    r.settle(what, from, swept(head, cable, f.params.length)?)
+}
+
+fn swept(head: Vec<Piece>, cable: bw.solid.Solid, length: f64) -> Report needs { std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error } {
+    let r = Report {}
+    let dial = bw.solid.Solid.block(width: 2.0, depth: 2.0, height: 2.0, at: bw.solid.v3(0.0, 0.0, length + 20.0), name: "dial")?
+    let a = bw.kin.Assembly.new()
+    let g = bw.solid.Group.new()
+    let turning: Vec<str> = []
+    for q in head {
+        let (name, kind) = (q.name.clone(), q.kind)
+        let turns = kind == .Rotor || kind == .Bell || name.starts_with("hub screw")
+        a.part(name, q.solid, fixed: !turns)
+        g.add(name, q.solid)?
+        if turns { turning.push(name) }
+    }
+    a.part("motor cable", cable, fixed: true)
+    g.add("motor cable", cable)?
+    a.part("dial", dial, fixed: true)
+    a.fasten(turning)
+    a.concentric("motor foot: motor foot outside", "motor bell: bell outside", name: "bell on axis")
+    a.distance("motor foot: motor foot top", "motor bell: bell base", MOTOR_SPLIT, name: "bell height")
+    a.angle("dial: dial +x side", "motor bell: flat -x side", 0.0, about: "motor bell: bell outside", name: DRIVE)
+    let seen = a.sweep(g, DRIVE, 0.0, 360.0)?
+    for x in seen.pairs {
+        // Parts that both turn, or both stand still, do not move against each other.
+        if turning.contains(x.a) == turning.contains(x.b) { continue }
+        let still = if turning.contains(x.a) { x.b.clone() } else { x.a.clone() }
+        let least = if still == "drum" { 1.0 } else { 0.4 }
+        r.asked("turn", "${x.a} and ${x.b}, least gap in a full turn", x.gap >= least && x.floor > 0.0, "${fixed(x.gap, 3)} (proven ${fixed(x.floor, 3)})", "at least ${fixed(least, 1)}")
+    }
+    r.asked("turn", "pairs that never come within ${fixed(seen.near, 0)} mm", !seen.clear.is_empty(), "${seen.clear.len()} of ${seen.clear.len() + seen.pairs.len()}", "more than 0")
+    r
+}

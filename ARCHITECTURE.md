@@ -46,6 +46,15 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Refuses:** with the line and the entry. A face that reaches the part of a ring that passes through itself, a sharp crease in a spline surface, and shells whose faces cannot be made to agree which way is out. Where turning a few faces makes a shell agree, they are turned, with a note.
 - **Oracle:** 279 files read and compared with Open CASCADE 8: 183 of our own and 96 that Open CASCADE wrote, in three schemas and units. All read. Volumes agree to within what facets are off, at most 0.6 %, and to 0.003 % when written again. No file from another program has been tried yet.
 
+### Reusing finished work (`pkg/reuse`, `bw.reuse`)
+- **Scope (implemented):** a `Shelf` keeps results. The name of a result is the hash of the exact shapes and numbers that the work reads, and of the program that does it, so there is no list of what depends on what that could be wrong. `Shelf.Folder` keeps files, each with a hash of its contents; a damaged one counts as missing. Failures are never kept.
+- **In use:** `app/fan`, for true faces, weights, the rounding of the stand, the full turn and strength. Changing the speed solves only the rotor again; changing the blades leaves the stand alone. Quick checks are simply made again.
+- **Oracle:** for five changes and the way back, the output with reuse was the same, byte for byte, as with `--fresh`.
+- **Limits:** any change to the program makes everything new. What the work reads but nobody packs is not noticed.
+- **Steps in memory:** `Work` is a solid in the making. Each cut or join is known by the step before it and by the very shape of its tool, so a change makes again only the steps behind it. `Memory.Held` lets go of what the last 12 changes did not use. `cut_all` and `join_all` take many tools at once, because each cut costs what the whole part costs.
+- **The fan that stays open (`fan OUT --live`):** it reads lines like `lid=3.6 rpm=2600` and answers in lines of JSON: first the shapes and places, then every check when it is done. The checks are made by the ordinary program, started for every version and stopped when the next one comes. That run makes the parts without the memory, and fails when they are not the ones that were shown. The sizes are in `live/sizes.txt`; nothing else is lost with the process.
+- **Measured (M5 Ultra):** a new lid is shown in about 40 ms, a new speed in 34, new blades in 56, and a new rounding of the stand in about 600. After five changes in one session, all 97 files were the same, byte for byte, as with `--fresh`.
+
 ### Fillets and chamfers (`pkg/blend`, `bw.blend`)
 - **Scope (implemented):** `fillet` rolls a ball along edges named by their two faces, or along all of them; `chamfer` cuts flats of one width. An edge that runs on smoothly is taken as a whole. The new faces are true rounds, rings, balls, cones or patches, and later steps can use their names. Facets elsewhere do not change.
 - **Changing sizes:** `fillet_sized` and `chamfer_sized` take a size for each edge, or several at stated places along it. The size changes smoothly between them. Stretches of one size stay true rounds, and the rest is a patch that follows the rolling ball.
@@ -64,7 +73,7 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Oracle:** Open CASCADE 8 read 55 samples as valid solids. Measured there, the wall of the closed ones is right to 0.00001 mm.
 
 ### Standard parts and gears (`pkg/parts`, `bw.parts`)
-- **Scope (implemented):** metric screws, nuts and washers M2 to M12 and the holes for them; heat-set inserts and their bosses; 52 ball bearings with press and slip seats; ISO 286 limits; involute gears, outer, ring and helical, and whether two of them mesh; a cycloidal disc.
+- **Scope (implemented):** metric screws, nuts and washers M2 to M12 and the holes for them; heat-set inserts and their bosses; 52 ball bearings with press and slip seats; ISO 286 limits; involute gears, outer, ring and helical, and whether two of them mesh; a cycloidal disc; twisted blades for fan wheels and still vanes (`Blades`).
 - **Limits:** shanks are plain, without a thread. Insert sizes are examples, not a maker's. The tables were written from memory. Rules confirm part of them; hold the rest against a catalogue before anything is made, first of all the counterbores of M2 and M2.5.
 - **Oracle:** volumes by formula. Open CASCADE 8 read all 181 sample parts as valid solids, and measured the play of three gear pairs on their true surfaces: 0.04698 mm where 0.04698 was asked (outer and ring), 0.04412 for 0.04415 (helical).
 

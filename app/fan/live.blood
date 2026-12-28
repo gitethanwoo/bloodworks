@@ -1,0 +1,259 @@
+/// The fan that stays open: it takes new sizes, says at once what the parts look like, and has them checked behind that.
+///
+/// It reads lines like `lid=3.6 rpm=2600`, until one says `quit`, and writes one line of JSON for everything that happens:
+///
+///     {"event":"shapes","version":2,"ms":41.7,"changed":["lid","stand"],"parts":[{"name":"lid","mesh":"live/3f..stl",..},..]}
+///     {"event":"check","version":2,"check":"mates","passed":true,"findings":[..],"notes":[]}
+///     {"event":"checked","version":2,"passed":true}
+///     {"event":"refused","version":2,"why":".."}
+///
+/// Nothing in memory matters. The sizes are in a file. The checks are made by the ordinary program, started for every version and stopped
+/// when the next one comes: it makes the parts without what is remembered here, and fails when its shapes are not the ones that were shown.
+namespace fan
+
+/// A part as it is shown: its facets in a file, its colour, and its place as a quaternion (w, x, y, z) and a shift in mm.
+@derive(std.Json)
+struct Shown { name: str, mesh: str, facets: u64, colour: Vec<f64>, turn: Vec<f64>, shift: Vec<f64> }
+
+@derive(std.Json)
+struct ShapesEvent { event: str = "shapes", version: u64, ms: f64, changed: Vec<str>, parts: Vec<Shown> }
+
+@derive(std.Json)
+struct RefusedEvent { event: str = "refused", version: u64, why: str }
+
+@derive(std.Json)
+struct CheckEvent { event: str = "check", version: u64, check: str, passed: bool, findings: Vec<Finding>, notes: Vec<str> }
+
+@derive(std.Json)
+struct CheckedEvent { event: str = "checked", version: u64, passed: bool }
+
+/// Whom to tell what was found, and what the parts looked like there.
+pub struct Listener { pub version: u64, pub shapes: str }
+
+/// What one check found, as a line for the listener.
+pub fn Listener.line(l: Listener, check: str, r: Report) -> str {
+    std.json.encode(CheckEvent { version: l.version, check: check.clone(), passed: r.failures() == 0, findings: r.findings.clone(), notes: r.notes.clone() })
+}
+
+/// The name of every shape, in the order of the parts.
+fn Fan.shapes(f: Fan) -> Vec<str> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(f.pieces, 1) { q => {
+        let from = bw.reuse.Packer.about("shape")
+        from.solid(q.solid)
+        from.key()
+    } }
+}
+
+/// One name for how the whole fan looks, and for the program that made it.
+pub fn Fan.look(f: Fan, poses: Vec<bw.kin.Pose>, program: str) -> str needs { std.tasks.Tasks } { look_of(f.shapes(), poses, program) }
+
+fn look_of(shapes: Vec<str>, poses: Vec<bw.kin.Pose>, program: str) -> str {
+    let from = bw.reuse.Packer.about("look")
+    from.text(program)
+    for s in shapes { from.text(s) }
+    for p in poses {
+        for x in [p.turn.w, p.turn.x, p.turn.y, p.turn.z] { from.number(x) }
+        from.point(p.shift)
+    }
+    from.key()
+}
+
+/// False when nobody reads any more.
+pub fn say(line: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$line\n")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// What is shown now.
+struct Scene { out: str, program: str, params: Params, shapes: Vec<str> = [], look: str = "" }
+
+fn sizes_file(out: str) -> str { "$out/live/sizes.txt" }
+
+/// The sizes that were shown last in this folder.
+pub fn saved_sizes(out: str) -> Params needs { std.sys.Fs } {
+    let p = Params {}
+    let words = std.sys.Fs.read_text(sizes_file(out)) catch {
+        std.sys.IoError { .. } => return p
+        std.Malformed { .. } => return p
+    }
+    for line in words.split("\n") { if line != "" { let _ = p.change(line) } }
+    p
+}
+
+/// Builds the parts and says how they look. Only what changed is written. When it fails, what was shown stays.
+fn Scene.show(mut s: Scene, p: Params, version: u64) needs { bw.reuse.Memory, bw.reuse.Shelf, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    bw.reuse.Memory.next_round()
+    let f = p.build()?
+    let poses = f.poses()?
+    let shapes = f.shapes()
+    let fresh: Vec<u64> = [i for i in 0..shapes.len() if i >= s.shapes.len() || s.shapes[i] != shapes[i]]
+    let folder = "${s.out}/live"
+    let wrote = std.tasks.par_map_dynamic(fresh, 1) { i => {
+        let done: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic("$folder/${shapes[i]}.stl", std.bytes.Bytes.into_vec(f.pieces[i].solid.mesh().stl()))
+        done
+    } }
+    for w in wrote { if w is .Err(e) { fail e.clone() } }
+    let parts: Vec<Shown> = []
+    for i in 0..f.pieces.len() {
+        let (q, t, m) = (f.pieces[i].clone(), poses[i].turn, poses[i].shift)
+        let (red, green, blue) = q.kind.colour()
+        parts.push(Shown { name: q.name.clone(), mesh: "live/${shapes[i]}.stl", facets: q.solid.tris.len(), colour: [red, green, blue], turn: [t.w, t.x, t.y, t.z], shift: [m.x, m.y, m.z] })
+    }
+    // A stop at any moment leaves all sizes or the ones before. To wait for the disk would take longer than most changes.
+    let sizes = std.text.join(["$name=$value" for (name, value) in p.values()], "\n")
+    std.sys.Fs.write_atomic(sizes_file(s.out), std.bytes.of_str(sizes))?
+    s.params = p.clone()
+    s.look = look_of(shapes, poses, s.program)
+    s.shapes = shapes
+    let ms = (std.perf.now_ns() - start).to_f64() / 1e6
+    let _ = say(std.json.encode(ShapesEvent { version, ms, changed: [f.pieces[i].name.clone() for i in fresh], parts }))
+    // Shapes that are shown no more, also those of a run that was cut off.
+    for e in std.sys.Fs.list(folder)? {
+        let name = e.name.clone()
+        if name.ends_with(".stl") && !s.shapes.any({ x => name == "$x.stl" }) { std.sys.Fs.remove("$folder/$name")? }
+    }
+}
+
+fn Scene.show_or_refuse(mut s: Scene, p: Params, version: u64) needs { bw.reuse.Memory, bw.reuse.Shelf, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try { s.show(p, version)? } catch {
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => refuse(version, message)
+        bw.solid.Error.Empty => refuse(version, "nothing is left of a part")
+        std.sys.IoError { path, .. } => refuse(version, "cannot write $path")
+        e => refuse(version, "the parts cannot be placed: $e")
+    }
+}
+
+/// The sizes that a line asks for, or the word in it that makes no sense.
+pub fn Params.asked(p: Params, line: str) -> Result<Params, str> {
+    let next = p.clone()
+    for word in line.split(" ") {
+        if word.trim() != "" && !next.change(word.trim()) { return .Err(word.trim()) }
+    }
+    .Ok(next)
+}
+
+/// What can happen while the fan is open.
+enum News { Line(str), NoMoreLines, Quit, Found(u64, str), Ended(u64, bool) }
+
+/// Passes on every line that is read, until there are no more or one says that it is enough.
+fn listen(news: std.sync.Channel<News>) needs { std.sys.Stdio } {
+    let rest = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Stdio.read_in(mut rest) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { break }
+        for line in whole_lines(mut rest) {
+            if line.trim() == "quit" {
+                let _ = news.send(News.Quit)
+                return
+            }
+            let _ = news.send(News.Line(line.clone()))
+        }
+    }
+    let _ = news.send(News.NoMoreLines)
+}
+
+/// Takes the lines out that are complete.
+fn whole_lines(mut b: std.bytes.Bytes) -> Vec<str> {
+    let parts = std.text.from_utf8_lossy(b.view_of()).split("\n")
+    let last = parts.len() - 1
+    b.clear()
+    b.push_bytes(std.bytes.of_str(parts[last]))
+    [parts[k].clone() for k in 0..last]
+}
+
+/// How long a check that nobody wants any more goes on at most.
+const LOOK_UP: u64 = 5_000_000
+
+/// Runs the ordinary program on these sizes and passes on what it finds, as long as `wanted` is this version.
+fn check(s: Scene, version: u64, wanted: std.sync.Atomic<u64>, news: std.sync.Channel<News>) needs { std.sys.Process } {
+    let passed = try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        for a in [s.out.clone(), "--no-pictures", "--tell", "$version", s.look.clone()] { std.sys.arg(mut cmd, a) }
+        for (name, value) in s.params.values() {
+            std.sys.arg(mut cmd, "--set")
+            std.sys.arg(mut cmd, "$name=$value")
+        }
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        let rest = std.bytes.Bytes.new()
+        loop {
+            if wanted.load(.Acquire) != version {
+                std.sys.IoChild.abort(move child)
+                return
+            }
+            let got = std.sys.IoChild.read_stdout_within(mut child, mut rest, LOOK_UP) catch {
+                std.sys.IoError { kind, .. } if kind == std.sys.IoKind.TimedOut => continue
+                std.sys.IoError { .. } => 0
+            }
+            if got == 0 { break }
+            for line in whole_lines(mut rest) { let _ = news.send(News.Found(version, line.clone())) }
+        }
+        std.sys.IoChild.wait(move child)? == std.sys.Exit.Code { code: 0 }
+    } catch { std.sys.IoError { .. } => false }
+    let _ = news.send(News.Ended(version, passed))
+}
+
+/// Checks whatever is shown, one after the other. Those that are out of date by now are left out.
+fn check_all(shown: std.sync.Channel<(u64, Scene)>, wanted: std.sync.Atomic<u64>, news: std.sync.Channel<News>) needs { std.sys.Process } {
+    loop {
+        let (version, s) = shown.recv() catch { std.sync.ChannelClosed => return }
+        if wanted.load(.Acquire) == version { check(s, version, wanted, news) }
+    }
+}
+
+/// Shows the first sizes, and then every change. `program` is the name of this very program.
+pub fn live(out: str, first: Params, program: str) -> u8 needs { bw.reuse.Memory, bw.reuse.Shelf, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$out/live")?
+    let news: std.sync.Channel<News> = std.sync.Channel.new(0)
+    let shown: std.sync.Channel<(u64, Scene)> = std.sync.Channel.new(0)
+    let wanted = std.sync.Atomic.new(0u64)
+    let scene = Scene { out: out.clone(), program: program.clone(), params: first.clone() }
+    let version: u64 = 0
+    scope {
+        let reader = fork { listen(news) }
+        let checker = fork { check_all(shown, wanted, news) }
+        let next = Option.Some(first.clone())
+        // After the last line, the checks of the last sizes are still waited for.
+        let (more, busy) = (true, false)
+        while more || busy || next.is_some() {
+            // Lines that wait are taken together, so that nothing is made that is already out of date.
+            let got: Option<News> = if next.is_some() { news.try_recv().ok() } else { try news.recv() }
+            match got {
+                .Some(.Line(line)) => match (next ?? scene.params).asked(line) {
+                    .Ok(p) => { next = .Some(p) }
+                    .Err(word) => refuse(version, "\"$word\" is not a size and a number, like lid=3.6")
+                }
+                .Some(.NoMoreLines) => { more = false }
+                .Some(.Found(v, line)) => { if v == version { let _ = say(line) } }
+                .Some(.Ended(v, passed)) => if v == version {
+                    let _ = say(std.json.encode(CheckedEvent { version, passed }))
+                    busy = false
+                }
+                .Some(.Quit) => break
+                .None => {
+                    let .Some(p) = next else { break }
+                    next = .None
+                    // The old checks stop first, so that the new shapes have the whole computer.
+                    version += 1
+                    wanted.store(version, .Release)
+                    scene.show_or_refuse(p, version)
+                    busy = scene.look != ""
+                    if busy {
+                        let _ = shown.send((version, scene.clone()))
+                    }
+                }
+            }
+        }
+        wanted.store(0, .Release)
+        std.sync.Channel.close(shown)
+        std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move checker)
+    }
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move shown)
+    0
+}
+
+fn refuse(version: u64, why: str) needs { std.sys.Stdio } { let _ = say(std.json.encode(RefusedEvent { version, why: why.clone() })) }

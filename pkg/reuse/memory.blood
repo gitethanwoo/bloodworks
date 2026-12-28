@@ -1,0 +1,164 @@
+/// Every step of a part, kept in memory while the program runs, so that a change makes again only the steps behind it.
+///
+///     let out = Work.of(block)
+///     out = out.cut(hole)?
+///     out = out.join(rib)?
+///     out.solid()?
+///
+/// A step is known by what it does, by the step before it and by the very shape of its tool. So here too nobody lists what depends on what.
+namespace bw.reuse
+
+pub shareable service Memory default Memory.Empty {
+    /// False when nothing is kept, and it is not worth to work out names.
+    fn is_on() -> bool;
+    /// Whether the step is there. If so, it stays for this round and some more.
+    fn holds(key: str) -> bool;
+    fn recall(key: str) -> Option<bw.solid.Solid>;
+    fn remember(key: str, s: bw.solid.Solid);
+    /// Starts a new round, and lets go of what the last ones did not use.
+    fn next_round();
+}
+
+/// Keeps nothing, so every step is made.
+pub layer Memory.Empty: Memory {
+    fn is_on() -> bool { false }
+    fn holds(key: str) -> bool { false }
+    fn recall(key: str) -> Option<bw.solid.Solid> { .None }
+    fn remember(key: str, s: bw.solid.Solid) {}
+    fn next_round() {}
+}
+
+/// How many rounds a step stays without being used: enough to go back and forth between some sizes.
+const ROUNDS: u64 = 12
+
+struct Step { solid: bw.solid.Solid, used: u64 }
+
+struct Steps { round: u64, all: Map<str, Step> }
+
+fn no_steps() -> std.sync.Shared<std.sync.Mutex<Steps>> { std.sync.Shared.new_mutex(Steps { round: 0, all: Map.new() }) }
+
+fn forget(move steps: std.sync.Shared<std.sync.Mutex<Steps>>) { std.sync.Shared.release_mutex(move steps) }
+
+/// Keeps every step that the last rounds used.
+pub layer Memory.Held: Memory {
+    let steps: std.sync.Shared<std.sync.Mutex<Steps>> = no_steps()
+    defer forget(move steps)
+    fn is_on() -> bool { true }
+    fn holds(key: str) -> bool {
+        std.sync.Shared.with_mutex(steps, { mut m =>
+            if m.all.remove(key) is .Some(step) {
+                step.used = m.round
+                m.all.insert(key.clone(), step)
+                true
+            } else { false }
+        })
+    }
+    fn recall(key: str) -> Option<bw.solid.Solid> {
+        std.sync.Shared.with_mutex(steps, { mut m => if m.all.get_view(key) is .Some(step) { .Some(step.solid.clone()) } else { .None } })
+    }
+    fn remember(key: str, s: bw.solid.Solid) {
+        let solid = s.clone()
+        std.sync.Shared.with_mutex(steps, { mut m => m.all.insert(key.clone(), Step { solid, used: m.round }) })
+    }
+    fn next_round() {
+        std.sync.Shared.with_mutex(steps, { mut m =>
+            m.round += 1
+            let now = m.round
+            m.all.retain({ _, step => step.used + ROUNDS >= now })
+        })
+    }
+}
+
+/// A solid in the making. Steps that are remembered are not even looked at until someone needs the shape.
+pub struct Work { key: str, held: Option<bw.solid.Solid> }
+
+pub fn Work.of(move s: bw.solid.Solid) -> Work needs { Memory } {
+    if !Memory.is_on() { return Work { key: "", held: .Some(s) } }
+    let from = Packer.about("solid")
+    from.solid(s)
+    Work { key: from.key(), held: .Some(s) }
+}
+
+/// The step that `from` names, if it is remembered.
+pub fn Work.known(from: Packer) -> Option<Work> needs { Memory } {
+    if !Memory.is_on() { return .None }
+    let key = from.key()
+    if Memory.holds(key) { .Some(Work { key, held: .None }) } else { .None }
+}
+
+/// A step that was just made, by the name that `from` gives it.
+pub fn Work.made(from: Packer, move s: bw.solid.Solid) -> Work needs { Memory } {
+    if !Memory.is_on() { return Work { key: "", held: .Some(s) } }
+    let key = from.key()
+    Memory.remember(key, s)
+    Work { key, held: .Some(s) }
+}
+
+/// What this step is known by. Put it into the name of any step that starts from here.
+pub fn Work.name(w: Work) -> str { w.key.clone() }
+
+pub fn Work.solid(w: Work) -> bw.solid.Solid needs { Memory } fails { bw.solid.Error } {
+    if w.held is .Some(s) { return s.clone() }
+    if Memory.recall(w.key) is .Some(s) { return s }
+    // Whatever was found in this round stays through it.
+    fail bw.solid.Error.Stuck { message: "a step was forgotten while it was in use" }
+}
+
+/// `Solid.join` as a remembered step.
+pub fn Work.join(w: Work, tool: bw.solid.Solid) -> Work needs { Memory } fails { bw.solid.Error } { w.then(tool, .Join)? }
+
+/// `Solid.cut` as a remembered step.
+pub fn Work.cut(w: Work, tool: bw.solid.Solid) -> Work needs { Memory } fails { bw.solid.Error } { w.then(tool, .Cut)? }
+
+/// `Solid.common` as a remembered step.
+pub fn Work.common(w: Work, tool: bw.solid.Solid) -> Work needs { Memory } fails { bw.solid.Error } { w.then(tool, .Common)? }
+
+/// Many tools in one cut. A cut costs what the whole part costs, so this is much faster than one after the other.
+pub fn Work.cut_all(w: Work, tools: Vec<bw.solid.Solid>) -> Work needs { Memory, std.tasks.Tasks } fails { bw.solid.Error } { w.then_all(tools, .Cut)? }
+
+/// Many tools joined on in one remembered step.
+pub fn Work.join_all(w: Work, tools: Vec<bw.solid.Solid>) -> Work needs { Memory, std.tasks.Tasks } fails { bw.solid.Error } { w.then_all(tools, .Join)? }
+
+fn Work.then_all(w: Work, tools: Vec<bw.solid.Solid>, deed: Deed) -> Work needs { Memory, std.tasks.Tasks } fails { bw.solid.Error } {
+    if tools.is_empty() { return w.clone() }
+    let from = Packer.about("${deed.title()} all")
+    if Memory.is_on() {
+        from.text(w.key)
+        for t in tools { from.solid(t) }
+        if Work.known(from) is .Some(known) { return known }
+    }
+    Work.made(from, deed.done(w.solid()?, gathered(tools)?)?)
+}
+
+/// All in one solid: two and two at once, so that small ones meet small ones. There has to be at least one.
+fn gathered(tools: Vec<bw.solid.Solid>) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let left = tools.clone()
+    while left.len() > 1 {
+        let pairs: Vec<u64> = [i for i in 0..(left.len() + 1) / 2]
+        let made = std.tasks.par_map_dynamic(pairs, 1) { i => {
+            let one: Result<bw.solid.Solid, bw.solid.Error> = try { if 2 * i + 1 < left.len() { left[2 * i].join(left[2 * i + 1])? } else { left[2 * i].clone() } }
+            one
+        } }
+        left = [m.clone()? for m in made]
+    }
+    left[0].clone()
+}
+
+@derive(Copy)
+enum Deed { Join, Cut, Common }
+
+fn Deed.title(d: Deed) -> str { match d { .Join => "join", .Cut => "cut", .Common => "common" } }
+
+fn Deed.done(d: Deed, a: bw.solid.Solid, b: bw.solid.Solid) -> bw.solid.Solid fails { bw.solid.Error } {
+    match d { .Join => a.join(b)?, .Cut => a.cut(b)?, .Common => a.common(b)? }
+}
+
+fn Work.then(w: Work, tool: bw.solid.Solid, deed: Deed) -> Work needs { Memory } fails { bw.solid.Error } {
+    let from = Packer.about(deed.title())
+    if Memory.is_on() {
+        from.text(w.key)
+        from.solid(tool)
+        if Work.known(from) is .Some(known) { return known }
+    }
+    Work.made(from, deed.done(w.solid()?, tool)?)
+}
