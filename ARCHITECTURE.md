@@ -114,6 +114,8 @@ The [3D solver](docs/flow-3d.md) advances face velocities and projects out diver
 
 The separate [moving-blade path](docs/moving-blades.md) passes `BladeStudy` contours and graded `radial_faces` to `solve_passage`. It advances absolute velocities on an annular grid and projects with periodic Fourier transforms and a radial tridiagonal solve. The CLI can use the resulting pilot velocities for a second, refined solve. A single pitch, a simplified rig and approximate wall conditions limit what can be inferred from the numbers.
 
+The [2D cascade](docs/cascade.md) shares the section geometry, neighbor indexing and periodic transform primitives. `solve_cascade` projects a planar staggered velocity field and blade fluxes together. `solve_panels` supplies an independent inviscid reference. The CLI runs independent refinement and sensitivity cases concurrently and applies acceptance limits outside the kernel. The new wall and transport choices remain confined to this benchmark.
+
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.
 - **Questions about any STEP file (`app/bw`):** `inspect`, `pick`, `verify`, `compare` and `draw` read our files and foreign ones. `verify` never says CLEAN when a check could not run. Exit codes: 0 good, 1 faults or differences, 2 called wrongly, 3 something could not be checked, 4 bad file. `inspect` weighs by the true faces and says so where it could not. `catalog` finds calls by plain words in a list made from the source (`bw index`), which a test holds against the code; materials and standard parts are asked of the engine itself.

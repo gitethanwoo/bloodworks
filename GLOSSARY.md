@@ -102,6 +102,9 @@
 - `BladeSection`, `BladeStudy`, `BladeRaster` — A contour unwrapped on a cylinder, a stack of contours on a pitch grid and the sampled volume fractions
 - `BladeBoundary` — Choice of blade motion and wall treatment for one periodic pitch
 - `PassageStudy`, `PassageResult`, `PassageMean` — A transient annular calculation, its mean velocity fields and the loads over a time window
+- `CascadeStudy`, `CascadeWall` — One section in a periodic translating blade row and its boundary treatment
+- `CascadeResult`, `CascadeMean`, `CascadeEnergy` — Resolution and residuals, windowed loads per unit span, and the discrete energy balance
+- `PanelResult` — Independent inviscid cascade lift, pressure integration and conservation checks
 
 ## Closed Suffixes & Style Laws
 - **`Spec`** — Input geometry/design definition (`LBracketSpec`)

@@ -1,0 +1,314 @@
+/// Linear cascade. Follow a constant-radius section in a translating frame.
+namespace bw.flow
+
+@derive(Copy, Eq, Show)
+pub enum CascadeWall {
+    /// Two fractional no-slip corrections per stage, for comparison.
+    Volume
+    /// Simultaneous, integrated normal flux constraints on the full profile.
+    Contour
+    /// The same constraints with first-order deconvolution of the spline.
+    Sharp
+    /// Thin-blade approximation using the mean of corresponding skin samples.
+    Sheet
+}
+
+/// The section is ordered from trailing edge around the nose and back.
+/// The tangential pitch coordinate is minus arc_mm, with z downstream.
+pub struct CascadeStudy {
+    pub section: BladeSection
+    pub pitch_mm: f64
+    pub axial_m_s: f64
+    pub tangential_m_s: f64
+    pub fluid: Fluid
+    pub cells: u64 = 64
+    pub pitches: u64 = 16
+    pub cfl: f64 = 0.35
+    pub wall: CascadeWall = .Contour
+    /// Use the original limited Euler transport in place of two-stage upwind.
+    pub limited: bool = false
+    /// Optional coefficient in the quadratic tangential wall stress law.
+    pub cf: f64 = 0.0
+    /// Horizontal offset in cells to test subcell sensitivity.
+    pub phase: f64 = 0.0
+    /// Target spacing of independent normal constraints in cells.
+    pub spacing: f64 = 1.25
+}
+
+@derive(Copy, std.Json)
+pub struct CascadeMean {
+    pub lift: f64
+    pub drag: f64
+    pub axial_n_m: f64
+    pub pitch_n_m: f64
+    pub turning_deg: f64
+    /// Signed work removed by advection before the time integration correction.
+    pub advection_w_m: f64
+    pub viscous_w_m: f64
+}
+
+/// Balance of kinetic energy per metre of span over the measurement window.
+/// Drive, reset and time are inputs. Wall and the two transport terms in
+/// CascadeMean are losses. Storage is measured from the two endpoint fields.
+@derive(Copy, std.Json)
+pub struct CascadeEnergy {
+    pub drive_w_m: f64
+    pub reset_w_m: f64
+    pub time_w_m: f64
+    pub wall_w_m: f64
+    /// Subset of advection work on the stencil around the blade, counted only once.
+    pub near_advection_w_m: f64
+    pub storage_w_m: f64
+    pub residual_w_m: f64
+}
+
+@derive(std.Json)
+pub struct CascadeResult {
+    pub mean: CascadeMean
+    pub early: CascadeMean
+    pub late: CascadeMean
+    pub energy: CascadeEnergy
+    pub pitch_mm: f64
+    pub chord_mm: f64
+    pub axial_transits: f64
+    pub reynolds: f64
+    pub cell_mm: f64
+    pub steps: u64
+    pub duration_s: f64
+    pub markers: u64
+    pub peak_cfl: f64
+    pub normal_rms_m_s: Option<f64>
+    /// RMS normal velocity on independent quarter-panel samples over the averaging window.
+    pub between_rms_m_s: f64
+    pub divergence_s: f64
+    pub axial_m_s: f64
+}
+
+@derive(Copy)
+priv struct RowSum {
+    x: f64 = 0.0, z: f64 = 0.0, adv: f64 = 0.0, visc: f64 = 0.0
+    drive: f64 = 0.0, reset: f64 = 0.0, wall: f64 = 0.0, near: f64 = 0.0
+}
+
+fn row_chord(b: BladeSection) -> f64 fails { Error } {
+    let n = b.arc_mm.len()
+    if n < 5 || n > 4097 || n%2 == 0 || b.axial_mm.len() != n { fail .InvalidMask }
+    let dz = 0.5*(b.axial_mm[0]+b.axial_mm[n-1])-b.axial_mm[n/2]
+    let dx = b.arc_mm[n/2]-0.5*(b.arc_mm[0]+b.arc_mm[n-1])
+    let chord = (dz*dz+dx*dx).sqrt()*0.001
+    if !(chord > 0.0 && chord.is_finite()) { fail .InvalidMask }
+    chord
+}
+
+priv fn cascade_mean(s: CascadeStudy, g: RowGrid, sum: RowSum, time: f64, chord: f64) -> CascadeMean fails { Error } {
+    let rho = s.fluid.density_kg_m3
+    let scale = rho*g.h*g.h/time
+    let fx = scale*sum.x
+    let fz = scale*sum.z
+    // The steady, mixed-out pitch momentum change defines outlet speed.
+    // Resolve forces using the vector mean of the inlet and outlet.
+    let w = s.axial_m_s
+    let inlet = s.tangential_m_s
+    let outlet = inlet+fx/(rho*w*s.pitch_mm*0.001)
+    let u = 0.5*(inlet+outlet)
+    let speed = (u*u+w*w).sqrt()
+    let denominator = 0.5*rho*speed*speed*speed*chord
+    let lift = (u*fz-w*fx)/denominator
+    let drag = -(u*fx+w*fz)/denominator
+    if !(lift+drag+sum.adv+sum.visc).is_finite() { fail .Unstable }
+    CascadeMean {
+        lift, drag, axial_n_m: fz, pitch_n_m: fx
+        turning_deg: (w.atan2(outlet)-w.atan2(inlet))*360.0/std.f64.TAU
+        advection_w_m: scale*sum.adv, viscous_w_m: scale*sum.visc
+    }
+}
+
+priv fn row_rate(g: RowGrid, q: RowField, nu: f64) -> f64 fails { Error } {
+    let peak: f64 = 0.0
+    for i in 0..g.size {
+        let v = q.v[i].abs()+q.w[i].abs()
+        if !v.is_finite() { fail .Unstable }
+        peak = peak.max(v)
+    }
+    (peak+4.0*nu/g.h)/g.h
+}
+
+priv fn row_kinetic(q: RowField) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..q.v.len() { sum += q.v[i]*q.v[i]+q.w[i]*q.w[i] }
+    0.5*sum
+}
+
+priv fn row_stage(g: RowGrid, s: CascadeStudy, q: RowField, dt: f64, nu: f64, fringe: [f64],
+                  mut wall: RowWall, mut next: RowField, mut phi: Vec<f64>) -> RowSum {
+    let (adv,visc) = row_advance(g,q,dt,nu,s.limited,mut next)
+    let reset: f64 = 0.0
+    let shift: f64 = 0.0
+    let v = s.tangential_m_s
+    let w = s.axial_m_s
+    for k in 3*g.n/2..g.nz {
+        let a = 1.0/(1.0+dt*fringe[k])
+        for i in k*g.n..(k+1)*g.n {
+            let v0 = next.v[i]
+            let w0 = next.w[i]
+            next.v[i] = v+a*(v0-v)
+            next.w[i] = w+a*(w0-w)
+            reset += (next.v[i]-v0)*q.v[i]+(next.w[i]-w0)*q.w[i]
+            shift += next.w[i]-w0
+        }
+    }
+    let (x,z,loss) = constrain_row(g,q,mut wall,mut next,mut phi,w,s.cf,dt)
+    // Axial advection and diffusion telescope. The uniform drive cancels
+    // both the axial wall impulse and the axial contribution of the fringe.
+    let near = row_loss(g,q,wall.sites,dt,s.limited)
+    RowSum { x, z, adv, visc, near, reset, drive: -w*(z+shift), wall: loss }
+}
+
+/// Solve one translating pitch with periodic streamwise reset. Use a family
+/// of grids, time steps and averaging windows before interpreting the loads.
+pub fn solve_cascade(s: CascadeStudy) -> CascadeResult fails { Error } {
+    if !valid_fluid(s.fluid) { fail .InvalidFluid }
+    let chord = row_chord(s.section)?
+    let n = s.cells
+    if n < 16 || n > 512 || !transform_size(n) { fail .InvalidGrid }
+    if !(s.cf >= 0.0 && s.cf <= 0.1 && s.cfl >= 0.025 && s.cfl <= 0.5 && s.pitches >= 2 && s.pitches <= 128 && s.pitches%2 == 0) { fail .InvalidLimit }
+    if s.cf > 0.0 && s.wall == .Volume { fail .InvalidLimit }
+    if !(s.phase >= 0.0 && s.phase <= 0.5 && s.spacing >= 1.0 && s.spacing <= 2.0) { fail .InvalidLimit }
+    let pitch = s.pitch_mm*0.001
+    let w = s.axial_m_s
+    let v = s.tangential_m_s
+    if !(pitch > chord && w > 0.0 && v > 0.0 && (pitch+v+w).is_finite()) { fail .InvalidDrive }
+    let nu = s.fluid.viscosity_pa_s/s.fluid.density_kg_m3
+    let duration = pitch*s.pitches.to_f64()/v
+    let reynolds = chord*(v*v+w*w).sqrt()/nu
+    if !(duration > 0.0 && reynolds > 0.0 && (duration+reynolds).is_finite()) { fail .InvalidDrive }
+    let x = [-0.001*a for a in s.section.arc_mm]
+    let z = [0.001*a for a in s.section.axial_mm]
+    let left = x[0]
+    let right = x[0]
+    let nose = z[0]
+    let tail = z[0]
+    for i in 0..x.len() {
+        if !(x[i]+z[i]).is_finite() { fail .InvalidMask }
+        left = left.min(x[i])
+        right = right.max(x[i])
+        nose = nose.min(z[i])
+        tail = tail.max(z[i])
+    }
+    if !(right-left < 0.9*pitch && tail-nose < 0.72*pitch) { fail .InvalidGrid }
+    let g = row_grid(n,pitch,0.5*(left+right),nose)
+    g.offset += s.phase*g.h
+    g.sharp = s.wall == .Sharp
+    let wall = row_wall(g,x,z,s.wall,s.spacing)?
+    let fringe: Vec<f64> = []
+    for k in 0..g.nz {
+        let f = ((k.to_f64()+0.5)/n.to_f64()-1.5)*2.0
+        fringe.push(if f < 0.0 { 0.0 } else { (1.0-(std.f64.TAU*f).cos())*10.0*w/pitch })
+    }
+    let q = RowField { v: Vec.filled(g.size,v), w: Vec.filled(g.size,w) }
+    let tmp = row_field(g)
+    let next = row_field(g)
+    let phi = Vec.filled(g.size,0.0f64)
+    let sums = [RowSum {},RowSum {},RowSum {}]
+    let start_energy: f64 = 0.0
+    let temporal: f64 = 0.0
+    let steps: u64 = 0
+    let between: f64 = 0.0
+    let perimeter: f64 = 0.0
+    for p in wall.check { perimeter += p.length }
+    let peak_cfl: f64 = 0.0
+    let time: f64 = 0.0
+    let stages: u64 = if s.limited { 1 } else { 2 }
+    let weight = 1.0/stages.to_f64()
+    for window in 0..4u64 {
+        if window == 2 { start_energy = row_kinetic(q) }
+        let until = (window+1).to_f64()*0.25*duration
+        while time < until-1e-12*duration {
+            let rate = row_rate(g,q,nu)?
+            let dt = (s.cfl/rate).min(until-time)
+            if !(dt > 0.0 && rate*g.h < 50.0*(v+w) && steps < 2000000) { fail .Unstable }
+            peak_cfl = peak_cfl.max(dt*rate)
+            for stage in 0..stages {
+                let delta = if stage == 0 { row_stage(g,s,q,dt,nu,fringe,mut wall,mut next,mut phi) }
+                    else { row_stage(g,s,tmp,dt,nu,fringe,mut wall,mut next,mut phi) }
+                if window >= 2 {
+                    for j in [0u64,window-1] {
+                        sums[j].x += weight*delta.x
+                        sums[j].z += weight*delta.z
+                        sums[j].adv += weight*delta.adv
+                        sums[j].visc += weight*delta.visc
+                        sums[j].near += weight*delta.near
+                        sums[j].wall += weight*delta.wall
+                        sums[j].reset += weight*delta.reset
+                        sums[j].drive += weight*delta.drive
+                    }
+                }
+                if stage == 0 && stages > 1 { std.mem.swap(mut tmp,mut next) }
+            }
+            // Exact quadratic remainder in discrete kinetic energy.
+            // Euler adds |delta|²/2. For the two-stage convex combination
+            // the remainder is |delta1 - delta2|²/8.
+            if stages == 1 {
+                if window >= 2 {
+                    for i in 0..g.size {
+                        let a = q.v[i]-next.v[i]
+                        let b = q.w[i]-next.w[i]
+                        temporal += 0.5*(a*a+b*b)
+                    }
+                }
+                std.mem.swap(mut q,mut next)
+            }
+            else {
+                for i in 0..g.size {
+                    q.v[i] = 0.5*(q.v[i]+next.v[i])
+                    q.w[i] = 0.5*(q.w[i]+next.w[i])
+                    if window >= 2 {
+                        let a = q.v[i]-tmp.v[i]
+                        let b = q.w[i]-tmp.w[i]
+                        temporal += 0.5*(a*a+b*b)
+                    }
+                }
+            }
+            if window >= 2 {
+                let sum: f64 = 0.0
+                for p in wall.check {
+                    let speed = row_normal(p,q)
+                    sum += p.length*speed*speed
+                }
+                between += dt*sum/perimeter
+            }
+            steps += 1
+            time += dt
+        }
+    }
+    let sum: f64 = 0.0
+    for u in q.w { sum += u }
+    let rms: f64 = 0.0
+    for p in wall.points {
+        let u = row_normal(p,q)
+        rms += u*u
+    }
+    let normal: Option<f64> = if wall.points.is_empty() { .None } else { .Some((rms/wall.points.len().to_f64()).sqrt()) }
+    let divergence = row_divergence(g,q)
+    let delta = sums[0]
+    let mean = cascade_mean(s,g,delta,duration*0.5,chord)?
+    let scale = 2.0*s.fluid.density_kg_m3*g.h*g.h/duration
+    let storage = row_kinetic(q)-start_energy
+    let residual = scale*(delta.drive+delta.reset+temporal-delta.wall-delta.adv-delta.visc-storage)
+    if !(divergence+sum+rms+between+residual+scale*delta.near).is_finite() { fail .Unstable }
+    CascadeResult {
+        mean, energy: CascadeEnergy {
+            drive_w_m: scale*delta.drive, reset_w_m: scale*delta.reset
+            near_advection_w_m: scale*delta.near
+            time_w_m: scale*temporal, wall_w_m: scale*delta.wall
+            storage_w_m: scale*storage, residual_w_m: residual
+        }
+        early: cascade_mean(s,g,sums[1],duration*0.25,chord)?
+        late: cascade_mean(s,g,sums[2],duration*0.25,chord)?
+        pitch_mm: s.pitch_mm, axial_transits: duration*w/(2.0*pitch)
+        chord_mm: chord*1000.0, reynolds, cell_mm: g.h*1000.0
+        steps, duration_s: time, markers: wall.points.len(), peak_cfl, normal_rms_m_s: normal
+        between_rms_m_s: (2.0*between/duration).sqrt()
+        divergence_s: divergence, axial_m_s: sum/g.size.to_f64()
+    }
+}

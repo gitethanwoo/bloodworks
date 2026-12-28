@@ -1,0 +1,300 @@
+/// Project blade normals and pressure together with one small dense factorization.
+namespace bw.flow
+
+struct RowMarker {
+    v: Vec<RowWeight>, w: Vec<RowWeight>
+    nx: f64, nz: f64, length: f64
+}
+
+struct RowWall {
+    mask: RowField
+    sites: Vec<u64>
+    points: Vec<RowMarker>
+    check: Vec<RowMarker>
+    factor: Vec<f64>
+    impulse: Vec<f64>
+}
+
+@derive(Copy)
+struct RowWeight { i: u64, weight: f64 }
+
+// The derivative of a degree d cardinal spline is the difference of
+// degree d-1 splines at the two neighboring half-integers. Use cubic
+// interpolation along each component, quadratic across it. Then div
+// of the interpolant is the quadratic interpolant of MAC divergence.
+priv fn row_basis(t: f64, cubic: bool) -> f64 {
+    let a = t.abs()
+    if cubic {
+        if a >= 2.0 { return 0.0 }
+        if a < 1.0 { return (4.0-6.0*a*a+3.0*a*a*a)/6.0 }
+        return (2.0-a)*(2.0-a)*(2.0-a)/6.0
+    }
+    if a >= 1.5 { return 0.0 }
+    if a < 0.5 { return 0.75-a*a }
+    0.5*(1.5-a)*(1.5-a)
+}
+
+// A first inverse-filter correction for the cubic spline's second
+// moment. Apply the same stencil to both components and both axes
+// so it commutes with MAC divergence and preserves the zeroth moment.
+priv fn row_spline(t: f64, cubic: bool, sharp: bool) -> f64 {
+    if !sharp { return row_basis(t,cubic) }
+    (8.0*row_basis(t,cubic) - row_basis(t+1.0,cubic) - row_basis(t-1.0,cubic))/6.0
+}
+
+fn row_weights(g: RowGrid, x: f64, z: f64, along: bool) -> Vec<RowWeight> {
+    let weights: Vec<RowWeight> = []
+    let j = (x.floor()-g.n.to_f64()*(x.floor()/g.n.to_f64()).floor()).to_u64()
+    let k = (z.floor()-g.nz.to_f64()*(z.floor()/g.nz.to_f64()).floor()).to_u64()
+    for b in 0..6u64 {
+        let t = row_spline(z-z.floor()+2.0-b.to_f64(),!along,g.sharp)
+        for a in 0..6u64 {
+            let weight = t*row_spline(x-x.floor()+2.0-a.to_f64(),along,g.sharp)
+            let i = (j+g.n+a-2)%g.n + g.n*((k+g.nz+b-2)%g.nz)
+            if weight != 0.0 { weights.push(RowWeight { i, weight }) }
+        }
+    }
+    weights
+}
+
+fn row_gather(weights: [RowWeight], q: [f64]) -> f64 {
+    let value: f64 = 0.0
+    for w in weights { value += q[w.i]*w.weight }
+    value
+}
+
+fn row_normal(p: RowMarker, q: RowField) -> f64 {
+    p.nx*row_gather(p.v,q.v) + p.nz*row_gather(p.w,q.w)
+}
+
+fn row_scatter(p: RowMarker, mut q: RowField, normal: f64, tangent: f64) {
+    for s in p.v { q.v[s.i] += s.weight*(normal*p.nx-tangent*p.nz) }
+    for s in p.w { q.w[s.i] += s.weight*(normal*p.nz+tangent*p.nx) }
+}
+
+// For a solenoidal field the integrated normal flux between two points is
+// path-independent. Integrate first in z and then x. On each leg the
+// transverse quadratic is piecewise polynomial with knots at integer
+// coordinates. Two Gauss samples per interval integrate it exactly.
+priv fn row_leg(g: RowGrid, fixed: f64, a: f64, b: f64, along: bool) -> Vec<RowWeight> {
+    let weights: Vec<RowWeight> = []
+    let lo = a.min(b)
+    let hi = a.max(b)
+    if hi == lo { return weights }
+    let start = lo
+    while start < hi {
+        let end = (start.floor()+1.0).min(hi)
+        let delta = (end-start)*0.2886751345948129
+        for t in [0.5*(start+end)-delta,0.5*(start+end)+delta] {
+            let x = if along { fixed } else { t }
+            let z = if along { t } else { fixed }
+            for w in row_weights(g,x-(if along { 1.0 } else { 0.5 }),z-(if along { 0.5 } else { 1.0 }),along) {
+                let weight = 0.5*w.weight*(end-start)/(hi-lo)
+                let i: u64 = 0
+                while i < weights.len() && weights[i].i != w.i { i += 1 }
+                if i == weights.len() { weights.push(RowWeight { i: w.i, weight }) }
+                else { weights[i].weight += weight }
+            }
+        }
+        start = end
+    }
+    weights
+}
+
+fn row_arc(g: RowGrid, u: f64, w: f64, x: f64, z: f64, ds: f64) -> RowMarker {
+    RowMarker {
+        v: row_leg(g,u,w,z,true), w: row_leg(g,z,u,x,false)
+        nx: (w-z)*g.h/ds, nz: (x-u)*g.h/ds, length: ds
+    }
+}
+
+// Integrate each panel flux between successive locations on the skin.
+// Pointwise checks use the actual tangents, one-sided at the finite tail.
+priv fn row_markers(g: RowGrid, x: [f64], z: [f64], sheet: bool, spacing: f64, check: bool) -> Vec<RowMarker> fails { Error } {
+    let count = x.len()
+    let length: Vec<f64> = [0.0]
+    let end = if sheet { count-1 } else { count }
+    for j in 0..end {
+        let k = (j+1)%count
+        let dx = x[k]-x[j]
+        let dz = z[k]-z[j]
+        let d = (dx*dx+dz*dz).sqrt()
+        if !(d > 0.0) && k != 0 { fail .InvalidMask }
+        length.push(length[j]+d)
+    }
+    let skin = length[0..count]
+    // Keep the blunt base on its own panels. A single perimeter spacing
+    // can switch the whole base constraint on and off as the mesh changes.
+    let m = (length[count-1]/(spacing*g.h)).ceil()
+    let b = ((length[end]-length[count-1])/(spacing*g.h)).ceil()
+    if !(m >= 4.0 && m+b <= 800.0) { fail .InvalidGrid }
+    let sides = m.to_u64()
+    let base = b.to_u64()
+    // Check at both quarter points independently of the integrated flux.
+    if check { sides *= 2; base *= 2 }
+    let points: Vec<RowMarker> = []
+    let j: u64 = 0
+    let last_x = (x[0]+g.offset)/g.h
+    let last_z = (z[0]-g.start)/g.h
+    for i in 0..sides+base {
+        let ds = if i < sides { length[count-1]/sides.to_f64() } else { (length[end]-length[count-1])/base.to_f64() }
+        if !check {
+            // On a closed curve the last flux follows from all others.
+            if !sheet && i+1 == sides+base { break }
+            let pos = (i+1).to_f64()*ds
+            let a = if i < sides { 0.0 } else { (i+1-sides).to_f64()/base.to_f64() }
+            let (px,_) = if i < sides { skin_point(skin,x,pos) } else { (x[count-1]+a*(x[0]-x[count-1]),0.0f64) }
+            let (pz,_) = if i < sides { skin_point(skin,z,pos) } else { (z[count-1]+a*(z[0]-z[count-1]),0.0f64) }
+            let u = (px+g.offset)/g.h
+            let w = (pz-g.start)/g.h
+            points.push(row_arc(g,last_x,last_z,u,w,ds))
+            last_x = u
+            last_z = w
+            continue
+        }
+        let s = if i < sides { (i.to_f64()+0.5)*ds } else { length[count-1]+((i-sides).to_f64()+0.5)*ds }
+        while j+1 < end && length[j+1] <= s { j += 1 }
+        let k = (j+1)%count
+        let span = length[j+1]-length[j]
+        if !(span > 0.0) { fail .InvalidMask }
+        let a = (s-length[j])/span
+        let (px,tx) = if k == 0 { (x[j]+(x[k]-x[j])*a,(x[k]-x[j])/span) } else { skin_point(skin,x,s) }
+        let (pz,tz) = if k == 0 { (z[j]+(z[k]-z[j])*a,(z[k]-z[j])/span) } else { skin_point(skin,z,s) }
+        let norm = (tx*tx+tz*tz).sqrt()
+        if !(norm > 0.0) { fail .InvalidMask }
+        let u = (px+g.offset)/g.h
+        let w = (pz-g.start)/g.h
+        points.push(RowMarker {
+            v: row_weights(g,u-1.0,w-0.5,true), w: row_weights(g,u-0.5,w-1.0,false)
+            nx: -tz/norm, nz: tx/norm, length: ds
+        })
+    }
+    points
+}
+
+// H = J P J^T, with P the orthogonal MAC projection at zero net axial
+// impulse. Use exactly the same interpolation and transpose spreading as in
+// the step. A singular set of constraints is refused.
+priv fn row_factor(g: RowGrid, points: [RowMarker]) -> Vec<f64> fails { Error } {
+    let m = points.len()
+    let a = Vec.filled(m*m,0.0f64)
+    let q = row_field(g)
+    let phi = Vec.filled(g.size,0.0f64)
+    for j in 0..m {
+        for i in 0..g.size { q.v[i] = 0.0; q.w[i] = 0.0 }
+        row_scatter(points[j],mut q,1.0,0.0)
+        row_project(g,mut q,mut phi,0.0)
+        for k in 0..j+1 {
+            let d = row_normal(points[k],q)
+            for i in 0..k { d -= a[j*m+i]*a[k*m+i] }
+            if j == k {
+                if !(d > 1e-11) { fail .InvalidMask }
+                a[j*m+j] = d.sqrt()
+            } else { a[j*m+k] = d/a[k*m+k] }
+        }
+    }
+    a
+}
+
+fn row_wall(g: RowGrid, x: [f64], z: [f64], wall: CascadeWall, spacing: f64) -> RowWall fails { Error } {
+    let mask = row_field(g)
+    let points: Vec<RowMarker> = []
+    let check: Vec<RowMarker> = []
+    if wall == .Volume {
+        for j in 0..x.len() {
+            let k = (j+1)%x.len()
+            let x0 = (x[j]+g.offset)/g.h
+            let x1 = (x[k]+g.offset)/g.h
+            let z0 = (z[j]-g.start)/g.h
+            let z1 = (z[k]-g.start)/g.h
+            cut_edge(mut mask.v,g.n,x0-0.5,z0,x1-0.5,z1,1.0)
+            cut_edge(mut mask.w,g.n,x0,z0-0.5,x1,z1-0.5,1.0)
+        }
+        for i in 0..g.size {
+            mask.v[i] = mask.v[i].abs().min(1.0)
+            mask.w[i] = mask.w[i].abs().min(1.0)
+        }
+    } else if wall == .Sheet {
+        let cx: Vec<f64> = []
+        let cz: Vec<f64> = []
+        for j in 0..x.len()/2+1 {
+            let k = x.len()-1-j
+            cx.push(0.5*(x[j]+x[k]))
+            cz.push(0.5*(z[j]+z[k]))
+        }
+        points = row_markers(g,cx,cz,true,spacing,false)?
+        check = row_markers(g,cx,cz,true,spacing,true)?
+    } else { points = row_markers(g,x,z,false,spacing,false)? }
+    if wall != .Sheet { check = row_markers(g,x,z,false,spacing,true)? }
+    let factor = row_factor(g,points)?
+    let impulse = Vec.filled(check.len(),0.0f64)
+    // Use identical geometric support for the volume and contour runs.
+    let marked = Vec.filled(g.size,false)
+    for p in check {
+        for a in p.v { marked[a.i] = true }
+        for a in p.w { marked[a.i] = true }
+    }
+    let sites: Vec<u64> = []
+    for i in 0..g.size { if marked[i] { sites.push(i) } }
+    RowWall { mask, points, check, factor, impulse, sites }
+}
+
+// Return the two components of impulse per mass of one MAC cell.
+fn constrain_row(g: RowGrid, initial: RowField, mut wall: RowWall, mut q: RowField, mut phi: Vec<f64>, bulk: f64, cf: f64, dt: f64) -> (f64,f64,f64) {
+    let loss: f64 = 0.0
+    let fx: f64 = 0.0
+    let fz: f64 = 0.0
+    let m = wall.points.len()
+    if m == 0 {
+        for pass in 0..2u64 {
+            for i in 0..g.size {
+                let du = -wall.mask.v[i]*q.v[i]
+                let dw = -wall.mask.w[i]*q.w[i]
+                loss -= du*initial.v[i]+dw*initial.w[i]
+                fx += du
+                fz += dw
+                q.v[i] += du
+                q.w[i] += dw
+            }
+            row_project(g,mut q,mut phi,bulk)
+        }
+        return (fx,fz,loss)
+    }
+    // Explicit wall stress acts independently of the normal constraint.
+    if cf > 0.0 {
+        for j in 0..wall.check.len() {
+            let p = wall.check[j]
+            let u = -p.nz*row_gather(p.v,q.v)+p.nx*row_gather(p.w,q.w)
+            wall.impulse[j] = -0.5*cf*u.abs()*u*dt*p.length/(g.h*g.h)
+        }
+        for j in 0..wall.check.len() {
+            let p = wall.check[j]
+            let t = wall.impulse[j]
+            loss -= t*(-p.nz*row_gather(p.v,initial.v)+p.nx*row_gather(p.w,initial.w))
+            row_scatter(p,mut q,0.0,t)
+            fx -= t*p.nz
+            fz += t*p.nx
+        }
+    }
+    row_project(g,mut q,mut phi,bulk)
+    for j in 0..m {
+        let d = -row_normal(wall.points[j],q)
+        for i in 0..j { d -= wall.factor[j*m+i]*wall.impulse[i] }
+        wall.impulse[j] = d/wall.factor[j*m+j]
+    }
+    let k = m
+    while k > 0 {
+        k -= 1
+        let d = wall.impulse[k]
+        for i in k+1..m { d -= wall.factor[i*m+k]*wall.impulse[i] }
+        let p = wall.points[k]
+        let a = d/wall.factor[k*m+k]
+        wall.impulse[k] = a
+        loss -= a*row_normal(p,initial)
+        row_scatter(p,mut q,a,0.0)
+        fx += a*p.nx
+        fz += a*p.nz
+    }
+    row_project(g,mut q,mut phi,bulk)
+    (fx,fz,loss)
+}

@@ -2,7 +2,9 @@
 
 **The current pressure estimate is unreliable.** The CAD blade improves the predicted axial profile on one grid, but power, pressure and swirl respond differently to refinement and wall treatment. See the [independent review request](fan01-review.md) for the open questions and [the actuator baseline](fan01.md) for the measurements and older model.
 
-## Reproduce
+The tables below predate the graded-grid corrections in the [2D cascade work](cascade.md). Radial transport and force spreading now use the same face volumes as the pressure gradient, and the centrifugal term balances the analytic pressure difference between neighboring cell centers. The 3D measurements have not been rerun. The new planar wall and transport algorithms are still under test.
+
+## Reproduce the experiment
 
 ```sh
 blood build bw.main --release -o ./target/bw

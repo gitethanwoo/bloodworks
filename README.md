@@ -91,6 +91,15 @@ The [comparison](docs/fan01.md) reports model errors. The blade model overpredic
 
 The [moving-blade experiment](docs/moving-blades.md) uses CAD contours and adaptive radial bands across a 40° pitch. Pressure and power come from the simulated flow. The pressure error is large and the model needs [independent review](docs/fan01-review.md). Use it to investigate numerical behavior only.
 
+### Check a single blade section
+
+The [2D cascade benchmark](docs/cascade.md) isolates the wall and transport on a periodic row of blades. The first study checks an independent inviscid calculation. The second checks the time-dependent flow and exits 1 if the numerical checks fail. High-speed drag still depends on grid resolution.
+
+```sh
+./target/bw cascade --panels --study --set grid=512
+./target/bw cascade --study --set grid=64 --set wall=sharp
+```
+
 ### Example designs
 
 Build the enclosure, printed or milled, and check it. `--params` lists the sizes that `--set SIZE=VALUE` can change:
