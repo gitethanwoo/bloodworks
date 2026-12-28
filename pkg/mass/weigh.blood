@@ -1,0 +1,358 @@
+/// Volume, area, centre and inertia of a solid from its true faces, not from its facets.
+///
+///     let m = bw.mass.weigh(part, density_kg_m3: 1240.0)?
+///     m.mass_g, m.centre, m.inertia, m.principal()?
+///
+/// Every face is added up over its true surface inside its true edges: planes, rounds, cones, balls and rings by closed formulas
+/// across the face and sums along its edges, patches piece by piece. `doubt` says how far each number may be off, and `met` whether
+/// that is within the tolerance asked for. Edges are divided until it is, or until dividing no longer helps.
+///
+/// A face that is known only by its facets has no true shape, and `weigh` refuses it by name. `weigh_facets` is there for those who
+/// want the facets all the same; its result says so.
+namespace bw.mass
+
+@derive(Copy)
+pub struct Options {
+    pub density_kg_m3: f64
+    /// How far the results may be off, as a part of the whole: of the volume, of the area, of the size of the part for its centre, and
+    /// of the largest moment of inertia.
+    pub tolerance: f64 = 1e-9
+}
+
+/// What the numbers were made from.
+@derive(Copy, Eq, Show)
+pub enum Basis { TrueFaces, Facets }
+
+/// Moments of inertia in g mm2 about axes along x, y and z. The mixed ones are the entries of the tensor itself, so `xy` is
+/// minus the sum of x y dm. Some programs leave that minus out.
+@derive(Copy, Show)
+pub struct Inertia { pub xx: f64, pub yy: f64, pub zz: f64, pub xy: f64, pub yz: f64, pub zx: f64 }
+
+/// How far the numbers may be off, in their own units. It is an estimate on the safe side, made of what a coarser sum changes, what
+/// touching faces leave open between them, and rounding.
+@derive(Copy, Show)
+pub struct Doubt { pub volume_mm3: f64, pub area_mm2: f64, pub centre_mm: f64, pub inertia_g_mm2: f64 }
+
+pub struct Report {
+    pub volume_mm3: f64
+    pub area_mm2: f64
+    pub mass_g: f64
+    pub centre: bw.solid.V3
+    /// About the centre.
+    pub inertia: Inertia
+    pub basis: Basis
+    /// None for facets: how far they are from the true shape is not known here.
+    pub doubt: Option<Doubt>
+    /// Whether every doubt is within the tolerance asked for. Never true for facets.
+    pub met: bool
+}
+
+/// Weighs a solid by its true faces.
+pub fn weigh(s: bw.solid.Solid, o: Options) -> Report fails { bw.solid.Error } {
+    let seen = Vec.filled<bool>(s.faces.len(), false)
+    for f in s.face { seen[f] = true }
+    for k in 0..seen.len() {
+        if seen[k] && s.faces[k].kind is .Free && s.faces[k].patch is .None {
+            fail bw.solid.Error.BadInput { message: "\"${s.faces[k].name}\" is known only by its facets, so its true shape cannot be weighed; `weigh_facets` takes it as it is" }
+        }
+    }
+    weigh_brep(bw.step.trace(s)?, o)?
+}
+
+/// Weighs a traced shape. A face that `trace` made of a single facet, because its surface was not known, counts as that flat facet.
+pub fn weigh_brep(b: bw.step.Brep, o: Options) -> Report fails { bw.solid.Error } {
+    check_options(o)?
+    if b.faces.is_empty() { fail bw.solid.Error.Empty }
+    let (middle, size, far) = span_of(b)
+    let seams = seams_of(b, middle)?
+    let rims = Vec.filled<Vec<bw.solid.V3>>(b.faces.len(), [])
+    for e in seams {
+        for span in 0..e.course.spans {
+            for f in [0.0f64, 0.25, 0.5, 0.75] {
+                let p = e.course.at(f, span).p
+                rims[e.left].push(p)
+                rims[e.right].push(p)
+            }
+        }
+    }
+    let skins: Vec<Skin> = []
+    for k in 0..b.faces.len() { skins.push(Skin.of(b.faces[k].surface, middle, rims[k])?) }
+    let runs: Vec<Run> = []
+    for e in seams { runs.push(e.run(skins, size, .None)?) }
+    let stretches: u64 = 0
+    for r in runs { stretches += r.stretches }
+    let out = total_of(b, skins, runs, size)?
+    let made = report(out, middle, size, far, o)
+    for round_ in 0..5 {
+        if made.met { break }
+        // Each stretch gets an equal share of half of what is allowed, and edges that ask for more are divided.
+        let allowed = made.allowed(size, o)
+        let share = 0.5 / bw.solid.most(stretches * (round_ + 1), 1).to_f64()
+        let most: [f64; 4] = [0.0; 4]
+        // Less than what rounding leaves is not worth asking for.
+        for k in 0..4 { most[k] = allowed[k].max(out.hair[k]) * share }
+        let changed = false
+        for k in 0..skins.len() {
+            // Only the area of a patch needs finer sums across the face.
+            if skins[k].form == .Net && out.across[k] > (0.5 * allowed[0] / skins.len().to_f64()).max(1e-14 * made.area_mm2) && skins[k].grid.cuts < 64 {
+                skins[k].grid.cuts *= 2
+                changed = true
+            }
+        }
+        let recut = changed
+        for m in 0..seams.len() {
+            let asks = recut
+            for k in 0..4 { if runs[m].left.doubt[k] > most[k] || runs[m].right.doubt[k] > most[k] { asks = true } }
+            if !asks { continue }
+            let next = seams[m].run(skins, size, .Some(most))?
+            if next.stretches != runs[m].stretches { changed = true }
+            runs[m] = next
+        }
+        if !changed { break }
+        stretches = 0
+        for r in runs { stretches += r.stretches }
+        out = total_of(b, skins, runs, size)?
+        made = report(out, middle, size, far, o)
+    }
+    if !(out.sum[1] > 0.0) { fail bw.solid.Error.BadInput { message: "the solid is inside out or has no volume" } }
+    made
+}
+
+fn check_options(o: Options) fails { bw.solid.Error } {
+    if !(o.density_kg_m3 > 0.0 && o.density_kg_m3 < std.f64.INFINITY) { fail bw.solid.Error.BadInput { message: "the density must be more than 0 kg/m3" } }
+    if !(o.tolerance > 0.0 && o.tolerance < 1.0) { fail bw.solid.Error.BadInput { message: "the tolerance must be between 0 and 1" } }
+}
+
+/// The sums over all faces about the middle, their doubt, and for every face how far its area is off across the face. `hair` is the part of the doubt
+/// that comes from rounding, which no division takes away.
+struct Total { sum: [f64; 12], doubt: [f64; 4], across: Vec<f64>, hair: [f64; 4] }
+
+/// The middle of the part, its size, and how far its furthest number is from 0.
+fn span_of(b: bw.step.Brep) -> (bw.solid.V3, f64, f64) {
+    let (lo, hi) = (bw.solid.v3(1e300, 1e300, 1e300), bw.solid.v3(-1e300, -1e300, -1e300))
+    let pts: Vec<bw.solid.V3> = b.corners.clone()
+    for e in b.edges {
+        match e.curve {
+            .Circle { centre, axis, radius } => for p in round_box(centre, axis.unit(), radius) { pts.push(p) }
+            .Ellipse { centre, long, .. } => for p in [centre.add(long), centre.sub(long)] { pts.push(p) }
+            .Spline { net, .. } => for p in net { pts.push(p) }
+            .Line => {}
+        }
+    }
+    for f in b.faces {
+        if !f.loops.is_empty() { continue }
+        match f.surface.kind {
+            .Sphere { centre, radius } => for w in [bw.solid.v3(radius, radius, radius), bw.solid.v3(0.0 - radius, 0.0 - radius, 0.0 - radius)] { pts.push(centre.add(w)) }
+            .Torus { centre, spin, radius } => for p in round_box(centre, spin.unit(), spin.length() + radius) { pts.push(p) }
+            _ => if f.surface.patch is .Some(patch) { for p in patch.net { pts.push(p) } }
+        }
+    }
+    let far: f64 = 0.0
+    for p in pts {
+        lo = bw.solid.v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z))
+        hi = bw.solid.v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z))
+        far = far.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    }
+    (lo.add(hi).scale(0.5), hi.sub(lo).length(), far)
+}
+
+/// Two corners of the box round a circle.
+fn round_box(centre: bw.solid.V3, axis: bw.solid.V3, radius: f64) -> [bw.solid.V3; 2] {
+    let wide = bw.solid.v3((1.0 - axis.x * axis.x).max(0.0).sqrt(), (1.0 - axis.y * axis.y).max(0.0).sqrt(), (1.0 - axis.z * axis.z).max(0.0).sqrt()).scale(radius)
+    [centre.add(wide), centre.sub(wide)]
+}
+
+/// Finds the two faces of every edge.
+fn seams_of(b: bw.step.Brep, middle: bw.solid.V3) -> Vec<Seam> fails { bw.solid.Error } {
+    let left = Vec.filled<Option<u64>>(b.edges.len(), .None)
+    let right = left.clone()
+    for k in 0..b.faces.len() {
+        for ring in b.faces[k].loops {
+            for m in 0..ring.len() {
+                let (u, next) = (ring[m], ring[(m + 1) % ring.len()])
+                let ends = if u.forward { b.edges[u.edge].to } else { b.edges[u.edge].from }
+                let starts = if next.forward { b.edges[next.edge].from } else { b.edges[next.edge].to }
+                let taken = if u.forward { left[u.edge] } else { right[u.edge] }
+                if ends != starts || taken is .Some(_) { fail bw.solid.Error.BadInput { message: "the edges of \"${b.faces[k].surface.name}\" do not follow each other round the face" } }
+                if u.forward { left[u.edge] = .Some(k) } else { right[u.edge] = .Some(k) }
+            }
+        }
+    }
+    let out: Vec<Seam> = []
+    for m in 0..b.edges.len() {
+        if left[m] is .None && right[m] is .None { continue }
+        let .Some(one) = left[m] else { fail open_at(b, right[m] ?? 0) }
+        let .Some(other) = right[m] else { fail open_at(b, one) }
+        out.push(Seam { course: Course.of(b, b.edges[m], middle), left: one, right: other, edge: m })
+    }
+    out
+}
+
+fn open_at(b: bw.step.Brep, face: u64) -> bw.solid.Error { bw.solid.Error.BadInput { message: "the solid is open at an edge of \"${b.faces[face].surface.name}\"" } }
+
+/// Puts the sums along the edges together, face by face.
+fn total_of(b: bw.step.Brep, skins: Vec<Skin>, runs: Vec<Run>, size: f64) -> Total fails { bw.solid.Error } {
+    let out = Total { sum: [0.0; 12], doubt: [0.0; 4], across: [], hair: [0.0; 4] }
+    // Edges that no face uses have no run.
+    let at: Vec<Option<u64>> = Vec.filled<Option<u64>>(b.edges.len(), .None)
+    for k in 0..runs.len() { at[runs[k].edge] = .Some(k) }
+    for r in runs {
+        add_to(mut out.sum, r.gap, 1.0)
+        for k in 0..4 { out.doubt[k] += r.left.doubt[k] + r.right.doubt[k] + r.gap_doubt[k] }
+    }
+    for k in 0..b.faces.len() {
+        let one = Side.new()
+        for ring in b.faces[k].loops {
+            let walk = Side.new()
+            for u in ring {
+                let .Some(m) = at[u.edge] else { continue }
+                if u.forward { walk.follow(skins[k], runs[m].left, 1.0) } else { walk.follow(skins[k], runs[m].right, -1.0) }
+            }
+            // Back to where it started.
+            let (turns, step) = skins[k].jump(walk.last, walk.first)
+            if turns != 0.0 { walk.turns.push((turns, walk.first.y)) }
+            if step != 0.0 { add_to(mut walk.sum, skins[k].bridge(walk.last.x, walk.last.y, walk.last.y + step), 1.0) }
+            add_to(mut one.sum, walk.sum, 1.0)
+            for t in walk.turns { one.turns.push(t) }
+        }
+        let sum = skins[k].closed(one, b.faces[k], size)?
+        out.across.push(sum[11])
+        out.doubt[0] += sum[11]
+        // Rounding: every place is known to a few units in the last digit of how far the surface reaches.
+        let reach = skins[k].at.length() + (if skins[k].form == .Cone { 0.0 } else { skins[k].size }) + skins[k].arm.abs()
+        let hair = 1e-15 * sum[0]
+        for (k, much) in [(0u64, hair), (1u64, hair * reach), (2u64, hair * reach * reach), (3u64, hair * reach * reach * reach)] {
+            out.hair[k] += much
+            out.doubt[k] += much
+        }
+        add_to(mut out.sum, skins[k].home(sum), 1.0)
+    }
+    out
+}
+
+/// Walks on along an edge, forwards or backwards.
+fn Side.follow(mut s: Side, k: Skin, e: Side, way: f64) {
+    let (from, to) = if way > 0.0 { (e.first, e.last) } else { (e.last, e.first) }
+    s.take(k, [0.0; 12], [0.0; 4], from, to)
+    add_to(mut s.sum, e.sum, way)
+    for t in e.turns { s.turns.push((t.0 * way, t.1)) }
+}
+
+/// The whole sum over a face. Where the angle was counted afresh, the band of the surface below that place is missing or too much. On
+/// a surface without an end the edges cannot tell a face from the same face and the whole surface more: its area can.
+fn Skin.closed(k: Skin, s: Side, f: bw.step.Face, size: f64) -> [f64; 12] fails { bw.solid.Error } {
+    let (bare, name) = (f.loops.is_empty(), f.surface.name.clone())
+    let out = s.sum
+    let round_: f64 = 0.0
+    for t in s.turns { round_ += t.0 }
+    if !s.turns.is_empty() {
+        let base = s.turns[0].1
+        if round_ != 0.0 {
+            // The face holds one of the points where the map ends.
+            base = if k.low is .Some(y) { y } else if k.high is .Some(y) { y } else if k.y_turn is .Some(_) { base } else {
+                fail bw.solid.Error.BadInput { message: "the edges of \"$name\" do not close round it" }
+            }
+        }
+        for t in s.turns { if t.1 != base { add_to(mut out, k.band(base, t.1), 0.0 - t.0) } }
+    }
+    let side: f64 = if f.flipped { -1.0 } else { 1.0 }
+    // The front of the map is not always the front of the surface.
+    let area = out[0] * side * k.hand
+    if k.is_shut() {
+        let (y0, y1) = if k.low is .Some(a) && k.high is .Some(b) { (a, b) } else if k.form == .Net { (k.grid.ys[0], k.grid.ys[k.grid.ys.len() - 1]) } else { (0.0f64, k.y_turn ?? 0.0) }
+        let all = k.band(y0, y1)
+        // A face so small that rounding could turn its sign counts as small, not as nearly everything.
+        let times = if bare { 1.0 } else { 0.0 - (area / all[0] + 1e-13).floor() }
+        if times != 0.0 { add_to(mut out, all, times * side * k.hand) }
+        area += times * all[0]
+    } else if bare { fail bw.solid.Error.BadInput { message: "\"$name\" has no edges" } }
+    if area < -1e-9 * size * size { fail bw.solid.Error.BadInput { message: "the edges of \"$name\" run the wrong way round it" } }
+    out[0] = area
+    out
+}
+
+/// Turns sums in the axes of the surface into those of the part.
+fn Skin.home(k: Skin, s: [f64; 12]) -> [f64; 12] {
+    if k.form == .Net { return s }
+    let first = k.e1.scale(s[2]).add(k.e2.scale(s[3])).add(k.e3.scale(s[4]))
+    // The rows of the second moments times the axes.
+    let a = k.e1.scale(s[5]).add(k.e2.scale(s[8])).add(k.e3.scale(s[10]))
+    let b = k.e1.scale(s[8]).add(k.e2.scale(s[6])).add(k.e3.scale(s[9]))
+    let c = k.e1.scale(s[10]).add(k.e2.scale(s[9])).add(k.e3.scale(s[7]))
+    [
+        s[0], s[1], first.x, first.y, first.z
+        k.e1.x * a.x + k.e2.x * b.x + k.e3.x * c.x, k.e1.y * a.y + k.e2.y * b.y + k.e3.y * c.y, k.e1.z * a.z + k.e2.z * b.z + k.e3.z * c.z
+        k.e1.x * a.y + k.e2.x * b.y + k.e3.x * c.y, k.e1.y * a.z + k.e2.y * b.z + k.e3.y * c.z, k.e1.z * a.x + k.e2.z * b.x + k.e3.z * c.x
+        s[11]
+    ]
+}
+
+fn report(t: Total, middle: bw.solid.V3, size: f64, far: f64, o: Options) -> Report {
+    let s = t.sum
+    let volume = s[1]
+    let off = bw.solid.v3(s[2], s[3], s[4]).scale(1.0 / volume)
+    let (xx, yy, zz) = (s[5] - volume * off.x * off.x, s[6] - volume * off.y * off.y, s[7] - volume * off.z * off.z)
+    let heavy = o.density_kg_m3 * 1e-6
+    // Far from the origin the places themselves have fewer digits.
+    let hair = 2.3e-16 * far
+    let doubt: [f64; 4] = [t.doubt[0] + hair * s[0] / size, t.doubt[1] + hair * s[0], t.doubt[2] + hair * s[0] * size, t.doubt[3] + hair * s[0] * size * size]
+    let near = off.length()
+    let centre_doubt = (doubt[2] + near * doubt[1]) / volume
+    let inertia_doubt = heavy * (doubt[3] + 2.0 * near * doubt[2] + near * near * doubt[1])
+    let out = Report {
+        volume_mm3: volume, area_mm2: s[0], mass_g: volume * heavy, centre: middle.add(off)
+        inertia: Inertia {
+            xx: heavy * (yy + zz), yy: heavy * (zz + xx), zz: heavy * (xx + yy)
+            xy: heavy * (volume * off.x * off.y - s[8]), yz: heavy * (volume * off.y * off.z - s[9]), zx: heavy * (volume * off.z * off.x - s[10])
+        }
+        basis: .TrueFaces
+        doubt: .Some(Doubt { volume_mm3: doubt[1], area_mm2: doubt[0], centre_mm: centre_doubt + hair, inertia_g_mm2: inertia_doubt })
+        met: false
+    }
+    out.met = doubt[1] <= o.tolerance * volume && doubt[0] <= o.tolerance * s[0] && centre_doubt + hair <= o.tolerance * size && inertia_doubt <= o.tolerance * out.inertia.largest()
+    out
+}
+
+fn Inertia.largest(i: Inertia) -> f64 { i.xx.max(i.yy).max(i.zz) }
+
+/// How much doubt the sums may have for the report to meet its tolerance: area, volume, first and second moments.
+fn Report.allowed(m: Report, size: f64, o: Options) -> [f64; 4] {
+    let (volume, second) = (m.volume_mm3.abs(), m.inertia.largest() / (o.density_kg_m3 * 1e-6))
+    // Volume and first moments also count in what is made of them.
+    let v = volume.min(second / (size * size))
+    [o.tolerance * m.area_mm2, 0.5 * o.tolerance * v, 0.25 * o.tolerance * (volume * size).min(second / size), 0.25 * o.tolerance * second]
+}
+
+/// Weighs the facets of a solid as they are, exactly. For rounds that is a little too little, and for bores a little too much. The
+/// result says that it comes from facets, and never that it met a tolerance.
+pub fn weigh_facets(s: bw.solid.Solid, density_kg_m3: f64) -> Report fails { bw.solid.Error } {
+    check_options(Options { density_kg_m3 })?
+    let mesh = s.mesh()
+    if s.tris.is_empty() || mesh.open_edges() > 0 { fail bw.solid.Error.BadInput { message: "only a closed solid has a mass" } }
+    let (lo, hi) = mesh.bounds()
+    let middle = lo.add(hi).scale(0.5)
+    let sum: [f64; 12] = [0.0; 12]
+    for t in s.tris {
+        let (a, b, c) = (s.verts[t.a].sub(middle), s.verts[t.b].sub(middle), s.verts[t.c].sub(middle))
+        let n = b.sub(a).cross(c.sub(a))
+        let v = a.dot(n)
+        let g = a.add(b).add(c)
+        // Sums over the pyramid from the middle to the facet: of a product p q, it is v / 120 times this.
+        let square = a.times(a).add(b.times(b)).add(c.times(c)).add(g.times(g))
+        let cross = mixed(a).add(mixed(b)).add(mixed(c)).add(mixed(g))
+        let part: [f64; 12] = [
+            0.5 * n.length(), v / 6.0, v * g.x / 24.0, v * g.y / 24.0, v * g.z / 24.0
+            v * square.x / 120.0, v * square.y / 120.0, v * square.z / 120.0, v * cross.x / 120.0, v * cross.y / 120.0, v * cross.z / 120.0, 0.0
+        ]
+        add_to(mut sum, part, 1.0)
+    }
+    if !(sum[1] > 0.0) { fail bw.solid.Error.BadInput { message: "the solid is inside out or has no volume" } }
+    let out = report(Total { sum, doubt: [0.0; 4], across: [], hair: [0.0; 4] }, middle, hi.sub(lo).length(), 0.0, Options { density_kg_m3 })
+    out.basis = .Facets
+    out.doubt = .None
+    out.met = false
+    out
+}
+
+/// x y, y z and z x of a point.
+fn mixed(p: bw.solid.V3) -> bw.solid.V3 { bw.solid.v3(p.x * p.y, p.y * p.z, p.z * p.x) }

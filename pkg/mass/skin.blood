@@ -1,0 +1,340 @@
+/// Every surface as a map with two coordinates, x and y, and what lies between the start of the map and x along the line y.
+///
+/// A sum over a face is then a sum along its edges (Green): of the strip up to the edge, times the step in y. On surfaces that go
+/// round, x is the angle about the axis. The strips are closed formulas there, so nothing but the edges is ever approximated, and
+/// a circle about the axis, where y does not change, adds nothing at all.
+namespace bw.mass
+
+@derive(Copy, Eq)
+enum Form { Flat, Tube, Cone, Ball, Ring, Net }
+
+/// A surface seen from the middle of the part, in axes of its own. `at` is where it sits along these axes.
+struct Skin {
+    form: Form
+    e1: bw.solid.V3
+    e2: bw.solid.V3
+    e3: bw.solid.V3
+    at: bw.solid.V3
+    /// Radius of a round, ball or section of a ring; how fast a cone widens.
+    size: f64 = 0.0
+    /// From the middle of a ring to the middle of its section; how wide a cone is at height 0, less than 0 when its tip is above.
+    arm: f64 = 0.0
+    grid: Grid
+    /// How far x and y go until they are back at the start.
+    x_turn: Option<f64> = .None
+    y_turn: Option<f64> = .None
+    /// Where the map ends in a single point, below and above.
+    low: Option<f64> = .None
+    high: Option<f64> = .None
+    /// -1 when x and y are swapped, so that the map shows the back of the surface.
+    hand: f64 = 1.0
+}
+
+/// A point against a surface: its place on the map, how far off it is and the way in which that grows.
+@derive(Copy)
+struct Place { x: f64, y: f64, off: f64, way: bw.solid.V3 }
+
+const NOWHERE: Place = Place { x: 0.0, y: 0.0, off: 0.0, way: bw.solid.ORIGIN }
+
+/// Closer than this, two control points of a patch are one, in mm.
+const ONE_POINT: f64 = 1e-9
+
+fn no_grid() -> Grid { Grid { xs: [], ys: [], net: [], cuts: 1 } }
+
+/// Two directions square to `e3` and to each other, right-handed with it.
+fn square_to(e3: bw.solid.V3) -> (bw.solid.V3, bw.solid.V3) {
+    let least = if e3.x.abs() <= e3.y.abs() && e3.x.abs() <= e3.z.abs() { bw.solid.V3.X } else if e3.y.abs() <= e3.z.abs() { bw.solid.V3.Y } else { bw.solid.V3.Z }
+    let e1 = least.sub(e3.scale(least.dot(e3))).unit()
+    (e1, e3.cross(e1))
+}
+
+/// `rim` is some points on the edges of the face: a ball is turned so that its poles stay clear of them.
+fn Skin.of(s: bw.solid.Surface, middle: bw.solid.V3, rim: Vec<bw.solid.V3>) -> Skin fails { bw.solid.Error } {
+    match s.kind {
+        .Plane { normal, offset } => {
+            let e3 = normal.unit()
+            let (e1, e2) = square_to(e3)
+            Skin { form: .Flat, e1, e2, e3, at: bw.solid.v3(0.0, 0.0, offset / normal.length() - e3.dot(middle)), grid: no_grid() }
+        }
+        .Cylinder { origin, axis, radius } => {
+            let e3 = axis.unit()
+            let (e1, e2) = square_to(e3)
+            let o = origin.sub(middle)
+            // Heights count from the middle of the part, not from the origin of the axis, which may be anywhere.
+            Skin { form: .Tube, e1, e2, e3, at: bw.solid.v3(o.dot(e1), o.dot(e2), 0.0), size: radius, grid: no_grid(), x_turn: .Some(std.f64.TAU) }
+        }
+        .Cone { apex, axis, slope } => {
+            let e3 = axis.unit()
+            let (e1, e2) = square_to(e3)
+            let o = apex.sub(middle)
+            // Heights count from the middle of the part. The tip of a cone that is nearly a round is far away, and would cost digits.
+            let widens = slope * axis.length()
+            let tip = o.dot(e3)
+            Skin { form: .Cone, e1, e2, e3, at: bw.solid.v3(o.dot(e1), o.dot(e2), 0.0), size: widens, arm: 0.0 - widens * tip, grid: no_grid(), x_turn: .Some(std.f64.TAU), low: .Some(tip) }
+        }
+        .Sphere { centre, radius } => {
+            let o = centre.sub(middle)
+            let e3 = clear_axis([p.sub(o).scale(1.0 / radius) for p in rim])
+            let (e1, e2) = square_to(e3)
+            Skin { form: .Ball, e1, e2, e3, at: bw.solid.v3(o.dot(e1), o.dot(e2), o.dot(e3)), size: radius, grid: no_grid(), x_turn: .Some(std.f64.TAU), low: .Some(-1.0), high: .Some(1.0) }
+        }
+        .Torus { centre, spin, radius } => {
+            let e3 = spin.unit()
+            let (e1, e2) = square_to(e3)
+            let o = centre.sub(middle)
+            let arm = spin.length()
+            let at = bw.solid.v3(o.dot(e1), o.dot(e2), o.dot(e3))
+            if arm > radius { return Skin { form: .Ring, e1, e2, e3, at, size: radius, arm, grid: no_grid(), x_turn: .Some(std.f64.TAU), y_turn: .Some(std.f64.TAU) } }
+            // Such a ring passes through itself. Only its outside, from one crossing of the axis to the other, can be a face.
+            let end = (0.0 - arm / radius).acos()
+            Skin { form: .Ring, e1, e2, e3, at, size: radius, arm, grid: no_grid(), x_turn: .Some(std.f64.TAU), low: .Some(0.0 - end), high: .Some(end) }
+        }
+        .Free => {
+            if s.patch is .Some(patch) { return Skin.net(patch, middle) }
+            fail bw.solid.Error.BadInput { message: "\"${s.name}\" is known only by its facets, so its true shape cannot be weighed" }
+        }
+    }
+}
+
+/// The direction whose line through the middle of a unit ball stays furthest from these points on it.
+fn clear_axis(rim: Vec<bw.solid.V3>) -> bw.solid.V3 {
+    let (best, most) = (bw.solid.V3.Z, -1.0f64)
+    for x in [-1.0f64, 0.0, 1.0] {
+        for y in [-1.0f64, 0.0, 1.0] {
+            for z in [0.0f64, 0.3, 1.0] {
+                let way = bw.solid.v3(x + 0.07 * z, y - 0.05 * z, z)
+                if way.length() < 0.5 { continue }
+                way = way.unit()
+                let near: f64 = 2.0
+                for p in rim { near = near.min(p.cross(way).length()) }
+                if near > most + 1e-6 {
+                    most = near
+                    best = way
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Whether a line of control points is one point.
+fn is_one(net: Vec<bw.solid.V3>, first: u64, step: u64, count: u64) -> bool {
+    for k in 1..count { if net[first + k * step].sub(net[first]).length() > ONE_POINT { return false } }
+    true
+}
+
+/// Whether the line of control points that starts at `other` is the same as the one that starts at 0.
+fn is_shut(net: Vec<bw.solid.V3>, other: u64, step: u64, count: u64) -> bool {
+    for k in 0..count { if net[k * step].sub(net[other + k * step]).length() > ONE_POINT { return false } }
+    true
+}
+
+fn Skin.net(s: bw.solid.Patch, middle: bw.solid.V3) -> Skin {
+    let (rows, row) = (3 * (s.us.len() - 1) + 1, s.row())
+    let net: Vec<bw.solid.V3> = [p.sub(middle) for p in s.net]
+    let (v_low, v_high) = (is_one(net, 0, row, rows), is_one(net, row - 1, row, rows))
+    let (u_low, u_high) = (is_one(net, 0, 1, row), is_one(net, (rows - 1) * row, 1, row))
+    let (u_shut, v_shut) = (is_shut(net, (rows - 1) * row, 1, row), is_shut(net, row - 1, row, rows))
+    // The ends of y may be points, those of x may not. Otherwise the sums run along the way with fewer pieces.
+    let swap = !(v_low || v_high) && ((u_low || u_high) || (v_shut && !u_shut) || (u_shut == v_shut && s.us.len() > s.vs.len()))
+    let (us, vs) = (s.us.clone(), s.vs.clone())
+    let turned: Vec<bw.solid.V3> = if swap { [net[(k % rows) * row + k / rows] for k in 0..rows * row] } else { net.clone() }
+    let grid = Grid { xs: if swap { vs.clone() } else { us.clone() }, ys: if swap { us } else { vs }, net: turned, cuts: 1 }
+    let (x_shut, y_shut, low, high) = if swap { (v_shut, u_shut, u_low, u_high) } else { (u_shut, v_shut, v_low, v_high) }
+    let (nx, ny) = (grid.xs.len(), grid.ys.len())
+    let (x_wide, y0, y1) = (grid.xs[nx - 1] - grid.xs[0], grid.ys[0], grid.ys[ny - 1])
+    Skin {
+        form: .Net, e1: bw.solid.V3.X, e2: bw.solid.V3.Y, e3: bw.solid.V3.Z, at: bw.solid.ORIGIN, grid
+        x_turn: if x_shut { .Some(x_wide) } else { .None }
+        y_turn: if y_shut && !(low || high) { .Some(y1 - y0) } else { .None }
+        low: if low { .Some(y0) } else { .None }
+        high: if high { .Some(y1) } else { .None }
+        hand: if swap { -1.0 } else { 1.0 }
+    }
+}
+
+/// Whether the surface has no end at all, like a ball.
+fn Skin.is_shut(k: Skin) -> bool { k.x_turn is .Some(_) && (k.y_turn is .Some(_) || (k.low is .Some(_) && k.high is .Some(_))) }
+
+/// Whether a place is where the map ends in a point, so that its angle means nothing.
+fn Skin.is_tip(k: Skin, at: Place) -> bool {
+    let wide: f64 = if k.form == .Net { k.grid.ys[k.grid.ys.len() - 1] - k.grid.ys[0] } else { 1.0 }
+    for end in [k.low, k.high] { if end is .Some(y) && (at.y - y).abs() < 1e-9 * wide { return true } }
+    false
+}
+
+/// The angle nearest to `near` that points the same way.
+fn beside(angle: f64, near: f64) -> f64 { angle + std.f64.TAU * ((near - angle) / std.f64.TAU).round() }
+
+/// Reads a point against the surface. `near` is a place close by: on a surface that goes round, x carries on from there.
+fn Skin.place(k: Skin, p: bw.solid.V3, near: Place) -> Place {
+    let (a, b, c) = (p.dot(k.e1) - k.at.x, p.dot(k.e2) - k.at.y, p.dot(k.e3) - k.at.z)
+    match k.form {
+        .Flat => return Place { x: a, y: b, off: c, way: k.e3 }
+        .Net => {
+            let (x, y, at) = k.grid.nearest(p, near.x, near.y, k.x_turn, k.y_turn)
+            let way = at.x.cross(at.y).unit()
+            let gap = p.sub(at.p)
+            return Place { x, y, off: if gap.dot(way) < 0.0 { 0.0 - gap.length() } else { gap.length() }, way }
+        }
+        _ => {}
+    }
+    let r = a.hypot(b)
+    let x = beside(b.atan2(a), near.x)
+    let out = if r > 0.0 { k.e1.scale(a / r).add(k.e2.scale(b / r)) } else { k.e1 }
+    match k.form {
+        .Cone => {
+            let long = (1.0 + k.size * k.size).sqrt()
+            Place { x, y: c, off: (r - k.arm - k.size * c) / long, way: out.sub(k.e3.scale(k.size)).scale(1.0 / long) }
+        }
+        .Ball => {
+            let far = r.hypot(c)
+            Place { x, y: c / far, off: far - k.size, way: out.scale(r / far).add(k.e3.scale(c / far)) }
+        }
+        .Ring => {
+            let far = (r - k.arm).hypot(c)
+            let y = c.atan2(r - k.arm)
+            if k.y_turn is .Some(_) { y = beside(y, near.y) }
+            Place { x, y, off: far - k.size, way: out.scale((r - k.arm) / far).add(k.e3.scale(c / far)) }
+        }
+        _ => Place { x, y: c, off: r - k.size, way: out }
+    }
+}
+
+/// The place of a point near which nothing is known yet.
+fn Skin.found(k: Skin, p: bw.solid.V3) -> Place {
+    if k.form != .Net { return k.place(p, NOWHERE) }
+    let (x, y) = k.grid.search(p, k.x_turn, k.y_turn)
+    k.place(p, Place { x, y, ..NOWHERE })
+}
+
+/// The point of the surface that has this place on the map, given the point it was read from.
+fn Skin.foot(k: Skin, p: bw.solid.V3, at: Place) -> bw.solid.V3 {
+    if k.form != .Cone { return p.sub(at.way.scale(at.off)) }
+    // Straight in towards the axis, because the height stays.
+    let long = (1.0 + k.size * k.size).sqrt()
+    let out = at.way.scale(long).add(k.e3.scale(k.size))
+    p.sub(out.scale(at.off * long))
+}
+
+/// How fast y changes when a point at this place moves by `d`.
+fn Skin.climb(k: Skin, p: bw.solid.V3, at: Place, d: bw.solid.V3) -> f64 {
+    let up = d.dot(k.e3)
+    match k.form {
+        .Flat => d.dot(k.e2)
+        .Tube | .Cone => up
+        .Ball => (up - at.y * at.way.dot(d)) / (k.size + at.off)
+        .Ring => {
+            let (s, c) = at.y.sin_cos()
+            let out = k.e1.scale(at.x.cos()).add(k.e2.scale(at.x.sin()))
+            (up * c - out.dot(d) * s) / (k.size + at.off)
+        }
+        .Net => {
+            let b = k.grid.bend(inside(at.x, k.grid.xs, k.x_turn), inside(at.y, k.grid.ys, k.y_turn), at.off.abs() > 1e-13)
+            let gap = p.sub(b.p)
+            let (xx, yy, xy) = (b.x.dot(b.x) - b.xx.dot(gap), b.y.dot(b.y) - b.yy.dot(gap), b.x.dot(b.y) - b.xy.dot(gap))
+            let det = xx * yy - xy * xy
+            // At a pole y still changes as the point moves along y.
+            if det <= 1e-24 * yy * yy { return b.y.dot(d) / yy }
+            (xx * b.y.dot(d) - xy * b.x.dot(d)) / det
+        }
+    }
+}
+
+/// The circle at height y: its radius and height, and its normal, outwards and up, times what a step in x and y covers.
+fn Skin.level(k: Skin, y: f64) -> (f64, f64, f64, f64) {
+    match k.form {
+        .Cone => {
+            let r = k.arm + k.size * y
+            (r, y, r, 0.0 - k.size * r)
+        }
+        .Ball => {
+            let r = k.size * (1.0 - y * y).max(0.0).sqrt()
+            (r, k.size * y, k.size * r, k.size * k.size * y)
+        }
+        .Ring => {
+            let (s, c) = y.sin_cos()
+            let r = k.arm + k.size * c
+            (r, k.size * s, k.size * r * c, k.size * r * s)
+        }
+        _ => (k.size, y, k.size, 0.0)
+    }
+}
+
+/// Adds up along the line y, from where x is 0 to x, in the axes of the surface.
+fn Skin.strip(k: Skin, x: f64, y: f64) -> [f64; 12] {
+    if k.form == .Net { return k.grid.strip(x, inside(y, k.grid.ys, k.y_turn), k.x_turn) }
+    if k.form == .Flat {
+        let z = k.at.z
+        let (first, second) = (z * x / 4.0, z * x / 5.0)
+        return [
+            x, z * x / 3.0, first * x / 2.0, first * y, first * z, second * x * x / 3.0, second * y * y, second * z * z
+            second * x * y / 2.0, second * y * z, second * z * x / 2.0, 0.0
+        ]
+    }
+    // Sums of the products of sine and cosine up to the third degree.
+    let (s, c) = x.sin_cos()
+    let less = 2.0 * (0.5 * x).sin() * (0.5 * x).sin()
+    let cc = 0.5 * (x + s * c)
+    k.round_strip(y, [x, s, less, cc, 0.5 * s * s, x - cc, s - s * s * s / 3.0, (1.0 - c * c * c) / 3.0, s * s * s / 3.0, less - (1.0 - c * c * c) / 3.0])
+}
+
+/// `t` holds the sums over x of 1, c, s, cc, cs, ss, ccc, ccs, css and sss.
+fn Skin.round_strip(k: Skin, y: f64, t: [f64; 10]) -> [f64; 12] {
+    let (r, up, out, over) = k.level(y)
+    let (a, b, z) = (k.at.x, k.at.y, k.at.z + up)
+    // The cone to a patch of the surface is `flat + lean_x cos x + lean_y sin x`.
+    let (flat, lean_x, lean_y) = (out * r + over * z, out * a, out * b)
+    let one = flat * t[0] + lean_x * t[1] + lean_y * t[2]
+    let by_c = flat * t[1] + lean_x * t[3] + lean_y * t[4]
+    let by_s = flat * t[2] + lean_x * t[4] + lean_y * t[5]
+    let cc = flat * t[3] + lean_x * t[6] + lean_y * t[7]
+    let cs = flat * t[4] + lean_x * t[7] + lean_y * t[8]
+    let ss = flat * t[5] + lean_x * t[8] + lean_y * t[9]
+    let (px, py) = (a * one + r * by_c, b * one + r * by_s)
+    [
+        out.hypot(over) * t[0], one / 3.0, px / 4.0, py / 4.0, z * one / 4.0
+        (a * a * one + 2.0 * a * r * by_c + r * r * cc) / 5.0, (b * b * one + 2.0 * b * r * by_s + r * r * ss) / 5.0, z * z * one / 5.0
+        (a * b * one + r * (a * by_s + b * by_c) + r * r * cs) / 5.0, z * py / 5.0, z * px / 5.0, 0.0
+    ]
+}
+
+/// Adds up over the whole way round, from height `y0` to `y1`.
+fn Skin.band(k: Skin, y0: f64, y1: f64) -> [f64; 12] {
+    let out: [f64; 12] = [0.0; 12]
+    let marks: Vec<f64> = [y0]
+    if k.form == .Ring {
+        let n = ((y1 - y0).abs() / 0.75).ceil().max(1.0)
+        for m in 1..n.to_u64() + 1 { marks.push(y0 + (y1 - y0) * m.to_f64() / n) }
+    } else if k.form == .Net {
+        let (lo, hi) = (y0.min(y1), y0.max(y1))
+        let turns: Vec<f64> = if k.y_turn is .Some(t) { [-2.0 * t, 0.0 - t, 0.0, t, 2.0 * t] } else { [0.0] }
+        let between: Vec<f64> = []
+        for t in turns { for y in k.grid.ys { if y + t > lo && y + t < hi { between.push(y + t) } } }
+        if y1 < y0 { between.reverse() }
+        for y in between { if y != marks[marks.len() - 1] { marks.push(y) } }
+        marks.push(y1)
+    } else { marks.push(y1) }
+    for m in 1..marks.len() {
+        let half = 0.5 * (marks[m] - marks[m - 1])
+        for q in 0..15 { add_to(mut out, k.whole_turn(marks[m - 1] + half * (1.0 + PLACES[q])), half * FINE[q]) }
+    }
+    out
+}
+
+/// Adds up over one whole line y.
+fn Skin.whole_turn(k: Skin, y: f64) -> [f64; 12] {
+    if k.form == .Net {
+        return k.grid.stretch(k.grid.xs[0], k.grid.xs[k.grid.xs.len() - 1], inside(y, k.grid.ys, k.y_turn))
+    }
+    let pi = std.f64.PI
+    k.round_strip(y, [2.0 * pi, 0.0, 0.0, pi, 0.0, pi, 0.0, 0.0, 0.0, 0.0])
+}
+
+/// Adds up along a step from `y0` to `y1` at one x, as where two edges meet at the end of a map.
+fn Skin.bridge(k: Skin, x: f64, y0: f64, y1: f64) -> [f64; 12] {
+    let out: [f64; 12] = [0.0; 12]
+    let half = 0.5 * (y1 - y0)
+    for q in 0..15 { add_to(mut out, k.strip(x, y0 + half * (1.0 + PLACES[q])), half * FINE[q]) }
+    out
+}
