@@ -1,0 +1,164 @@
+/// Flats along edges, chosen as for roundings. A flat goes equally far from the edge on both faces, measured along them.
+///
+///     let part = bw.blend.chamfer(part, edges: [("rod top", "rod side")], width: 1.0)?
+///
+/// It is the flat between the two lines where a ball would touch, so all of `fillet` is used as it is: the same edges, the same
+/// corners, the same way to take facets away and put new ones in. The new faces are true planes, cones or cylinders, named
+/// `chamfer between "a" and "b"`; three that meet leave a flat triangle.
+///
+/// Refused, besides what a rounding refuses: edges along which the flat would be none of these.
+namespace bw.blend
+
+pub struct Chamfer {
+    /// The names of the two faces beside each edge.
+    pub edges: Vec<(str, str)> = []
+    /// Takes every edge there is, instead of those named.
+    pub all: bool = false
+    /// From the edge to where the flat begins, on both faces.
+    pub width: f64
+    pub name: str = "chamfer"
+    /// How far the facets may stray from the true shape, in mm.
+    pub tolerance: f64 = 0.01
+}
+
+pub fn chamfer(s: bw.solid.Solid, o: Chamfer) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if !(o.width >= 0.01 && o.width <= 1e5) { fail refused("${o.name}: width must be from 0.01 to 100000 mm") }
+    if !(o.tolerance >= 1e-4 && o.tolerance <= 10.0) { fail refused("${o.name}: tolerance must be from 0.0001 to 10 mm") }
+    match try cut_flats(s, o) {
+        .Ok(out) => out
+        .Err(bw.solid.Error.BadInput { message }) => fail refused(message.replace("smaller radius", "smaller width").replace("the roundings", "the flats").replace("the rounding", "the flat"))
+        .Err(e) => fail e
+    }
+}
+
+fn cut_flats(s: bw.solid.Solid, o: Chamfer) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let w = Work.new(s, o.name, o.width, o.tolerance, .Some(o.width))?
+    w.choose(o.edges, o.all)?
+    w.finish(s)?
+}
+
+/// Sets beside an edge the ball that touches both faces `wide` away from it.
+fn Work.take_flat(mut w: Work, edge: u64, wide: f64) fails { bw.solid.Error } {
+    let seam = w.seams[edge].clone()
+    let what = "${w.name} between \"${w.title(seam.left)}\" and \"${w.title(seam.right)}\""
+    let e = w.brep.edges[edge].clone()
+    let (from, to) = (w.brep.corners[e.from], w.brep.corners[e.to])
+    let (mid, way) = e.spot(from, to, 0.5)
+    let (m, n) = (w.skin.out(seam.left, mid), w.skin.out(seam.right, mid))
+    let fold = m.cross(n).dot(way)
+    if fold.abs() < 10.0 * SMOOTH { fail refused("$what: the faces are flush or folded flat near ${place(mid)}, so there is no edge to cut") }
+    let radius = wide / (fold.abs().atan2(m.dot(n)) * 0.5).tan()
+    let length: f64 = 0.0
+    for k in 0..16 { length += e.spot(from, to, k.to_f64() / 16.0).0.sub(e.spot(from, to, (k.to_f64() + 1.0) / 16.0).0).length() }
+    let off = if seam.convex { 0.0 - radius } else { radius }
+    let roll = Roll {
+        left: w.skin.on[seam.left].clone(), right: w.skin.on[seam.right].clone(), off_left: off * w.skin.hand[seam.left]
+        off_right: off * w.skin.hand[seam.right], radius, convex: seam.convex, edge: e, from, to, length, flat: true
+    }
+    for k in 0..17 {
+        let s = k.to_f64() / 16.0
+        let near = roll.base(s).0
+        let .Some(b) = roll.at(s) else { fail refused("$what: ${wide} mm does not fit on both faces near ${place(near)}; use a smaller width") }
+        for side in [b.left, b.right] {
+            if (b.centre.add(side.scale(radius)).sub(near).length() - wide).abs() > CLOSE {
+                fail refused("$what: the faces do not meet at one angle all along, or curve across the edge, near ${place(near)}; only a rounding is supported there")
+            }
+        }
+    }
+    if roll.flat_surface(what, 0.0, 1.0) is .None { fail refused("$what: the edge is neither straight nor a circle; only a rounding is supported there") }
+    w.bend_of.insert(edge, w.bends.len())
+    w.bends.push(Bend { edge, what, roll })
+}
+
+/// The true surface between the two lines of contact: a plane along a straight edge, and a cone, a round or a plane along a circle.
+fn Roll.flat_surface(r: Roll, name: str, lo: f64, hi: f64) -> Option<bw.solid.Surface> {
+    let at = [r.at(lo + (hi - lo) * k.to_f64() / 7.0)? for k in 0..7]
+    let (p, q) = (at[0].centre.add(at[0].left.scale(r.radius)), at[0].centre.add(at[0].right.scale(r.radius)))
+    let kind: bw.solid.SurfaceKind = match r.edge.curve {
+        .Line => flat_through(p, q, at[6].centre.add(at[6].left.scale(r.radius)), at[0], r.convex)
+        .Circle { centre, axis, .. } => {
+            let (h, k) = (p.sub(centre).dot(axis), q.sub(centre).dot(axis))
+            let (a, b) = (p.sub(centre).sub(axis.scale(h)).length(), q.sub(centre).sub(axis.scale(k)).length())
+            if (h - k).abs() < 1e-9 {
+                let up = if at[0].left.add(at[0].right).dot(axis) * (if r.convex { 1.0 } else { -1.0 }) < 0.0 { axis.scale(-1.0) } else { axis }
+                .Plane { normal: up, offset: up.dot(p) }
+            } else if (a - b).abs() < 1e-9 {
+                .Cylinder { origin: centre, axis, radius: a }
+            } else {
+                // The cone opens along its axis.
+                let slope = (b - a) / (k - h)
+                let apex = centre.add(axis.scale(h - a / slope))
+                .Cone { apex, axis: if slope > 0.0 { axis } else { axis.scale(-1.0) }, slope: slope.abs() }
+            }
+        }
+        _ => return .None
+    }
+    let out = bw.solid.Surface { name: name.clone(), kind }
+    for b in at { for side in [b.left, b.right] { if bw.step.reading(out, b.centre.add(side.scale(r.radius))).off.abs() > CLOSE { return .None } } }
+    .Some(out)
+}
+
+/// The plane through three points, facing out of the metal.
+fn flat_through(p: bw.solid.V3, q: bw.solid.V3, far: bw.solid.V3, b: Ball, convex: bool) -> bw.solid.SurfaceKind {
+    let n = q.sub(p).cross(far.sub(p)).unit()
+    let out = b.left.add(b.right).scale(if convex { 1.0 } else { -1.0 })
+    let up = n.scale(if n.dot(out) < 0.0 { -1.0 } else { 1.0 })
+    .Plane { normal: up, offset: up.dot(p) }
+}
+
+/// A flat ends in one straight line across, which has to lie on what it ends at.
+fn Work.flat_across(w: Work, row: Vec<u64>, on: Vec<bw.solid.Surface>, what: str, near: str) fails { bw.solid.Error } {
+    let (p, q) = (w.skin.verts[row[0]], w.skin.verts[row[row.len() - 1]])
+    for s in on {
+        for f in [0.25f64, 0.5, 0.75] {
+            if bw.step.reading(s, p.add(q.sub(p).scale(f))).off.abs() > CLOSE { fail refused("$what: it ends in a curve on \"${s.name}\" near $near; this corner is not supported") }
+        }
+    }
+}
+
+/// Three flats that meet: on each face two of their borders cross, and a flat triangle joins the three places.
+fn Work.flat_cap(mut w: Work, arms: Vec<Arm>, bends: Vec<u64>) fails { bw.solid.Error } {
+    let rolls: Vec<Bend> = [w.bends[k].clone() for k in bends]
+    let near = place(rolls[0].roll.base(arms[0].end()).0)
+    let odd = "${rolls[0].what}: three flats do not meet evenly at $near; this corner is not supported"
+    // Where each flat ends on its left and its right face.
+    let ends: Vec<End> = [End { at: [(0.0, 0.0), (0.0, 1.0)], corners: [0, 0], between: [[]] } for _ in 0..3]
+    let found: u64 = 0
+    let faces: Vec<str> = []
+    for k in 0..3 {
+        if !(rolls[k].roll.edge.curve is .Line) { fail refused(odd) }
+        for m in k + 1..3 {
+            let (a, z) = (w.seams[rolls[k].edge].clone(), w.seams[rolls[m].edge].clone())
+            for (f, v) in [(a.left, 0u64), (a.right, 1u64)] {
+                for (g, u) in [(z.left, 0u64), (z.right, 1u64)] {
+                    if f != g { continue }
+                    let .Some((s, t)) = crossing(arms[k].end(), arms[m].end(), { x => rolls[k].roll.spot(x, v.to_f64()) }, { x => rolls[m].roll.spot(x, u.to_f64()) }) else { fail refused(odd) }
+                    let x = w.skin.insert(f, rolls[k].spot(s, v.to_f64())?, rolls[k].what)?
+                    ends[k].at[v] = (s, v.to_f64())
+                    ends[k].corners[v] = x
+                    ends[m].at[u] = (t, u.to_f64())
+                    ends[m].corners[u] = x
+                    faces.push(w.title(f))
+                    found += 1
+                }
+            }
+        }
+    }
+    if found != 3 { fail refused(odd) }
+    let arcs: Vec<Vec<u64>> = [e.corners.clone() for e in ends]
+    for k in 0..3 { w.set_end(bends[k], arms[k].at_start, ends[k].clone()) }
+    w.caps.push(Cap { name: "${w.name} at the corner of \"${faces[0]}\", \"${faces[1]}\" and \"${faces[2]}\"", centre: rolls[0].roll.base(arms[0].end()).0, convex: rolls[0].roll.convex, arcs })
+}
+
+/// The triangle between three flats, and its plane.
+fn Skin.flat_facet(k: Skin, cap: Cap, home: u64) -> (bw.solid.Surface, Fresh) {
+    let (a, b) = (cap.arcs[0][0], cap.arcs[0][1])
+    let c = if cap.arcs[1][0] != a && cap.arcs[1][0] != b { cap.arcs[1][0] } else { cap.arcs[1][1] }
+    let (p, q, r) = (k.verts[a], k.verts[b], k.verts[c])
+    let n = q.sub(p).cross(r.sub(p)).unit()
+    // `centre` is the old corner here: outside the triangle where it was cut away, and under it where it was filled.
+    let turned_ = (n.dot(cap.centre.sub(p)) > 0.0) != cap.convex
+    let up = if turned_ { n.scale(-1.0) } else { n }
+    let fresh = if turned_ { Fresh { a, b: c, c: b, home } } else { Fresh { a, b, c, home } }
+    (bw.solid.Surface { name: cap.name.clone(), kind: .Plane { normal: up, offset: up.dot(p) } }, fresh)
+}
