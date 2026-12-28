@@ -11,8 +11,9 @@ const FOLDER: str = "target/view"
 @derive(std.Json)
 struct Told { tries: u64 = 0, version: u64 = 0, busy: bool = true, trouble: str = "", compiled_ms: u64 = 0, built_ms: u64 = 0, ui: str = "" }
 
-/// `studio` is true from the first wish for a photograph until Blender ends.
-struct Shown { told: Told, model: Vec<u8>, studio: bool = false }
+/// `studio` is true from the first wish for a photograph until Blender ends. `placed` counts the changes to what the design has from the
+/// parts library, and `broken` is true while the source does not compile: what is shown is then from the save before it.
+struct Shown { told: Told, model: Vec<u8>, studio: bool = false, placed: u64 = 0, broken: bool = false }
 
 /// FNV-1a.
 fn mark_of(text: str) -> u64 {
@@ -57,13 +58,20 @@ fn compiled(compiler: str, design: str, program: str) -> Result<u64, str> needs 
     .Err("another build keeps this one from finishing; save again when it is done")
 }
 
-/// Compiles and runs the design as it is on the disk now.
-fn renew(compiler: str, design: str, shown: std.sync.Mutex<Shown>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+/// What the program of a design is told to write: `file`, with the parts that it has from the library.
+fn asked_of(design: str, file: str) -> Vec<str> { [file.clone(), "--with", placed_file(design)] }
+
+/// Compiles the design as it is on the disk now, unless only the library parts in it are others, and runs it.
+fn renew(compiler: str, design: str, is_same: bool, shown: std.sync.Mutex<Shown>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     shown.with { mut s => { s.told.busy = true } }
     let (program, file) = ("$FOLDER/$design", "$FOLDER/$design.model")
-    let trouble = match compiled(compiler, design, program)? {
-        .Err(why) => why
-        .Ok(compiled_ms) => match ran(program, [file.clone()]) {
+    let ready = if is_same { Result<u64, str>.Ok(shown.with { mut s => s.told.compiled_ms }) } else { compiled(compiler, design, program)? }
+    let trouble = match ready {
+        .Err(why) => {
+            shown.with { mut s => { s.broken = true } }
+            why
+        }
+        .Ok(compiled_ms) => match ran(program, asked_of(design, file)) {
             .Err(why) => why
             .Ok(built_ms) => {
                 let model = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => [] }
@@ -72,6 +80,7 @@ fn renew(compiler: str, design: str, shown: std.sync.Mutex<Shown>) needs { std.s
                     s.told.version += 1
                     s.told.compiled_ms = compiled_ms
                     s.told.built_ms = built_ms
+                    if !is_same { s.broken = false }
                 } }
                 ""
             }
@@ -80,18 +89,22 @@ fn renew(compiler: str, design: str, shown: std.sync.Mutex<Shown>) needs { std.s
     shown.with { mut s => {
         s.told.busy = false
         s.told.tries += 1
-        s.told.trouble = trouble.clone()
+        if !(is_same && s.broken) { s.told.trouble = trouble.clone() }
     } }
 }
 
 fn follow(compiler: str, design: str, shown: std.sync.Mutex<Shown>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     let last: Option<u64> = .None
+    let placed: u64 = 0
     loop {
         // A file that goes away while the folder is read is looked at again the next time.
         let now: Option<u64> = try { .Some(look_of("app")?.wrapping_add(look_of("pkg")?)) } catch { std.sys.IoError { .. } => .None }
-        if now is .Some(_) && now != last {
-            last = now
-            renew(compiler, design, shown)?
+        let count = shown.with { mut s => s.placed }
+        let is_new = now is .Some(_) && now != last
+        if is_new || count != placed {
+            if is_new { last = now }
+            placed = count
+            renew(compiler, design, !is_new, shown)?
         }
         std.tasks.sleep(LOOK)?
     }
@@ -123,7 +136,7 @@ fn port_of(args: Vec<str>) -> Option<u16> {
     if port == 0 || port > 65535 { .None } else { .Some(port.to_u16()) }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
     let .Some(port) = port_of(args) else {
         std.sys.Stdio.eprintln(USAGE)
@@ -139,19 +152,33 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, 
     } }
     let home = std.sys.Env.var("HOME") ?? ""
     let compiler = "$home/.blood/bin/blood"
-    let shown = std.sync.Mutex.new(Shown { told: Told {}, model: [] })
-    provide { std.tasks.PoolTasks } {
-        scope {
-            let follower = fork { follow(compiler, args[0], shown) catch { std.tasks.Cancelled { .. } => std.sys.Stdio.eprintln("the source is no longer followed") } }
-            let photographer = fork { studio(home, args[0], shown) catch { std.tasks.Cancelled { .. } => std.sys.Stdio.eprintln("no more photographs") } }
-            serve(port, shown) catch { std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("port $port is taken; choose another with --port")
-                std.sys.Process.exit(1)
-            } }
-            follower.join()
-            photographer.join()
+    let books = library.path_of(home, std.sys.Env.var("BLOODWORKS_LIBRARY") ?? "")
+    try {
+        library.folder_for(books)?
+        provide { std.tasks.PoolTasks, sql.sqlite.Open(books, .{}) } {
+            let _ = library.open()?
+            tell_program(args[0])?
+            let shown = std.sync.Mutex.new(Shown { told: Told {}, model: [] })
+            run(port, compiler, home, args[0], shown)
+            let _ = std.sync.Mutex.into_inner(move shown)
         }
-    }
-    let _ = std.sync.Mutex.into_inner(move shown)
+    } catch { _ => {
+        std.sys.Stdio.eprintln("the parts library cannot be used, perhaps another program is writing to it: $books")
+        return 1
+    } }
     0
+}
+
+/// Follows the source, takes photographs and answers the page, all at the same time and for ever.
+fn run(port: u16, compiler: str, home: str, design: str, shown: std.sync.Mutex<Shown>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, sql.Db } {
+    let _ = scope {
+        let follower = fork { follow(compiler, design, shown) catch { std.tasks.Cancelled { .. } => std.sys.Stdio.eprintln("the source is no longer followed") } }
+        let photographer = fork { studio(home, design, shown) catch { std.tasks.Cancelled { .. } => std.sys.Stdio.eprintln("no more photographs") } }
+        serve(port, design, shown) catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("port $port is taken; choose another with --port")
+            std.sys.Process.exit(1)
+        } }
+        follower.join()
+        photographer.join()
+    }
 }

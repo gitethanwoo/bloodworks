@@ -111,7 +111,7 @@ def paint(name, colour, rough, brushed):
 
 FINISHES = {
     'satin': lambda: brass('Brass, drawn', False), 'brass': lambda: brass('Brass, turned', True), 'glass': glass, 'lamp': lit,
-    'white': lambda: Mat('Porcelain', (.79, .75, .66), .2).m, 'rubber': lambda: Mat('Rubber', (.02, .02, .02), .6).m,
+    'white': lambda: Mat('Porcelain', (.79, .75, .66), .2).m, 'steel': lambda: Mat('Steel', (.56, .57, .58), .28, 1).m, 'rubber': lambda: Mat('Rubber', (.02, .02, .02), .6).m,
 }
 made = {}
 

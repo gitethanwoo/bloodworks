@@ -1,0 +1,103 @@
+/// The parts library for the page: what is in it, and putting parts of it into the design that is shown.
+namespace view
+
+const LIBRARY: str = "/library/"
+/// What the page may order, with POST.
+const LIBRARY_ORDERS: Vec<str> = ["/library/place", "/library/remove", "/library/keep", "/library/take", "/library/delete"]
+
+@derive(std.Json)
+struct Name { name: str }
+
+@derive(std.Json, Copy)
+struct Number { id: i64 }
+
+/// A part of the design to keep, with the place and direction that others will find it by.
+@derive(std.Json)
+struct Keep { part: str, name: str, folder: str, at: Vec<f64>, out: Vec<f64>, colour: Vec<f64>, finish: str }
+
+/// A STEP file to keep. Its origin is where it sits, and it rises along z.
+@derive(std.Json)
+struct Take { name: str, folder: str, step: str }
+
+/// Where the program of a design finds the library parts that were put into it.
+fn placed_file(design: str) -> str { "$FOLDER/$design.placed" }
+
+fn tell_program(design: str) needs { std.sys.Fs, sql.Db } fails { sql.Error, std.json.Bad, std.sys.IoError } {
+    let list = library.list_for(design)?
+    std.sys.Fs.write_atomic(placed_file(design), std.bytes.of_str(if list == "" { "[]" } else { list }))?
+}
+
+fn point(x: Vec<f64>) -> bw.solid.V3 fails { library.Error } {
+    if x.len() != 3 { fail library.Error.Refused { why: "a place has to be three numbers" } }
+    bw.solid.v3(x[0], x[1], x[2])
+}
+
+/// One part of the design as it is now, as STEP: the program of the design writes it.
+fn step_of_part(design: str, part: str) -> str needs { std.sys.Fs, std.sys.Process } fails { library.Error, std.sys.IoError, std.Malformed } {
+    let file = "$FOLDER/$design.part.step"
+    let args = asked_of(design, file)
+    for a in ["--step", "--part", part.clone()] { args.push(a.clone()) }
+    if ran("$FOLDER/$design", args) is .Err(why) { fail library.Error.Refused { why } }
+    std.sys.Fs.read_text(file)?
+}
+
+fn as_json(text: str) -> Answer { Answer { kind: "application/json", body: std.bytes.of_str(text) } }
+
+/// Does what the page asked for. What the library refuses comes back as 409 with the reason in words.
+fn from_library(path: str, body: Vec<u8>, design: str, shown: std.sync.Mutex<Shown>) -> Answer needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, sql.Db } {
+    let sent = std.text.from_utf8_lossy(body)
+    try {
+        match path {
+            "/library/parts" => as_json(std.json.encode(library.items()?))
+            "/library/place" => {
+                let name = library.place(design, std.json.decode<library.Order>(sent)?)?
+                draw_again(design, shown)?
+                as_json(std.json.encode(Name { name }))
+            }
+            "/library/remove" => {
+                let order = library.remove(design, std.json.decode<Name>(sent)?.name)?
+                draw_again(design, shown)?
+                as_json(std.json.encode(order))
+            }
+            "/library/keep" => {
+                let k = std.json.decode<Keep>(sent)?
+                let c = point(k.colour)?
+                as_json(std.json.encode(library.keep(k.name, k.folder, step_of_part(design, k.part)?, bw.show.Seat { at: point(k.at)?, out: point(k.out)? }, (c.x, c.y, c.z), k.finish)?))
+            }
+            "/library/take" => {
+                let t = std.json.decode<Take>(sent)?
+                as_json(std.json.encode(library.keep(t.name, t.folder, t.step, bw.show.Seat { at: bw.solid.ORIGIN, out: bw.solid.V3.Z })?))
+            }
+            "/library/delete" => {
+                library.drop(std.json.decode<Number>(sent)?.id)?
+                Answer {}
+            }
+            _ => {
+                let words = path.split("/")
+                if words.len() != 4 { return Answer { status: "404 Not Found" } }
+                let id = std.num.parse_u64(words[3])?.to_i64()
+                match words[2] {
+                    "model" => Answer { kind: "application/octet-stream", body: library.model_of(id)? }
+                    "step" => Answer { kind: "model/step", body: std.bytes.of_str(library.step_of(id)?) }
+                    _ => Answer { status: "404 Not Found" }
+                }
+            }
+        }
+    } catch {
+        library.Error.Refused { why } => Answer { status: "409 Conflict", body: std.bytes.of_str(why) }
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => Answer { status: "409 Conflict", body: std.bytes.of_str(message) }
+        std.json.Bad { .. } => Answer { status: "400 Bad Request" }
+        std.sys.IoError { path, .. } => unusable("cannot read or write $path")
+        std.Malformed { .. } | std.Overflow { .. } => Answer { status: "400 Bad Request" }
+        bw.solid.Error.Empty => unusable("that part has no body")
+        sql.Error.Busy | sql.Error.Timeout => unusable("another program is writing to the library")
+        sql.Error.Connection | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => unusable("the library file is damaged")
+    }
+}
+
+fn unusable(why: str) -> Answer { Answer { status: "500 Internal Server Error", body: std.bytes.of_str(why) } }
+
+fn draw_again(design: str, shown: std.sync.Mutex<Shown>) needs { std.sys.Fs, sql.Db } fails { sql.Error, std.json.Bad, std.sys.IoError } {
+    tell_program(design)?
+    shown.with { mut s => { s.placed += 1 } }
+}

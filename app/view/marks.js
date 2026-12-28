@@ -1,7 +1,7 @@
 // Drawing on the model. Every mark is kept in the original construction frame in millimetres on the part it was put on, so it stays there when the model turns or comes apart.
 const ink = $('ink'), brush = ink.getContext('2d'), note = $('note');
 const REACH = 9;
-let tool = 'turn', colour = '#ff4d4f', marks = [], past = [], future = [], live = null, space = false, restored = false;
+let tool = 'turn', colour = '#ff4d4f', marks = [], live = null, space = false, restored = false;
 
 // ---- between the screen and the model
 function toScreen(p, r = rig()) {
@@ -72,14 +72,12 @@ painted.push(() => {
 
 // ---- the list of marks
 const shelf = () => `marks ${document.title}`;
-function set(next) { past.push(marks); future = []; marks = next; keep(); }
+function set(next) { const before = marks; done({ undo() { marks = before; keep(); }, redo() { marks = next; keep(); } }); marks = next; keep(); }
 function keep() { try { localStorage.setItem(shelf(), JSON.stringify(marks)); } catch { /* Without storage they last until the page closes. */ } show(); draw(); sendSoon(); }
-function undo() { if (past.length) { future.push(marks); marks = past.pop(); keep(); } }
-function redo() { if (future.length) { past.push(marks); marks = future.pop(); keep(); } }
 function show() {
   for (const b of document.querySelectorAll('[data-tool]')) b.setAttribute('aria-pressed', b.dataset.tool === tool);
   for (const b of document.querySelectorAll('[data-colour]')) b.setAttribute('aria-pressed', b.dataset.colour === colour);
-  $('undo').disabled = !past.length; $('clear').disabled = !marks.length;
+  $('clear').disabled = !marks.length;
   ink.style.pointerEvents = tool === 'turn' ? 'none' : 'auto';
   ink.style.cursor = tool === 'text' ? 'text' : 'crosshair';
 }
@@ -179,10 +177,10 @@ const KEYS = { v: 'turn', p: 'pen', o: 'circle', a: 'arrow', t: 'text', e: 'eras
 for (const b of document.querySelectorAll('[data-tool]')) b.onclick = () => choose(b.dataset.tool);
 for (const b of document.querySelectorAll('[data-colour]')) b.onclick = () => { colour = b.dataset.colour; if (tool === 'turn') tool = 'pen'; show(); };
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => { [cam.turn, cam.tilt] = JSON.parse(b.dataset.view); fit(); draw(); };
-$('undo').onclick = undo; $('clear').onclick = () => set([]);
+$('clear').onclick = () => set([]);
 addEventListener('keydown', e => {
   if (e.key === ' ') { space = true; if (e.target === document.body) e.preventDefault(); return; }
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); return again(e.shiftKey); }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === 'Escape') choose('turn'); else if (KEYS[e.key]) choose(KEYS[e.key]);
 });
