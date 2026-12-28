@@ -16,7 +16,7 @@ Parts are Blood programs in `app/` that call the engine.
 
 | Package | Path | Capabilities | Role |
 | --- | --- | --- | --- |
-| `bw.math` | `pkg/math` | `caps: []` | Layer 0: `Vec2`/`Vec3`/`Mat3`/`Aabb`, Shewchuk adaptive exact predicates (`orient2d`, `orient3d`), dense & SPD CG linear solvers |
+| `bw.math` | `pkg/math` | `caps: []` | Layer 0: `Vec2`/`Vec3`/`Mat3`/`Aabb`, Shewchuk adaptive exact predicates (`orient2d`, `orient3d`), dense, SPD CG and layered parallel linear solvers |
 | `bw.solid` | `pkg/solid` | `caps: []` | Solids that remember their true surfaces: `shape/` builds them, `cut/` joins, cuts and intersects them, `check/` measures walls, clearance, passages, insertion and sections, `draw/` renders them |
 | `bw.step` | `pkg/step` | `caps: []` | Turns the facets of a `bw.solid` solid back into true faces and curves, writes parts and coloured assemblies as STEP AP214, and reads STEP files |
 | `bw.blend` | `pkg/blend` | `caps: []` | Rolling-ball fillets, and chamfers, on edges named by their two faces |

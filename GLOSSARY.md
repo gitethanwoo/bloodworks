@@ -45,6 +45,7 @@
 - `Inertia` — Tensor entries in g·mm², the mixed ones with the minus sign
 - `BeamSection` — Area, second moment and furthest fibre of a cut through a beam
 - `TetMesh` — A solid filled with tetrahedra: what the mesher makes and the stress solver takes
+- `Field` — How long the edges of a mesh may be at each place
 - `TetMesh.Quality` — How well shaped the tetrahedra of a mesh are: their least and greatest angle and worst aspect ratio
 - `Middle` — The point halfway along a curved edge of a tetrahedron, on the true surface
 - `openness` — How far a tetrahedron is from folding: 1 when straight, 0 or less when it folds
@@ -69,6 +70,8 @@
 - `StressResult` — Displacement, `Stress` and reactions at every node, with each largest value as a `Peak`
 - `Stress` — The six pulls and shears at a point; `Principal` has the three without shear
 - `Sparse` — Symmetric matrix that stores only what is not zero
+- `BlockMatrix` — A `Sparse` matrix in blocks of three by three, one for each pair of nodes
+- `LayerPlan` — How the unknowns of a stiffness matrix hang together, for making its coarser layers
 - `Eigen` — Eigenvalues and eigenvectors of a small symmetric matrix
 - `TopologyReport` — Corners, edges and faces of a `Brep`, and whether they close up; belongs to `bw`
 - `CantileverFemResult` — Multi-element Euler-Bernoulli FEM result cross-checked against Roark's beam theory

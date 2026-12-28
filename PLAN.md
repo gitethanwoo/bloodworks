@@ -70,7 +70,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 
 - [ ] **Exact mass properties & inertia tensor** on `bw.solid.Solid` (verified against SolidWorks mass properties `< 1e-5` on complex curved/hollow sconce parts).
 - [x] **Watertight surface → 3D tetrahedral mesher** (constrained Delaunay / advancing-front tet mesh with quality/aspect-ratio guards, pure Blood `caps: []`).
-- [ ] **Sparse linear algebra (`bw.math`):** CSR sparse matrix storage + Jacobi / Incomplete Cholesky Preconditioned Conjugate Gradient (`PCG`) + sparse Cholesky for fast 10k–100k DOF solves.
+- [x] **Sparse linear algebra (`bw.math`):** sparse matrices and conjugate gradients guided by coarser layers of the same problem. 1.8 million unknowns take 31 steps, so incomplete and sparse Cholesky were not needed.
 - [x] **3D linear-elastic FEM solver (`bw.fea`):**
   - [x] 4-node (TET4) and 10-node quadratic (TET10) tetrahedral elements (essential to avoid shear locking in bending).
   - [x] Boundary conditions specified via **semantic surface selectors** (`Surface.name` — e.g. fixed on `"bracket.web_back"`, bearing/distributed load on `"bracket.flange_top"`).
@@ -101,7 +101,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 **Exit Gate (M2 Artifact — Two-Piece Bolted Clamping Enclosure):**
 - Multi-part enclosure with alignment lip, heat-set inserts, PCB standoffs, counterbored bolts, and fillets — compiled for **both** FDM (`PETG-CF`) and 3-axis CNC (`6061-T6`) from one Blood source.
 - Zero interference across worst-case `±0.15 mm` tolerance stack, all DFM checks `CLEAN`, STEP passes SolidWorks `Import Diagnostics` with `0` faults.
-- **Status:** built as `app/enclosure`, and both versions pass their own checks. Open CASCADE 8 reads the STEP files as valid solids and finds only the overlaps that are meant: inserts, threads and the clamped cable. Still open: the SolidWorks import. The peak stress of the printed lid lies at a sharp seat edge and does not settle (safety factor 3.8, then 2.7 on a finer mesh); away from the screws it does (13).
+- **Status:** built as `app/enclosure`, and both versions pass their own checks. Open CASCADE 8 reads the STEP files as valid solids and finds only the overlaps that are meant: inserts, threads and the clamped cable. Still open: the SolidWorks import. The peak stress of the printed lid lies at a sharp seat edge and does not settle (safety factor 4.0, then 3.0 on a finer mesh, and 2.8 to 3.6 on others); away from the screws it does (13).
 
 ---
 
