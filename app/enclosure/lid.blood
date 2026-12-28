@@ -1,0 +1,117 @@
+/// The lid: a plate with tongues that find their place inside the base, sunk holes for the screws, and a channel that presses
+/// on the cable.
+namespace enclosure
+
+pub fn lid(p: Params) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let plate = with_tongues(p, plate(p)?)?
+    if p.lid_hollow > 0.0 {
+        let (rx, ry) = p.hollow_room()
+        let hollow = bw.solid.Sketch.rect(width: 2.0 * rx, depth: 2.0 * ry, corner: p.inner)
+            .extrude(height: p.lid_hollow + 1.0, at: bw.solid.v3(0.0, 0.0, p.joint() - 1.0), name: "lid hollow", facets: .Over)?
+        plate = plate.cut(hollow)?
+    }
+    for at in four(p.screw_x, p.screw_y, 0.0) { plate = plate.cut(sunk_hole(p)?.moved(at)?)? }
+    plate.cut(cable_press(p)?)?
+}
+
+/// Half the size of the hollow in the lid: it stays clear of the posts below and of the feet of the tongues.
+fn Params.hollow_room(p: Params) -> (f64, f64) {
+    let (_, ry) = p.room()
+    (p.screw_x - p.post - p.inner, ry - p.lip_gap - p.lip - 2.0 * p.foot)
+}
+
+/// The plate, with its upright edges rounded as on the base. The rim at the top is bevelled for the printer, which starts
+/// with it on the bed, and rounded for the mill.
+fn plate(p: Params) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let block = bw.solid.Solid.block(width: p.length, depth: p.width, height: p.lid, at: bw.solid.v3(0.0, 0.0, p.joint()), name: "lid")?
+    let edges: Vec<(str, str)> = [("lid +x side", "lid +y side"), ("lid +y side", "lid -x side"), ("lid -x side", "lid -y side"), ("lid -y side", "lid +x side")]
+    let round = bw.blend.fillet(block, edges: edges, radius: p.corner, name: "corners")?
+    match p.process {
+        .Print => bw.blend.chamfer(round, edges: [("lid top", "lid +x side")], width: p.rim, name: "rim")?
+        .Mill => bw.blend.fillet(round, edges: [("lid top", "lid +x side")], radius: p.rim, name: "rim")?
+    }
+}
+
+/// A tongue hangs beside a wall of the base. `out` points to that wall, `off` is how far from the middle of the box its outer side
+/// is that way, and `middle` and `long` are where it lies along the wall.
+@derive(Copy)
+struct Tongue { out: bw.solid.V3, off: f64, middle: f64, long: f64 }
+
+/// One at each long side, one at the end without a cable and two beside the cable. Between them they leave room for the posts.
+fn Params.tongues(p: Params) -> Vec<Tongue> {
+    let (rx, ry) = p.room()
+    let free = p.inner + p.lip_end
+    let (x, y) = (p.screw_x - p.post - free, p.screw_y - p.post - free)
+    let low = 0.5 * p.cable_post_width + free
+    let (left, right) = (bw.solid.V3.X.scale(-1.0), bw.solid.V3.X)
+    [
+        Tongue { out: bw.solid.V3.Y, off: ry - p.lip_gap, middle: 0.0, long: 2.0 * x }
+        Tongue { out: bw.solid.V3.Y.scale(-1.0), off: ry - p.lip_gap, middle: 0.0, long: 2.0 * x }
+        Tongue { out: left, off: rx - p.lip_gap, middle: 0.0, long: 2.0 * y }
+        Tongue { out: right, off: rx - p.lip_gap, middle: 0.5 * (low + y), long: y - low }
+        Tongue { out: right, off: rx - p.lip_gap, middle: -0.5 * (low + y), long: y - low }
+    ]
+}
+
+/// The outline is drawn across the tongue, so that only its inner side gets a foot: outside is the wall of the base. The foot is a bevel,
+/// because a rounding that is cut off square at its end runs out to nothing there, and no mesh fits into that.
+fn with_tongues(p: Params, move plate: bw.solid.Solid) -> bw.solid.Solid fails { bw.solid.Error } {
+    let (tip, foot, high) = (p.joint() - p.lip_depth, p.joint(), p.joint() + BITE)
+    for t in p.tongues() {
+        let (a, b) = (t.off - p.lip, t.off)
+        let (f, e) = (p.foot, p.lip_lead)
+        // Drawn for a wall towards +x, extruded along y from -long / 2, then turned to its wall.
+        let one = bw.solid.Sketch.start(b, high)
+            .line(b, tip + e, name: "outside")
+            .line(b - e, tip, name: "lead")
+            .line(a + e, tip, name: "tip")
+            .line(a, tip + e, name: "lead")
+            .line(a, foot - f, name: "inside")
+            .line(a - f, foot, name: "foot")
+            .line(a - f, high, name: "root")
+            .line(b, high, name: "root")
+            .extrude(height: t.long, at: bw.solid.v3(0.0, 0.0, 0.0), axis: bw.solid.V3.Y, centred: true, name: "tongue")?
+        let turn = t.out.y.atan2(t.out.x) * 180.0 / std.f64.PI
+        plate = plate.join(one.rotated(degrees: turn)?.moved(bw.solid.V3.Z.cross(t.out).scale(t.middle))?)?
+    }
+    plate
+}
+
+/// What is cut out for one lid screw, about the z axis. A printed seat hangs over the hole below it, so the hole starts as a
+/// slot, then a square, then an octagon, each one layer high: every layer is then a bridge between two sides that are there.
+fn sunk_hole(p: Params) -> bw.solid.Solid fails { bw.solid.Error } {
+    let (r, wide, seat) = (0.5 * p.screw_hole, 0.5 * p.sink_width, p.seat())
+    let (low, high) = (p.joint() - 1.0, p.height + 1.0)
+    if p.process == .Mill {
+        // The cutter leaves a small rounding at the floor.
+        return bw.solid.Sketch.start(0.0, low).line(r, low, name: "low").line(r, seat, name: "wall").line(wide, seat, name: "seat", round: SEAT_ROUND)
+            .line(wide, high, name: "sink").line(0.0, high, name: "high").revolve(name: "lid hole", facets: .Over)?
+    }
+    let out = bw.solid.Solid.cylinder(radius: r, height: seat - low, at: bw.solid.v3(0.0, 0.0, low), name: "lid hole wall", facets: .Over)?
+    let k = (r + STEP) * (std.f64.PI / 8.0).tan()
+    let f = r + STEP
+    let eight = bw.solid.Sketch.start(f, 0.0 - k).line(f, k).line(k, f).line(0.0 - k, f).line(0.0 - f, k).line(0.0 - f, 0.0 - k).line(0.0 - k, 0.0 - f).line(k, 0.0 - f)
+        .extrude(height: 3.0 * p.layer, at: bw.solid.v3(0.0, 0.0, seat - 3.0 * p.layer), name: "lid hole octagon")?
+    let side = 2.0 * f
+    let square = bw.solid.Solid.block(width: side, depth: side, height: 2.0 * p.layer, at: bw.solid.v3(0.0, 0.0, seat - 2.0 * p.layer), name: "lid hole square")?
+    let round = bw.solid.Solid.cylinder(radius: wide, height: high - seat + p.layer, at: bw.solid.v3(0.0, 0.0, seat - p.layer), name: "lid hole sink", facets: .Over)?
+    let slot = bw.solid.Solid.block(width: side, depth: 3.0 * wide, height: 2.0 * p.layer, at: bw.solid.v3(0.0, 0.0, seat - p.layer), name: "lid hole slot")?.common(round)?
+    let sink = bw.solid.Solid.cylinder(radius: wide, height: high - seat, at: bw.solid.v3(0.0, 0.0, seat - 0.0), name: "lid hole sink", facets: .Over)?
+    out.join(eight)?.join(square)?.join(slot)?.join(sink)?
+}
+
+/// The openings with straight sides are this much wider than the round hole below them, so that they do not just touch it.
+const STEP: f64 = 0.15
+const SEAT_ROUND: f64 = 0.3
+
+/// A bar with a round end, lying along the cable, that reaches a little into the underside of the lid.
+fn cable_press(p: Params) -> bw.solid.Solid fails { bw.solid.Error } {
+    let (rx, _) = p.room()
+    let r = 0.5 * p.cable_channel
+    let from = rx - p.cable_post - CABLE_FREE
+    bw.solid.Sketch.start(0.0, from).arc((r * 0.5f64.sqrt(), from + r - r * 0.5f64.sqrt()), (r, from + r), name: "end").line(r, 0.5 * p.length + 1.0, name: "roof").line(0.0, 0.5 * p.length + 1.0, name: "out")
+        .revolve(at: bw.solid.v3(0.0, 0.0, p.joint() + p.cable_in_lid - r), axis: bw.solid.V3.X, name: "cable press", facets: .Over)?
+}
+
+/// The lid stays off the cable this far behind the post, so that it can bend down to the board.
+const CABLE_FREE: f64 = 5.0
