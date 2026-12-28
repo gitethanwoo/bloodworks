@@ -1,0 +1,283 @@
+/// Surfaces that a curve sweeps, along a line or about an axis. As splines with weights they are exact, so they are known for
+/// the plain surface they may be, or followed by a patch, as every other spline is.
+namespace bw.step
+
+/// The curve that is swept, as far as the file says where it starts and ends. `ahead` when it runs the way the file means.
+struct Outline { track: Track, ahead: bool, ends: Option<(f64, f64)> }
+
+fn is_swept(name: str) -> bool { name == "SURFACE_OF_LINEAR_EXTRUSION" || name == "SURFACE_OF_REVOLUTION" }
+
+/// A swept surface, and whether the engine takes it to face the way the file does. `seen` are points on the edges of its face:
+/// what is swept along a line has no end of its own.
+fn Listing.swept(l: Listing, id: u64, u: Units, face: u64, seen: Vec<bw.solid.V3>) -> (bw.solid.SurfaceKind, Option<bw.solid.Patch>, bool) fails { ReadError } {
+    let o = l.outline(l.ref_(id, 1)?, u)?
+    let name = l.name(id)
+    let sheet: Option<Sheeting> = .None
+    if name == "SURFACE_OF_REVOLUTION" {
+        let on = l.ref_(id, 2)?
+        l.want(on, "AXIS1_PLACEMENT")?
+        let a = Spindle { at: l.point(l.ref_(on, 1)?, u)?, z: if l.optional(on, 2)? is .Some(d) { l.direction(d)? } else { bw.solid.V3.Z } }
+        if o.track is .Line { at, way } {
+            match a.turned_line(at, if o.ahead { way } else { way.scale(-1.0) }, o.ends, seen) {
+                .Known { kind, same } => return (kind, .None, same)
+                .Skew { from, to } => o.ends = .Some((from, to))
+                .Wrong { why } => fail l.unfit(id, face, why)
+            }
+        }
+        let c = match a.turned_part(o) {
+            .Ok(c) => c
+            .Err(Unclear { why }) => fail l.unfit(id, face, why)
+        }
+        if a.is_crossed(c) { fail l.unfit(id, face, "whose curve crosses the axis") }
+        sheet = .Some(a.about_it(c))
+    } else {
+        let along = l.ref_(id, 2)?
+        l.want(along, "VECTOR")?
+        let d = l.direction(l.ref_(along, 1)?)?
+        if o.track is .Line { at, way } {
+            let normal = way.cross(d)
+            if normal.length() < 1e-9 { fail l.unfit(id, face, "whose line runs along itself") }
+            normal = normal.unit().scale(if o.ahead { 1.0 } else { -1.0 })
+            return (.Plane { normal, offset: normal.dot(at) }, .None, true)
+        }
+        let c = match o.pushed_part(d, seen) {
+            .Ok(c) => c
+            .Err(Unclear { why }) => fail l.unfit(id, face, why)
+        }
+        let (low, high): (f64, f64) = (1e300, -1e300)
+        for h in c.net {
+            low = low.min(h.p.dot(d) / h.w)
+            high = high.max(h.p.dot(d) / h.w)
+        }
+        let (from, to): (f64, f64) = (1e300, -1e300)
+        for p in seen {
+            from = from.min(p.dot(d) - high)
+            to = to.max(p.dot(d) - low)
+        }
+        if !(to > from) { fail l.unfit(id, face, "without an edge that says how far it goes") }
+        let net: Vec<Heavy> = []
+        for h in c.net { for t in [from, to] { net.push(Heavy { p: h.p.add(d.scale(t * h.w)), w: h.w }) } }
+        let weighted = false
+        for h in c.net { if h.w != c.net[0].w { weighted = true } }
+        sheet = .Some(Sheeting { u: c.along, v: Knots { degree: 1, knots: [from, from, to, to] }, net, weighted })
+    }
+    let .Some(s) = sheet else { fail l.unfit(id, face, "without a surface") }
+    if s.plain() is .Some((kind, same)) { return (kind, .None, same) }
+    (.Free, .Some(l.patch_of(s, face)?), true)
+}
+
+fn Listing.unfit(l: Listing, id: u64, face: u64, why: str) -> ReadError { l.fault(face, "it lies on a ${l.name(id)} $why") }
+
+/// The swept curve. One that is cut out of another says where it starts and ends.
+fn Listing.outline(l: Listing, id: u64, u: Units) -> Outline fails { ReadError } {
+    let (track, ahead) = l.track(id, u)?
+    let at = id
+    while l.name(at) == "SURFACE_CURVE" || l.name(at) == "SEAM_CURVE" || l.name(at) == "INTERSECTION_CURVE" { at = l.ref_(at, 1)? }
+    if l.name(at) != "TRIMMED_CURVE" { return Outline { track, ahead, ends: .None } }
+    let a = l.cut_end(at, 2, track, u)?
+    let b = l.cut_end(at, 3, track, u)?
+    let (from, to) = if ahead { (a, b) } else { (b, a) }
+    if track.turn() is .Some(turn) { if to <= from { to += turn } }
+    if !(to > from) { fail l.fault(at, "a cut of a curve that ends before it starts") }
+    Outline { track, ahead, ends: .Some((from, to)) }
+}
+
+/// Where a curve is cut: at a point, or at a number.
+fn Listing.cut_end(l: Listing, id: u64, k: u64, track: Track, u: Units) -> f64 fails { ReadError } {
+    let number: Option<f64> = .None
+    for v in l.list(id, k)? {
+        if v is .Ref(p) { return track.where_is(l.point(p, u)?) }
+        if plain_number(v) is .Some(x) { number = .Some(x) }
+    }
+    let x = number ?? { fail l.fault(id, "a cut of a curve that does not say where") }
+    match track {
+        // A line counts in lengths of its vector.
+        .Line { .. } => {
+            let basis = l.ref_(id, 1)?
+            l.want(basis, "LINE")?
+            x * l.number(l.ref_(basis, 2)?, 2)? * u.mm
+        }
+        .Round { .. } => x * u.rad
+        _ => x
+    }
+}
+
+/// Why a swept curve cannot be used.
+struct Unclear { why: str }
+
+/// The part of a curve to push along `d`. Where the file does not say, the edges of the face do.
+fn Outline.pushed_part(o: Outline, d: bw.solid.V3, seen: Vec<bw.solid.V3>) -> Result<Spline, Unclear> {
+    if o.track is .Free(_) { return .Ok(o.part(0.0, 0.0)) }
+    let (centre, normal) = match o.track {
+        .Round { centre, x, y } | .Hyperbola { centre, x, y } => (centre, x.cross(y).unit())
+        .Parabola { tip, x, y } => (tip, x.cross(y).unit())
+        _ => (bw.solid.ORIGIN, d)
+    }
+    let steep = normal.dot(d)
+    if steep.abs() < 1e-6 { return .Err(Unclear { why: "whose curve stays in its own plane" }) }
+    if o.ends is .Some((a, b)) { return .Ok(o.part(a, b)) }
+    if o.track is .Round { .. } { return .Ok(o.part(0.0, std.f64.TAU)) }
+    let (a, b): (f64, f64) = (1e300, -1e300)
+    for p in seen {
+        let t = o.track.where_is(p.sub(d.scale(p.sub(centre).dot(normal) / steep)))
+        a = a.min(t)
+        b = b.max(t)
+    }
+    if b > a { .Ok(o.part(a, b)) } else { .Err(Unclear { why: "without an edge that says how far it goes" }) }
+}
+
+/// A stretch of the curve as a spline, the way the file means it to run. A spline is taken whole.
+fn Outline.part(o: Outline, a: f64, b: f64) -> Spline {
+    let net: Vec<Heavy> = []
+    let joints: Vec<f64> = [a, b]
+    let degree: u64 = 2
+    match o.track {
+        .Line { at, way } => {
+            degree = 1
+            for t in [a, b] { net.push(Heavy { p: at.add(way.scale(t)), w: 1.0 }) }
+        }
+        .Round { centre, x, y } => {
+            // A circle is exact in arcs of a quarter turn at most.
+            let n = ((b - a) / (std.f64.PI * 0.5) - 1e-9).ceil().max(1.0)
+            let half = (b - a) / n * 0.5
+            joints = [a + 2.0 * half * k.to_f64() for k in 0..n.to_u64() + 1]
+            for k in 0..2 * n.to_u64() + 1 {
+                let (s, c) = (a + half * k.to_f64()).sin_cos()
+                let w = if k % 2 == 1 { half.cos() } else { 1.0 }
+                net.push(Heavy { p: centre.scale(w).add(x.scale(c)).add(y.scale(s)), w })
+            }
+            if b - a > std.f64.TAU - 1e-9 { net[net.len() - 1] = net[0] }
+        }
+        .Parabola { tip, x, y } => for (s, t) in [(a, a), (a, b), (b, b)] { net.push(Heavy { p: tip.add(x.scale(s * t)).add(y.scale(s + t)), w: 1.0 }) }
+        .Hyperbola { centre, x, y } => {
+            for (t, w) in [(a, 1.0f64), ((a + b) * 0.5, ((b - a) * 0.5).cosh()), (b, 1.0)] {
+                net.push(Heavy { p: centre.scale(w).add(x.scale(t.cosh())).add(y.scale(t.sinh())), w })
+            }
+        }
+        .Free(s) => {
+            if o.ahead { return s.clone() }
+            let knots: Vec<f64> = [0.0 - x for x in s.along.knots]
+            knots.reverse()
+            let back = s.net.clone()
+            back.reverse()
+            return Spline { along: Knots { degree: s.along.degree, knots }, net: back }
+        }
+    }
+    if !o.ahead {
+        net.reverse()
+        joints = [a + b - x for x in joints]
+        joints.reverse()
+    }
+    let knots: Vec<f64> = [joints[0]]
+    for x in joints { for _ in 0..degree { knots.push(x) } }
+    knots.push(joints[joints.len() - 1])
+    Spline { along: Knots { degree, knots }, net }
+}
+
+/// What a curve is turned about.
+@derive(Copy)
+struct Spindle { at: bw.solid.V3, z: bw.solid.V3 }
+
+/// What a line sweeps when it is turned.
+enum Turned {
+    Known { kind: bw.solid.SurfaceKind, same: bool }
+    /// The line passes the axis at a slant. This is the part of it that the face needs.
+    Skew { from: f64, to: f64 }
+    Wrong { why: str }
+}
+
+/// A line turned about the axis. `way` is where the file has it run.
+fn Spindle.turned_line(a: Spindle, at: bw.solid.V3, way: bw.solid.V3, ends: Option<(f64, f64)>, seen: Vec<bw.solid.V3>) -> Turned {
+    let (_, far, _) = about(a.at, a.z, at)
+    let up = way.dot(a.z)
+    let side = way.cross(a.z)
+    if side.length() < 1e-9 {
+        if far < 1e-9 { return .Wrong { why: "whose line is the axis" } }
+        return .Known { kind: .Cylinder { origin: a.at, axis: a.z, radius: far }, same: up > 0.0 }
+    }
+    // The file's surface faces to z × r × way, where r leads from the axis to the line.
+    if up.abs() < 1e-9 {
+        // On which side of the axis the line is meant, its cut says, or otherwise its own point. If that is wrong the face has no end.
+        let r = if ends is .Some((s, t)) { at.add(way.scale((s + t) * 0.5)).sub(a.at) } else { at.sub(a.at) }
+        let out = r.dot(way)
+        return .Known { kind: .Plane { normal: a.z, offset: a.z.dot(at) }, same: if out.abs() < 1e-9 { false } else { out < 0.0 } }
+    }
+    let (from, to): (f64, f64) = (1e300, -1e300)
+    for p in seen {
+        let t = p.sub(at).dot(a.z) / up
+        from = from.min(t)
+        to = to.max(t)
+    }
+    if !(to > from) { return .Wrong { why: "without an edge that says how far it goes" } }
+    if at.sub(a.at).dot(side.unit()).abs() > 1e-6 { return .Skew { from, to } }
+    // It meets the axis, where the cone has its tip.
+    let level = way.sub(a.z.scale(up))
+    let tip = 0.0 - at.sub(a.at).dot(level) / level.dot(level)
+    if from < tip - 1e-6 && to > tip + 1e-6 { return .Wrong { why: "that goes on beyond the tip of its cone" } }
+    let after = (from + to) * 0.5 > tip
+    let apex = a.at.add(a.z.scale(at.add(way.scale(tip)).sub(a.at).dot(a.z)))
+    let rising = (up > 0.0) == after
+    // Out from the axis along the line, it faces as z × out × way does.
+    let out = level.scale(if after { 1.0 } else { -1.0 })
+    let faces = a.z.cross(out).cross(way)
+    .Known { kind: .Cone { apex, axis: if rising { a.z } else { a.z.scale(-1.0) }, slope: level.length() / up.abs() }, same: faces.dot(out) > 0.0 }
+}
+
+/// The part of a curve to turn about the axis, all on one side of it.
+fn Spindle.turned_part(a: Spindle, o: Outline) -> Result<Spline, Unclear> {
+    if o.ends is .Some((from, to)) { return .Ok(o.part(from, to)) }
+    match o.track {
+        .Free(_) => .Ok(o.part(0.0, 0.0))
+        .Round { centre, x, y } => {
+            let normal = x.cross(y).unit()
+            let (_, far, out) = about(a.at, a.z, centre)
+            // How far it reaches towards the axis and away from it, when it lies in one plane with it.
+            let (c, s) = (x.dot(out), y.dot(out))
+            let reach = c.hypot(s)
+            if normal.dot(a.z).abs() > 1e-9 || centre.sub(a.at).dot(normal).abs() > 1e-6 { return .Ok(o.part(0.0, std.f64.TAU)) }
+            if far < 1e-6 { return .Err(Unclear { why: "that does not say which half of its curve is meant" }) }
+            if far > reach { return .Ok(o.part(0.0, std.f64.TAU)) }
+            // The larger part. A face on the other one is then off its surface.
+            let (middle, half) = (s.atan2(c), (0.0 - far / reach).acos())
+            .Ok(o.part(middle - half, middle + half))
+        }
+        _ => .Err(Unclear { why: "that does not say where its curve ends" })
+    }
+}
+
+/// Whether a curve in one plane with the axis goes from one side of it to the other.
+fn Spindle.is_crossed(a: Spindle, c: Spline) -> bool {
+    let joints = c.along.joints()
+    let arms: Vec<bw.solid.V3> = []
+    let long: u64 = 0
+    for k in 1..joints.len() {
+        for m in 0..17 {
+            let (_, r, out) = about(a.at, a.z, c.at(joints[k - 1] + (joints[k] - joints[k - 1]) * m.to_f64() / 16.0))
+            arms.push(out.scale(r))
+            if r > arms[long].length() { long = arms.len() - 1 }
+        }
+    }
+    let out = arms[long].unit()
+    let crossed = false
+    for r in arms {
+        if r.sub(out.scale(r.dot(out))).length() > 1e-6 { return false }
+        if r.dot(out) < -1e-6 { crossed = true }
+    }
+    crossed
+}
+
+/// The surface of a full turn: u is the angle and v runs along the curve.
+fn Spindle.about_it(a: Spindle, c: Spline) -> Sheeting {
+    let around: [(f64, f64); 9] = [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0), (-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (1.0, 0.0)]
+    let net: Vec<Heavy> = []
+    for k in 0..9 {
+        let w: f64 = if k % 2 == 1 { 0.5f64.sqrt() } else { 1.0 }
+        for h in c.net {
+            let q = h.p.scale(1.0 / h.w)
+            let (up, r, out) = about(a.at, a.z, q)
+            let p = a.at.add(a.z.scale(up)).add(out.scale(r * around[k].0)).add(a.z.cross(out).scale(r * around[k].1))
+            net.push(Heavy { p: p.scale(h.w * w), w: h.w * w })
+        }
+    }
+    Sheeting { u: Knots { degree: 2, knots: [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0] }, v: c.along.clone(), net, weighted: true }
+}
