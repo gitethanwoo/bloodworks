@@ -20,10 +20,11 @@ blood build bw.main -o ./target/bw
 
 1. **Strict package DAG (never import upward):**
    `bw.math` → `bw.geom` → `{ bw.dfm, bw.fea, bw.io }` → `bw` (CLI & oracle)
-   `bw.solid` → `bw.step` → `sconce`. New parts go in `app/` and use `bw.solid`, not `bw.geom`.
+   `bw.solid` → `bw.step` → `{ bw.blend, sconce }`, `bw.solid` → `bw.tet` → `bw.fea`, `{ bw.math, bw.solid }` → `bw.kin`.
+   New parts go in `app/` and use `bw.solid`, not `bw.geom`.
    Verify with `blood map --deps`.
 2. **Pure kernel packages (`caps: []`):**
-   `bw.math`, `bw.geom`, `bw.solid`, `bw.step`, `bw.dfm`, `bw.fea`, and `bw.io` declare `caps: []` — statically proven zero disk, network, clock, or process I/O. Only the programs in `app/` declare host capabilities (`.Fs`, `.Env`, `.Stdio`, `.Process`).
+   `bw.math`, `bw.geom`, `bw.solid`, `bw.step`, `bw.blend`, `bw.tet`, `bw.kin`, `bw.dfm`, `bw.fea`, and `bw.io` declare `caps: []` — statically proven zero disk, network, clock, or process I/O. Only the programs in `app/` declare host capabilities (`.Fs`, `.Env`, `.Stdio`, `.Process`).
 3. **Hard size caps for agent context hygiene:**
    - **≤ 750 lines** per `.blood` file outside tests (≤ 800 total). Split by capability into a sibling file in the same package.
    - **≤ 25 non-test `.blood` files** per folder; **max folder depth 3**.
