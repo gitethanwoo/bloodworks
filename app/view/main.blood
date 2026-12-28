@@ -1,0 +1,122 @@
+/// Shows a design in the browser and follows its source: every save is compiled, built and drawn.
+namespace view
+
+const USAGE: str = "usage: view DESIGN.show [--port N]\n  Run it at the top of the repository, for example: view sconce.show\n  Then open the address that it prints. Every save of a .blood file is compiled and shown.\n"
+
+/// How often the source is looked at.
+const LOOK: std.time.Duration = std.time.Duration { ns: 40_000_000 }
+const FOLDER: str = "target/view"
+
+/// What the page asks for again and again. `tries` counts the saves that were dealt with and `version` the new models, and `trouble` says why the last save has none.
+@derive(std.Json)
+struct Told { tries: u64 = 0, version: u64 = 0, busy: bool = true, trouble: str = "", compiled_ms: u64 = 0, built_ms: u64 = 0 }
+
+struct Shown { told: Told, model: Vec<u8> }
+
+/// FNV-1a.
+fn mark_of(text: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(text) { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+/// Changes when any source file does. Tests change nothing that is shown.
+fn look_of(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sum: u64 = 0
+    for e in std.sys.Fs.list(folder)? {
+        let path = "$folder/${e.name}"
+        if e.kind == .Dir { sum = sum.wrapping_add(look_of(path)?) } else if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") {
+            let s = std.sys.Fs.stat(path)?
+            sum = sum.wrapping_add(mark_of("$path ${s.modified.ns} ${s.len}"))
+        }
+    }
+    sum
+}
+
+/// Runs a program to its end: how long it took, or what it said when it failed.
+fn ran(program: str, args: Vec<str>) -> Result<u64, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Err("cannot start $program") }
+    if out.status is .Code { code } && code == 0u8 { return .Ok(out.elapsed_ms) }
+    .Err("${out.stdout}${out.stderr}".trim().clone())
+}
+
+/// Compiles and runs the design as it is on the disk now.
+fn renew(compiler: str, design: str, shown: std.sync.Mutex<Shown>) needs { std.sys.Fs, std.sys.Process } {
+    shown.with { mut s => { s.told.busy = true } }
+    let (program, file) = ("$FOLDER/$design", "$FOLDER/$design.model")
+    let trouble = match ran(compiler, ["build", design.clone(), "--release", "-o", program.clone()]) {
+        .Err(why) => why
+        .Ok(compiled_ms) => match ran(program, [file.clone()]) {
+            .Err(why) => why
+            .Ok(built_ms) => {
+                let model = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => [] }
+                shown.with { mut s => {
+                    s.model = model.clone()
+                    s.told.version += 1
+                    s.told.compiled_ms = compiled_ms
+                    s.told.built_ms = built_ms
+                } }
+                ""
+            }
+        }
+    }
+    shown.with { mut s => {
+        s.told.busy = false
+        s.told.tries += 1
+        s.told.trouble = trouble.clone()
+    } }
+}
+
+fn follow(compiler: str, design: str, shown: std.sync.Mutex<Shown>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let last: Option<u64> = .None
+    loop {
+        // A file that goes away while the folder is read is looked at again the next time.
+        let now: Option<u64> = try { .Some(look_of("app")?.wrapping_add(look_of("pkg")?)) } catch { std.sys.IoError { .. } => .None }
+        if now is .Some(_) && now != last {
+            last = now
+            renew(compiler, design, shown)
+        }
+        std.tasks.sleep(LOOK)?
+    }
+}
+
+/// The port to use, if the arguments are ones that the usage allows.
+fn port_of(args: Vec<str>) -> Option<u16> {
+    if args.is_empty() || !args[0].ends_with(".show") { return .None }
+    if args.len() == 1 { return .Some(4177) }
+    if args.len() != 3 || args[1] != "--port" { return .None }
+    let port = std.num.parse_u64(args[2]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if port == 0 || port > 65535 { .None } else { .Some(port.to_u16()) }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let .Some(port) = port_of(args) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    let page = std.sys.Fs.read("app/view/page.html") catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("run it at the top of the repository")
+        return 2
+    } }
+    std.sys.Fs.make_dir_all(FOLDER) catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("cannot write in $FOLDER")
+        return 1
+    } }
+    let compiler = "${std.sys.Env.var("HOME") ?? ""}/.blood/bin/blood"
+    let shown = std.sync.Mutex.new(Shown { told: Told {}, model: [] })
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let follower = fork { follow(compiler, args[0], shown) catch { std.tasks.Cancelled { .. } => std.sys.Stdio.eprintln("the source is no longer followed") } }
+            serve(port, page, shown) catch { std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("port $port is taken; choose another with --port")
+                std.sys.Process.exit(1)
+            } }
+            follower.join()
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move shown)
+    0
+}

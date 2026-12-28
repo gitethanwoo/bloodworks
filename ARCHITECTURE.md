@@ -19,7 +19,8 @@ Packages only use what stands to their left; `blood map --deps` shows it as it i
 
 - `bw.solid` → `bw.step` → `bw.blend`, `bw.shell`, `bw.parts`, `bw.mass`, `bw.reuse`, `bw.io`, and the programs
 - `bw.math`, `bw.solid` → `bw.dfm`, `bw.tet`
-- `bw.solid` → `bw.kin`, `bw.report`
+- `bw.solid` → `bw.kin`, `bw.report`, `bw.show`
+- `bw.show` → the `show` program of a design (`app/sconce/show`), which `app/view` compiles and runs at every save
 - `bw.report` → `bw.mass`, `bw.dfm`, `bw.teeth`, and the programs
 - `bw.parts`, `bw.tet`, `bw.fea` → `bw.teeth`
 - `bw.math`, `bw.solid`, `bw.tet` → `bw.fea`

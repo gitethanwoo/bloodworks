@@ -1,0 +1,67 @@
+/// The page and the model over HTTP, for this computer alone.
+namespace view
+
+/// How long a connection may take to say what it wants. Browsers open some that never do.
+const PATIENCE: u64 = 100_000_000
+const MOST_ASKED: u64 = 16_384
+
+struct Answer { status: str = "200 OK", kind: str = "text/plain", body: Vec<u8> = [] }
+
+/// The path that a request asks for. None unless it is a GET that was sent to this computer by its own name: another website that
+/// points its name here gets nothing.
+fn path_of(request: str, port: u16) -> Option<str> {
+    let lines = request.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[0] != "GET" { return .None }
+    for l in lines {
+        let l = l.lower()
+        if l == "host: localhost:$port" || l == "host: 127.0.0.1:$port" { return .Some(words[1].clone()) }
+    }
+    .None
+}
+
+fn answer(path: str, page: Vec<u8>, shown: std.sync.Mutex<Shown>) -> Answer {
+    match path {
+        "/" => Answer { kind: "text/html; charset=utf-8", body: page.clone() }
+        "/state" => Answer { kind: "application/json", body: shown.with { mut s => std.bytes.of_str(std.json.encode(s.told)) } }
+        "/model" => Answer { kind: "application/octet-stream", body: shown.with { mut s => s.model.clone() } }
+        _ => Answer { status: "404 Not Found" }
+    }
+}
+
+/// Everything up to the empty line, or what came before patience ran out.
+fn asked(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    while got.len() < MOST_ASKED && !std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") {
+        if std.sys.Poll.wait(mut poller, mut ready, .Some(PATIENCE))? == 0 { break }
+        if std.sys.Net.recv_upto(fd, mut got, 4096)? == 0 { break }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+fn attend(fd: std.os.Fd, port: u16, page: Vec<u8>, shown: std.sync.Mutex<Shown>) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let request = asked(fd)?
+    if request.is_empty() { return }
+    let a = if path_of(request, port) is .Some(path) { answer(path, page, shown) } else { Answer { status: "403 Forbidden" } }
+    let head = "HTTP/1.1 ${a.status}\r\nContent-Type: ${a.kind}\r\nContent-Length: ${a.body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(head))?
+    std.sys.Net.send(fd, a.body)?
+}
+
+/// Answers one connection after the other, for ever.
+fn serve(port: u16, page: Vec<u8>, shown: std.sync.Mutex<Shown>) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let home = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }
+    let door = std.sys.Net.listen(home, std.sys.ListenOptions {})?
+    std.sys.Stdio.eprintln("http://localhost:$port")
+    while true {
+        let fd = std.sys.Net.accept(door) catch { std.sys.IoError { .. } => continue }
+        // Someone who hangs up in the middle only misses the answer.
+        attend(fd, port, page, shown) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("a page hung up before its answer") }
+        std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("a connection did not close") }
+    }
+    std.sys.Net.close(move door)?
+}

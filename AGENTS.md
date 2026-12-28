@@ -21,6 +21,7 @@ blood build bw.main -o ./target/bw
 ./target/bw verify part.step --process fdm --json   # CLEAN, or every fault and what would mend it (not strength)
 ./target/bw pick part.step 25,15,2.5                # what is at a point
 ./target/bw compare before.step after.step          # what changed
+blood run view.main --release -- sconce.show        # the design in the browser, new at every save
 ```
 
 ## Where to look

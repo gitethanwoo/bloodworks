@@ -1,0 +1,122 @@
+/// Turns the parts of a design into what a graphics card draws, for the live viewer (app/view).
+///
+/// The bytes are: the length of the heading, the heading as JSON filled up with spaces to a multiple of 4, then for all parts one after
+/// the other the corners (three f32 for the place, four i8 for the direction it faces), the triangles (three u32 each) and the lines
+/// (six f32 each). Everything is little-endian.
+namespace bw.show
+
+/// A part as it is shown. One that is `clear` can be looked through.
+pub struct Piece { pub name: str, pub solid: bw.solid.Solid, pub colour: (f64, f64, f64), pub clear: bool = false }
+
+/// A stretch of triangles that lie on one named surface.
+@derive(std.Json)
+struct Patch { name: str, tris: u64 }
+
+/// `mark` changes when the part does.
+@derive(std.Json)
+struct Entry { name: str, colour: Vec<f64>, clear: bool, corners: u64, tris: u64, lines: u64, mark: str, faces: Vec<Patch> }
+
+@derive(std.Json)
+struct Heading { title: str, parts: Vec<Entry> }
+
+/// The corners, triangles and lines of one part or of several.
+struct Drawn { corners: std.bytes.Bytes, tris: std.bytes.Bytes, lines: std.bytes.Bytes }
+
+fn put(mut b: std.bytes.Bytes, v: bw.solid.V3) { for x in [v.x, v.y, v.z] { b.push_u32_le(x.to_f32().to_bits()) } }
+
+/// The whole design, ready to be sent.
+pub fn pack(title: str, pieces: Vec<Piece>) -> Vec<u8> {
+    let entries: Vec<Entry> = []
+    let drawn = [draw(p.solid) for p in pieces]
+    for k in 0..pieces.len() {
+        let faces: Vec<Patch> = []
+        let sizes = Vec.filled<u64>(pieces[k].solid.faces.len(), 0)
+        for f in pieces[k].solid.face { sizes[f] += 1 }
+        for f in 0..sizes.len() { if sizes[f] > 0 { faces.push(Patch { name: pieces[k].solid.faces[f].name.clone(), tris: sizes[f] }) } }
+        let (r, g, b) = pieces[k].colour
+        entries.push(Entry {
+            name: pieces[k].name.clone(), colour: [r, g, b], clear: pieces[k].clear, corners: drawn[k].corners.len() / 16, tris: drawn[k].tris.len() / 12
+            lines: drawn[k].lines.len() / 24, mark: "${mark_of(drawn[k].corners.view_of()) ^ mark_of(drawn[k].tris.view_of())}", faces
+        })
+    }
+    let heading = std.json.encode(Heading { title: title.clone(), parts: entries })
+    while heading.len() % 4 != 0 { heading.push(" ") }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(heading.len().to_u32())
+    out.push_bytes(std.bytes.of_str(heading))
+    for d in drawn { out.push_bytes(d.corners.view_of()) }
+    for d in drawn { out.push_bytes(d.tris.view_of()) }
+    for d in drawn { out.push_bytes(d.lines.view_of()) }
+    std.bytes.Bytes.into_vec(out)
+}
+
+/// FNV-1a.
+fn mark_of(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+/// Triangles in the order of their faces. Inside a face the corners share one smooth direction, and across its edge they do not.
+fn draw(s: bw.solid.Solid) -> Drawn {
+    let out = Drawn { corners: std.bytes.Bytes.new(), tris: std.bytes.Bytes.new(), lines: std.bytes.Bytes.new() }
+    // Where the triangles of each face start in the new order.
+    let start = Vec.filled<u64>(s.faces.len() + 1, 0)
+    for f in s.face { start[f + 1] += 1 }
+    for f in 0..s.faces.len() { start[f + 1] += start[f] }
+    let order = Vec.filled<u64>(s.tris.len(), 0)
+    let next = start.clone()
+    for t in 0..s.tris.len() {
+        order[next[s.face[t]]] = t
+        next[s.face[t]] += 1
+    }
+    // For each vertex the corner that the face at hand gave it. Corners of earlier faces have lower numbers.
+    let given = Vec.filled<u64>(s.verts.len(), std.u64.MAX)
+    let places: Vec<bw.solid.V3> = []
+    let ways: Vec<bw.solid.V3> = []
+    for f in 0..s.faces.len() {
+        let first = places.len()
+        for k in start[f]..start[f + 1] {
+            let t = s.tris[order[k]]
+            let (a, b, c) = (s.verts[t.a], s.verts[t.b], s.verts[t.c])
+            // As long as the triangle is large, so large ones count for more.
+            let way = b.sub(a).cross(c.sub(a))
+            for v in [t.a, t.b, t.c] {
+                if given[v] == std.u64.MAX || given[v] < first {
+                    given[v] = places.len()
+                    places.push(s.verts[v])
+                    ways.push(bw.solid.ORIGIN)
+                }
+                ways[given[v]] = ways[given[v]].add(way)
+                out.tris.push_u32_le(given[v].to_u32())
+            }
+        }
+    }
+    for k in 0..places.len() {
+        put(mut out.corners, places[k])
+        let n = ways[k].unit()
+        for x in [n.x, n.y, n.z, 0.0] { out.corners.push_byte(((x * 127.0).round().to_i64() & 255).to_u8()) }
+    }
+    out.lines = borders(s)
+    out
+}
+
+/// The edges between two faces.
+fn borders(s: bw.solid.Solid) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // Every edge is kept at its lower vertex until its second triangle comes.
+    let open = Vec.filled<Vec<(u64, u64)>>(s.verts.len(), [])
+    for t in 0..s.tris.len() {
+        let c = s.tris[t]
+        for (a, b) in [(c.a, c.b), (c.b, c.c), (c.c, c.a)] {
+            let (low, high) = if a < b { (a, b) } else { (b, a) }
+            let other: Option<u64> = .None
+            for (end, face) in open[low] { if end == high { other = .Some(face) } }
+            let .Some(face) = other else { open[low].push((high, s.face[t])); continue }
+            if face == s.face[t] { continue }
+            put(mut out, s.verts[a])
+            put(mut out, s.verts[b])
+        }
+    }
+    out
+}

@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bloodworks</title>
+<style>
+  :root { color-scheme: light dark; --back: #e9ebee; --text: #1b1e23; --soft: #5b626d; --panel: #ffffffe6; --bad: #a3261b; }
+  @media (prefers-color-scheme: dark) { :root { --back: #1c1f24; --text: #eceef1; --soft: #a0a7b2; --panel: #2a2e35e6; --bad: #ff9a8d; } }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--back); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #top { position: fixed; top: 16px; left: 20px; pointer-events: none; }
+  h1 { margin: 0; font-size: 17px; font-weight: 600; }
+  #state { color: var(--soft); font-variant-numeric: tabular-nums; }
+  #picked { position: fixed; left: 20px; bottom: 16px; display: flex; gap: 12px; align-items: center; }
+  #picked[hidden], #trouble[hidden] { display: none; }
+  button { font: inherit; color: inherit; background: var(--panel); border: 1px solid #8886; border-radius: 6px; padding: 4px 12px; cursor: pointer; }
+  #trouble { position: fixed; right: 20px; top: 16px; width: min(560px, calc(100vw - 40px)); max-height: 60vh; overflow: auto; box-sizing: border-box;
+    margin: 0; padding: 12px 16px; background: var(--panel); border-radius: 8px; color: var(--bad); font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; }
+</style>
+<canvas id="view" aria-label="The model. Drag to turn it, scroll to zoom."></canvas>
+<div id="top"><h1 id="title"></h1><div id="state" role="status">Building</div></div>
+<pre id="trouble" role="alert" hidden></pre>
+<div id="picked" hidden><span id="name"></span><button id="hide">Hide part</button><button id="all">Show all</button></div>
+<script>
+const $ = id => document.getElementById(id), canvas = $('view');
+const gl = canvas.getContext('webgl2', { antialias: true, alpha: true, premultipliedAlpha: true });
+if (!gl) throw $('state').textContent = 'This browser cannot draw 3D (WebGL 2)';
+
+// ---- small vector and matrix sums; matrices are column by column
+const sub = (a, b) => a.map((x, i) => x - b[i]), add = (a, b) => a.map((x, i) => x + b[i]), times = (a, k) => a.map(x => x * k);
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = a => times(a, 1 / Math.hypot(...a));
+
+function program(vertex, fragment) {
+  const p = gl.createProgram();
+  for (const [kind, text] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+    const s = gl.createShader(kind);
+    gl.shaderSource(s, '#version 300 es\nprecision highp float;\n' + text);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  return name => name ? gl.getUniformLocation(p, name) : p;
+}
+const solid = program(`
+  layout(location=0) in vec3 place; layout(location=1) in vec3 way; uniform mat4 cam; out vec3 n, at;
+  void main() { n = way; at = place; gl_Position = cam * vec4(place, 1.); }`, `
+  in vec3 n, at; uniform vec3 colour, eye; uniform float solidity, glow; out vec4 c;
+  void main() {
+    vec3 v = normalize(eye - at), m = normalize(n); if (dot(m, v) < 0.) m = -m;
+    vec3 key = normalize(v + vec3(.25, .1, .7));
+    float light = .30 + .25 * (m.z * .5 + .5) + .50 * max(dot(m, key), 0.);
+    float shine = .22 * pow(max(dot(m, normalize(key + v)), 0.), 40.);
+    vec3 lit = mix(colour * light + shine, vec3(.25, .55, 1.), glow);
+    float a = mix(solidity + (1. - solidity) * .5 * pow(1. - abs(dot(m, v)), 2.), 1., glow * .6);
+    c = vec4(pow(lit, vec3(1. / 1.6)) * a, a);
+  }`);
+const wire = program(`
+  layout(location=0) in vec3 place; uniform mat4 cam; uniform vec3 eye;
+  void main() { gl_Position = cam * vec4(mix(place, eye, .0005), 1.); }`,
+  `uniform vec4 ink; out vec4 c; void main() { c = vec4(ink.rgb * ink.a, ink.a); }`);
+
+// ---- the model
+let parts = [], buffers = [], hidden = new Set(), picked = null, fitted = false, changed = 0;
+const cam = { focus: [0, 0, 0], turn: -0.65, tilt: 0.3, far: 500, size: 500 };
+
+function load(data) {
+  const long = new DataView(data).getUint32(0, true), heading = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, long)));
+  const before = new Map(parts.map(p => [p.name, p.mark]));
+  for (const p of parts) for (const v of [p.body, p.edges]) gl.deleteVertexArray(v);
+  buffers.forEach(b => gl.deleteBuffer(b)); buffers = [];
+  const fill = (target, bytes) => { const b = gl.createBuffer(); buffers.push(b); gl.bindBuffer(target, b); gl.bufferData(target, bytes, gl.STATIC_DRAW); };
+  let at = 4 + long;
+  const take = (Kind, size, key) => { for (const p of heading.parts) { p[key + 'Data'] = new Kind(data, at, p[key] * size / 4); at += p[key] * size; } };
+  take(Float32Array, 16, 'corners'); take(Uint32Array, 12, 'tris'); take(Float32Array, 24, 'lines');
+  for (const p of heading.parts) {
+    p.isNew = before.size > 0 && before.get(p.name) !== p.mark;
+    gl.bindVertexArray(p.body = gl.createVertexArray());
+    fill(gl.ARRAY_BUFFER, p.cornersData); fill(gl.ELEMENT_ARRAY_BUFFER, p.trisData);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.BYTE, true, 16, 12);
+    gl.bindVertexArray(p.edges = gl.createVertexArray());
+    fill(gl.ARRAY_BUFFER, p.linesData);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 12, 0);
+    gl.bindVertexArray(null);
+  }
+  parts = heading.parts;
+  if (picked) picked = parts.some(p => p.name === picked.part) ? picked : null;
+  $('title').textContent = document.title = heading.title;
+  changed = performance.now();
+  if (!fitted) fit();
+  tell(); draw();
+  return parts.filter(p => p.isNew).map(p => p.name);
+}
+
+function fit() {
+  const low = [1e9, 1e9, 1e9], high = [-1e9, -1e9, -1e9];
+  for (const p of parts) for (let i = 0; i < p.cornersData.length; i += 4) for (let k = 0; k < 3; k++) {
+    const x = p.cornersData[i + k]; if (x < low[k]) low[k] = x; if (x > high[k]) high[k] = x;
+  }
+  cam.focus = times(add(low, high), .5); cam.size = Math.hypot(...sub(high, low)); cam.far = cam.size * 1.9; fitted = true;
+}
+
+// ---- the camera
+function rig() {
+  const c = Math.cos(cam.tilt), back = [c * Math.sin(-cam.turn), c * Math.cos(cam.turn), Math.sin(cam.tilt)];
+  const right = unit(cross([0, 0, 1], back)), up = cross(back, right), eye = add(cam.focus, times(back, cam.far));
+  return { back, right, up, eye };
+}
+const LENS = 1 / Math.tan(.5 * 32 * Math.PI / 180);
+function matrix(r) {
+  const n = Math.max(cam.far - 2 * cam.size, cam.far * .02), f = cam.far + 2 * cam.size, wide = LENS * canvas.height / canvas.width;
+  const a = (f + n) / (n - f), b = 2 * f * n / (n - f), row = (v, k) => [...times(v, k), -k * dot(v, r.eye)];
+  const x = row(r.right, wide), y = row(r.up, LENS), z = row(r.back, a), w = row(r.back, -1);
+  z[3] += b;
+  return new Float32Array([0, 1, 2, 3].flatMap(i => [x[i], y[i], z[i], w[i]]));
+}
+
+let waiting = false;
+function draw() { if (!waiting) { waiting = true; requestAnimationFrame(paint); } }
+function paint() {
+  waiting = false;
+  const scale = devicePixelRatio, w = Math.round(canvas.clientWidth * scale), h = Math.round(canvas.clientHeight * scale);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.depthMask(true); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  const r = rig(), m = matrix(r), seen = parts.filter(p => !hidden.has(p.name)), age = (performance.now() - changed) / 1200;
+  const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+  for (const clear of [false, true]) {
+    gl.depthMask(!clear); gl.useProgram(solid());
+    gl.uniformMatrix4fv(solid('cam'), false, m); gl.uniform3fv(solid('eye'), r.eye);
+    for (const p of seen) if (p.clear === clear) {
+      gl.uniform3fv(solid('colour'), p.colour); gl.uniform1f(solid('solidity'), clear ? .28 : 1);
+      gl.uniform1f(solid('glow'), Math.max(p.isNew ? .55 * Math.max(0, 1 - age) : 0, picked?.part === p.name ? .3 : 0));
+      gl.bindVertexArray(p.body); gl.drawElements(gl.TRIANGLES, p.tris * 3, gl.UNSIGNED_INT, 0);
+    }
+    gl.useProgram(wire()); gl.uniformMatrix4fv(wire('cam'), false, m); gl.uniform3fv(wire('eye'), r.eye);
+    for (const p of seen) if (p.clear === clear) {
+      gl.uniform4fv(wire('ink'), dark && clear ? [1, 1, 1, .35] : [.05, .06, .08, clear ? .35 : .6]);
+      gl.bindVertexArray(p.edges); gl.drawArrays(gl.LINES, 0, p.lines * 2);
+    }
+  }
+  if (age < 1 && parts.some(p => p.isNew)) draw();
+}
+
+// ---- turning, moving, zooming and picking
+const fingers = new Map(); let moved = 0;
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); fingers.set(e.pointerId, e); moved = fingers.size > 1 ? 99 : 0; };
+canvas.onpointercancel = e => fingers.delete(e.pointerId);
+canvas.onpointerup = e => { fingers.delete(e.pointerId); if (moved < 4) pick(e); };
+canvas.onpointermove = e => {
+  const last = fingers.get(e.pointerId); if (!last) return;
+  const dx = e.clientX - last.clientX, dy = e.clientY - last.clientY; moved += Math.abs(dx) + Math.abs(dy);
+  const other = [...fingers].find(([id]) => id !== e.pointerId)?.[1];
+  if (other) {
+    const far = q => Math.hypot(q.clientX - other.clientX, q.clientY - other.clientY);
+    zoom(far(last) / Math.max(far(e), 1)); slide(dx / 2, dy / 2);
+  } else if (e.shiftKey || e.buttons & 6) slide(dx, dy);
+  else { cam.turn += dx * .008; cam.tilt = Math.min(1.56, Math.max(-1.56, cam.tilt + dy * .008)); }
+  fingers.set(e.pointerId, e); draw();
+};
+canvas.oncontextmenu = e => e.preventDefault();
+canvas.ondblclick = () => { fit(); draw(); };
+canvas.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(e.deltaY * (e.ctrlKey ? .01 : .0015))); draw(); }, { passive: false });
+function zoom(k) { cam.far = Math.min(cam.size * 10, Math.max(cam.size * .03, cam.far * k)); }
+function slide(dx, dy) { const r = rig(), k = 2 * cam.far / LENS / canvas.clientHeight; cam.focus = add(cam.focus, add(times(r.right, -dx * k), times(r.up, dy * k))); }
+
+/** The nearest face under the pointer. */
+function pick(e) {
+  const r = rig(), x = (2 * e.clientX / canvas.clientWidth - 1) * canvas.clientWidth / canvas.clientHeight / LENS, y = (1 - 2 * e.clientY / canvas.clientHeight) / LENS;
+  const d = unit(add(add(times(r.right, x), times(r.up, y)), times(r.back, -1)));
+  let near = Infinity; picked = null;
+  for (const p of parts) if (!hidden.has(p.name)) {
+    const v = p.cornersData, t = p.tris * 3, idx = p.trisData; let face = 0, end = p.faces[0]?.tris * 3;
+    for (let i = 0; i < t; i += 3) {
+      while (i >= end) end += p.faces[++face].tris * 3;
+      const a = idx[i] * 4, b = idx[i + 1] * 4, c = idx[i + 2] * 4;
+      const ux = v[b] - v[a], uy = v[b + 1] - v[a + 1], uz = v[b + 2] - v[a + 2], wx = v[c] - v[a], wy = v[c + 1] - v[a + 1], wz = v[c + 2] - v[a + 2];
+      const px = d[1] * wz - d[2] * wy, py = d[2] * wx - d[0] * wz, pz = d[0] * wy - d[1] * wx, det = ux * px + uy * py + uz * pz;
+      if (Math.abs(det) < 1e-12) continue;
+      const sx = r.eye[0] - v[a], sy = r.eye[1] - v[a + 1], sz = r.eye[2] - v[a + 2], s = (sx * px + sy * py + sz * pz) / det;
+      if (s < 0 || s > 1) continue;
+      const qx = sy * uz - sz * uy, qy = sz * ux - sx * uz, qz = sx * uy - sy * ux, q = (d[0] * qx + d[1] * qy + d[2] * qz) / det;
+      if (q < 0 || s + q > 1) continue;
+      const far = (wx * qx + wy * qy + wz * qz) / det;
+      if (far > 0 && far < near) { near = far; picked = { part: p.name, face: p.faces[face].name }; }
+    }
+  }
+  tell(); draw();
+}
+function tell() {
+  $('picked').hidden = !picked && !hidden.size; $('hide').hidden = !picked; $('all').hidden = !hidden.size;
+  $('name').textContent = picked ? (picked.face === picked.part ? picked.part : `${picked.part}: ${picked.face.replace(picked.part + ' ', '')}`) : `${hidden.size} hidden`;
+}
+$('hide').onclick = () => { hidden.add(picked.part); picked = null; tell(); draw(); };
+$('all').onclick = () => { hidden.clear(); tell(); draw(); };
+addEventListener('resize', draw);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+
+// ---- following the program
+let version = 0, news = '';
+async function follow() {
+  try {
+    const s = await (await fetch('/state')).json();
+    // A program that was started again counts from the beginning.
+    if (s.version !== version && s.version > 0) {
+      const names = load(await (await fetch('/model')).arrayBuffer());
+      news = names.length ? `Changed: ${names.slice(0, 4).join(', ')}${names.length > 4 ? ` and ${names.length - 4} more` : ''}` : '';
+      version = s.version;
+    }
+    $('trouble').hidden = !s.trouble; $('trouble').textContent = s.trouble;
+    $('state').textContent = s.busy ? 'Building' : s.trouble ? 'The last save does not build. This is the one before it.' : news || 'Up to date';
+  } catch { $('state').textContent = 'The viewer has stopped. Start it again to go on.'; }
+  setTimeout(follow, 40);
+}
+follow();
+</script>
+</html>
