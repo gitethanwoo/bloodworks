@@ -1,0 +1,175 @@
+/// Tolerance stacks: dimensions with limits, and what a result made from them can come to.
+///
+///     let s = Stack.new()
+///     s.size("bore", 10.0, 9.99, 10.02)
+///     s.size("pin", 9.95, 9.93, 9.95)
+///     let r = s.check({ z => .Some(z.get("bore")? - z.get("pin")?) }, least: .Some(0.05))?
+///     print(r.text())
+///
+/// The function builds again whatever depends on the sizes and measures it: a formula, a solved figure or assembly, or a clearance of
+/// solids. It gives None where that cannot be built, and that counts as failed. For a rebuild that can be refused, write
+/// `{ z => { let gap: Option<f64> = try gap_of(z)` and `gap } }`.
+namespace bw.kin
+
+/// How the sizes that a shop delivers are spread between the limits.
+@derive(Copy, Eq)
+pub enum Spread {
+    /// A bell in the middle between the limits, which are 3 sigma from there. Parts beyond them are thrown away.
+    Normal
+    /// All sizes alike.
+    Even
+}
+
+priv struct Dimension { name: str, nominal: f64, least: f64, most: f64, spread: Spread }
+
+pub struct Stack { priv dims: Vec<Dimension>, priv fault: str }
+
+@derive(Copy)
+pub struct Stack.Shape { pub spread: Spread = .Normal }
+
+/// One choice of all sizes, for the function that measures.
+pub struct Sizes { priv names: Vec<str>, priv values: Vec<f64> }
+
+/// The size of that name, None when there is none.
+pub fn Sizes.get(z: Sizes, name: str) -> Option<f64> {
+    let i = z.names.find_index({ n => n == name })?
+    .Some(z.values[i])
+}
+
+@derive(Copy)
+pub struct StackCheck {
+    /// The limits of the result. Without any, only the spread is told.
+    pub least: Option<f64> = .None
+    pub most: Option<f64> = .None
+    /// How many random products to try. Always the same ones for the same `seed`.
+    pub samples: u64 = 10000
+    pub seed: u64 = 1
+    /// About how many more times the result may be measured in the search for the worst case and for what breaks a limit.
+    pub tries: u64 = 4000
+}
+
+pub fn Stack.new() -> Stack { Stack { dims: [], fault: "" } }
+
+/// Adds a dimension with its limits. A mistake is reported by `check`.
+pub fn Stack.size(mut s: Stack, name: str, nominal: f64, least: f64, most: f64, o: Stack.Shape = Stack.Shape {}) {
+    if !s.fault.is_empty() { return }
+    if name.is_empty() {
+        s.fault = "size: a dimension needs a name"
+    } else if s.dims.any({ d => d.name == name }) {
+        s.fault = "size: \"$name\" is there twice"
+    } else if !is_length(nominal) || !is_length(least) || !is_length(most) || !(least < most) || !(least <= nominal && nominal <= most) {
+        s.fault = "size: \"$name\" is ${plain(nominal)} between ${plain(least)} and ${plain(most)}; the limits must differ, and the nominal size must lie between them"
+    } else {
+        s.dims.push(Dimension { name: name.clone(), nominal, least, most, spread: o.spread })
+    }
+}
+
+/// Measures the result at the nominal sizes, in the worst cases, and for random products, and finds what matters most.
+pub fn Stack.check(s: Stack, measure: Sizes -> Option<f64>, o: StackCheck = StackCheck {}) -> StackReport fails { Error } {
+    if !s.fault.is_empty() { fail Error.BadInput { message: s.fault.clone() } }
+    if s.dims.is_empty() { fail Error.BadInput { message: "check: the stack has no dimensions" } }
+    if o.samples < 100 || o.tries < 100 { fail Error.BadInput { message: "check: samples and tries must be at least 100" } }
+    if o.least is .Some(low) && o.most is .Some(high) && !(low < high) { fail Error.BadInput { message: "check: least ${plain(low)} must be less than most ${plain(high)}" } }
+    let nominal: Vec<f64> = [d.nominal for d in s.dims]
+    let .Some(value) = measured(s, nominal, measure) else {
+        fail Error.BadInput { message: "check: the result cannot be measured at the nominal sizes; the sizes are called ${quoted([d.name.clone() for d in s.dims])}" }
+    }
+    let found = Found { high: Try { at: nominal.clone(), value }, low: Try { at: nominal.clone(), value }, unbuilt: .None, turns: Vec.filled<bool>(s.dims.len(), false), runs: 0, corners: .None }
+    let odds = random_products(s, o, measure, mut found)
+    let effects = search_worst(s, o, measure, mut found)
+    let breaking = smallest_break(s, o, measure, effects, mut found)
+    let small = 1e-9 * (found.high.value - found.low.value)
+    let shares: Vec<StackShare> = []
+    for i in 0..s.dims.len() {
+        shares.push(StackShare { name: s.dims[i].name.clone(), share: odds.shares[i], at_least: effects[i].first, at_most: effects[i].last })
+    }
+    shares.sort_by { a, b => if a.share > b.share { Ordering.Less } else if a.share < b.share { Ordering.Greater } else { Ordering.Equal } }
+    StackReport {
+        nominal: value, least: o.least, most: o.most
+        lowest: trimmed(s, found.low, measure)
+        highest: trimmed(s, found.high, measure)
+        corners: if found.corners is .Some(c) { found.low.value >= c.0 - small && found.high.value <= c.1 + small } else { false }
+        turning: [s.dims[i].name.clone() for i in 0..s.dims.len() if found.turns[i]]
+        unbuilt: if found.unbuilt.clone() is .Some(at) { .Some(changes_of(s, at)) } else { .None }
+        samples: o.samples, mean: odds.mean, sigma: odds.sigma, failed: odds.failed, never_built: odds.never_built, shares, breaking
+    }
+}
+
+priv fn measured(s: Stack, at: Vec<f64>, measure: Sizes -> Option<f64>) -> Option<f64> {
+    let v = measure(Sizes { names: [d.name.clone() for d in s.dims], values: at.clone() })?
+    // A result that is no number was not built either.
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+/// The dimensions that are not at their nominal size.
+priv fn changes_of(s: Stack, at: Vec<f64>) -> Vec<SizeChange> {
+    [SizeChange { name: s.dims[i].name.clone(), from: s.dims[i].nominal, to: at[i] } for i in 0..at.len() if at[i] != s.dims[i].nominal]
+}
+
+priv fn is_broken(o: StackCheck, v: Option<f64>) -> bool {
+    let .Some(x) = v else { return true }
+    if o.least is .Some(low) && x < low { return true }
+    if o.most is .Some(high) && x > high { return true }
+    false
+}
+
+priv struct Odds { mean: f64, sigma: f64, failed: u64, never_built: u64, shares: Vec<f64> }
+
+/// Monte Carlo.
+priv fn random_products(s: Stack, o: StackCheck, measure: Sizes -> Option<f64>, mut found: Found) -> Odds {
+    let rng = std.rand.seeded(o.seed)
+    let sizes: Vec<Vec<f64>> = [[] for _ in s.dims]
+    let results: Vec<f64> = []
+    let (failed, never_built) = (0u64, 0u64)
+    for _ in 0..o.samples {
+        let at: Vec<f64> = []
+        for d in s.dims {
+            let (middle, half) = (0.5 * (d.least + d.most), 0.5 * (d.most - d.least))
+            if d.spread == .Even {
+                at.push(rng.range_f64(d.least, d.most))
+                continue
+            }
+            let off = rng.normal()
+            while off.abs() > 3.0 { off = rng.normal() }
+            at.push((middle + half * off / 3.0).clamp(d.least, d.most))
+        }
+        let v = measured(s, at, measure)
+        if is_broken(o, v) { failed += 1 }
+        note_try(mut found, at, v)
+        let .Some(x) = v else {
+            never_built += 1
+            continue
+        }
+        for i in 0..at.len() { sizes[i].push(at[i]) }
+        results.push(x)
+    }
+    let n = bw.solid.most(results.len(), 1).to_f64()
+    let mean = sum_of(results) / n
+    let spread = sum_of([(v - mean) * (v - mean) for v in results])
+    Odds { mean, sigma: (spread / (n - 1.0).max(1.0)).sqrt(), failed, never_built, shares: [share_of(xs, results, mean, spread) for xs in sizes] }
+}
+
+priv fn sum_of(v: Vec<f64>) -> f64 {
+    let sum: f64 = 0.0
+    for x in v { sum += x }
+    sum
+}
+
+/// The share of the variance that goes away when this one size is known: the products are put in order of the size and cut in groups, and
+/// what the group means vary counts, less what they would vary by chance.
+priv fn share_of(xs: Vec<f64>, results: Vec<f64>, mean: f64, spread: f64) -> f64 {
+    let n = xs.len()
+    let groups = bw.solid.least(30, n / 10)
+    if groups < 2 || !(spread > 0.0) { return 0.0 }
+    let order: Vec<(f64, u64)> = [(xs[i], i) for i in 0..n]
+    order.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
+    let between: f64 = 0.0
+    for g in 0..groups {
+        let (from, to) = (g * n / groups, (g + 1) * n / groups)
+        let sum: f64 = 0.0
+        for k in from..to { sum += results[order[k].1] - mean }
+        between += sum * sum / (to - from).to_f64()
+    }
+    let chance = (spread - between) / (n - groups).to_f64() * (groups - 1).to_f64()
+    ((between - chance) / spread).clamp(0.0, 1.0)
+}
