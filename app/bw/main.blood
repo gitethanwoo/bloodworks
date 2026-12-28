@@ -31,11 +31,6 @@ const BRACKET_LIMITS: [LimitSpec; 6] = [
     LimitSpec { name: "max_overhang_deg", unit: "deg", least: 15.0, most: 75.0 }
 ]
 
-/// The same sizes for the packages that still take the prototype's solid.
-priv fn old_spec(s: LBracketSpec) -> bw.geom.LBracketSpec {
-    bw.geom.LBracketSpec { width_mm: s.width_mm, flange_len_mm: s.flange_len_mm, web_height_mm: s.web_height_mm, thickness_mm: s.thickness_mm }
-}
-
 fn BracketParams.value_of(p: BracketParams, name: str) -> f64 {
     match name {
         "width_mm" => p.spec.width_mm
@@ -114,6 +109,7 @@ pub fn build_bracket_report_json(
     params: BracketParams,
     topo: TopologyReport,
     health: bw.solid.Health,
+    mass: bw.fea.MassProps,
     dfm: bw.dfm.PrintAudit,
     fea: bw.fea.CantileverFemResult,
     step_path: str,
@@ -121,7 +117,6 @@ pub fn build_bracket_report_json(
     threemf_path: str,
 ) -> str {
     let size = health.hi.sub(health.lo)
-    let mass_g = bw.fea.mass_grams(health.volume, params.material)
     let passed = is_bracket_clean(params, topo, health, dfm, fea)
 
     let j = "{\n"
@@ -165,9 +160,16 @@ pub fn build_bracket_report_json(
     j.push("    \"material\": \"${params.material.name}\",\n")
     j.push("    \"volume_mm3\": "); push_f64_6(mut j, health.volume); j.push(",\n")
     j.push("    \"surface_area_mm2\": "); push_f64_6(mut j, health.area); j.push(",\n")
-    j.push("    \"mass_g\": "); push_f64_6(mut j, mass_g); j.push(",\n")
+    j.push("    \"mass_g\": "); push_f64_6(mut j, mass.mass_g); j.push(",\n")
     j.push("    \"size_mm\": ["); push_f64_6(mut j, size.x); j.push(", "); push_f64_6(mut j, size.y); j.push(", "); push_f64_6(mut j, size.z); j.push("],\n")
-    j.push("    \"centroid_mm\": ["); push_f64_6(mut j, health.centre.x); j.push(", "); push_f64_6(mut j, health.centre.y); j.push(", "); push_f64_6(mut j, health.centre.z); j.push("]\n")
+    j.push("    \"centroid_mm\": ["); push_f64_6(mut j, health.centre.x); j.push(", "); push_f64_6(mut j, health.centre.y); j.push(", "); push_f64_6(mut j, health.centre.z); j.push("],\n")
+    let i = mass.inertia
+    j.push("    \"inertia_g_mm2\": { ")
+    for (name, value) in [("xx", i.xx), ("yy", i.yy), ("zz", i.zz), ("xy", i.xy), ("yz", i.yz), ("zx", i.zx)] {
+        if name != "xx" { j.push(", ") }
+        j.push("\"$name\": "); push_f64_6(mut j, value)
+    }
+    j.push(" }\n")
     j.push("  },\n")
     j.push("  \"fea\": {\n")
     j.push("    \"tip_load_n\": "); push_f64_6(mut j, params.load_n); j.push(",\n")
@@ -196,8 +198,9 @@ fn run_bracket(params: BracketParams) -> u8
     let brep = bw.step.trace(solid)?
     let health = solid.inspect()
     let topo = TopologyReport.of(brep, health, solid.tris.len())
+    let mass = bw.fea.mass_props(solid, params.material)?
     let dfm = bw.dfm.audit_for_print(solid, bw.dfm.PrintAuditOptions { max_overhang_deg: params.max_overhang_deg })?
-    let fea = bw.fea.analyze_l_bracket_flange(old_spec(params.spec), params.material, params.load_n)?
+    let fea = bw.fea.analyze_l_bracket_flange(solid, params.material, params.load_n)?
 
     std.sys.Fs.make_dir_all(params.out_dir)?
     let step_path = std.path.join(params.out_dir, "bracket.step")
@@ -208,7 +211,7 @@ fn run_bracket(params: BracketParams) -> u8
     let step_text = brep.step("m1_l_bracket")
     let stl_bytes = std.bytes.Bytes.into_vec(solid.mesh().stl())
     let mf_bytes = bw.io.encode_3mf(solid, "m1_l_bracket")?
-    let report_json = build_bracket_report_json(params, topo, health, dfm, fea, step_path, stl_path, threemf_path)
+    let report_json = build_bracket_report_json(params, topo, health, mass, dfm, fea, step_path, stl_path, threemf_path)
 
     std.sys.write_text(step_path, step_text)?
     std.sys.Fs.write(stl_path, stl_bytes)?
@@ -230,7 +233,7 @@ fn run_bracket(params: BracketParams) -> u8
     summary.push("  volume:   ")
     push_f64_6(mut summary, health.volume)
     summary.push(" mm^3 (mass=")
-    push_f64_6(mut summary, bw.fea.mass_grams(health.volume, params.material))
+    push_f64_6(mut summary, mass.mass_g)
     summary.push(" g, ${params.material.name})\n")
     summary.push("  FEA:      deflection=")
     push_f64_6(mut summary, fea.tip_deflection_mm)
@@ -381,10 +384,14 @@ test "bracket live --set overrides and report json work cleanly" {
         let s = params.spec.build()?
         let health = s.inspect()
         let topo = TopologyReport.of(bw.step.trace(s)?, health, s.tris.len())
+        let mass = bw.fea.mass_props(s, params.material)?
         let dfm = bw.dfm.audit_for_print(s, bw.dfm.PrintAuditOptions {})?
-        let fea = bw.fea.analyze_l_bracket_flange(old_spec(params.spec), params.material, params.load_n)?
-        let j = build_bracket_report_json(params, topo, health, dfm, fea, "bracket.step", "bracket.stl", "bracket.3mf")
+        let fea = bw.fea.analyze_l_bracket_flange(s, params.material, params.load_n)?
+        let j = build_bracket_report_json(params, topo, health, mass, dfm, fea, "bracket.step", "bracket.stl", "bracket.3mf")
         assert j.contains("\"verdict\": \"CLEAN\"")
         assert j.contains("\"passed\": true")
+        // Two sums over the same triangles, made in two packages.
+        assert bw.math.rel_approx_eq(mass.volume_mm3, health.volume, 1e-12, 1e-9) && mass.centre.sub(health.centre).length() < 1e-9
+        let _ = std.json.format_pretty(j)?
     }
 }

@@ -1,3 +1,4 @@
+/// Beams and masses against their closed formulas.
 namespace bw.fea
 
 test "Euler-Bernoulli FEM matches Roark exact cantilever deflection and root stress" {
@@ -13,13 +14,131 @@ test "Euler-Bernoulli FEM matches Roark exact cantilever deflection and root str
     assert bw.math.rel_approx_eq(res.safety_factor, 276.0 / 60.0, 1e-9, 1e-9)
 }
 
+/// An L of `l` by `h` mm, `t` thick and `w` wide, with the face names that the flange check looks for.
+priv fn bracket(w: f64, l: f64, h: f64, t: f64) -> bw.solid.Solid fails { bw.solid.Error } {
+    bw.solid.Sketch.start(0.0, 0.0).line(l, 0.0).line(l, t, name: "flange_tip").line(t, t, name: "flange_top").line(t, h, name: "web_front")
+        .line(0.0, h).extrude(height: w, axis: bw.solid.V3.X)?
+}
+
+priv fn is_near(a: f64, b: f64) -> bool { bw.math.rel_approx_eq(a, b, 1e-9, 1e-6) }
+
 test "M1 L-bracket aluminum vs PETG-CF load comparison" {
-    let spec = bw.geom.LBracketSpec.default()
-    let al = analyze_l_bracket_flange(spec, Material.al_6061_t6(), 500.0)?
-    let petg = analyze_l_bracket_flange(spec, Material.petg_cf(), 500.0)?
+    let s = bracket(50.0, 80.0, 60.0, 8.0)?
+    let al = analyze_l_bracket_flange(s, Material.al_6061_t6(), 500.0)?
+    let petg = analyze_l_bracket_flange(s, Material.petg_cf(), 500.0)?
 
     // Aluminum 6061-T6 should survive 500 N easily (SF > 2.5); PETG-CF should fail (SF < 1.0)
     assert al.safety_factor > 2.5
     assert petg.safety_factor < 1.0
     assert al.tip_deflection_mm < petg.tip_deflection_mm
+    // 6 F L / (w t^2) with L = 72 mm.
+    assert is_near(al.max_bending_stress_mpa, 67.5) && is_near(al.safety_factor, 276.0 / 67.5)
+}
+
+test "the flange is measured on the solid, wherever the bracket stands" {
+    let mat = Material.steel_304()
+    for (w, l, h, t) in [(50.0f64, 80.0f64, 60.0f64, 8.0f64), (65.0, 80.0, 60.0, 10.0), (10.0, 500.0, 20.0, 19.5)] {
+        let by_hand = solve_cantilever_fem(l - t, w, t, 300.0, mat, 8)?
+        let s = bracket(w, l, h, t)?
+        for placed in [s.clone(), s.rotated(degrees: 37.0, axis: bw.solid.v3(1.0, 2.0, 3.0))?.moved(bw.solid.v3(100.0, -40.0, 7.0))?] {
+            let r = analyze_l_bracket_flange(placed, mat, 300.0)?
+            assert is_near(r.tip_deflection_mm, by_hand.tip_deflection_mm) && is_near(r.max_bending_stress_mpa, by_hand.max_bending_stress_mpa)
+            assert r.deflection_rel_error < 1e-6
+        }
+    }
+}
+
+test "a flange that is no plain beam is refused" {
+    let s = bracket(50.0, 80.0, 60.0, 8.0)?
+    let mat = Material.steel_304()
+    // A hole in the flange, one that grows towards its tip, and no named faces.
+    let pierced = s.cut(bw.solid.Solid.cylinder(radius: 5.0, height: 30.0, at: bw.solid.v3(25.0, 60.0, -5.0))?)?
+    let tapered = bw.solid.Sketch.start(0.0, 0.0).line(80.0, -2.0).line(80.0, 8.0, name: "flange_tip").line(8.0, 8.0, name: "flange_top").line(8.0, 60.0, name: "web_front")
+        .line(0.0, 60.0).extrude(height: 50.0, axis: bw.solid.V3.X)?
+    for (bad, why) in [(pierced, "the same all along"), (tapered, "the same all along"), (bw.solid.Solid.block(width: 5.0, depth: 5.0, height: 5.0)?, "flange_tip")] {
+        let told = ""
+        let _ = analyze_l_bracket_flange(bad, mat, 10.0) catch {
+            bw.solid.Error.BadInput { message } => {
+                told = message.clone()
+                solve_cantilever_fem(1.0, 1.0, 1.0, 1.0, mat, 1)?
+            }
+            _ => ?
+        }
+        assert told.contains(why)
+    }
+    // A load along the beam, and a cut beside it.
+    assert (try beam_section(s, bw.solid.v3(0.0, 40.0, 0.0), bw.solid.V3.Y, bw.solid.V3.Y)).is_err()
+    assert (try beam_section(s, bw.solid.v3(0.0, 400.0, 0.0), bw.solid.V3.Y, bw.solid.V3.Z)).is_err()
+    // A leaning bar pushed upwards also goes sideways.
+    let leaning = bw.solid.Solid.block(width: 10.0, depth: 40.0, height: 4.0)?.rotated(degrees: 30.0, axis: bw.solid.V3.Y)?
+    assert (try beam_section(leaning, bw.solid.ORIGIN, bw.solid.V3.Y, bw.solid.V3.Z)).is_err()
+}
+
+test "beam sections match their closed formulas" {
+    let y = bw.solid.V3.Y
+    let z = bw.solid.V3.Z
+    // A box beam: the hole takes its own share away.
+    let tube = bw.solid.Solid.block(width: 20.0, depth: 50.0, height: 30.0)?.cut(bw.solid.Solid.block(width: 14.0, depth: 60.0, height: 22.0, at: bw.solid.v3(0.0, 0.0, 4.0))?)?
+    let r = beam_section(tube, bw.solid.ORIGIN, y, z)?
+    assert is_near(r.area_mm2, 600.0 - 308.0) && is_near(r.i_mm4, (20.0 * 27000.0 - 14.0 * 10648.0) / 12.0) && is_near(r.fibre_mm, 15.0)
+    // A T: flange 30 by 4 on a web 4 by 20. Its neutral axis is at (80 10 + 120 22) / 200 = 17.2 above the foot.
+    let tee = bw.solid.Sketch.start(-2.0, 0.0).line(2.0, 0.0).line(2.0, 20.0).line(15.0, 20.0).line(15.0, 24.0).line(-15.0, 24.0).line(-15.0, 20.0).line(-2.0, 20.0)
+        .extrude(height: 40.0, axis: y, centred: true)?
+    let r = beam_section(tee, bw.solid.ORIGIN, y, z)?
+    let i = 4.0 * 8000.0 / 12.0 + 80.0 * 7.2 * 7.2 + 30.0 * 64.0 / 12.0 + 120.0 * 4.8 * 4.8
+    assert is_near(r.area_mm2, 200.0) && is_near(r.i_mm4, i) && is_near(r.fibre_mm, 17.2)
+    // Pushed the other way across, the same bar is stiffer or softer.
+    assert is_near(beam_section(tee, bw.solid.ORIGIN, y, bw.solid.V3.X)?.i_mm4, (20.0 * 64.0 + 4.0 * 27000.0) / 12.0)
+}
+
+test "a solid weighs, balances and turns as in the textbook" {
+    let mat = Material.steel_304()
+    let block = bw.solid.Solid.block(width: 10.0, depth: 20.0, height: 30.0)?
+    let far = bw.solid.v3(5000.0, -7000.0, 9000.0)
+    for (at, s) in [(bw.solid.ORIGIN, block.clone()), (far, block.moved(far)?)] {
+        let p = mass_props(s, mat)?
+        // 6000 mm3 at 8 g/cm3.
+        assert is_near(p.volume_mm3, 6000.0) && is_near(p.mass_g, 48.0)
+        assert p.centre.sub(at.add(bw.solid.v3(0.0, 0.0, 15.0))).length() < 1e-9
+        assert is_near(p.inertia.xx, 48.0 * 1300.0 / 12.0) && is_near(p.inertia.yy, 48.0 * 1000.0 / 12.0) && is_near(p.inertia.zz, 48.0 * 500.0 / 12.0)
+        assert p.inertia.xy.abs() < 1e-6 && p.inertia.yz.abs() < 1e-6 && p.inertia.zx.abs() < 1e-6
+    }
+    // Turned by 30 degrees about z: xx and yy mix, and xy = (xx - yy) sin cos.
+    let p = mass_props(block.rotated(degrees: 30.0)?, mat)?
+    assert is_near(p.inertia.xx, 5200.0 * 0.75 + 4000.0 * 0.25) && is_near(p.inertia.xy, 1200.0 * 0.75f64.sqrt() * 0.5) && is_near(p.inertia.zz, 2000.0)
+    // The same about x and y, for the other two mixed ones.
+    let p = mass_props(block.rotated(degrees: 30.0, axis: bw.solid.V3.X)?, mat)?
+    assert is_near(p.inertia.yz, (4000.0 - 2000.0) * 0.75f64.sqrt() * 0.5)
+    let p = mass_props(block.rotated(degrees: 30.0, axis: bw.solid.V3.Y)?, mat)?
+    assert is_near(p.inertia.zx, (2000.0 - 5200.0) * 0.75f64.sqrt() * 0.5)
+    // A rod whose facets have the area of the true circle: m r^2 / 2 along it, to the facets' error.
+    let rod = mass_props(bw.solid.Solid.cylinder(radius: 10.0, height: 40.0, facets: .Even)?, mat)?
+    assert bw.math.rel_approx_eq(rod.mass_g, std.f64.PI * 4000.0 * 0.008, 1e-9, 1e-9)
+    assert bw.math.rel_approx_eq(rod.inertia.zz, rod.mass_g * 50.0, 1e-3, 1e-9)
+    let open = block.clone()
+    let _ = open.tris.pop()?
+    assert (try mass_props(open, mat)).is_err()
+}
+
+test "an L balances and turns as its two bars together" {
+    let mat = Material.al_6061_t6()
+    let p = mass_props(bracket(50.0, 80.0, 60.0, 8.0)?, mat)?
+    // Grams, sizes along y and z, and middles of the leg that lies and the one that stands.
+    let bars = [(86.4f64, 80.0f64, 8.0f64, 40.0f64, 4.0f64), (56.16, 8.0, 52.0, 4.0, 34.0)]
+    let (m, y, z): (f64, f64, f64) = (142.56, 0.0, 0.0)
+    for (g, _, _, cy, cz) in bars {
+        y += g * cy / m
+        z += g * cz / m
+    }
+    let (xx, yy, zz, yz): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for (g, b, h, cy, cz) in bars {
+        let (dy, dz) = (cy - y, cz - z)
+        xx += g * ((b * b + h * h) / 12.0 + dy * dy + dz * dz)
+        yy += g * ((2500.0 + h * h) / 12.0 + dz * dz)
+        zz += g * ((2500.0 + b * b) / 12.0 + dy * dy)
+        yz -= g * dy * dz
+    }
+    assert is_near(p.mass_g, m) && p.centre.sub(bw.solid.v3(25.0, y, z)).length() < 1e-9
+    assert is_near(p.inertia.xx, xx) && is_near(p.inertia.yy, yy) && is_near(p.inertia.zz, zz) && is_near(p.inertia.yz, yz)
+    assert p.inertia.xy.abs() < 1e-6 && p.inertia.zx.abs() < 1e-6
 }
