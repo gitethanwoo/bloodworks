@@ -1,0 +1,132 @@
+/// The curves that edges of a STEP file lie on, and the points that stand for them.
+namespace bw.step
+
+/// A whole curve, longer than the edge on it.
+enum Track {
+    Line { at: bw.solid.V3, way: bw.solid.V3 }
+    /// A circle or an ellipse: centre + x·cos t + y·sin t.
+    Round { centre: bw.solid.V3, x: bw.solid.V3, y: bw.solid.V3 }
+    /// tip + x·t² + y·2t
+    Parabola { tip: bw.solid.V3, x: bw.solid.V3, y: bw.solid.V3 }
+    /// centre + x·cosh t + y·sinh t
+    Hyperbola { centre: bw.solid.V3, x: bw.solid.V3, y: bw.solid.V3 }
+    Free(Spline)
+}
+
+fn Track.at(c: Track, t: f64) -> bw.solid.V3 {
+    match c {
+        .Line { at, way } => at.add(way.scale(t))
+        .Round { centre, x, y } => {
+            let (s, k) = t.sin_cos()
+            centre.add(x.scale(k)).add(y.scale(s))
+        }
+        .Parabola { tip, x, y } => tip.add(x.scale(t * t)).add(y.scale(2.0 * t))
+        .Hyperbola { centre, x, y } => centre.add(x.scale(t.cosh())).add(y.scale(t.sinh()))
+        .Free(s) => s.at(t)
+    }
+}
+
+/// Where on the curve a point is, or the nearest place to it.
+fn Track.where_is(c: Track, p: bw.solid.V3) -> f64 {
+    match c {
+        .Line { at, way } => p.sub(at).dot(way)
+        .Round { centre, x, y } => (p.sub(centre).dot(y) / y.dot(y)).atan2(p.sub(centre).dot(x) / x.dot(x))
+        .Parabola { tip, y, .. } => p.sub(tip).dot(y) / (2.0 * y.dot(y))
+        .Hyperbola { centre, y, .. } => {
+            let s = p.sub(centre).dot(y) / y.dot(y)
+            // The number whose hyperbolic sine is s, written so that nothing cancels.
+            let size = (s.abs() + (s * s + 1.0).sqrt()).ln()
+            if s < 0.0 { 0.0 - size } else { size }
+        }
+        .Free(s) => s.nearest(p)
+    }
+}
+
+/// How far the parameter goes until the curve comes round, if it does.
+fn Track.turn(c: Track) -> Option<f64> {
+    match c {
+        .Round { .. } => .Some(std.f64.TAU)
+        .Free(s) => {
+            let (lo, hi) = s.along.ends()
+            if s.at(lo).sub(s.at(hi)).length() < 1e-6 { .Some(hi - lo) } else { .None }
+        }
+        .Line { .. } | .Parabola { .. } | .Hyperbola { .. } => .None
+    }
+}
+
+/// An edge with points along it, its ends included. `ts` says where on the curve each of them is.
+struct Walk { ts: Vec<f64>, pts: Vec<bw.solid.V3> }
+
+/// How far a curve misses the corners of its edge, in mm.
+struct Miss { by: f64 }
+
+/// The point of the curve at `t`, which may be a turn further on.
+fn Track.point(c: Track, t: f64) -> bw.solid.V3 {
+    if c is .Free(s) {
+        let (lo, hi) = s.along.ends()
+        return s.at(if t > hi { t - (hi - lo) } else if t < lo { t + (hi - lo) } else { t })
+    }
+    c.at(t)
+}
+
+/// Points along the curve from one corner to another, close enough that straight lines between them stray no more than
+/// `tolerance`. `ahead` when the edge runs the way the curve does. Says how far the curve misses the corners when it does.
+fn Track.walk(c: Track, from: bw.solid.V3, to: bw.solid.V3, ring: bool, ahead: bool, tolerance: f64) -> Walk fails { Miss } {
+    let (a, b) = (c.where_is(from), c.where_is(to))
+    if ring {
+        let .Some(turn) = c.turn() else { fail Miss { by: from.sub(to).length().max(1.0) } }
+        b = if ahead { a + turn } else { a - turn }
+    } else if c.turn() is .Some(turn) {
+        if ahead && b <= a { b += turn }
+        if !ahead && b >= a { b -= turn }
+    }
+    let miss = c.point(a).sub(from).length().max(c.point(b).sub(to).length())
+    if !(miss <= ENDS) { fail Miss { by: miss } }
+    let ts: Vec<f64> = [a]
+    match c {
+        .Line { .. } => {}
+        .Round { x, y, .. } => {
+            let r = x.length().max(y.length())
+            // As many for a full circle as a shape of the engine gets, so that a rod comes back as it was.
+            let whole = bw.solid.Facets.count(r, tolerance.max(1e-4)).to_f64() * (if tolerance < 1e-4 { (1e-4 / tolerance).sqrt().ceil() } else { 1.0 })
+            let n = ((b - a).abs() / std.f64.TAU * whole - 1e-9).ceil().max(2.0)
+            let k: f64 = 1.0
+            while k < n {
+                ts.push(a + (b - a) * k / n)
+                k += 1.0
+            }
+        }
+        .Parabola { .. } | .Hyperbola { .. } | .Free(_) => {
+            // In a few pieces from the start, so that no curve looks straight because it bends one way and then the other.
+            for k in 0..8 { c.refine(a + (b - a) * k.to_f64() / 8.0, a + (b - a) * (k + 1).to_f64() / 8.0, tolerance, 0, mut ts) }
+            ts.truncate(ts.len() - 1)
+        }
+    }
+    ts.push(b)
+    let pts: Vec<bw.solid.V3> = [c.point(t) for t in ts]
+    pts[0] = from
+    pts[pts.len() - 1] = to
+    Walk { ts, pts }
+}
+
+/// Cuts a stretch in halves until each is nearly straight, and adds the ends of the pieces to `ts`.
+fn Track.refine(c: Track, a: f64, b: f64, tolerance: f64, depth: u64, mut ts: Vec<f64>) {
+    let (p, q) = (c.point(a), c.point(b))
+    let long = q.sub(p)
+    let off: f64 = 0.0
+    for f in [0.13f64, 0.27, 0.41, 0.5, 0.62, 0.77, 0.89] {
+        let away = c.point(a + (b - a) * f).sub(p)
+        let part = (away.dot(long) / long.dot(long).max(1e-300)).clamp(0.0, 1.0)
+        off = off.max(away.sub(long.scale(part)).length())
+    }
+    if off > tolerance && depth < 16 {
+        c.refine(a, (a + b) * 0.5, tolerance, depth + 1, mut ts)
+        c.refine((a + b) * 0.5, b, tolerance, depth + 1, mut ts)
+    } else {
+        ts.push(b)
+    }
+}
+
+/// How far a corner of an edge may be off its curve, and an edge off its faces, in mm. Files are written with fewer digits
+/// than they were made with, and some programs join what is only nearly together.
+const ENDS: f64 = 0.02
