@@ -29,7 +29,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `bw.dfm` | `pkg/dfm` | `caps: []` | Layer 5: Checks for printing (FDM, SLA, SLS) and three-axis milling, with the faces, place and value of every finding |
 | `bw.tet` | `pkg/tet` | `caps: []` | Fills a solid with tetrahedra for the stress solver |
 | `bw.fea` | `pkg/fea` | `caps: []` | Layer 6: Prefab material library (PLA, PETG-CF, PA12, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V) & multi-element Euler-Bernoulli FEM verified vs. Roark's beam theory; mass, centre and inertia of any solid, and beam sections measured on it; 3D stress in tetrahedra with loads by face name, held against NAFEMS LE1 and LE10 |
-| `bw.flow` | `pkg/flow` | `caps: []` | [Laminar flow](docs/flow-references.md), [3D incompressible flow with optional WALE](docs/flow-3d.md) and rotating actuator disks with [FAN-01 comparisons](docs/fan01.md) |
+| `bw.flow` | `pkg/flow` | `caps: []` | [Laminar flow](docs/flow-references.md), [3D incompressible flow with optional WALE](docs/flow-3d.md), [actuator disks](docs/fan01.md) and [moving blades](docs/moving-blades.md) |
 | `bw.io` | `pkg/io` | `caps: []` | Layer 7: 3MF 1.2.3 writer, text STL writer, and audits of 3MF, binary STL and STEP files |
 | `sconce` | `app/sconce` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A brass wall sconce of 26 parts with its acceptance checks, drawings, and STL and STEP files |
 | `enclosure` | `app/enclosure` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A two-piece bolted box for a circuit board, printed or milled from one source, that checks its fit, tolerances, making and strength |
@@ -83,9 +83,13 @@ blood build bw.main --release -o ./target/bw
 ./target/bw fan01
 ./target/bw fan01 --cascade --wake --set grid=32 --set limited=true --set sweeps=4
 ./target/bw fan01 --params
+./target/bw fan01 --moving --params
+./target/bw fan01 --moving --set nt=64 --set nz=128 --set base=24 --set max_cells=48 --json
 ```
 
 The [comparison](docs/fan01.md) reports model errors. The blade model overpredicts pressure, and the Cartesian mesh cannot resolve the tip gap. For other rotors and fluid domains use [the Blood API](docs/flow-3d.md).
+
+The [moving-blade experiment](docs/moving-blades.md) uses CAD contours and adaptive radial bands across a 40° pitch. Pressure and power come from the simulated flow. The pressure error is large and the model needs [independent review](docs/fan01-review.md). Use it to investigate numerical behavior only.
 
 ### Example designs
 

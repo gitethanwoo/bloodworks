@@ -1,0 +1,224 @@
+/// FAN-01 moving blade benchmark. Keep the pilot and the production solve blind to the measured velocities and loads.
+namespace bw
+
+@derive(std.Json)
+struct MovingParams {
+    wall: str = "following"
+    nt: u64 = 32
+    nz: u64 = 64
+    base: u64 = 16
+    gap: u64 = 4
+    max_cells: u64 = 36
+    adapt: bool = true
+    passages: u64 = 6
+    advance: f64 = 0.25
+    corrections: u64 = 2
+    cw: f64 = 0.325
+    measured_flow: bool = false
+}
+
+fn moving_parameters(settings: Vec<str>) -> MovingParams fails { CommandError } {
+    let p = MovingParams {}
+    for setting in settings {
+        let (key, value) = split_last(setting, "--set", "--set KEY=VALUE")?
+        match key {
+            "wall" => {
+                if value != "fixed" && value != "following" && value != "slip" && value != "paired" {
+                    fail called_wrong("invalid blade boundary", "choose fixed, following, slip or paired")
+                }
+                p.wall = value
+            }
+            "nt" => { p.nt = flow_count(key, value)? }
+            "nz" => { p.nz = flow_count(key, value)? }
+            "base" => { p.base = flow_count(key, value)? }
+            "gap" => { p.gap = flow_count(key, value)? }
+            "max_cells" => { p.max_cells = flow_count(key, value)? }
+            "passages" => { p.passages = flow_count(key, value)? }
+            "corrections" => { p.corrections = flow_count(key, value)? }
+            "cw" => { p.cw = number(value, key)? }
+            "advance" => { p.advance = number(value, key)? }
+            "adapt" | "measured_flow" => {
+                if value != "true" && value != "false" { fail called_wrong("invalid $key", "choose true or false") }
+                if key == "adapt" { p.adapt = value == "true" } else { p.measured_flow = value == "true" }
+            }
+            _ => fail called_wrong("unknown moving blade input $key", "see bw fan01 --moving --params")
+        }
+    }
+    if (p.nt != 16 && p.nt != 32 && p.nt != 64 && p.nt != 128) ||
+        (p.nz != 32 && p.nz != 64 && p.nz != 128 && p.nz != 256) ||
+        p.cw < 0.0 || p.cw > 1.0 || p.advance < 0.01 || p.advance > 0.5 ||
+        p.passages < 2 || p.passages > 100 || p.passages % 2 != 0 || p.corrections < 1 || p.corrections > 16 ||
+        p.base < 8 || p.gap == 0 || p.max_cells > 128 || p.max_cells > 1048576 / p.nt / p.nz {
+        fail called_wrong("invalid moving blade inputs", "use powers of two nt 16..128 and nz 32..256, base >= 8, gap >= 1, max_cells <= 128 and <= 1048576/(nt*nz), even passages 2..100, advance 0.01..0.5, corrections 1..16, cw 0..1")
+    }
+    p
+}
+
+@derive(Copy, std.Json)
+struct MovingMean {
+    rise_pa: f64
+    static_pa: f64
+    power_w: f64
+    torque_n_mm: f64
+    thrust_n: f64
+    slip_m_s: f64
+}
+
+priv fn moving_mean(r: bw.flow.PassageMean) -> MovingMean {
+    MovingMean {
+        rise_pa: r.rise_pa, static_pa: r.static_pa, power_w: r.power_w
+        torque_n_mm: r.torque_n_mm, thrust_n: r.thrust_n, slip_m_s: r.slip_m_s
+    }
+}
+
+@derive(std.Json)
+struct MovingReport {
+    source: str = "https://doi.org/10.5281/zenodo.8418341"
+    model: str = "Moving immersed blade, periodic annulus, full-length hub, uniform inflow reset. Static pressure is a proxy for the chamber measurement. Check window drift, slip and grid sensitivity."
+    params: MovingParams
+    rpm: f64 = 1486.0
+    blades: u64 = 9
+    z0_mm: f64 = -76.0
+    dz_mm: f64
+    fringe_mm: f64 = 50.0
+    radial_mm: Vec<f64>
+    initial_rings: u64
+    pilot_steps: u64
+    rings: u64
+    steps: u64
+    duration_s: f64
+    cfl: f64
+    peak_eddy_m2_s: f64
+    divergence_s: f64
+    flow_m3_s: f64
+    blade_mm3: f64
+    measured_flow_m3_s: f64
+    measured_pa: f64
+    measured_w: f64
+    mean: MovingMean
+    early: MovingMean
+    late: MovingMean
+    lda_flow_m3_s: f64 = 1.4
+    probe_from_hub_mm: f64 = 90.0
+    axial_rmse_m_s: f64
+    swirl_rmse_m_s: f64
+    radial_rmse_m_s: f64
+    probes: Vec<WakePoint>
+    @std.Json(omit_empty) axial_m_s: Vec<f64> = []
+    @std.Json(omit_empty) swirl_m_s: Vec<f64> = []
+    @std.Json(omit_empty) radial_m_s: Vec<f64> = []
+}
+
+priv fn moving_study(p: MovingParams, radial: Vec<f64>, flow: f64, passages: u64) -> bw.flow.PassageStudy {
+    let blade = bw.flow.BladeStudy {
+        sections: fan_sections(), blades: 9, hub_mm: 124.0, tip_mm: 247.5, radial_mm: radial.clone()
+        nt: p.nt, nz: p.nz, z0_mm: -76.0, dz_mm: 256.0 / p.nz.to_f64()
+    }
+    bw.flow.PassageStudy {
+        blade, fluid: bw.flow.air(), flow_m3_s: flow, rpm: 1486.0, passages
+        wall: match p.wall {
+            "fixed" => .Fixed
+            "slip" => .Slip
+            "paired" => .Paired
+            _ => .Following
+        }
+        advance: p.advance, cw: p.cw, corrections: p.corrections, fringe_mm: 50.0
+    }
+}
+
+priv fn sample_plane(b: bw.flow.BladeStudy, field: [f64]) -> Vec<f64> {
+    let x = (90.0-b.z0_mm)/b.dz_mm-0.5
+    let t = x-x.floor()
+    let samples: Vec<f64> = []
+    for ring in 0..b.radial_mm.len()-1 {
+        let i = ring*b.nz + x.floor().to_u64()
+        samples.push(field[i]*(1.0-t) + field[i+1]*t)
+    }
+    samples
+}
+
+// All 26 measurement radii lie between the first and last cell centres.
+priv fn probe_band(radial: [f64], field: [f64], radius: f64) -> f64 fails { CommandError } {
+    for i in 1..field.len() {
+        let a = 0.5*(radial[i-1]+radial[i])
+        let b = 0.5*(radial[i]+radial[i+1])
+        if radius >= a && radius <= b {
+            let t = (radius-a)/(b-a)
+            return field[i-1]*(1.0-t) + field[i]*t
+        }
+    }
+    fail called_wrong("probe outside computed rings", "increase base or gap")
+}
+
+fn moving_report(p: MovingParams, field: bool) -> MovingReport fails { CommandError } {
+    let (measured_flow,pa,w) = fan_measurements()[12]
+    let flow = if p.measured_flow { measured_flow } else { 1.4 }
+    let mesh = bw.flow.RadialStudy {
+        hub_mm: 124.0, tip_mm: 247.5, casing_mm: 250.0, base: p.base, gap: p.gap, max_cells: p.max_cells
+    }
+    let radial = bw.flow.radial_faces(mesh) catch { _ => fail called_wrong("invalid radial mesh", "allow more max_cells for grading or reduce base and gap") }
+    let initial = radial.len()-1
+    let pilot_steps: u64 = 0
+    if p.adapt {
+        let trial = moving_study(p,radial,flow,2)
+        let pilot = bw.flow.solve_passage(trial) catch { e => fail flow_failure(e) }
+        pilot_steps = pilot.steps
+        mesh.pilot = sample_plane(trial.blade,pilot.axial_m_s)
+        radial = bw.flow.radial_faces(mesh) catch { e => fail flow_failure(e) }
+    }
+    let study = moving_study(p,radial,flow,p.passages)
+    let r = bw.flow.solve_passage(study) catch { e => fail flow_failure(e) }
+    let axial = sample_plane(study.blade,r.axial_m_s)
+    let swirl = sample_plane(study.blade,r.swirl_m_s)
+    let outward = sample_plane(study.blade,r.radial_m_s)
+    let probes: Vec<WakePoint> = []
+    let a2: f64 = 0.0
+    let b2: f64 = 0.0
+    let c2: f64 = 0.0
+    for (relative, a, b, c) in wake_measurements() {
+        let radius = relative*250.0
+        let u = probe_band(radial,axial,radius)?
+        let v = probe_band(radial,swirl,radius)?
+        let x = probe_band(radial,outward,radius)?
+        a2 += (u-a)*(u-a)
+        b2 += (v-b)*(v-b)
+        c2 += (x-c)*(x-c)
+        probes.push(WakePoint {
+            radius_mm: radius, measured_axial_m_s: a, predicted_axial_m_s: u
+            measured_swirl_m_s: b, predicted_swirl_m_s: v, measured_radial_m_s: c, predicted_radial_m_s: x
+        })
+    }
+    let count = probes.len().to_f64()
+    MovingReport {
+        params: p.clone(), dz_mm: study.blade.dz_mm, initial_rings: initial, rings: radial.len()-1, radial_mm: radial, pilot_steps
+        steps: r.steps, duration_s: r.duration_s, cfl: r.cfl, peak_eddy_m2_s: r.peak_eddy_m2_s, divergence_s: r.divergence_s
+        flow_m3_s: r.flow_m3_s, blade_mm3: r.blade_mm3, measured_flow_m3_s: measured_flow, measured_pa: pa, measured_w: w
+        mean: moving_mean(r.mean), early: moving_mean(r.early), late: moving_mean(r.late)
+        axial_rmse_m_s: (a2/count).sqrt(), swirl_rmse_m_s: (b2/count).sqrt(), radial_rmse_m_s: (c2/count).sqrt(), probes
+        axial_m_s: if field { r.axial_m_s } else { [] }
+        swirl_m_s: if field { r.swirl_m_s } else { [] }
+        radial_m_s: if field { r.radial_m_s } else { [] }
+    }
+}
+
+fn moving_command(args: Args) -> u8 needs { std.sys.Stdio } fails { CommandError, std.sys.IoError } {
+    if args.has("--wake") || args.has("--cascade") { fail called_wrong("actuator options with --moving", "omit --wake and --cascade") }
+    let field = args.has("--field")
+    let p = moving_parameters(args.all("--set"))?
+    if args.has("--params") {
+        if field { fail called_wrong("--params skips the solve", "omit --params for field data") }
+        std.sys.Stdio.write_out("${std.json.encode(p)}\n")?
+        return 0
+    }
+    let r = moving_report(p, field)?
+    if args.has("--json") || field { std.sys.Stdio.write_out("${std.json.encode(r)}\n")? }
+    else {
+        let out = "FAN-01 moving blade at ${tidy(r.flow_m3_s)} m³/s and 1486 rpm, ${r.steps} steps\n"
+        out.push("Radial bands ${r.initial_rings} to ${r.rings}, ${p.gap} in the tip gap, ${p.nt} angular × ${p.nz} axial cells\n")
+        out.push("Static estimate ${said(r.mean.static_pa)} Pa, shaft ${said(r.mean.power_w)} W. Measured ${said(r.measured_pa)} Pa and ${said(r.measured_w)} W at ${r.measured_flow_m3_s} m³/s.\n")
+        out.push("Final quarters ${said(r.early.static_pa)} and ${said(r.late.static_pa)} Pa, ${said(r.early.power_w)} and ${said(r.late.power_w)} W. RMS slip ${said(r.mean.slip_m_s)} m/s.\n")
+        out.push("Wake RMSE against LDA at 1.4 m³/s, axial ${said(r.axial_rmse_m_s)}, swirl ${said(r.swirl_rmse_m_s)}, radial ${said(r.radial_rmse_m_s)} m/s\n${r.model}\n")
+        std.sys.Stdio.write_out(out)?
+    }
+    0
+}

@@ -1,5 +1,7 @@
 # FAN-01 experimental comparison
 
+This page describes the blade-element and Cartesian actuator baseline. The separate [moving CAD blade comparison](moving-blades.md) uses `fan01 --moving` and measures the fluid reaction directly.
+
 Bloodworks uses the geometry, flow rate and rotational speed of a nine-blade fan. Measured pressure, power and velocities enter only the comparison. No coefficient was fitted to those measurements. The design pressure of 150 Pa is a target in the paper and is never used as a measurement.
 
 ## Reproduce

@@ -1,0 +1,89 @@
+/// WALE subgrid viscosity in an annular sector with nonuniform radial spacing.
+namespace bw.flow
+
+// Centre velocity on a radial line. Only the outer face of each band is
+// stored. The radial speed through the hub is zero.
+priv fn radial_mean(u: [f64], p: u64, slab: u64) -> f64 {
+    0.5 * (u[p] + (if p < slab { 0.0 } else { u[p-slab] }))
+}
+
+// MAC indices are j + nt*(k + nz*i), angle first and radius last. All lengths
+// here are in metres. Return the largest eddy viscosity and write molecular
+// plus eddy viscosity in every cell. Hub and casing move at omega and zero.
+fn ring_viscosity(faces: [f64], nt: u64, nz: u64, dtheta: f64, dz: f64, omega: f64,
+                  cw: f64, nu: f64, u: [f64], v: [f64], w: [f64],
+                  mut viscosity: Vec<f64>) -> f64 fails { Error } {
+    if faces.len() < 2 || nt < 2 || nz < 2 || nt > u.len()/nz ||
+       !(dtheta > 0.0 && dz > 0.0 && dtheta.is_finite() && dz.is_finite()) { fail .InvalidGrid }
+    let slab = nt*nz
+    let nr = faces.len()-1
+    if nr > u.len()/slab || nr*slab != u.len() || v.len() != u.len() ||
+       w.len() != u.len() || viscosity.len() != u.len() { fail .InvalidGrid }
+    if !(nu > 0.0 && nu.is_finite()) { fail .InvalidFluid }
+    if !(cw >= 0.0 && cw <= 1.0) { fail .InvalidLimit }
+    if !omega.is_finite() { fail .InvalidDrive }
+    if !(faces[0] > 0.0) { fail .InvalidGrid }
+    for i in 0..nr {
+        if !(faces[i+1] > faces[i] && faces[i+1].is_finite()) { fail .InvalidGrid }
+    }
+    if cw == 0.0 {
+        for p in 0..u.len() { viscosity[p] = nu }
+        return 0.0
+    }
+    let peak: f64 = 0.0
+    let hub_speed = omega * faces[0]
+    let iz = 1.0/dz
+    for i in 0..nr {
+        let dr = faces[i+1] - faces[i]
+        let r = faces[i] + 0.5*dr
+        let arc = r*dtheta
+        let ir = 1.0/dr
+        let it = 1.0/arc
+        let curvature = 1.0/r
+        // Cube root of cell volume, capped at twice the wall-normal spacing.
+        // This heuristic limits excess mixing from wide tangential/axial cells
+        // on stretched tip meshes. Vary cw and the mesh to test its influence.
+        let filter = (dr*arc*dz).pow(1.0/3.0).min(2.0*dr)
+        let factor = cw*cw * filter*filter
+        // Opposite-distance weighting is exact for a quadratic through centres
+        // on a graded mesh. At a wall use the wall value half a cell away.
+        let hub = i == 0
+        let casing = i+1 == nr
+        let left = if hub { 0.5*dr } else { 0.5*(faces[i+1] - faces[i-1]) }
+        let right = if casing { 0.5*dr } else { 0.5*(faces[i+2] - faces[i]) }
+        let backward = (right / (left+right)) / left
+        let forward = (left / (left+right)) / right
+        for k in 0..nz {
+            for j in 0..nt {
+                let p = j + nt*(k + nz*i)
+                let jm = if j == 0 { p+nt-1 } else { p-1 }
+                let jp = if j+1 == nt { p+1-nt } else { p+1 }
+                let km = if k == 0 { p+slab-nt } else { p-nt }
+                let kp = if k+1 == nz { p+nt-slab } else { p+nt }
+                let u0 = if hub { 0.0 } else { u[p-slab] }
+                let uc = 0.5*(u[p]+u0)
+                let vc = 0.5*(v[p]+v[jm])
+                let wc = 0.5*(w[p]+w[km])
+                let vl = if hub { hub_speed } else { 0.5*(v[p-slab]+v[jm-slab]) }
+                let vr = if casing { 0.0 } else { 0.5*(v[p+slab]+v[jm+slab]) }
+                let wl = if hub { 0.0 } else { 0.5*(w[p-slab]+w[km-slab]) }
+                let wr = if casing { 0.0 } else { 0.5*(w[p+slab]+w[km+slab]) }
+                let ut = 0.5*it * (radial_mean(u,jp,slab) - radial_mean(u,jm,slab))
+                let uz = 0.5*iz * (radial_mean(u,kp,slab) - radial_mean(u,km,slab))
+                let vz = 0.25*iz * (v[kp]+v[jm+kp-p] - v[km]-v[jm+km-p])
+                let wt = 0.25*it * (w[jp]+w[km+jp-p] - w[jm]-w[km+jm-p])
+                // Differentiating polar basis vectors gives -v/r in G_rt
+                // and +u/r in G_tt. Without these, rigid spin resembles shear.
+                let eddy = factor * wale_rate(
+                    ir*(u[p]-u0), ut - curvature*vc, uz,
+                    backward*(vc-vl) + forward*(vr-vc), it*(v[p]-v[jm]) + curvature*uc, vz,
+                    backward*(wc-wl) + forward*(wr-wc), wt, iz*(w[p]-w[km])
+                )
+                if !(eddy >= 0.0 && (nu+eddy).is_finite()) { fail .Unstable }
+                viscosity[p] = nu + eddy
+                peak = peak.max(eddy)
+            }
+        }
+    }
+    peak
+}

@@ -1,0 +1,328 @@
+/// Moving, immersed blades in a periodic annular passage. Velocities are absolute.
+namespace bw.flow
+
+/// Two no-slip volume treatments and two experimental slip-wall sensitivity checks.
+@derive(Copy, Eq, Show)
+pub enum BladeBoundary {
+    /// The rotor traverses a stationary grid.
+    Fixed
+    /// Angular control volumes move with the rotor.
+    Following
+    /// Surface normal forcing on a following grid. Requires a radial face at the
+    /// tip and section stations spanning hub to tip.
+    Slip
+    /// As Slip with filtered normals for thin sections. Requires corresponding
+    /// samples on the two sides, ordered trailing edge to nose to trailing edge.
+    Paired
+}
+
+/// Solve one blade pitch. Angle and axial counts must be powers of two.
+/// The first half of the simulation is for startup. The rest supplies the means.
+pub struct PassageStudy {
+    pub fluid: Fluid
+    pub blade: BladeStudy
+    pub rpm: f64
+    /// Flow across the whole annulus, not just this pitch.
+    pub flow_m3_s: f64
+    /// Even number of blade passages, at least two.
+    pub passages: u64 = 6
+    /// Maximum angle advanced per step in angular cells. CFL can reduce it further.
+    pub advance: f64 = 0.25
+    /// Number of direct forcing and pressure projection pairs per time step.
+    pub corrections: u64 = 2
+    pub cw: f64 = 0.325
+    pub wall: BladeBoundary = .Following
+    /// Axial length at the downstream end that relaxes toward uniform inflow.
+    pub fringe_mm: f64 = 0.0
+}
+
+/// Means over consecutive quarters of the run allow a check on drift.
+@derive(Copy, Show)
+pub struct PassageMean {
+    /// Pressure equivalent of the reaction to holding the prescribed flow in a periodic duct.
+    pub rise_pa: f64
+    /// Periodic rise less the dynamic head of uniform flow in the inlet annulus.
+    pub static_pa: f64
+    pub power_w: f64
+    pub torque_n_mm: f64
+    pub thrust_n: f64
+    /// RMS mismatch. Volume cases combine all components weighted by face volume.
+    /// Slip cases report normal velocity on the two skins weighted by panel area.
+    pub slip_m_s: f64
+}
+
+/// Positive axial speed is downstream. Positive swirl follows the blades.
+/// Fields are time and angle means at cell centres indexed by axial + nz * radial.
+/// Velocities include the fictitious fluid inside the blades. Sample outside the swept solid.
+pub struct PassageResult {
+    pub mean: PassageMean
+    pub early: PassageMean
+    pub late: PassageMean
+    pub axial_m_s: Vec<f64>
+    pub swirl_m_s: Vec<f64>
+    pub radial_m_s: Vec<f64>
+    pub blade_mm3: f64
+    pub steps: u64
+    pub duration_s: f64
+    pub cfl: f64
+    pub peak_eddy_m2_s: f64
+    pub divergence_s: f64
+    pub flow_m3_s: f64
+}
+
+priv fn make_annulus(s: PassageStudy) -> Annulus fails { Error } {
+    if !valid_fluid(s.fluid) { fail .InvalidFluid }
+    if !(s.rpm > 0.0 && s.rpm.is_finite() && s.flow_m3_s > 0.0 && s.flow_m3_s.is_finite()) { fail .InvalidDrive }
+    if !(s.cw >= 0.0 && s.cw <= 1.0 && s.advance > 0.0 && s.advance <= 0.5 &&
+        s.passages >= 2 && s.passages % 2 == 0 && s.passages <= 100 && s.corrections >= 1 && s.corrections <= 16) { fail .InvalidLimit }
+    let b = s.blade
+    if b.radial_mm.len() < 3 || b.nt < 4 || b.nz < 8 || b.blades == 0 ||
+        b.nt > 1048576 / b.nz / (b.radial_mm.len()-1) || b.radial_mm[0] != b.hub_mm { fail .InvalidGrid }
+    let faces = [mm*0.001 for mm in b.radial_mm]
+    let rings = faces.len()-1
+    let area = std.f64.PI*(faces[rings]-faces[0])*(faces[rings]+faces[0])
+    let omega = s.rpm*(std.f64.TAU/60.0)
+    let angle = std.f64.TAU/(b.blades.to_f64()*b.nt.to_f64())
+    let dz = b.dz_mm*0.001
+    let bulk = s.flow_m3_s/area
+    let length = s.fringe_mm*0.001
+    let span = dz*b.nz.to_f64()
+    if !(bulk > 0.0 && (bulk+omega+span).is_finite() && length >= 0.0 && length <= span*0.5) { fail .InvalidGrid }
+    let fringe: Vec<f64> = []
+    for k in 0..b.nz {
+        let left = (b.nz.to_f64()-k.to_f64()-0.5)*dz
+        let f = if left >= length { 0.0 } else { (1.0-(std.f64.TAU*left/length).cos())*5.0*bulk/length }
+        fringe.push(f)
+    }
+    for section in b.sections {
+        for x in section.axial_mm {
+            if x > b.z0_mm + b.nz.to_f64()*b.dz_mm - s.fringe_mm { fail .InvalidGrid }
+        }
+    }
+    Annulus {
+        faces, around: spin_neighbours(b.nt,b.nz), nt: b.nt, nz: b.nz, rings, angle, dz
+        omega, spin: if s.wall == .Fixed { 0.0 } else { omega }, nu: s.fluid.viscosity_pa_s/s.fluid.density_kg_m3, bulk, fringe
+    }
+}
+
+priv fn step_rate(g: Annulus, q: SpinField, viscosity: [f64]) -> f64 fails { Error } {
+    let slab = g.nt*g.nz
+    let peak: f64 = 0.0
+    let iz = 1.0/g.dz
+    for k in 0..g.rings {
+        let ir = 1.0/(g.faces[k+1]-g.faces[k])
+        let it = 2.0/((g.faces[k+1]+g.faces[k])*g.angle)
+        let lap = 4.0*(ir*ir+it*it+iz*iz)
+        let start = k*slab
+        for j in 0..slab {
+            let i = start+j
+            let a = g.around[j]
+            let u = if k == 0 { q.u[i].abs() } else { q.u[i].abs().max(q.u[i-slab].abs()) }
+            let march = g.spin*0.5*(g.faces[k]+g.faces[k+1])
+            let v = (q.v[i]-march).abs().max((q.v[start+a.tm]-march).abs())
+            let w = q.w[i].abs().max(q.w[start+a.zm].abs())
+            let rate = ir*u+it*v+iz*w+lap*viscosity[i]
+            if !rate.is_finite() { fail .Unstable }
+            peak = peak.max(rate)
+        }
+    }
+    peak
+}
+
+priv fn damp_exit(g: Annulus, dt: f64, mut q: SpinField) {
+    let slab = g.nt*g.nz
+    for k in 0..g.nz {
+        if g.fringe[k] == 0.0 { continue }
+        let a = 1.0/(1.0+g.fringe[k]*dt)
+        for ring in 0..g.rings {
+            let row = ring*slab + k*g.nt
+            for i in row..row+g.nt {
+                q.u[i] *= a
+                q.v[i] *= a
+                q.w[i] = g.bulk + a*(q.w[i]-g.bulk)
+            }
+        }
+    }
+}
+
+// The axial correction is spatially constant and divergence free. The
+// balancing gradient is -rho * correction / dt for positive pressure rise.
+priv fn annular_speed(g: Annulus, w: [f64]) -> f64 {
+    let slab = g.nt*g.nz
+    let area: f64 = 0.0
+    let flux: f64 = 0.0
+    for k in 0..g.rings {
+        let a = (g.faces[k+1]-g.faces[k])*(g.faces[k+1]+g.faces[k])
+        let sum: f64 = 0.0
+        for i in k*slab..(k+1)*slab { sum += w[i] }
+        area += a
+        flux += a*sum
+    }
+    flux/(area*slab.to_f64())
+}
+
+// Apply the increments to the fictitious fluid on the three staggered grids.
+// Integrate the impulses themselves. Pressure projection exerts no net torque
+// or axial force on this periodic annulus.
+priv fn immerse(g: Annulus, mask: SpinField, mut q: SpinField) -> (f64, f64) {
+    let slab = g.nt*g.nz
+    let thrust: f64 = 0.0
+    let torque: f64 = 0.0
+    for k in 0..g.rings {
+        let a = g.faces[k]
+        let b = g.faces[k+1]
+        let r = (a+b)*0.5
+        let dv = g.angle*g.dz*r*(b-a)
+        let speed = g.omega*r
+        let tangential: f64 = 0.0
+        let axial: f64 = 0.0
+        for i in k*slab..(k+1)*slab {
+            let spin = mask.v[i]*(speed-q.v[i])
+            let push = -mask.w[i]*q.w[i]
+            q.u[i] *= 1.0-mask.u[i]
+            q.v[i] += spin
+            q.w[i] += push
+            tangential += spin
+            axial += push
+        }
+        thrust += dv*axial
+        torque += r*dv*tangential
+    }
+    (thrust,torque)
+}
+
+priv fn record_passage(g: Annulus, q: SpinField, mask: SpinField, weight: f64, mut mean: SpinField) -> f64 {
+    let slab = g.nt*g.nz
+    let slip: f64 = 0.0
+    let volume: f64 = 0.0
+    for k in 0..g.rings {
+        let a = g.faces[k]
+        let b = g.faces[k+1]
+        let r = 0.5*(a+b)
+        let dv = g.angle*g.dz*r*(b-a)
+        let speed = g.omega*r
+        let base = k*slab
+        for z in 0..g.nz {
+            let row = z*g.nt
+            let index = k*g.nz+z
+            let u: f64 = 0.0
+            let v: f64 = 0.0
+            let w: f64 = 0.0
+            for j in row..row+g.nt {
+                let i = base+j
+                u += q.u[i] + (if k == 0 { 0.0 } else { q.u[i-slab] })
+                v += q.v[i]
+                w += q.w[i]+q.w[base+g.around[j].zm]
+                let diff = q.v[i]-speed
+                slip += dv*(mask.u[i]*q.u[i]*q.u[i]+mask.v[i]*diff*diff+mask.w[i]*q.w[i]*q.w[i])
+                volume += dv*mask.w[i]
+            }
+            mean.u[index] += weight*0.5*u
+            mean.v[index] += weight*v
+            mean.w[index] += weight*0.5*w
+        }
+    }
+    slip/volume
+}
+
+@derive(Copy)
+priv struct PassageSum {
+    thrust: f64 = 0.0
+    torque: f64 = 0.0
+    control: f64 = 0.0
+    slip: f64 = 0.0
+}
+
+priv fn report_passage(s: PassageStudy, g: Annulus, part: PassageSum, time: f64) -> PassageMean fails { Error } {
+    let scale = s.fluid.density_kg_m3*s.blade.blades.to_f64()/time
+    let torque = scale*part.torque
+    let power = torque*g.omega
+    let rise = -s.fluid.density_kg_m3*part.control*g.dz*g.nz.to_f64()/time
+    let head = 0.5*s.fluid.density_kg_m3*g.bulk*g.bulk
+    let slip = (part.slip/time).sqrt()
+    if !(power+rise+head+slip+scale*part.thrust).is_finite() { fail .Unstable }
+    PassageMean { rise_pa: rise, static_pa: rise-head, thrust_n: scale*part.thrust, power_w: power, torque_n_mm: torque*1000.0, slip_m_s: slip }
+}
+
+/// Advance the actual blade contour through an angularly periodic sector.
+/// Reaction torque and pressure are computed from the flow, without section polars.
+/// Resolve the clearance, inspect slip and compare successive grids and averaging windows.
+pub fn solve_passage(study: PassageStudy) -> PassageResult fails { Error } {
+    let g = make_annulus(study)?
+    let p = sector_plan(g.faces,g.nt,g.nz,g.angle,g.dz)?
+    let blade = moving_faces(study.blade)?
+    let slip = study.wall == .Slip || study.wall == .Paired
+    let points = if slip { surface_points(study.blade,g,study.wall == .Paired)? } else { [] }
+    let size = g.nt*g.nz*g.rings
+    let q = spin_field(size)
+    for i in 0..size { q.w[i] = g.bulk }
+    let next = spin_field(size)
+    let mask = spin_field(size)
+    let normal = spin_field(size)
+    let shear = spin_field(size)
+    let mean = spin_field(g.rings*g.nz)
+    let viscosity = Vec.filled(size,g.nu)
+    let duration = study.passages.to_f64()*g.angle*g.nt.to_f64()/g.omega
+    let dt_limit = study.advance*g.angle/g.omega
+    if !(duration > 0.0 && duration.is_finite() && dt_limit > 0.0) { fail .InvalidDrive }
+    let time: f64 = 0.0
+    let steps: u64 = 0
+    let cfl: f64 = 0.0
+    let peak_eddy: f64 = 0.0
+    let sums = [PassageSum {}, PassageSum {}, PassageSum {}]
+    // Split steps at window boundaries so pressure and power are integrated
+    // over the same physical time even when the CFL restriction changes.
+    for window in 0..4u64 {
+        let until = (window+1).to_f64()*0.25*duration
+        while time < until - 1e-13*duration {
+            if steps >= 1000000 { fail .Unconverged }
+            let mix = ring_viscosity(g.faces,g.nt,g.nz,g.angle,g.dz,g.omega,study.cw,g.nu,q.u,q.v,q.w,mut viscosity)?
+            peak_eddy = peak_eddy.max(mix)
+            let rate = step_rate(g,q,viscosity)?
+            let dt = dt_limit.min(0.42/rate).min(until-time)
+            if !(dt > 0.0 && rate*dt_limit < 100.0) { fail .Unstable }
+            cfl = cfl.max(dt*rate)
+            spin_advect(g,q,dt,mut next)
+            spin_stress(g,q,viscosity,mut normal,mut shear)
+            let hub = spin_diffuse(g,q,dt,normal,shear,mut next)
+            damp_exit(g,dt,mut next)
+            if steps == 0 || study.wall == .Fixed { face_fractions(blade,(g.omega-g.spin)*(time+dt),mut mask)? }
+            let axial: f64 = 0.0
+            let torque = hub*dt
+            let adjustment: f64 = 0.0
+            for _ in 0..study.corrections {
+                let (force,turn) = if slip { surface_push(g,study.blade.tip_mm*0.001,points,mask,mut next) } else { immerse(g,mask,mut next) }
+                axial += force
+                torque += turn
+                sector_project(mut p,mut next.u,mut next.v,mut next.w)?
+                let shift = g.bulk-annular_speed(g,next.w)
+                adjustment += shift
+                for i in 0..size { next.w[i] += shift }
+            }
+            std.mem.swap(mut q,mut next)
+            if window >= 2 {
+                let mismatch = record_passage(g,q,mask,2.0*dt/(duration*g.nt.to_f64()),mut mean)
+                if slip { mismatch = surface_residual(g,points,q) }
+                for index in [0u64, window-1] {
+                    sums[index].thrust += axial
+                    sums[index].torque += torque
+                    sums[index].control += adjustment
+                    sums[index].slip += mismatch*dt
+                }
+            }
+            time += dt
+            steps += 1
+        }
+    }
+    let flux = annular_speed(g,q.w)*study.flow_m3_s/g.bulk
+    let divergence = sector_divergence(p,q.u,q.v,q.w)
+    if !(flux+divergence).is_finite() { fail .Unstable }
+    PassageResult {
+        mean: report_passage(study,g,sums[0],duration*0.5)?
+        early: report_passage(study,g,sums[1],duration*0.25)?
+        late: report_passage(study,g,sums[2],duration*0.25)?
+        axial_m_s: mean.w, swirl_m_s: mean.v, radial_m_s: mean.u
+        steps, duration_s: time, cfl, peak_eddy_m2_s: peak_eddy
+        blade_mm3: blade.volume_mm3, divergence_s: divergence, flow_m3_s: flux
+    }
+}

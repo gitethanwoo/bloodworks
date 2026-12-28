@@ -1,0 +1,213 @@
+/// Annular staggered finite volumes. theta index fastest, then axial, then radial.
+namespace bw.flow
+
+struct SpinField {
+    u: Vec<f64>
+    v: Vec<f64>
+    w: Vec<f64>
+}
+
+fn spin_field(n: u64) -> SpinField {
+    SpinField { u: Vec.filled(n, 0.0), v: Vec.filled(n, 0.0), w: Vec.filled(n, 0.0) }
+}
+
+// The same four periodic neighbours repeat in each ring.
+@derive(Copy)
+struct Around {
+    tm: u64, tp: u64, zm: u64, zp: u64
+}
+
+struct Annulus {
+    faces: Vec<f64>
+    around: Vec<Around>
+    nt: u64
+    nz: u64
+    rings: u64
+    angle: f64
+    dz: f64
+    omega: f64
+    spin: f64 = 0.0
+    nu: f64
+    bulk: f64
+    fringe: Vec<f64>
+}
+
+fn spin_neighbours(nt: u64, nz: u64) -> Vec<Around> {
+    let links: Vec<Around> = []
+    for i in 0..nt*nz {
+        links.push(Around {
+            tm: if i%nt == 0 { i+nt-1 } else { i-1 }
+            tp: if i%nt+1 == nt { i+1-nt } else { i+1 }
+            zm: if i < nt { i+nt*nz-nt } else { i-nt }
+            zp: if i+nt >= nt*nz { i+nt-nt*nz } else { i+nt }
+        })
+    }
+    links
+}
+
+// MUSCL slope on uniform theta and axial lines. Limit excursions at extrema.
+priv fn limited_slope(a: f64, b: f64) -> f64 {
+    if a*b <= 0.0 { return 0.0 }
+    let avg = (a+b)*0.5
+    avg.abs().min(2.0*a.abs()).min(2.0*b.abs()).copysign(avg)
+}
+
+// Left and right outward-normal fluxes are evaluated with the same interface
+// velocity and reconstruction in both adjacent volumes.
+priv fn transport(q: [f64], lm: f64, rp: f64, i: u64, before: u64, after: u64, lo: u64, hi: u64, dt_h: f64) -> f64 {
+    let mid = q[i]
+    let a = mid - q[before]
+    let b = q[after] - mid
+    let slope = limited_slope(a, b)
+    let l = if lm >= 0.0 { q[before] + 0.5 * (1.0-lm*dt_h)*limited_slope(q[before]-q[lo], a) }
+            else { mid - 0.5 * (1.0+lm*dt_h)*slope }
+    let r = if rp >= 0.0 { mid + 0.5 * (1.0-rp*dt_h)*slope }
+            else { q[after] - 0.5 * (1.0+rp*dt_h)*limited_slope(b, q[hi]-q[after]) }
+    lm*l - rp*r
+}
+
+priv fn donor(q: [f64], i: u64, j: u64, velocity: f64) -> f64 {
+    velocity * (if velocity > 0.0 { q[i] } else { q[j] })
+}
+
+// Scalars u, v, w are at positive faces. Transport angular momentum r v,
+// taking r v from the donor centre for radial fluxes. The dual radial cell gets
+// half the volume and half the advecting fluxes of each adjacent primal cell.
+fn spin_advect(g: Annulus, q: SpinField, dt: f64, mut next: SpinField) {
+    let slab = g.nz*g.nt
+    for k in 0..g.rings {
+        let left = g.faces[k]
+        let right = g.faces[k+1]
+        let r = (left+right)*0.5
+        let width = right-left
+        let area = r*width
+        let high = if k+1 < g.rings { g.faces[k+2] } else { right }
+        let r0 = if k == 0 { r } else { 0.5*(left+g.faces[k-1]) }
+        let r1 = 0.5*(right+high)
+        let wide = high-right
+        let outer = (high+right)*0.5*wide
+        let base = k*slab
+        let t = 1.0/(g.angle*r)
+        let z = 1.0/g.dz
+        for j in 0..slab {
+            let a = g.around[j]
+            let i = base+j
+            let im = if k > 0 { i-slab } else { i }
+            let ip = if k+1 < g.rings { i+slab } else { i }
+            let tm = base+a.tm
+            let tp = base+a.tp
+            let zm = base+a.zm
+            let zp = base+a.zp
+            let m = base+g.around[a.tm].tm
+            let p = base+g.around[a.tp].tp
+            let l = base+g.around[a.zm].zm
+            let h = base+g.around[a.zp].zp
+            let v0 = (q.v[tm] + q.v[i])*0.5
+            let w0 = (q.w[zm] + q.w[i])*0.5
+            let u0 = if k == 0 { 0.0 } else { q.u[im] }
+            let vt = transport(q.v, v0-g.spin*r, (q.v[i]+q.v[tp])*0.5-g.spin*r, i, tm,tp,m,p, dt*t)
+            let vz = transport(q.v, (q.w[zm]+q.w[base+g.around[a.zm].tp])*0.5, (q.w[i]+q.w[tp])*0.5, i,zm,zp,l,h, dt*z)
+            let wt = transport(q.w, (q.v[tm]+q.v[base+g.around[a.tm].zp])*0.5-g.spin*r, (q.v[i]+q.v[zp])*0.5-g.spin*r, i,tm,tp,m,p, dt*t)
+            let wz = transport(q.w, w0, (q.w[i]+q.w[zp])*0.5, i,zm,zp,l,h, dt*z)
+            let vl = if k == 0 { 0.0 } else { (u0+q.u[tp-slab])*0.5 }
+            let wl = if k == 0 { 0.0 } else { (u0+q.u[zp-slab])*0.5 }
+            let vr = (q.u[i]+q.u[tp])*0.5
+            let wr = (q.u[i]+q.u[zp])*0.5
+            let incoming_moment = vl * (if vl > 0.0 { r0*q.v[im] } else { r*q.v[i] })
+            let outgoing_moment = vr * (if vr > 0.0 { r*q.v[i] } else { r1*q.v[ip] })
+            let radial_v = (left*incoming_moment - right*outgoing_moment)/(area*r)
+            let radial_w = (left*donor(q.w,im,i,wl) - right*donor(q.w,i,ip,wr))/area
+            next.v[i] = q.v[i] + dt*(t*vt + z*vz + radial_v)
+            next.w[i] = q.w[i] + dt*(t*wt + z*wz + radial_w)
+            if k+1 == g.rings { next.u[i] = 0.0; continue }
+            let af = area+outer
+            let sum = width+wide
+            let um = (width*q.v[tm] + wide*q.v[tm+slab])/sum
+            let up = (width*q.v[i] + wide*q.v[ip])/sum
+            let back = (area*q.w[zm] + outer*q.w[zm+slab])/af
+            let front = (area*q.w[i] + outer*q.w[ip])/af
+            let ut = transport(q.u, um-g.spin*af/sum,up-g.spin*af/sum, i,tm,tp,m,p, dt*sum/(af*g.angle))
+            let uz = transport(q.u, back,front, i,zm,zp,l,h, dt*z)
+            let in_flux = left*u0 + right*q.u[i]
+            let out_flux = right*q.u[i] + high*q.u[ip]
+            let inward = if k == 0 && in_flux > 0.0 { 0.0 } else { donor(q.u,im,i,in_flux) }
+            let radial_u = (inward - donor(q.u,i,ip,out_flux))/af
+            let swirl = 0.5*(um+up)
+            next.u[i] = q.u[i] + dt*(sum*ut/(af*g.angle) + z*uz + radial_u + swirl*swirl/right)
+        }
+    }
+}
+
+
+// Kinematic stresses. Principal terms at cell centres, shears on the
+// corresponding pairs of positive faces. xy = r-theta, xz = r-z, yz = theta-z.
+fn spin_stress(g: Annulus, q: SpinField, viscosity: [f64], mut normal: SpinField, mut shear: SpinField) {
+    let slab = g.nz*g.nt
+    for k in 0..g.rings {
+        let a = g.faces[k]
+        let b = g.faces[k+1]
+        let r = (a+b)*0.5
+        let width = b-a
+        let outer = k+1 == g.rings
+        let rp = if outer { b } else { (b+g.faces[k+2])*0.5 }
+        let start = k*slab
+        for j in 0..slab {
+            let i = start+j
+            let p = g.around[j]
+            let tp = start+p.tp
+            let zp = start+p.zp
+            let u0 = if k > 0 { q.u[i-slab] } else { 0.0 }
+            let twice = 2.0*viscosity[i]
+            normal.u[i] = twice*(q.u[i]-u0)/width
+            normal.v[i] = twice*((q.v[i]-q.v[start+p.tm])/g.angle + 0.5*(q.u[i]+u0))/r
+            normal.w[i] = twice*(q.w[i]-q.w[start+p.zm])/g.dz
+            let edge = 0.25*(viscosity[i]+viscosity[tp]+viscosity[zp]+viscosity[start+g.around[p.tp].zp])
+            shear.w[i] = edge*((q.v[zp]-q.v[i])/g.dz + (q.w[tp]-q.w[i])/(g.angle*r))
+            if outer {
+                shear.u[i] = -g.nu*b*(q.v[i]/r)/(b-r)
+                shear.v[i] = -g.nu*q.w[i]/(b-r)
+            } else {
+                let rt = 0.25*(viscosity[i]+viscosity[tp]+viscosity[i+slab]+viscosity[tp+slab])
+                let rz = 0.25*(viscosity[i]+viscosity[zp]+viscosity[i+slab]+viscosity[zp+slab])
+                shear.u[i] = rt*(b*(q.v[i+slab]/rp-q.v[i]/r)/(rp-r)+(q.u[tp]-q.u[i])/(b*g.angle))
+                shear.v[i] = rz*((q.w[i+slab]-q.w[i])/(rp-r)+(q.u[zp]-q.u[i])/g.dz)
+            }
+        }
+    }
+}
+
+// Return the torque exerted by the rotating hub wall per unit density, for one pitch.
+fn spin_diffuse(g: Annulus, q: SpinField, dt: f64, normal: SpinField, shear: SpinField, mut next: SpinField) -> f64 {
+    let slab = g.nz*g.nt
+    let hub: f64 = 0.0
+    for k in 0..g.rings {
+        let a = g.faces[k]
+        let b = g.faces[k+1]
+        let r = 0.5*(a+b)
+        let area = (b-a)*r
+        let rp = if k+1 == g.rings { b } else { (b+g.faces[k+2])*0.5 }
+        let start = k*slab
+        for j in 0..slab {
+            let i = start+j
+            let p = g.around[j]
+            let tm = start+p.tm
+            let zm = start+p.zm
+            let rt = if k == 0 { g.nu*a*(q.v[i]/r-g.omega)/(r-a) } else { shear.u[i-slab] }
+            let rz = if k == 0 { g.nu*q.w[i]/(r-a) } else { shear.v[i-slab] }
+            if k == 0 { hub -= a*a*rt*g.angle*g.dz }
+            next.v[i] += dt*((b*b*shear.u[i]-a*a*rt)/(area*r)
+                            +(normal.v[start+p.tp]-normal.v[i])/(r*g.angle)
+                            +(shear.w[i]-shear.w[zm])/g.dz)
+            next.w[i] += dt*((b*shear.v[i]-a*rz)/area
+                            +(shear.w[i]-shear.w[tm])/(r*g.angle)
+                            +(normal.w[start+p.zp]-normal.w[i])/g.dz)
+            if k+1 < g.rings {
+                next.u[i] += dt*((rp*normal.u[i+slab]-r*normal.u[i])/(b*(rp-r))
+                                - 0.5*(normal.v[i]+normal.v[i+slab])/b
+                                +(shear.u[i]-shear.u[tm])/(b*g.angle)
+                                +(shear.v[i]-shear.v[zm])/g.dz)
+            }
+        }
+    }
+    hub
+}

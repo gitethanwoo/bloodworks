@@ -1,0 +1,159 @@
+/// Slip boundary on moving blade surfaces. Follow the blades with the angular grid.
+namespace bw.flow
+
+@derive(Copy)
+struct Footprint {
+    i: u64, t: u64, z: u64, tz: u64
+    a: f64, b: f64, c: f64, d: f64
+}
+
+priv fn footprint(g: Annulus, ring: u64, theta: f64, axial: f64) -> Footprint {
+    let u = theta - theta.floor()
+    let w = axial - axial.floor()
+    let j = (theta.floor()-g.nt.to_f64()*(theta/g.nt.to_f64()).floor()).to_u64()%g.nt
+    let k = (axial.floor()+g.nz.to_f64()).to_u64()%g.nz
+    let offset = ring*g.nt*g.nz
+    let n = j+k*g.nt
+    let p = g.around[n]
+    Footprint {
+        i: offset+n, t: offset+p.tp, z: offset+p.zp, tz: offset+g.around[p.tp].zp
+        a: (1.0-u)*(1.0-w), b: u*(1.0-w), c: (1.0-u)*w, d: u*w
+    }
+}
+
+priv fn gather(f: Footprint, q: [f64], delta: u64) -> f64 {
+    f.a*q[f.i-delta]+f.b*q[f.t-delta]+f.c*q[f.z-delta]+f.d*q[f.tz-delta]
+}
+
+priv fn scatter(f: Footprint, mut q: Vec<f64>, delta: u64, impulse: f64) {
+    q[f.i-delta] += f.a*impulse
+    q[f.t-delta] += f.b*impulse
+    q[f.z-delta] += f.c*impulse
+    q[f.tz-delta] += f.d*impulse
+}
+
+struct SurfacePoint {
+    u: Footprint, v: Footprint, w: Footprint
+    nr: f64, nt: f64, nz: f64
+    r: f64, area: f64, height: f64
+    radial_inner: f64, radial_outer: f64, inverse: f64
+}
+
+// Interpolate a section at each band centre. Split edges exceeding a cell,
+// then cross the chord and span directions in the local cylindrical basis.
+fn surface_points(b: BladeStudy, g: Annulus, paired: bool) -> Vec<SurfacePoint> fails { Error } {
+    let points: Vec<SurfacePoint> = []
+    if b.sections.len() < 2 || b.sections[0].radius_mm != b.hub_mm ||
+        b.sections[b.sections.len()-1].radius_mm != b.tip_mm { fail .InvalidMask }
+    for ring in 0..g.rings {
+        let lo = b.radial_mm[ring]
+        let hi = b.radial_mm[ring+1]
+        if lo >= b.tip_mm { break }
+        if hi > b.tip_mm { fail .InvalidGrid }
+        let mid = 0.5*(hi+lo)
+        let r = 0.001*mid
+        let step = (hi-lo)*0.001
+        let area = r*step
+        let inner = if ring == 0 { 0.0 } else {
+            1.0/(g.angle*g.dz*(area+0.5*(g.faces[ring]*g.faces[ring]-g.faces[ring-1]*g.faces[ring-1])))
+        }
+        let outer = if ring+1 == g.rings { 0.0 } else {
+            1.0/(g.angle*g.dz*(area+0.5*(g.faces[ring+2]*g.faces[ring+2]-g.faces[ring+1]*g.faces[ring+1])))
+        }
+        let k: u64 = 0
+        while k+1 < b.sections.len() && b.sections[k+1].radius_mm < mid { k += 1 }
+        let x = b.sections[k]
+        if k+1 == b.sections.len() || x.radius_mm > mid { fail .InvalidMask }
+        let y = b.sections[k+1]
+        let inv = 1.0/(y.radius_mm-x.radius_mm)
+        let f = inv*(mid-x.radius_mm)
+        let count = x.arc_mm.len()
+        for j in 0..count {
+            let h = (j+1)%count
+            let jj = count-1-j
+            let hh = count-1-h
+            if paired && j == count-1 { continue }
+            let dt = (1.0-f)*(x.arc_mm[h]-x.arc_mm[j])+f*(y.arc_mm[h]-y.arc_mm[j])
+            let dz = (1.0-f)*(x.axial_mm[h]-x.axial_mm[j])+f*(y.axial_mm[h]-y.axial_mm[j])
+            let parts = (dt.abs()/(mid*g.angle)+dz.abs()/b.dz_mm).ceil().to_u64()
+            for p in 0..parts {
+                let s = (p.to_f64()+0.5)/parts.to_f64()
+                let ta = x.arc_mm[j]*(1.0-s)+s*x.arc_mm[h]
+                let tb = y.arc_mm[j]*(1.0-s)+s*y.arc_mm[h]
+                let za = x.axial_mm[j]*(1.0-s)+s*x.axial_mm[h]
+                let zb = y.axial_mm[j]*(1.0-s)+s*y.axial_mm[h]
+                let rad = ((1.0-f)*ta + f*tb)/mid
+                let theta = rad/g.angle
+                let axial = ((1.0-f)*za + f*zb - b.z0_mm)/b.dz_mm
+                let pa = (x.arc_mm[jj]*(1.0-s)+s*x.arc_mm[hh])*(1.0-f) + (y.arc_mm[jj]*(1.0-s)+s*y.arc_mm[hh])*f
+                let pz = (x.axial_mm[jj]*(1.0-s)+s*x.axial_mm[hh])*(1.0-f) + (y.axial_mm[jj]*(1.0-s)+s*y.axial_mm[hh])*f
+                let at = (pa/mid-rad)/g.angle
+                let az = (pz-b.z0_mm)/b.dz_mm-axial
+                // A two-cell interpolation footprint can straddle both sides.
+                // Paired is a heuristic. Collapse coincident slopes to the
+                // camber slope and restore separate slopes two cells apart.
+                let blend = if paired { 0.5*(1.0-(at*at+az*az).sqrt()/2.0).max(0.0) } else { 0.0 }
+                let dt = dt*(1.0-blend)+blend*((1.0-f)*(x.arc_mm[hh]-x.arc_mm[jj])+f*(y.arc_mm[hh]-y.arc_mm[jj]))
+                let dz = dz*(1.0-blend)+blend*((1.0-f)*(x.axial_mm[hh]-x.axial_mm[jj])+f*(y.axial_mm[hh]-y.axial_mm[jj]))
+                let cross = dz*((tb-ta)*inv-rad)-dt*(zb-za)*inv
+                let ds = (dt*dt+dz*dz+cross*cross).sqrt()
+                if ds == 0.0 { continue }
+                let nr = cross/ds
+                let nt = -dz/ds
+                let nz = dt/ds
+                let height = 1.0/(nr.abs()/step+nt.abs()/(r*g.angle)+nz.abs()/g.dz)
+                points.push(SurfacePoint {
+                    u: footprint(g,ring,theta-0.5,axial-0.5)
+                    v: footprint(g,ring,theta-1.0,axial-0.5)
+                    w: footprint(g,ring,theta-0.5,axial-1.0)
+                    nr, nt, nz, r, area: 0.001*ds*step/parts.to_f64(), height
+                    radial_inner: inner, radial_outer: outer, inverse: 1.0/(area*g.dz*g.angle)
+                })
+            }
+        }
+    }
+    if points.is_empty() { fail .InvalidMask }
+    points
+}
+
+priv fn normal_velocity(g: Annulus, p: SurfacePoint, q: SpinField) -> f64 {
+    let u = if p.radial_inner == 0.0 { 0.0 } else { gather(p.u,q.u,g.nt*g.nz) }
+    p.nr*0.5*(u+gather(p.u,q.u,0)) + p.nt*(gather(p.v,q.v,0)-g.omega*p.r) + p.nz*gather(p.w,q.w,0)
+}
+
+// Sequential normal corrections with a one-cell effective depth. Scatter
+// through the transpose of the interpolation weighted by inverse dual volume.
+fn surface_push(g: Annulus, tip: f64, points: [SurfacePoint], mask: SpinField, mut q: SpinField) -> (f64,f64) {
+    let thrust: f64 = 0.0
+    let torque: f64 = 0.0
+    let slab = g.nt*g.nz
+    for p in points {
+        let relative = normal_velocity(g,p,q)
+        let impulse = -relative*p.height*p.area
+        if p.radial_inner > 0.0 { scatter(p.u,mut q.u,slab,impulse*p.nr*p.radial_inner) }
+        scatter(p.u,mut q.u,0,impulse*p.nr*p.radial_outer)
+        scatter(p.v,mut q.v,0,impulse*p.nt*p.inverse)
+        scatter(p.w,mut q.w,0,impulse*p.nz*p.inverse)
+        thrust += impulse*p.nz
+        torque += impulse*p.nt*p.r
+    }
+    for i in 0..g.rings-1 {
+        if g.faces[i+1] == tip {
+            for j in i*slab..(i+1)*slab {
+                q.u[j] *= 1.0-mask.u[j]
+            }
+        }
+    }
+    (thrust,torque)
+}
+
+fn surface_residual(g: Annulus, points: [SurfacePoint], q: SpinField) -> f64 {
+    let area: f64 = 0.0
+    let sum: f64 = 0.0
+    for p in points {
+        let normal = normal_velocity(g,p,q)
+        sum += p.area*normal*normal
+        area += p.area
+    }
+    sum/area
+}

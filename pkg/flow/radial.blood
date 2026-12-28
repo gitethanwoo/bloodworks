@@ -1,0 +1,130 @@
+/// Geometry and solution based radial refinement in an annular passage.
+namespace bw.flow
+
+/// Radii in mm. The nominal blade-span step is (tip_mm - hub_mm) / base.
+/// Grading can require more than base + gap cells even before a pilot run.
+pub struct RadialStudy {
+    pub hub_mm: f64
+    pub tip_mm: f64
+    pub casing_mm: f64
+    pub base: u64 = 16
+    /// Exact number of equal cells from the blade tip to the casing.
+    pub gap: u64 = 4
+    /// Total radial cell budget, including the clearance and grading transitions.
+    pub max_cells: u64 = 36
+    /// Empty or one computed cell mean per band from the geometry-only mesh.
+    /// For example, use the time and azimuth mean axial speed at a downstream plane.
+    pub pilot: Vec<f64> = []
+}
+
+priv fn check_spacing(faces: [f64]) -> () fails { Error } {
+    let previous: f64 = 0.0
+    for i in 1..faces.len() {
+        let width = faces[i] - faces[i-1]
+        if !(width > 0.0 && width.is_finite()) { fail .InvalidGrid }
+        if i > 1 && width.max(previous) / width.min(previous) > 2.0 + 1e-10 { fail .InvalidGrid }
+        previous = width
+    }
+}
+
+// Start at the tip and grow cells toward the hub. Scale all these widths
+// together so the last band at the hub cannot be a vanishing sliver.
+priv fn graded_faces(s: RadialStudy) -> Vec<f64> fails { Error } {
+    if !(s.hub_mm > 0.0 && s.hub_mm < s.tip_mm && s.tip_mm < s.casing_mm && s.casing_mm.is_finite()) {
+        fail .InvalidGrid
+    }
+    if s.max_cells > 4096 || s.base < 2 || s.gap < 1 ||
+       s.gap >= s.max_cells || s.base > s.max_cells - s.gap { fail .InvalidLimit }
+    let span = s.tip_mm - s.hub_mm
+    let step = (s.casing_mm - s.tip_mm) / s.gap.to_f64()
+    let cap = span / s.base.to_f64()
+    if !(step > 0.0 && cap > 0.0 && step/cap <= 2.0) { fail .InvalidGrid }
+    let inward: Vec<f64> = []
+    let sum: f64 = 0.0
+    let width = step
+    while sum < span * (1.0 - 1e-12) {
+        if inward.len() >= s.max_cells - s.gap { fail .InvalidLimit }
+        width = (1.5 * width).min(cap)
+        sum += width
+        inward.push(sum)
+    }
+    let faces = [s.hub_mm]
+    for i in 1..inward.len() {
+        faces.push(s.tip_mm - span * (inward[inward.len()-1-i] / sum))
+    }
+    faces.push(s.tip_mm)
+    for i in 1..s.gap { faces.push(s.tip_mm + i.to_f64()*step) }
+    faces.push(s.casing_mm)
+    check_spacing(faces)?
+    faces
+}
+
+// Width times the largest adjacent centre-to-centre slope estimates the
+// unresolved variation over a band. Normalize first for unit independence.
+priv fn radial_changes(widths: [f64], pilot: [f64], span_cells: u64) -> Vec<f64> fails { Error } {
+    if pilot.len() != widths.len() { fail .InvalidGrid }
+    let scale: f64 = 0.0
+    for u in pilot {
+        if !u.is_finite() { fail .InvalidDrive }
+        scale = scale.max(u.abs())
+    }
+    let scores = Vec.filled(span_cells, 0.0f64)
+    if scale == 0.0 { return scores }
+    for i in 0..span_cells {
+        let jump = (pilot[i+1]/scale - pilot[i]/scale).abs()
+        let fraction = widths[i] / (widths[i] + widths[i+1])
+        scores[i] = scores[i].max(2.0 * fraction * jump)
+        if i+1 < span_cells { scores[i+1] = 2.0 * (1.0 - fraction) * jump }
+    }
+    scores
+}
+
+// A bisection next to a wider neighbour may break 2:1 balance. In one dimension
+// the smallest set of additional bisections is a contiguous interval. Accept it
+// in full or skip the mark, keeping both the budget and the gap count exact.
+priv fn mark_bands(widths: [f64], mut scores: Vec<f64>, budget: u64) -> Vec<bool> {
+    let split = Vec.filled(scores.len(), false)
+    let remaining = budget
+    let peak: f64 = 0.0
+    for score in scores { peak = peak.max(score) }
+    let cutoff = (0.5 * peak).max(1e-8)
+    while remaining > 0 {
+        let best: u64 = 0
+        for i in 1..scores.len() { if scores[i] > scores[best] { best = i } }
+        if scores[best] < cutoff { break }
+        scores[best] = 0.0
+        let lo = best
+        let hi = best
+        while lo > 0 && !split[lo-1] && widths[lo-1] > widths[lo] * (1.0 + 1e-11) { lo -= 1 }
+        while hi+1 < split.len() && !split[hi+1] && widths[hi+1] > widths[hi] * (1.0 + 1e-11) { hi += 1 }
+        if hi+1 == split.len() && widths[hi+1] > widths[hi] * (1.0 + 1e-11) { continue }
+        let count = hi - lo + 1
+        if count > remaining { continue }
+        for i in lo..hi+1 {
+            split[i] = true
+            scores[i] = 0.0
+        }
+        remaining -= count
+    }
+    split
+}
+
+/// Return ascending radial faces in mm with exact hub, tip and casing faces.
+/// The tip gap has a fixed resolution. Adjacent cell widths differ by at most 2:1.
+/// With pilot means, bisect bands whose estimated variation reaches half the peak,
+/// highest first within the budget. Restart the flow calculation on the returned mesh.
+pub fn radial_faces(study: RadialStudy) -> Vec<f64> fails { Error } {
+    let faces = graded_faces(study)?
+    if study.pilot.is_empty() { return faces }
+    let cells = faces.len() - 1
+    let widths = [faces[i+1] - faces[i] for i in 0..cells]
+    let scores = radial_changes(widths, study.pilot, cells - study.gap)?
+    let marks = mark_bands(widths, mut scores, study.max_cells - cells)
+    let out = [study.hub_mm]
+    for i in 0..cells {
+        if i < marks.len() && marks[i] { out.push(faces[i] + 0.5*widths[i]) }
+        out.push(faces[i+1])
+    }
+    check_spacing(out)?
+    out
+}

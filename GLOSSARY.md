@@ -98,6 +98,10 @@
 - `BladeStation`, `BladePolar` — Blade geometry at one radius and the section lift and drag model
 - `RotorStudy`, `RotorResult`, `RotorStrip` — Operating point and blade sections, integrated rotor performance and loading on each annulus
 - `DiskStudy`, `DiskResult` — A rotor in an annular duct and its predicted loads, 3D wake and feedback mismatch
+- `RadialStudy` — Annular mesh dimensions, clearance resolution, cell budget and optional computed pilot profile
+- `BladeSection`, `BladeStudy`, `BladeRaster` — A contour unwrapped on a cylinder, a stack of contours on a pitch grid and the sampled volume fractions
+- `BladeBoundary` — Choice of blade motion and wall treatment for one periodic pitch
+- `PassageStudy`, `PassageResult`, `PassageMean` — A transient annular calculation, its mean velocity fields and the loads over a time window
 
 ## Closed Suffixes & Style Laws
 - **`Spec`** — Input geometry/design definition (`LBracketSpec`)
