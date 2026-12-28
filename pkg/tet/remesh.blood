@@ -28,47 +28,73 @@ fn Shape.is_facing(s: Shape, face: u32, a: bw.solid.V3, b: bw.solid.V3, c: bw.so
 fn Sheet.wanted(s: Sheet, a: u32, b: u32) -> f64 { (s.sizes[a.to_u64()] + s.sizes[b.to_u64()]) * 0.5 }
 fn Sheet.gap(s: Sheet, a: u32, b: u32) -> f64 { s.at(a).sub(s.at(b)).length() }
 
-/// Where the middle of an edge belongs.
-fn Sheet.halfway(s: Sheet, shape: Shape, leaf: u32, k: u64) -> bw.solid.V3 {
+/// Where the point part of the way along an edge belongs.
+fn Sheet.along(s: Sheet, shape: Shape, leaf: u32, k: u64, part: f64) -> bw.solid.V3 {
     let l = s.leaves[leaf.to_u64()]
-    let mid = s.at(l.v[AFTER[k]]).add(s.at(l.v[BEFORE[k]])).scale(0.5)
-    if l.crease[k] is .Some(c) { shape.onto_crease(c, mid) } else { shape.onto(s.face[leaf.to_u64()], mid) }
+    let p = s.at(l.v[AFTER[k]]).scale(1.0 - part).add(s.at(l.v[BEFORE[k]]).scale(part))
+    if l.crease[k] is .Some(c) { shape.onto_crease(c, p) } else { shape.onto(s.face[leaf.to_u64()], p) }
 }
 
 /// Splits an edge at its middle, unless that would turn a triangle over.
-fn Sheet.halve(mut s: Sheet, shape: Shape, leaf: u32, k: u64) -> Option<u32> {
-    let p = s.halfway(shape, leaf, k)
+fn Sheet.halve(mut s: Sheet, shape: Shape, leaf: u32, k: u64) -> Option<u32> { s.cut(shape, leaf, k, 0.5) }
+
+/// Splits an edge part of the way along, unless that would turn a triangle over.
+fn Sheet.cut(mut s: Sheet, shape: Shape, leaf: u32, k: u64, part: f64) -> Option<u32> {
+    let p = s.along(shape, leaf, k, part)
     let l = s.leaves[leaf.to_u64()]
     let other = l.next[k]
     let (a, b, c, d) = (s.at(l.v[k]), s.at(l.v[AFTER[k]]), s.at(l.v[BEFORE[k]]), s.at(s.facing_corner(leaf, k)))
-    // Where a surface or crease turns sharply, the place nearest to the middle may be next to an end.
-    if p.sub(b).length().min(p.sub(c).length()) < 0.25 * b.sub(c).length() { return .None }
+    // Where a surface or crease turns sharply, the place nearest to the one aimed at may be next to an end.
+    let half = 0.5 * b.sub(c).length()
+    if p.sub(b).length() < half * part || p.sub(c).length() < half * (1.0 - part) { return .None }
     let (f, g) = (s.face[leaf.to_u64()], s.face[other.to_u64()])
     let was = b.sub(a).cross(c.sub(a)).unit()
     let is_good = shape.is_facing(f, a, b, p, was) && shape.is_facing(f, a, p, c, was)
     let was_there = c.sub(d).cross(b.sub(d)).unit()
     if !is_good || !shape.is_facing(g, d, c, p, was_there) || !shape.is_facing(g, d, p, b, was_there) { return .None }
     let new = s.split(leaf, k, p)
-    if shape.radius_at(f, p) is .Some(r) { s.sizes[new.to_u64()] = s.sizes[new.to_u64()].min(shape.finest.max(shape.round_size(r))) }
+    s.sizes[new.to_u64()] = shape.size_on(f, p).min(shape.size_on(g, p))
     .Some(new)
 }
 
-/// Cuts the longest edge of every leaf that is too long, once. Returns how many were cut. Edges must be turned before the
-/// next go: long thin leaves cut again and again as they are would make thousands of times too many.
-fn Sheet.cut_long(mut s: Sheet, shape: Shape) -> u64 {
+/// How far along edge k to cut it: next to a corner across from it that is very near, or else in the middle. Where a face runs out
+/// to a point between two edges, cuts in the middles of both would call for each other without end. Points side by side do not.
+fn Sheet.abreast(s: Sheet, leaf: u32, k: u64) -> f64 {
+    let l = s.leaves[leaf.to_u64()]
+    let (b, c) = (s.at(l.v[AFTER[k]]), s.at(l.v[BEFORE[k]]))
+    let run = c.sub(b)
+    let (out, least) = (0.5f64, 0.25 * run.length())
+    for v in [l.v[k], s.facing_corner(leaf, k)] {
+        let part = s.at(v).sub(b).dot(run) / run.dot(run)
+        let off = s.at(v).sub(b).sub(run.scale(part)).length()
+        if part < 0.15 || part > 0.85 || off >= least { continue }
+        out = part
+        least = off
+    }
+    out
+}
+
+/// Cuts the longest edge of every leaf that is too long, once, or the next longest if that one cannot be. Returns how many were
+/// cut. Edges must be turned before the next go: long thin leaves cut again and again as they are would make thousands of times
+/// too many. With `creases`, only edges between two faces are cut.
+fn Sheet.cut_long(mut s: Sheet, shape: Shape, creases: bool) -> u64 {
     let cut: u64 = 0
     for i in 0..s.leaves.len() {
         if !s.live[i] { continue }
         let l = s.leaves[i]
-        let (worst, at) = (1.35f64, 3u64)
-        for k in 0u64..3 {
-            let r = s.gap(l.v[AFTER[k]], l.v[BEFORE[k]]) / s.wanted(l.v[AFTER[k]], l.v[BEFORE[k]])
-            if r > worst {
-                worst = r
-                at = k
+        let ratio: [f64; 3] = [0.0, 0.0, 0.0]
+        for k in 0u64..3 { if !creases || l.crease[k].is_some() { ratio[k] = s.gap(l.v[AFTER[k]], l.v[BEFORE[k]]) / s.wanted(l.v[AFTER[k]], l.v[BEFORE[k]]) } }
+        for _ in 0u64..3 {
+            let at: u64 = if ratio[0] >= ratio[1] && ratio[0] >= ratio[2] { 0 } else if ratio[1] >= ratio[2] { 1 } else { 2 }
+            if ratio[at] <= 1.35 { break }
+            if s.halve(shape, i.to_u32(), at) is .Some(_) || s.cut(shape, i.to_u32(), at, s.abreast(i.to_u32(), at)) is .Some(_) {
+                cut += 1
+                break
             }
+            // Points put in beside an edge between two faces that is still too long might lie past its true curve.
+            if l.crease[at].is_some() { break }
+            ratio[at] = 0.0
         }
-        if at < 3 && s.halve(shape, i.to_u32(), at) is .Some(_) { cut += 1 }
     }
     cut
 }
@@ -146,10 +172,11 @@ fn Sheet.can_flip(s: Sheet, shape: Shape, leaf: u32, k: u64) -> bool {
     let fan: Vec<(u32, u64)> = []
     s.fan(a, mut fan)
     for f in fan { if s.leaves[f.0.to_u64()].v[AFTER[f.1]] == d { return false } }
-    // On a round surface the new edge must not cut deeper than edges of this size do.
+    // On a round surface the new edge must not cut deeper than edges of the size wanted there do. One that is still far too long
+    // must not either: laid aslant over the round it could never be cut, as its halves would face the wrong way.
     if shape.kinds[face.to_u64()] is .Plane { .. } | .Free { return true }
     let deep = offset_from(shape.kinds[face.to_u64()], p.add(t).scale(0.5)).by.abs()
-    deep <= offset_from(shape.kinds[face.to_u64()], q.add(r).scale(0.5)).by.abs().max(shape.turn * p.sub(t).length() * 0.25)
+    deep <= offset_from(shape.kinds[face.to_u64()], q.add(r).scale(0.5)).by.abs().max(shape.turn * p.sub(t).length().min(1.35 * s.wanted(a, d)) * 0.25)
 }
 
 /// Turns edges until no leaf's ball holds the next corner: the two angles across from each edge add up to less than 180.
@@ -214,12 +241,29 @@ fn Sheet.slide(mut s: Sheet, shape: Shape) {
     }
 }
 
+/// Looks up afresh how long edges may be at each point.
+fn Sheet.measure(mut s: Sheet, shape: Shape) {
+    s.sizes = Vec.filled<f64>(s.points.len(), shape.size)
+    for i in 0..s.leaves.len() {
+        if !s.live[i] { continue }
+        for v in s.leaves[i].v {
+            // A crease has one face on either side.
+            if s.home[v.to_u64()] == i.to_u32() || s.holds[v.to_u64()] != .Smooth { s.sizes[v.to_u64()] = s.sizes[v.to_u64()].min(shape.size_on(s.face[i], s.at(v))) }
+        }
+    }
+}
+
 /// `rounds` rounds of all four.
 fn Sheet.even_out(mut s: Sheet, shape: Shape, rounds: u64) {
     for _ in 0..rounds {
-        for _ in 0..40 {
-            if s.cut_long(shape) == 0 { break }
-            s.turn_edges(shape)
+        s.measure(shape)
+        // The middle of a long edge on a round goes some way to the side, and there must be no points there yet. So the edges
+        // between faces are cut first.
+        for creases in [true, false] {
+            for _ in 0..40 {
+                if s.cut_long(shape, creases) == 0 { break }
+                s.turn_edges(shape)
+            }
         }
         s.merge_short(shape)
         s.turn_edges(shape)

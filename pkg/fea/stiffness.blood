@@ -1,0 +1,130 @@
+/// The equations of a held part: its stiffness as one large matrix, and what the solver should know about it.
+namespace bw.fea
+
+/// Which tetrahedra each stretch of rows needs: those with a node in it. A tetrahedron whose nodes lie far apart in the list is
+/// reckoned once for every stretch, which costs less than letting threads wait for each other.
+priv fn tets_by_band(m: ElementMesh, starts: Vec<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.filled(starts.len(), [])
+    let band = if starts.len() > 1 { starts[1] } else { m.nodes.len() }
+    for i in 0..m.elems.len() {
+        let (t, b) = (i / m.per, m.elems[i] / band)
+        if out[b].is_empty() || out[b][out[b].len() - 1] != t { out[b].push(t) }
+    }
+    out
+}
+
+/// One stretch of rows, and what the given displacements add to the right side there.
+struct Part { rows: bw.math.Band, push: Vec<f64> }
+
+/// The stiffness in the directions the nodes are held in, and the right side. A held direction keeps a row of its own that touches
+/// no other. Its weight is of the size of the others', so that it does not upset the solver.
+priv fn stiffness_of(m: ElementMesh, h: Holds, force: Vec<bw.solid.V3>, lambda: f64, mu: f64, weight: f64) -> (bw.math.BlockMatrix, Vec<f64>) needs { std.tasks.Tasks } fails { StressError } {
+    let n = m.nodes.len()
+    let side = 3 * m.per
+    let starts = bw.math.band_starts(n)
+    let tets = tets_by_band(m, starts)
+    let turns: Vec<u64> = [k for k in 0..starts.len()]
+    let parts = std.tasks.par_map_dynamic(turns, 1, { k =>
+        let first = starts[k]
+        let rows = bw.math.BandSum.new(first, n)
+        let last = if k + 1 < starts.len() { starts[k + 1] } else { n }
+        let push: Vec<f64> = Vec.filled(3 * (last - first), 0.0)
+        let rise: Vec<bw.solid.V3> = []
+        let local: Vec<f64> = []
+        for t in tets[k] {
+            element_stiffness(m, t, lambda, mu, mut rise, mut local)
+            let ids = m.elems[t * m.per..(t + 1) * m.per]
+            for i in 0..m.per { if h.turned[ids[i]] { turn_node(h, ids[i], 3 * i, side, mut local) } }
+            for i in 0..m.per {
+                if ids[i] < first || ids[i] >= last { continue }
+                for j in 0..m.per {
+                    let v: [f64; 9] = [0.0; 9]
+                    for a in 0u64..3 {
+                        let row = 3 * ids[i] + a
+                        if h.held[row] { continue }
+                        for c in 0u64..3 {
+                            let col = 3 * ids[j] + c
+                            let s = local[(3 * i + a) * side + 3 * j + c]
+                            if h.held[col] { push[row - 3 * first] -= s * h.given[col] } else { v[3 * a + c] = s }
+                        }
+                    }
+                    rows.add(ids[i], ids[j], v)
+                }
+            }
+        }
+        for i in first..last {
+            for a in 0u64..3 {
+                if !h.held[3 * i + a] {
+                    push[3 * (i - first) + a] += h.axes[3 * i + a].dot(force[i])
+                    continue
+                }
+                // Zero for now and the given amount afterwards, so that a large one does not loosen the solver's stopping point.
+                let v: [f64; 9] = [0.0; 9]
+                v[4 * a] = weight
+                rows.add(i, i, v)
+            }
+        }
+        Part { rows: rows.done(), push }
+    })
+    let right: Vec<f64> = []
+    let bands: Vec<bw.math.Band> = []
+    for p in move parts {
+        let Part { rows, push } = p
+        for v in push { right.push(v) }
+        bands.push(rows)
+    }
+    let k = bw.math.BlockMatrix.of(n, n, bands) catch { _ => fail StressError.NotSolved { message: "the mesh does not fit together" } }
+    (k, right)
+}
+
+/// Two things that the numbers of the stiffness do not say: the middle of an edge moves nearly as the mean of its ends, and a part that
+/// nothing holds shifts and turns without any force.
+priv fn plan_of(m: ElementMesh, h: Holds) -> bw.math.LayerPlan needs { std.tasks.Tasks } fails { StressError } {
+    let corners = if m.per == 4 { m.nodes.len() } else {
+        let most: u64 = 0
+        for t in 0..m.elems.len() / m.per { for i in 0u64..4 { most = bw.solid.most(most, m.elems[t * m.per + i] + 1) } }
+        most
+    }
+    let middle = bw.solid.ORIGIN
+    for i in 0..corners { middle = middle.add(m.nodes[i].scale(1.0 / corners.to_f64())) }
+    let free: Vec<f64> = []
+    for i in 0..corners {
+        let p = m.nodes[i].sub(middle)
+        for a in 3 * i..3 * i + 3 {
+            let d = h.axes[a]
+            // Turning about x, y and z moves the node along d by the parts of p x d.
+            let turn = p.cross(d)
+            for v in [d.x, d.y, d.z, turn.x, turn.y, turn.z] { free.push(if h.held[a] { 0.0 } else { v }) }
+        }
+    }
+    if m.per == 4 { return bw.math.LayerPlan { spread: .None, free } }
+
+    let ends: Vec<(u64, u64)> = Vec.filled(m.nodes.len() - corners, (0, 0))
+    for t in 0..m.elems.len() / m.per {
+        for k in 0u64..6 {
+            let (i, j) = bw.tet.EDGES[k]
+            ends[m.elems[t * m.per + 4 + k] - corners] = (m.elems[t * m.per + i], m.elems[t * m.per + j])
+        }
+    }
+    let starts = bw.math.band_starts(m.nodes.len())
+    let bands = std.tasks.par_map_dynamic(starts, 1, { first =>
+        let rows = bw.math.BandSum.new(first, m.nodes.len())
+        let i = first
+        while rows.holds(i) {
+            if i < corners { rows.add(i, i, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]) } else {
+                let (p, q) = ends[i - corners]
+                for end in [p, q] {
+                    let v: [f64; 9] = [0.0; 9]
+                    for a in 0u64..3 { for c in 0u64..3 {
+                        if !h.held[3 * i + a] && !h.held[3 * end + c] { v[3 * a + c] = 0.5 * h.axes[3 * i + a].dot(h.axes[3 * end + c]) }
+                    } }
+                    rows.add(i, end, v)
+                }
+            }
+            i += 1
+        }
+        rows.done()
+    })
+    let spread = bw.math.BlockMatrix.of(m.nodes.len(), corners, bands) catch { _ => fail StressError.NotSolved { message: "the mesh does not fit together" } }
+    bw.math.LayerPlan { spread: .Some(spread), free }
+}
