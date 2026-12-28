@@ -1,6 +1,45 @@
 /// What the checks measured, beside the limit of each. A check never stops the ones after it.
 namespace actuator
 
+/// What a failed finding asks of one parameter: `way` is "more", "less" or "another". `to` is the value at which the finding passes, all else
+/// left as it is, where that can be worked out.
+@derive(std.Json)
+pub struct Advice { pub key: str, pub way: str, pub to: Option<f64> }
+
+/// How the number that a check looks at follows a parameter.
+@derive(Copy)
+pub enum Pull {
+    /// It goes with this power of the parameter.
+    Power(f64)
+    /// It passes from this value on, worked out where the check is made.
+    From(f64)
+    /// It grows with the parameter, or shrinks. How fast is not known.
+    Grows
+    Shrinks
+    /// The parameter has no order, such as a material.
+    Another
+}
+
+/// A parameter on which a finding depends. It is named where the check is made, so that both change together.
+pub struct Lever { pub key: str, pub now: f64, pub pull: Pull }
+
+pub fn Params.lever(p: Params, key: str, pull: Pull) -> Lever { Lever { key: key.clone(), now: p.number_of(key), pull } }
+
+/// What the lever has to do to bring the value to its limit.
+fn Lever.advice(l: Lever, value: f64, limit: f64) -> Advice {
+    let up = limit > value
+    let (more, to): (bool, Option<f64>) = match l.pull {
+        .Power(n) => (up == (n > 0.0), if value > 0.0 && limit > 0.0 && l.now > 0.0 { .Some(l.now * (limit / value).pow(1.0 / n)) } else { .None })
+        .From(x) => (x > l.now, .Some(x))
+        .Grows => (up, .None)
+        .Shrinks => (!up, .None)
+        .Another => return Advice { key: l.key.clone(), way: "another", to: .None }
+    }
+    Advice { key: l.key.clone(), way: if more { "more" } else { "less" }, to }
+}
+
+pub fn Advice.text(a: Advice) -> str { if a.to is .Some(x) { "${a.key} ${a.way}, ${fixed(x, 3)}" } else { "${a.key} ${a.way}" } }
+
 @derive(std.Json)
 pub struct Finding {
     pub check: str
@@ -8,6 +47,10 @@ pub struct Finding {
     pub measured: str
     pub limit: str
     pub passed: bool
+    /// How far a number is past its limit, as a part of the limit. 0 when it passed, 1 where there is no number.
+    pub short: f64 = 0.0
+    /// What would mend it. Empty for one that failed only when no parameter does.
+    pub advice: Vec<Advice> = []
 }
 
 /// One parameter as it was used, or a check that was left out and why.
@@ -28,17 +71,27 @@ pub struct Report {
 
 pub fn Report.note(mut r: Report, move f: Finding) { r.findings.push(f) }
 
-/// A number that has to lie between two limits, ends included.
-pub fn Report.between(mut r: Report, check: str, what: str, value: f64, low: f64, high: f64, places: u8 = 3) {
-    r.note(Finding { check: check.clone(), what: what.clone(), measured: fixed(value, places), limit: "${fixed(low, places)} to ${fixed(high, places)}", passed: value >= low && value <= high })
+/// A number that has to lie between two limits, ends included. `by` are the parameters on which it depends.
+pub fn Report.between(mut r: Report, check: str, what: str, value: f64, low: f64, high: f64, places: u8 = 3, by: Vec<Lever> = []) {
+    let passed = value >= low && value <= high
+    let limit = if value > high { high } else { low }
+    r.note(Finding {
+        check: check.clone(), what: what.clone(), measured: fixed(value, places), limit: "${fixed(low, places)} to ${fixed(high, places)}", passed
+        short: if passed { 0.0 } else { (value - limit).abs() / limit.abs().max(1e-3) }, advice: if passed { [] } else { [l.advice(value, limit) for l in by] }
+    })
 }
 
-pub fn Report.at_least(mut r: Report, check: str, what: str, value: f64, low: f64, places: u8 = 3) {
-    r.note(Finding { check: check.clone(), what: what.clone(), measured: fixed(value, places), limit: "at least ${fixed(low, places)}", passed: value >= low })
+pub fn Report.at_least(mut r: Report, check: str, what: str, value: f64, low: f64, places: u8 = 3, by: Vec<Lever> = []) {
+    let passed = value >= low
+    r.note(Finding {
+        check: check.clone(), what: what.clone(), measured: fixed(value, places), limit: "at least ${fixed(low, places)}", passed
+        short: if passed { 0.0 } else { (low - value) / low.abs().max(1e-3) }, advice: if passed { [] } else { [l.advice(value, low) for l in by] }
+    })
 }
 
-pub fn Report.yes(mut r: Report, check: str, what: str, passed: bool, measured: str, limit: str) {
-    r.note(Finding { check: check.clone(), what: what.clone(), measured: measured.clone(), limit: limit.clone(), passed })
+/// Something that is so or not. A lever that grows is one that helps.
+pub fn Report.yes(mut r: Report, check: str, what: str, passed: bool, measured: str, limit: str, by: Vec<Lever> = []) {
+    r.note(Finding { check: check.clone(), what: what.clone(), measured: measured.clone(), limit: limit.clone(), passed, short: if passed { 0.0 } else { 1.0 }, advice: if passed { [] } else { [l.advice(0.0, 1.0) for l in by] } })
 }
 
 /// The checks that have to be there. One that is missing fails the report, unless it was left out on purpose.
@@ -64,11 +117,19 @@ pub fn Report.close(mut r: Report) {
 
 pub fn Report.exit_code(r: Report) -> u8 { if r.passed { 0 } else { 1 } }
 
+/// What to change, in words.
+pub fn Finding.mending(f: Finding) -> str {
+    if f.advice.is_empty() { "no parameter mends this: it is a fault of the design itself or of the program" } else { "to mend it: ${std.text.join([a.text() for a in f.advice], "; or ")}" }
+}
+
 pub fn Report.text(r: Report) -> str {
     let out = ""
     for p in r.parameters { out.push("${padded(p.name, 16)}${p.text}\n") }
     out.push("\n")
-    for f in r.findings { out.push("${if f.passed { "pass" } else { "FAIL" }} ${padded(f.check, 12)}${padded(f.what, 82)} ${padded(f.measured, 30)}  ${f.limit}\n") }
+    for f in r.findings {
+        out.push("${if f.passed { "pass" } else { "FAIL" }} ${padded(f.check, 12)}${padded(f.what, 82)} ${padded(f.measured, 30)}  ${f.limit}\n")
+        if !f.passed { out.push("     ${f.mending()}\n") }
+    }
     out.push("\n")
     for n in r.notes { out.push("note: $n\n") }
     out.push("\nTo be checked by whoever buys the parts. These sizes are from memory:\n")

@@ -1,0 +1,133 @@
+/// What the actuator weighs: from the finished parts, exactly, and by formula, for a search that cannot build every candidate.
+namespace actuator
+
+/// Bought bearings are drawn as solid rings, which is too much. These masses are from memory, in g.
+fn bearing_mass(name: str) -> Option<f64> {
+    match name {
+        "6807" => .Some(30.0)
+        "6808" => .Some(34.0)
+        "6809" => .Some(40.0)
+        "6810" => .Some(52.0)
+        "625" => .Some(5.0)
+        _ => .None
+    }
+}
+
+/// Mass of one part in g, and whether it comes from the true faces. A form that these do not cover is weighed by its facets.
+fn Actuator.weight(s: Actuator, q: Piece) -> (f64, bool) needs { std.tasks.Tasks } {
+    let known: Option<f64> = match q.kind {
+        "motor" => Option.Some(s.layout.motor.mass)
+        "motor shaft" => Option.Some(0.0)
+        "output bearing" => bearing_mass(s.params.output_bearing)
+        "small bearing" => bearing_mass("625")
+        _ => .None
+    }
+    if known is .Some(x) { return (x, true) }
+    let exact: Option<bw.mass.Report> = try bw.mass.weigh(q.solid, bw.mass.Options { density_kg_m3: q.density })
+    if exact is .Some(m) { return (m.mass_g, true) }
+    (q.solid.inspect().volume * q.density / 1.0e6, false)
+}
+
+/// Mass of one part of each kind, in the order of `kinds`.
+pub fn Actuator.weights(s: Actuator) -> Vec<(f64, bool)> needs { std.tasks.Tasks } { std.tasks.par_map_dynamic(s.kinds(), 1) { k => s.weight(s.pieces[k]) } }
+
+/// Everything together, in g.
+pub fn Actuator.mass(s: Actuator) -> f64 needs { std.tasks.Tasks } {
+    let (kinds, each, sum) = (s.kinds(), s.weights(), 0.0f64)
+    for i in 0..kinds.len() { sum += each[i].0 * s.pieces.filter({ q => q.kind == s.pieces[kinds[i]].kind }).len().to_f64() }
+    sum
+}
+
+fn disc(r: f64) -> f64 { PI * r * r }
+
+/// The angle at the first corner of a triangle with sides `a` and `b` there and `c` across.
+fn corner(a: f64, b: f64, c: f64) -> f64 { ((a * a + b * b - c * c) / (2.0 * a * b)).clamp(-1.0, 1.0).acos() }
+
+/// What two circles whose middles are `apart` have in common.
+fn shared_area(a: f64, b: f64, apart: f64) -> f64 {
+    if apart >= a + b { return 0.0 }
+    if apart <= (a - b).abs() { return disc(a.min(b)) }
+    let (u, v) = (corner(a, apart, b), corner(b, apart, a))
+    a * a * (u - u.sin() * u.cos()) + b * b * (v - v.sin() * v.cos())
+}
+
+/// What a lobe of radius `a` adds to a round body of radius `r`, with both inner corners rounded by `f`.
+fn lobe_area(r: f64, apart: f64, a: f64, f: f64) -> f64 {
+    let common = shared_area(r, a, apart)
+    let (p, q) = (r + f, a + f)
+    if apart >= p + q || apart <= (p - q).abs() { return disc(a) - common }
+    // The corner lies in the triangle between the three middles, beside the sectors of the three circles.
+    let (u, v, w) = (corner(apart, p, q), corner(apart, q, p), corner(p, q, apart))
+    let gap = 0.5 * apart * p * u.sin() - 0.5 * (r * r * u + a * a * v + f * f * w) + 0.5 * common
+    disc(a) - common + 2.0 * gap.max(0.0)
+}
+
+/// The volume of a cap screw.
+fn screw_volume(m: bw.parts.Metric, long: f64) -> f64 {
+    let s = m.sizes()
+    disc(0.5 * s.diameter) * long + disc(0.5 * s.cap.width) * s.cap.height - 0.866 * s.cap.key * s.cap.key * s.cap.socket
+}
+
+/// The volume of a hole for a screw that holds in the housing.
+fn Layout.thread_volume(l: Layout, m: bw.parts.Metric, depth: f64) -> f64 fails { bw.solid.Error } {
+    if l.process.printed() { disc(0.5 * insert_for(m)?.hole) * depth } else { disc(0.5 * (m.sizes().diameter - m.sizes().pitch)) * depth }
+}
+
+/// The outline of `around_motor`.
+fn Layout.motor_outline(l: Layout, p: Params) -> f64 {
+    let (r, round) = (l.r.clone(), 0.5 * CHANNEL.0 + CHANNEL_WALL + 1.5)
+    let at = r.motor_room + CHANNEL.1 - 0.5 * CHANNEL.0
+    let flat = r.motor_room + CHANNEL.1 + CHANNEL_WALL - at
+    let u = (flat / round).acos()
+    disc(r.rear) + p.cap_screws().to_f64() * lobe_area(r.rear, r.cap_screws, r.cap_screws - r.motor_room - 0.4, 6.5) + lobe_area(r.rear, at, round, 6.5) - round * round * (u - u.sin() * u.cos())
+}
+
+/// The mass in g by formula, with every body as discs and rings and every larger hole. It is there to put candidates in order; what is
+/// reported of a design is `Actuator.mass`.
+pub fn Params.mass_by_formula(p: Params, l: Layout) -> f64 fails { bw.solid.Error } {
+    let (z, r, slide, n) = (l.z.clone(), l.r.clone(), 0.5 * l.process.slide, p.housing_screws.to_f64())
+    let (m3, m4) = (bw.parts.Metric.M3.sizes(), bw.parts.Metric.M4.sizes())
+    let (big, small) = (l.output_bearing.clone(), l.small_bearing.clone())
+    let (lobe, through) = (lobe_area(r.front, r.screws, r.lobe, 4.0), disc(0.5 * m4.normal))
+    let floor = z.rear_bearing + CLAMP
+    let step = z.ring_top + RING_PLAY
+    let bore = r.ring + slide
+    let front = disc(r.front) * z.front_end + n * lobe * (if l.process.printed() { z.front_end } else { l.thread_end() + 2.0 }) - disc(bore) * step - disc(r.retainer + slide) * (floor - step) - disc(l.seat()?) * (z.lip - floor)
+        - disc(outer_ring(big)) * LIP - RING_PINS.to_f64() * (disc(l.groove()) - shared_area(bore, l.groove(), r.ring)) * step - RETAINER_SCREWS.to_f64() * l.thread_volume(.M3, 7.0)? - FIX_SCREWS.to_f64() * l.thread_volume(.M4, 10.0)?
+    let pocket = m4.nut.across_flats + 0.3
+    if l.process.printed() { front -= n * (through * l.nut_seat() + 0.866 * pocket * pocket * (z.front_end - l.nut_seat())) } else { front -= n * l.thread_volume(.M4, l.thread_end())? }
+    let boss = 0.0 - l.mount - z.motor_face
+    let mount = (disc(r.motor_room - slide) - disc(r.eye)) * boss + (disc(r.front) - disc(r.eye) + n * (lobe - through)) * l.mount + (disc(r.ring) - disc(r.eye)) * SPIGOT
+        - 4.0 * (disc(0.5 * m3.normal) * (l.motor_screw_seat() - z.motor_face) + disc(0.5 * m3.counterbore) * (SPIGOT - l.motor_screw_seat())) - (if l.wide { disc(0.5 * KEY_WAY) * (r.front - r.eye) } else { 0.0 })
+    let long = 0.0 - l.mount - z.rear_end
+    let outline = l.motor_outline(p)
+    let rear = l.rear_flange * (disc(r.front) + n * (lobe - through)) + outline * (long - l.rear_flange) - disc(r.motor_room) * long - (CHANNEL.0 * CHANNEL.1 - 5.0) * long - p.cap_screws().to_f64() * l.thread_volume(.M3, 8.0)?
+    let rim = r.motor_room - slide
+    let cap = (outline - p.cap_screws().to_f64() * disc(0.5 * m3.normal)) * l.cap + (disc(rim) - disc(rim - CAP_SPIGOT.1)) * CAP_SPIGOT.0 + 4.0 * (disc(POST_RADIUS) * POST - l.thread_volume(.M3, 8.0)?)
+    let rings = (disc(r.retainer) - disc(outer_ring(big)) - RETAINER_SCREWS.to_f64() * disc(0.5 * m3.normal)) * RETAINER + SPACER * (disc(0.5 * big.outside) - disc(outer_ring(big)) + disc(inner_ring(big)) - disc(0.5 * big.bore))
+    let housing = (front + rear + cap) * l.process.material().density_kg_m3 + (mount + rings) * bw.fea.Material.al_6061_t6().density_kg_m3
+    // The plates of the carriers, the hub, and the flange.
+    let one = (disc(r.plate) - disc(p.shank) - PLANETS.to_f64() * disc(0.5 * PIN)) * (z.first_top - z.first_plate)
+    let (hub, seat, relief, hollow, end) = (0.5 * big.bore, 0.5 * small.outside, outer_ring(small), r.flange_screws - 4.0, l.hub_end())
+    let deep = l.small_seat() + small.width
+    let tap = disc(0.5 * (m4.diameter - m4.pitch))
+    let two = (disc(r.plate) - PLANETS.to_f64() * disc(0.5 * PIN)) * (z.second_top - z.second_plate) + disc(inner_ring(big)) * (z.rear_bearing - z.second_top) + disc(hub) * (end - z.rear_bearing) - disc(seat) * (deep - z.second_plate)
+        - disc(relief) * 3.0 - disc(hollow) * (end - deep - 3.0) - 2.0 * disc(0.5 * DOWEL) * (end - l.dowel_low()) - 4.0 * tap * (l.flange_screw_grip() + 2.5)
+    let recess = CENTRING.1.min(r.flange_screws - 0.5 * m4.counterbore - 1.0)
+    let flange = disc(inner_ring(big)) * FLANGE_STEP + disc(r.flange) * l.flange - disc(recess) * CENTRING.0 - 2.0 * disc(0.5 * DOWEL) * DOWEL_IN_FLANGE - 4.0 * (through * (l.flange_screw_seat() - z.lip) + disc(0.5 * m4.counterbore) * (z.flange_top - l.flange_screw_seat())) - LOAD_SCREWS.to_f64() * tap * l.flange
+    let carriers = (one + two + flange) * bw.fea.Material.al_7075_t6().density_kg_m3
+    // Steel: gears, pins and screws.
+    let gears = l.second.ring.area()? * (z.ring_top - SPIGOT - RING_PLAY) - RING_PINS.to_f64() * shared_area(r.ring, 0.5 * RING_PIN, r.ring) * (z.ring_top - SPIGOT)
+        + l.first.sun.area()? * (z.first_plate - 0.3 - z.first_sun) + disc(r.hub) * (z.first_sun - z.hub) - disc(0.5 * l.motor.shaft) * (z.first_plate - 0.3 - z.hub)
+        + l.second.sun.area()? * (z.second_plate - 0.3 - z.first_top) + disc(p.shank) * (z.first_top - z.first_plate) + disc(NECK) * 0.6 + disc(0.5 * small.bore) * small.width
+        + PLANETS.to_f64() * ((l.first.planet.area()? - disc(0.5 * BUSH)) * l.first_width + (l.second.planet.area()? - disc(0.5 * BUSH)) * l.second_width)
+    let pins = RING_PINS.to_f64() * disc(0.5 * RING_PIN) * l.ring_pin_length() + PLANETS.to_f64() * disc(0.5 * PIN) * (l.first_pin + l.second_pin) + 2.0 * disc(0.5 * DOWEL) * DOWEL_LENGTH
+    let washer = (disc(0.5 * m4.washer.width) - through) * m4.washer.height
+    let nut = if l.process.printed() { (0.866 * m4.nut.across_flats * m4.nut.across_flats - disc(0.5 * m4.diameter)) * m4.nut.height } else { 0.0 }
+    let screws = n * (screw_volume(.M4, l.screw) + washer + nut) + 4.0 * screw_volume(.M4, FLANGE_SCREW) + (4 + RETAINER_SCREWS + p.cap_screws()).to_f64() * screw_volume(.M3, 8.0) + 4.0 * screw_volume(.M3, 6.0)
+    let bushes = PLANETS.to_f64() * (disc(0.5 * BUSH) - disc(0.5 * PIN)) * (l.first_width + l.second_width + 4.0 * SIDE)
+    let brass = if l.process.printed() { 0.46 * (4 + RETAINER_SCREWS + p.cap_screws()).to_f64() + 1.27 * FIX_SCREWS.to_f64() } else { 0.0 }
+    // Board, magnet and set screw together weigh 2 g.
+    let bought = l.motor.mass + 2.0 * (bearing_mass(p.output_bearing) ?? 0.0) + (bearing_mass("625") ?? 0.0) + 2.0 + brass
+    (housing + carriers + (gears + pins + screws) * 7850.0 + bushes * 6500.0) / 1.0e6 + bought
+}

@@ -1,0 +1,126 @@
+/// The advice of failed checks, the reading of a goal, and the search against every design of a grid.
+namespace actuator
+
+/// The design changed as the advice says: to the value it names, or by one step where it names none. None where no such design can be drawn.
+fn followed(p: Params, a: Advice) -> Option<Params> {
+    let out = Params { ..p.clone() }
+    let up = a.way == "more"
+    try {
+        match a.key {
+            "housing" | "motor" => { out.set(a.key, other_of(a.key, p.text_of(a.key)))? }
+            "output_bearing" => { out.set(a.key, fixed(p.number_of(a.key) + (if up { 1.0 } else { -1.0 }), 0))? }
+            "housing_screws" => { out.set(a.key, fixed(2.0 * ((a.to ?? (p.number_of(a.key) + 2.0)) * 0.5 - 1e-9).ceil(), 0))? }
+            "ring_teeth" => {
+                let teeth = p.ring_teeth
+                // The next ring in which the same ratio can be had.
+                for _ in 0..40 {
+                    teeth = if up { teeth + 1 } else { teeth - 1 }
+                    if !ratios_in(teeth, (0.99 * p.ratio, 1.01 * p.ratio)).is_empty() { break }
+                }
+                out.set(a.key, "$teeth")?
+            }
+            "ratio" => {
+                let least = a.to ?? p.ratio
+                let all = ratios_in(p.ring_teeth, (least, 1.5 * least))
+                let next = std.f64.INFINITY
+                for r in all { next = next.min(r) }
+                out.ratio = next
+            }
+            _ => {
+                let step = 0.0
+                for k in KEYS { if k.name == a.key { step = k.step } }
+                let now = p.number_of(a.key)
+                let to = if a.to is .Some(x) { x + 1e-6 * (x - now) } else if up { now + step } else { now - step }
+                out.set(a.key, "$to")?
+            }
+        }
+        let _ = out.layout()?
+        .Some(out)
+    } catch { bw.solid.Error.BadInput { .. } | bw.solid.Error.Stuck { .. } | bw.solid.Error.Empty => .None }
+}
+
+fn calculated(p: Params) -> Report fails { bw.solid.Error } {
+    let r = Report {}
+    r.check_calculation(p, p.layout()?)?
+    r
+}
+
+test "following the advice of a failed check makes that check better, and passes it where the advice names a value" {
+    // Each spoils something else.
+    let spoiled: Vec<Vec<(str, str)>> = [
+        [("torque", "60")], [("second_backlash", "0.04")], [("second_backlash", "0.12"), ("first_backlash", "0.3")], [("second_width", "4"), ("torque", "40"), ("second_seat", "3"), ("ring_rim", "3")]
+        [("first_width", "3"), ("first_seat", "3"), ("torque", "50")], [("wall", "3.1"), ("flange", "5")], [("rear_wall", "2"), ("rear_flange", "2"), ("mount", "3"), ("cap", "2"), ("housing_screws", "4")]
+        [("radial_load", "4000")], [("second_width", "32"), ("torque", "50")], [("housing", "al6061_t6"), ("second_width", "20"), ("wall", "2.5")], [("module", "1"), ("ring_rim", "3"), ("torque", "90")]
+    ]
+    let (followed_all, named, refused) = (0u64, 0u64, 0u64)
+    let bad = ""
+    let seen: Set<str> = Set.new()
+    for changes in spoiled {
+        let p = Params {}
+        for (key, value) in changes { p.set(key, value)? }
+        let fault = why(p)
+        if !fault.is_empty() { bad.push("$fault | ")
+            continue }
+        for f in calculated(p)?.findings {
+            if f.passed { continue }
+            // A check that no parameter mends would be a fault of the program.
+            assert !f.advice.is_empty() && f.short > 0.0
+            for a in f.advice {
+                let .Some(q) = followed(p, a) else {
+                    refused += 1
+                    continue
+                }
+                let r = calculated(q)?
+                let .Some(i) = r.findings.find_index({ g => g.about() == f.about() }) else { fail refusal("${f.what} is gone") }
+                let after = r.findings[i]
+                followed_all += 1
+                if !after.passed && after.short >= f.short { bad.push("${f.what}: ${a.text()} made it worse, ${f.measured} to ${after.measured} | ") }
+                if a.to is .Some(_) {
+                    named += 1
+                    if !after.passed && after.short > 0.03 { bad.push("${f.what}: ${a.text()} is not enough, ${after.measured} | ") }
+                }
+                let _ = seen.insert("${f.about()}, ${a.key}")
+            }
+        }
+    }
+    for part in bad.split(" | ") { assert part == "" }
+    assert bad == ""
+    // So that the test does not become empty without a word. A step that cannot be drawn is mostly one of the ratio, which a ring has only a few of.
+    assert followed_all >= 180 && named >= 130 && seen.len() >= 80 && refused <= 30
+}
+
+test "a goal is read, and what it cannot mean is refused" {
+    let g = read_goal("motor=bldc5010, ratio=12, housing=any, module=0.6..0.8, wall=5", Params {})?
+    assert g.space.motors == ["bldc5010"] && g.space.housings.len() == 2 && g.space.modules == [0.6, 0.7, 0.8]
+    assert (g.space.ratio.0 - 11.4).abs() < 1e-9 && g.space.axes.any({ a => a.key == "wall" && a.values == [5.0] })
+    for text in ["ratio", "colour=red", "torque=any", "torque=5..10", "wall=30..40", "wall=5..3"] { assert (try read_goal(text, Params {})).is_err() }
+}
+
+test "the name of a finding is free of its numbers" {
+    assert about("second stage: root of a planet by Lewis, 190 N, 49 MPa") == "second stage: root of a planet by Lewis"
+    assert about("motor: 0.30 N m for 0.2 N m") == "motor" && about("3 cap screws in rear housing: thread") == "cap screws in rear housing: thread"
+}
+
+test "the search finds the lightest of a small grid, and the same one again" {
+    provide { std.tasks.PoolTasks } {
+        let s = read_goal("ratio=64, module=0.8, ring_teeth=81..87, output_bearing=6807..6808, housing_screws=4", Params {})?.space
+        // The calculation needs more than the least of these, and they can stand in for each other.
+        for a in mut s.axes {
+            a.values = match a.key {
+                "second_width" => [6.0, 7.0, 8.0, 9.0, 10.0]
+                "ring_rim" => [3.5, 4.0, 4.5, 5.0]
+                "first_seat" => [3.0, 5.0, 7.0]
+                "wall" => [3.5, 4.0, 4.5, 5.0]
+                "first_backlash" => [0.12, 0.2]
+                "second_backlash" => [0.05, 0.065]
+                _ => [(Params {}).number_of(a.key)]
+            }
+        }
+        let (designs, passed, best) = s.exhaust()
+        let found = s.search(5)
+        assert best is .Some(b) && found.best.len() > 0 && (found.best[0].mass - b.mass).abs() < 1e-9
+        assert passed > 0 && passed < designs && found.tried < designs / 4
+        let again = s.search(5)
+        assert again.tried == found.tried && again.best[0].params.same(found.best[0].params)
+    }
+}

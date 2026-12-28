@@ -1,0 +1,449 @@
+/// From a task to a finished machine: `--goal` says what is wanted, and this finds the parameters.
+///
+/// Many designs are tried by formula, the lightest that pass are built and get the quick checks, and the lightest of those gets all of them.
+/// Only a design that passed all is given as the answer. What a check of a built design asks for goes back into the search.
+namespace actuator
+
+/// The modules for which cutters are easily had.
+const MODULES: [f64; 7] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.25]
+/// How far the ratio may be from the one asked for. Two stages in one ring reach only certain ratios.
+const LEEWAY: f64 = 0.05
+/// How many designs the search by formula hands on.
+const KEPT: u64 = 40
+/// How many designs are built at most, so that a task that never passes comes to an end, and how many at once.
+const MOST_BUILT: u64 = 80
+const AT_ONCE: u64 = 4
+/// The mass by formula has been within this part of the exact one wherever both were known, so two designs may change places inside it.
+const MASS_ERROR: f64 = 0.002
+/// How many finished designs the table shows.
+const SHOWN: u64 = 6
+
+/// What is wanted, and where to look for it.
+pub struct Goal { pub text: str, pub space: Space }
+
+fn values_of(k: Key) -> Vec<f64> {
+    let count = ((k.high - k.low) / k.step + 1e-6).floor().to_u64()
+    [((k.low + i.to_f64() * k.step) * 1000.0).round() / 1000.0 for i in 0..count + 1]
+}
+
+/// Reads "motor=bldc5010, ratio=12, housing=al6061_t6". A value that is given stays; `any` and LOW..HIGH leave it to the search. What the
+/// task does not name keeps the value in `base`, and every parameter of the shape is free.
+pub fn read_goal(text: str, base: Params) -> Goal fails { bw.solid.Error } {
+    let s = Space {
+        base: Params { ..base.clone() }, motors: [base.text_of("motor")], housings: [base.text_of("housing")], modules: [m for m in MODULES], rings: [], bearings: ["6807", "6808", "6809", "6810"], screws: [4, 6, 8]
+        ratio: (base.ratio * (1.0 - LEEWAY), base.ratio * (1.0 + LEEWAY)), axes: [], ignoring: []
+    }
+    let fixed_keys: Vec<str> = []
+    let ranges: Vec<(str, f64, f64)> = []
+    for part in text.split(",") {
+        let item = part.trim()
+        if item.is_empty() || item == "lightest" { continue }
+        let cut: Option<u64> = try item.find("=")
+        let .Some(i) = cut else { fail refusal("--goal wants KEY=VALUE, KEY=LOW..HIGH or KEY=any, parted by commas, got \"$item\"") }
+        let (key, value) = (item[0..i].trim().clone(), item[i + 1..item.len()].trim().clone())
+        let dots: Option<u64> = try value.find("..")
+        if value == "any" {
+            match key {
+                "motor" => { s.motors = ["nema17", "bldc5010"] }
+                "housing" => { s.housings = ["petg_cf", "al6061_t6"] }
+                "ratio" => { s.ratio = (4.0, 100.0) }
+                _ => if !KEYS.any({ k => k.name == key && k.role == .Shape }) { fail refusal("$key: a search cannot choose this; give it a value") }
+            }
+        } else if dots is .Some(d) {
+            let (low, high) = (number(key, value[0..d], 0.0, 1.0e6)?, number(key, value[d + 2..value.len()], 0.0, 1.0e6)?)
+            if low > high { fail refusal("$key: $value runs backwards") }
+            if key == "ratio" { s.ratio = (low, high) }
+            else if KEYS.any({ k => k.name == key && k.role == .Shape }) { ranges.push((key, low, high)) }
+            else { fail refusal("$key: a search cannot choose this; give it a value") }
+        } else {
+            s.base.set(key, value)?
+            match key {
+                "ratio" => { s.ratio = (s.base.ratio * (1.0 - LEEWAY), s.base.ratio * (1.0 + LEEWAY)) }
+                "motor" => { s.motors = [value] }
+                "housing" => { s.housings = [value] }
+                _ => { fixed_keys.push(key) }
+            }
+        }
+    }
+    for k in KEYS {
+        if k.role != .Shape { continue }
+        let values: Vec<f64> = if k.name == "module" { [m for m in MODULES] } else { values_of(k) }
+        for (key, low, high) in ranges { if key == k.name { values = values.filter({ v => v >= low - 1e-9 && v <= high + 1e-9 }) } }
+        if fixed_keys.contains(k.name) { values = [s.base.number_of(k.name)] }
+        if values.is_empty() { fail refusal("${k.name}: nothing between these limits; a search goes from ${k.low} to ${k.high} in steps of ${k.step}") }
+        match k.name {
+            "module" => { s.modules = values }
+            "ring_teeth" => { s.rings = [v.to_u64() for v in values] }
+            "output_bearing" => { s.bearings = [fixed(v, 0) for v in values] }
+            "housing_screws" => { s.screws = [v.to_u64() for v in values] }
+            _ => { s.axes.push(Axis { key: k.name.clone(), values }) }
+        }
+    }
+    Goal { text: text.trim().clone(), space: s }
+}
+
+/// Builds a design and makes the checks that take seconds. Gives the exact mass as well.
+fn Params.look_quickly(p: Params) -> (Report, f64) needs { std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error } {
+    let (l, r) = (p.layout()?, Report {})
+    r.check_calculation(p, l)?
+    let s = p.build()?
+    let solids = s.placed(s.standing(0.0)?)?
+    r.check_solids(s)
+    r.check_gears(s)?
+    r.check_fits(s, solids)?
+    r.check_walls(s)?
+    r.check_order(s, solids)
+    r.check_tools(s, solids)?
+    r.check_threads(s, solids)?
+    r.check_cable(s, solids)?
+    r.check_making(s)?
+    r.check_tolerances(s)?
+    (r, s.mass())
+}
+
+/// The same for a list: what came out, or why nothing did.
+fn Params.look_or_why(p: Params) -> (Option<(Report, f64)>, str) needs { std.tasks.Tasks } {
+    try { (.Some(p.look_quickly()?), "") } catch {
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => (.None, message)
+        bw.solid.Error.Empty => (.None, "nothing is left of a part")
+        e => (.None, "$e")
+    }
+}
+
+/// One line of the table. `level` says which checks it passed.
+@derive(std.Json)
+pub struct Design { pub mass: f64, pub level: str, pub parameters: Vec<Named>, pub ratio: f64, pub teeth: str, pub failed: Vec<str> }
+
+fn Params.as_design(p: Params, mass: f64, level: str, failed: Vec<Finding>) -> Design {
+    let teeth: Option<(Teeth, Teeth)> = try p.teeth()
+    let (one, two) = teeth ?? (Teeth { sun: 1, planet: 0 }, Teeth { sun: 1, planet: 0 })
+    Design {
+        mass: rounded(mass), level: level.clone(), parameters: [Named { name: t.0.clone(), text: t.1.clone() } for t in p.texts()], ratio: rounded(one.ratio() * two.ratio())
+        teeth: "${one.sun}/${one.planet} and ${two.sun}/${two.planet} in ${p.ring_teeth}", failed: ["${f.check}, ${f.what}: ${f.measured}, wanted ${f.limit}; ${f.mending()}" for f in failed]
+    }
+}
+
+/// A task near the one that cannot be met, or a loosened limit, and the lightest design for it by formula.
+@derive(std.Json)
+pub struct Other { pub change: str, pub mass: Option<f64> }
+
+/// One parameter of the winner taken a step down: what fails then, and what it would save.
+@derive(std.Json)
+pub struct Hold { pub parameter: str, pub from: f64, pub to: f64, pub saves: f64, pub stopped_by: Vec<str> }
+
+/// The search against every design of a smaller grid.
+@derive(std.Json)
+pub struct Comparison { pub grid: str, pub designs: u64, pub passed: u64, pub lightest: Option<f64>, pub search: Option<f64>, pub tried_by_search: u64 }
+
+@derive(std.Json)
+pub struct Search {
+    pub goal: str
+    pub ratio_between: Vec<f64>
+    pub met: bool = false
+    /// The best first; only the first one had all checks.
+    pub designs: Vec<Design> = []
+    pub roots: u64 = 0
+    pub by_formula: u64 = 0
+    pub cut_short: u64 = 0
+    pub built: u64 = 0
+    pub fully_checked: u64 = 0
+    pub dropped: Vec<Dropped> = []
+    pub dropped_when_built: Vec<Design> = []
+    pub holds: Vec<Hold> = []
+    pub loosened: Vec<Other> = []
+    /// Where no design passes the calculation: the one that lacks least, and what it lacks.
+    pub closest: Option<Design> = .None
+    pub nearest: Vec<Other> = []
+    pub comparison: Option<Comparison> = .None
+}
+
+struct Built { judged: Judged, report: Report, mass: f64 }
+
+/// The designs that follow from what the checks of a built one ask for: the lightest above it with every step that was asked. None when no
+/// parameter helps.
+fn Space.mended(s: Space, d: Judged, failed: Vec<Finding>) -> Vec<Judged> {
+    let (moved, branch) = (d.at.clone(), Vec.new<(u64, u64)>())
+    for f in failed {
+        let ways = s.steps(d.at, f)
+        if ways.is_empty() { return [] }
+        if ways.len() == 1 { if ways[0].1 > moved[ways[0].0] { moved[ways[0].0] = ways[0].1 } } else if branch.is_empty() || ways.len() < branch.len() { branch = ways }
+    }
+    let starts: Vec<Vec<u64>> = if moved != d.at { [moved] } else { [] }
+    if starts.is_empty() { for (i, k) in branch {
+        let at = d.at.clone()
+        at[i] = k
+        starts.push(at)
+    } }
+    let out: Vec<Judged> = []
+    for at in starts {
+        let root = Root { params: Params { ..d.params.clone() }, floor: at.clone(), mass: 0.0, fault: "" }
+        if s.climb(root, std.f64.INFINITY).best is .Some(x) { out.push(Judged { ..x.clone() }) }
+    }
+    out
+}
+
+fn Params.same(p: Params, q: Params) -> bool { KEYS.all({ k => p.text_of(k.name) == q.text_of(k.name) }) }
+
+/// The search from the task to the machine that passed every check. The files of the last one that had all checks are in the folder of `job`.
+fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error, std.sys.IoError, std.json.Bad } {
+    let s = goal.space
+    let out = Search { goal: goal.text.clone(), ratio_between: [s.ratio.0, s.ratio.1] }
+    let found = s.search(KEPT)
+    out.roots = found.roots
+    out.by_formula = found.tried
+    out.cut_short = found.cut_short
+    out.dropped = found.dropped.clone()
+    std.sys.Stdio.eprintln("${found.tried} designs by formula, ${found.best.len()} kept")
+    let (pool, good, seen): (Vec<Judged>, Vec<Built>, Vec<Params>) = ([], [], [])
+    for d in found.best {
+        seen.push(Params { ..d.params.clone() })
+        pool.push(Judged { ..d.clone() })
+    }
+    let winner: Option<Built> = .None
+    while winner.is_none() && (!pool.is_empty() || !good.is_empty()) {
+        pool.sort_by { a, b => lighter(a.mass, b.mass) }
+        good.sort_by { a, b => lighter(a.mass, b.mass) }
+        let more = !pool.is_empty() && out.built < MOST_BUILT && (good.is_empty() || pool[0].mass < good[0].mass * (1.0 + MASS_ERROR))
+        if more {
+            let now: Vec<Judged> = []
+            for i in 0..pool.len() { if i < AT_ONCE { now.push(Judged { ..pool[i].clone() }) } }
+            pool = [Judged { ..pool[i].clone() } for i in now.len()..pool.len()]
+            let looks = std.tasks.par_map_dynamic(now, 1) { d => d.params.look_or_why() }
+            for i in 0..now.len() {
+                out.built += 1
+                match looks[i].0 {
+                    .None => { out.dropped_when_built.push(now[i].params.as_design(now[i].mass, "cannot be built: ${looks[i].1}", [])) }
+                    .Some((report, mass)) => {
+                        let failed = [Finding { ..f.clone() } for f in report.findings if !f.passed]
+                        std.sys.Stdio.eprintln("built ${out.built}: ${fixed(mass, 1)} g, ${failed.len()} failed")
+                        if failed.is_empty() {
+                            good.push(Built { judged: Judged { ..now[i].clone() }, report: Report { ..report.clone() }, mass })
+                            continue
+                        }
+                        out.dropped_when_built.push(now[i].params.as_design(mass, "quick checks", failed))
+                        for d in s.mended(now[i], failed) { if !seen.any({ p => p.same(d.params) }) {
+                            seen.push(Params { ..d.params.clone() })
+                            pool.push(Judged { ..d.clone() })
+                        } }
+                    }
+                }
+            }
+            continue
+        }
+        if good.is_empty() { break }
+        let first = Built { ..good[0].clone() }
+        good = [Built { ..good[i].clone() } for i in 1..good.len()]
+        std.sys.Stdio.eprintln("all checks on a design of ${fixed(first.mass, 1)} g")
+        let report = job.make_all(first.judged.params)?
+        out.fully_checked += 1
+        if report.passed && report.complete { winner = .Some(Built { report, ..first.clone() }) }
+        else {
+            let failed = [Finding { ..f.clone() } for f in report.findings if !f.passed]
+            out.dropped_when_built.push(first.judged.params.as_design(first.mass, "all checks", failed))
+            for d in s.mended(first.judged, failed) { if !seen.any({ p => p.same(d.params) }) {
+                seen.push(Params { ..d.params.clone() })
+                pool.push(Judged { ..d.clone() })
+            } }
+        }
+    }
+    let .Some(best) = winner else {
+        if found.best.is_empty() {
+            if found.closest is .Some(d) { out.closest = .Some(d.params.as_design(d.mass, "calculation", d.failed)) }
+            out.nearest = s.nearest_tasks()?
+        }
+        return out
+    }
+    out.met = true
+    out.designs.push(best.judged.params.as_design(best.mass, "all checks", []))
+    for g in good { if out.designs.len() < SHOWN { out.designs.push(g.judged.params.as_design(g.mass, "quick checks", [])) } }
+    for d in pool { if out.designs.len() < SHOWN { out.designs.push(d.params.as_design(d.mass, "calculation, mass by formula", [])) } }
+    std.sys.Stdio.eprintln("what holds the best one back")
+    out.holds = s.holds_of(best.judged)
+    out.loosened = s.loosened(best.judged, out.holds)?
+    std.sys.Stdio.eprintln("against every design of a smaller grid")
+    out.comparison = .Some(s.compared(best.judged))
+    out
+}
+
+/// Every parameter of a design taken one step down.
+fn Space.holds_of(s: Space, d: Judged) -> Vec<Hold> {
+    let out: Vec<Hold> = []
+    for i in 0..s.axes.len() {
+        let a = s.axes[i]
+        if d.at[i] == 0 {
+            if a.values.len() > 1 { out.push(Hold { parameter: a.key.clone(), from: a.values[0], to: a.values[0], saves: 0.0, stopped_by: ["the range of the search ends here"] }) }
+            continue
+        }
+        let at = d.at.clone()
+        at[i] = at[i] - 1
+        let less = s.judge(d.params, at, 0.0)
+        let why: Vec<str> = if !less.fault.is_empty() { [refused_for(less.fault)] } else { [f.about() for f in less.failed] }
+        // A smaller play is not lighter, and what a built design asked for is not in the calculation.
+        let stopped: Vec<str> = if why.is_empty() { ["a check of the built design"] } else { why }
+        out.push(Hold { parameter: a.key.clone(), from: a.values[d.at[i]], to: a.values[at[i]], saves: rounded(if less.fault.is_empty() { d.mass - less.mass } else { 0.0 }), stopped_by: stopped })
+    }
+    out
+}
+
+/// The same place to look, for a task that is changed in one point.
+fn Space.with(s: Space, key: str, value: str) -> Space fails { bw.solid.Error } {
+    let out = Space { ..s.clone() }
+    out.base.set(key, value)?
+    match key {
+        "motor" => { out.motors = [value.clone()] }
+        "housing" => { out.housings = [value.clone()] }
+        "ratio" => { out.ratio = (out.base.ratio * (1.0 - LEEWAY), out.base.ratio * (1.0 + LEEWAY)) }
+        _ => {}
+    }
+    out
+}
+
+fn Space.lightest(s: Space) -> Option<f64> needs { std.tasks.Tasks } {
+    let best = s.search(1).best
+    if best.is_empty() { .None } else { .Some(best[0].mass) }
+}
+
+/// What the lightest design would weigh by formula if one limit were not there, or the task were easier in one point.
+fn Space.loosened(s: Space, d: Judged, holds: Vec<Hold>) -> Vec<Other> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let out: Vec<Other> = [Other { change: "nothing", mass: s.lightest() }]
+    let limits: Vec<str> = []
+    for h in holds { if h.saves > 0.0 { for w in h.stopped_by { if !w.starts_with("cannot") && !w.starts_with("the range") && !w.starts_with("a check") && !limits.contains(w) { limits.push(w.clone()) } } } }
+    for w in limits { out.push(Other { change: "without the limit on \"$w\"", mass: Space { ignoring: [w.clone()], ..s.clone() }.lightest() }) }
+    let p = d.params
+    out.push(Other { change: "torque ${fixed(0.8 * p.torque, 2)} N m", mass: s.with("torque", fixed(0.8 * p.torque, 3))?.lightest() })
+    out.push(Other { change: "lost_motion ${fixed(1.5 * p.lost_motion, 0)} minutes", mass: s.with("lost_motion", fixed(1.5 * p.lost_motion, 1))?.lightest() })
+    out.push(Other { change: "radial_load ${fixed(0.5 * p.radial_load, 0)} N", mass: s.with("radial_load", fixed(0.5 * p.radial_load, 1))?.lightest() })
+    if s.housings.len() == 1 { out.push(Other { change: "housing ${other_of("housing", s.housings[0])}", mass: s.with("housing", other_of("housing", s.housings[0]))?.lightest() }) }
+    if s.motors.len() == 1 { out.push(Other { change: "motor ${other_of("motor", s.motors[0])}", mass: s.with("motor", other_of("motor", s.motors[0]))?.lightest() }) }
+    out
+}
+
+fn other_of(key: str, value: str) -> str {
+    if key == "motor" { if value == "nema17" { "bldc5010" } else { "nema17" } } else if value == "petg_cf" { "al6061_t6" } else { "petg_cf" }
+}
+
+/// The value of a task parameter nearest to `from` at which a design exists by formula, `to` being one that is surely easier. In whole steps.
+fn Space.nearest_value(s: Space, key: str, from: f64, to: f64, step: f64) -> Option<(f64, f64)> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let steps = ((to - from).abs() / step).floor().to_u64()
+    let way = if to > from { step } else { 0.0 - step }
+    let .Some(easy) = s.with(key, fixed(from + way * steps.to_f64(), 3))?.lightest() else { return .None }
+    let (bad, good, mass) = (0u64, steps, easy)
+    while good - bad > 1 {
+        let middle = (good + bad) / 2
+        if s.with(key, fixed(from + way * middle.to_f64(), 3))?.lightest() is .Some(m) {
+            good = middle
+            mass = m
+        } else { bad = middle }
+    }
+    .Some((from + way * good.to_f64(), mass))
+}
+
+/// Tasks that can be met by formula, each with one point changed as little as it goes.
+fn Space.nearest_tasks(s: Space) -> Vec<Other> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let (out, p) = (Vec.new<Other>(), s.base.clone())
+    if s.nearest_value("torque", p.torque, 0.1, 0.05)? is .Some((x, m)) { out.push(Other { change: "torque=${fixed(x, 2)} in place of ${p.torque}: the greatest torque with all else as asked", mass: .Some(m) }) }
+    // Ratios are tried outward from the one asked for, because a design may need more of it or less.
+    let window = (s.ratio.0, s.ratio.1)
+    let ratio = 0.5 * (window.0 + window.1)
+    for n in 1u64..60 {
+        let (up, down) = (ratio + n.to_f64(), ratio - n.to_f64())
+        let hit: Option<(f64, f64)> = .None
+        for x in [up, down] { if hit.is_none() && x >= 5.0 { if s.with("ratio", fixed(x, 3))?.lightest() is .Some(m) { hit = .Some((x, m)) } } }
+        if hit is .Some((x, m)) {
+            out.push(Other { change: "ratio=${fixed(x, 1)} in place of ${fixed(ratio, 1)}: the nearest ratio with all else as asked", mass: .Some(m) })
+            break
+        }
+    }
+    let gives = p.motor_spec().torque
+    if s.nearest_value("motor_torque", gives, 10.0, 0.01)? is .Some((x, m)) { out.push(Other { change: "motor_torque=${fixed(x, 2)} in place of ${fixed(gives, 2)}: the least motor torque with all else as asked", mass: .Some(m) }) } else { out.push(Other { change: "any motor torque up to 10 N m", mass: .None }) }
+    if s.nearest_value("lost_motion", p.lost_motion, 600.0, 1.0)? is .Some((x, m)) { out.push(Other { change: "lost_motion=${fixed(x, 0)} in place of ${fixed(p.lost_motion, 0)}", mass: .Some(m) }) } else { out.push(Other { change: "any lost_motion up to 600", mass: .None }) }
+    if s.motors.len() == 1 { out.push(Other { change: "motor=${other_of("motor", s.motors[0])}", mass: s.with("motor", other_of("motor", s.motors[0]))?.lightest() }) }
+    if s.housings.len() == 1 { out.push(Other { change: "housing=${other_of("housing", s.housings[0])}", mass: s.with("housing", other_of("housing", s.housings[0]))?.lightest() }) }
+    out
+}
+
+/// Parameters that a search weighs against each other. The others have only one way to be good.
+const WEIGHED: [str; 6] = ["first_width", "second_width", "first_seat", "second_seat", "ring_rim", "wall"]
+
+/// The values up to `reach` places from the first that is at least `x`.
+fn beside(all: Vec<f64>, x: f64, reach: u64) -> Vec<f64> {
+    let k = all.find_index({ v => v >= x - 1e-6 }) ?? 0
+    [all[i] for i in 0..all.len() if i + reach >= k && i <= k + reach]
+}
+
+/// The design and its neighbours: two steps to either side in the lengths of `WEIGHED`, one in module and tooth numbers.
+fn Space.around(s: Space, d: Judged) -> Space {
+    let (out, p) = (Space { ..s.clone() }, Params { ..d.params.clone() })
+    out.base = Params { ..p.clone() }
+    out.motors = [p.text_of("motor")]
+    out.housings = [p.text_of("housing")]
+    out.modules = beside(s.modules, p.module, 1)
+    let fitting = [r.to_f64() for r in s.rings if !ratios_in(r, s.ratio).is_empty()]
+    out.rings = [x.to_u64() for x in beside(fitting, p.ring_teeth.to_f64(), 2)]
+    out.bearings = [fixed(x, 0) for x in beside([std.num.parse_f64(b) ?? 0.0 for b in s.bearings], p.number_of("output_bearing"), 1)]
+    out.axes = []
+    for i in 0..s.axes.len() { if WEIGHED.any({ w => w == s.axes[i].key }) { out.axes.push(Axis { key: s.axes[i].key.clone(), values: beside(s.axes[i].values, s.axes[i].values[d.at[i]], 2) }) } }
+    out
+}
+
+fn Space.compared(s: Space, d: Judged) -> Comparison needs { std.tasks.Tasks } {
+    let near = s.around(d)
+    let (designs, passed, best) = near.exhaust()
+    let found = near.search(1)
+    let grid = "modules ${near.modules}, ring teeth ${near.rings}, bearings ${near.bearings}, screws ${near.screws}, ${std.text.join(["${a.key} ${a.values}" for a in near.axes], ", ")}; all else as in the winner"
+    Comparison { grid, designs, passed, lightest: if best is .Some(b) { .Some(b.mass) } else { .None }, search: if found.best.is_empty() { .None } else { .Some(found.best[0].mass) }, tried_by_search: found.tried }
+}
+
+fn grams(x: Option<f64>) -> str { if x is .Some(m) { "${fixed(m, 0)} g" } else { "none passes" } }
+
+/// The parameters that the table shows, and how wide their columns are.
+const COLUMNS: [(str, str); 12] = [
+    ("module", "module"), ("output_bearing", "bearing"), ("housing_screws", "screws"), ("first_width", "width 1"), ("second_width", "width 2"), ("ring_rim", "rim"), ("wall", "wall"), ("rear_wall", "rear"), ("mount", "mount"), ("flange", "flange"), ("motor", "motor"), ("housing", "housing")
+]
+
+pub fn Search.text(s: Search) -> str {
+    let out = "Task: ${s.goal}\nThe lightest machine whose safety factors are all at least ${fixed(SAFETY, 1)} and that fails no check, with a ratio from ${fixed(s.ratio_between[0], 2)} to ${fixed(s.ratio_between[1], 2)}.\n\n"
+    if s.met {
+        out.push("The best designs. Only the first had every check; its files are in this folder.\n\n${padded("mass", 10)}${padded("ratio", 8)}${padded("sun/planet in ring", 27)}")
+        for (_, head) in COLUMNS { out.push(padded(head, 11)) }
+        out.push("passed\n")
+        for d in s.designs {
+            out.push("${padded("${fixed(d.mass, 0)} g", 10)}${padded(fixed(d.ratio, 2), 8)}${padded(d.teeth, 27)}")
+            for (key, _) in COLUMNS { for n in d.parameters { if n.name == key { out.push(padded(n.text, 11)) } } }
+            out.push("${d.level}\n")
+        }
+    } else if s.nearest.is_empty() { out.push("No design passed. That does not prove that there is none: see below what failed.\n") } else {
+        out.push("The task cannot be met: no design in the range of the search passes even the calculation. No limit was bent.\n")
+        if s.closest is .Some(d) {
+            out.push("\nThe design that lacks least, ratio ${fixed(d.ratio, 2)}, ${d.teeth}, module ${std.text.join([n.text.clone() for n in d.parameters if n.name == "module"], "")}:\n")
+            for f in d.failed { out.push("  $f\n") }
+        }
+        out.push("\nTasks near it, each with one point changed, by formula. Give one that passes as the goal to have it built and checked in full.\n")
+        for n in s.nearest { out.push("  ${n.change}; ${if n.mass.is_some() { "about " } else { "" }}${grams(n.mass)}\n") }
+    }
+    out.push("\nWhat was tried: ${s.roots} choices of motor, housing, module, teeth, bearing and screws; ${s.by_formula} designs by formula; ${s.built} built with the quick checks; ${s.fully_checked} with every check.\n")
+    if s.cut_short > 0 { out.push("${s.cut_short} choices were given up after $MOST_STEPS designs each, so a lighter one may be among them.\n") }
+    out.push("Why choices were dropped by formula (the reason of the design that came furthest):\n")
+    for d in s.dropped { out.push("  ${padded("${d.count}", 8)}${d.why}\n") }
+    if !s.dropped_when_built.is_empty() {
+        out.push("Designs that passed the calculation and then failed:\n")
+        for d in s.dropped_when_built {
+            out.push("  ${fixed(d.mass, 0)} g, ${d.teeth}, ${d.level}\n")
+            for f in d.failed { out.push("      $f\n") }
+        }
+    }
+    if s.met {
+        out.push("\nWhat holds the best design back. Each parameter one step down:\n")
+        for h in s.holds {
+            let what = if h.from == h.to { "${fixed(h.from, 3)}, the least of its range" } else { "${fixed(h.from, 3)} to ${fixed(h.to, 3)} saves ${fixed(h.saves, 1)} g, but: ${std.text.join(h.stopped_by, "; ")}" }
+            out.push("  ${padded(h.parameter, 17)}$what\n")
+        }
+        out.push("\nWhat the lightest design would weigh by formula if something gave way, everything else chosen anew:\n")
+        for n in s.loosened { out.push("  ${padded(grams(n.mass), 14)}${n.change}\n") }
+    }
+    if s.comparison is .Some(c) {
+        out.push("\nAgainst an exhaustive search: of all ${c.designs} designs of a smaller grid ${c.passed} pass the calculation, and the lightest has ${if c.lightest is .Some(m) { "${fixed(m, 2)} g" } else { "no mass, as none passes" }}. The search on the same grid finds ${if c.search is .Some(m) { "${fixed(m, 2)} g" } else { "none" }} after ${c.tried_by_search} designs.\n  Grid: ${c.grid}.\n")
+    }
+    out.push("\nWhat this rests on: the motor torque, all masses of bought motors and bearings, load ratings, strengths of steels, bronze, bond and screws, the share of the worst planet ($SHARE), the efficiency of a stage ($EFFICIENCY) and the size errors of the housing are from memory or estimates. The motor has a reserve of ${fixed(MOTOR_RESERVE, 1)}, not ${fixed(SAFETY, 1)}, because it stands still and does not break. Heat, wear, shocks from the machine and the stiffness of the whole were not looked at.\n")
+    out
+}
