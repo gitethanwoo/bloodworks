@@ -16,7 +16,9 @@ FOLDER, DESIGN = Path(sys.argv[-2]), sys.argv[-1]
 PARENT = os.getppid()
 MM = .001
 LENS = 32  # degrees from top to bottom, as in the page
-DRAFT, FINE = 24, 160  # samples
+GLOW = 1.8  # watts of the lamp
+# Samples of a picture taken while the view turns, which is half as large, of the first one after that and of the last.
+QUICK, DRAFT, FINE = 4, 4, 32
 
 
 # ---- materials
@@ -67,7 +69,6 @@ class Mat:
 
 def brass(name, turned):
     g = Mat(name, (.55, .33, .11), .3, 1)
-    edge = g.put(g.node('Bevel', samples=4), 'Radius', .0003 if turned else .0005).outputs[0]
     near = g.put(g.node('AmbientOcclusion', samples=4), 'Distance', .006).outputs['AO']
     bloom, tarnish = g.noise(56, 6, twist=.24), g.noise(355, 4)
     hair = g.noise(8000, 1.4, g.along((.014, .014, 1) if turned else (1, .024, 1)))
@@ -76,22 +77,19 @@ def brass(name, turned):
     g.put(g.p, 'Base Color', g.ramp(wear, [(.12, (.044, .024, .013)), (.275, (.156, .086, .038)), (.34, (.31, .181, .077)), (.462, (.542, .372, .19)), (.56, (.758, .566, .302)), (.78, (.92, .747, .444))]))
     g.put(g.p, 'Metallic', g.span(wear, .1, .37, .32, .99))
     g.put(g.p, 'Roughness', g.sum('ADD', g.span(wear, .22, .68, .44, .13 if turned else .19), g.span(hair, .23, .72, -.08, .08)))
-    g.put(g.p, 'Normal', g.bump(hair, .000016, .42, g.bump(tarnish, .00003, .3, g.bump(g.noise(147, 3, twist=.19), .0002, .6, edge))))
+    g.put(g.p, 'Normal', g.bump(hair, .000016, .42, g.bump(tarnish, .00003, .3, g.bump(g.noise(147, 3, twist=.19), .0002, .6))))
     return g.m
 
 
 def glass():
-    """Clear outside, etched inside: most of the light goes through scattered."""
-    g = Mat('Opal glass', (.84, .827, .79), .4)
+    """Polished outside, milky within: about half of the light goes through, scattered."""
+    g = Mat('Opal glass', (.62, .6, .56), .4)
     drawn = g.noise(43, 4, g.along((1, 1, .76)), .12)
     normal = g.bump(g.noise(390, 2), .000037, .4, g.bump(drawn, .0004, .6))
     milk = g.node('BsdfTranslucent'); g.put(milk, 'Color', (.995, .966, .923))
-    etched = g.node('BsdfRefraction'); g.put(etched, 'Roughness', .6); g.put(etched, 'IOR', 1.2)
-    skin = g.node('BsdfGlossy'); g.put(skin, 'Roughness', .035); g.put(skin, 'Normal', normal)
-    shine = g.node('Fresnel'); g.put(shine, 'IOR', 1.53); g.put(shine, 'Normal', normal)
-    front = g.sum('SUBTRACT', 1, g.node('NewGeometry').outputs['Backfacing'])
-    body = g.blend(g.blend(g.p.outputs[0], milk.outputs[0], .8), etched.outputs[0], .62)
-    g.put(g.out, 0, g.blend(body, skin.outputs[0], g.sum('MULTIPLY', front, shine.outputs[0])))
+    g.put(g.p, 'Roughness', .06); g.put(g.p, 'IOR', 1.53); g.put(g.p, 'Normal', normal)
+    deep = g.node('BsdfRefraction'); g.put(deep, 'Roughness', .6); g.put(deep, 'IOR', 1.15); g.put(deep, 'Color', (1, .93, .84))
+    g.put(g.out, 0, g.blend(g.blend(g.p.outputs[0], milk.outputs[0], .55), deep.outputs[0], .3))
     return g.m
 
 
@@ -157,7 +155,7 @@ def facing(o, target): o.rotation_euler = (Vector(target) - o.location).to_track
 def light(kind, at, target, energy, colour, size=(0, 0)):
     d = bpy.data.lights.new(kind, kind); d.energy = energy; d.color = colour
     if kind == 'AREA': d.shape = 'RECTANGLE'; d.size, d.size_y = size
-    else: d.angle = radians(1.1)
+    else: d.angle = radians(4)
     o = thing(kind, d); o.location = at; facing(o, target)
     return o
 
@@ -187,22 +185,19 @@ def room():
     sun = Vector((1, .7, .36))
     light('SUN', sun, (0, 0, 0), 8, (1, .68, .37))
     leaves(sun, trim)
-    # Two tall windows, seen in what shines. Their bars are dark strips in front.
-    dark = Mat('Bars', (.02, .02, .02), .6).m
+    # Two tall windows of six panes, seen in what shines.
     for side, energy, colour in ((1, 26, (.6, .8, 1)), (-1, 34, (.73, .87, 1))):
-        at = Vector((side * 1.7, 1.1, .3)); light('AREA', at, (0, .2, .2), energy, colour, (1.5, 2))
-        way = (Vector((0, .2, .2)) - at).normalized(); right = way.cross(Vector((0, 0, 1))).normalized(); up = right.cross(way)
-        for k in (-.25, .25, 0, -.33, .33):
-            flat = k in (0, -.33, .33); size = (1.5, .03) if flat else (.03, 2)
-            bar = slab('Bar', at + way * .03 + (up * k * 2 if flat else right * k * 1.5), (*size, .01), dark)
-            bar.rotation_euler = Matrix((right, up, -way)).transposed().to_euler(); bar.visible_camera = False; bar.visible_shadow = False
+        at = Vector((side * 1.7, 1.1, .3)); way = (Vector((0, .2, .2)) - at).normalized(); right = way.cross(Vector((0, 0, 1))).normalized(); up = right.cross(way)
+        for i in (-.375, .375):
+            for k in (-.66, 0, .66): pane = at + right * i + up * k; light('AREA', pane, pane + way, energy / 6, colour, (.71, .62))
     world = bpy.context.scene.world = bpy.data.worlds.new('Sky'); world.use_nodes = True
-    sky = world.node_tree.nodes['Background']; sky.inputs[0].default_value = (.45, .62, .8, 1); sky.inputs[1].default_value = .22
+    sky = world.node_tree.nodes['Background']; sky.inputs[0].default_value = (.45, .62, .8, 1); sky.inputs[1].default_value = .55
     hook = thing('Room', None)
     for o in set(bpy.data.objects) - first - {hook}: o.parent = hook
 
 
 # ---- the model
+lamps = {}  # name -> the lights in a part that shines
 shown = {}  # name -> (mark, object)
 low = {}  # name -> how near to the wall it comes
 read_at = None
@@ -231,6 +226,13 @@ def read():
             o = shown[name][1]; old = o.data; o.data = m; m.materials.append(finish_of(p)); bpy.data.meshes.remove(old)
         else: o = thing(name, m, finish_of(p))
         shown[name] = (p['mark'], o); low[name] = float(corners[:, 1].min())
+        if p['finish'] == 'lamp':
+            # Eevee lets no light come from what glows, so three small lights stand in the bulb. The glass is no obstacle to them.
+            for d in lamps.pop(name, []): bpy.data.objects.remove(d)
+            a, b = corners.min(0), corners.max(0); lamps[name] = []; o.visible_shadow = False
+            for k in (.34, .48, .62):
+                d = bpy.data.lights.new('Glow', 'POINT'); d.energy = GLOW / 3; d.color = (1, .5, .19); d.shadow_soft_size = .014; d.use_shadow = False
+                g = thing('Glow', d); g.parent = o; g.location = [float(x) for x in ((a + b) / 2)[:2]] + [float(a[2] + (b[2] - a[2]) * k)]; lamps[name].append(g)
     read_at = stamp
 
 
@@ -242,23 +244,17 @@ def aim(ask):
     c = cos(cam['tilt']); back = Vector((c * sin(-cam['turn']), c * cos(cam['turn']), sin(cam['tilt']))); right = Vector((0, 0, 1)).cross(back).normalized()
     s.camera.matrix_world = Matrix.Translation((Vector(cam['focus']) + back * cam['far']) * MM) @ Matrix((right, back.cross(right), back)).transposed().to_4x4()
     for name, (_, o) in shown.items(): o.location = Vector(ask['shifts'].get(name, (0, 0, 0))) * MM; o.hide_render = name in ask['hidden']
+    for name, glows in lamps.items():
+        for g in glows: g.hide_render = name not in shown or name in ask['hidden']
     # Parts that are taken off to the back stay in sight: the wall steps back behind them.
     bpy.data.objects['Room'].location.y = min([0] + [low[name] + o.location.y for name, (_, o) in shown.items() if not o.hide_render and o.location.y < 0])
 
 
 def start():
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    s = bpy.context.scene; s.render.engine = 'CYCLES'; c = s.cycles
-    prefs = bpy.context.preferences.addons['cycles'].preferences
-    for kind in ('METAL', 'OPTIX', 'CUDA', 'HIP'):
-        try: prefs.compute_device_type = kind
-        except TypeError: continue
-        prefs.refresh_devices()
-        for d in prefs.devices: d.use = d.type == kind
-        if any(d.use for d in prefs.devices): c.device = 'GPU'; break
-    c.use_denoising = True; c.denoiser = 'OPENIMAGEDENOISE'; c.denoising_use_gpu = True; c.use_adaptive_sampling = True; c.adaptive_threshold = .02
-    c.max_bounces = 10; c.diffuse_bounces = 4; c.glossy_bounces = 5; c.transmission_bounces = 9; c.sample_clamp_indirect = 10; c.blur_glossy = .4
-    s.render.use_persistent_data = True; s.view_settings.view_transform = 'AgX'; s.view_settings.look = 'AgX - Medium High Contrast'; s.view_settings.exposure = -.15
+    s = bpy.context.scene; s.render.engine = 'BLENDER_EEVEE_NEXT'; e = s.eevee
+    e.use_raytracing = True; e.ray_tracing_options.resolution_scale = '1'; e.use_shadows = True; e.shadow_ray_count = 2; e.shadow_pool_size = '512'
+    s.view_settings.view_transform = 'AgX'; s.view_settings.look = 'AgX - Medium High Contrast'; s.view_settings.exposure = -.15
     s.render.image_settings.file_format = 'JPEG'; s.render.image_settings.quality = 92
     s.camera = thing('Camera', bpy.data.cameras.new('Camera'))
     room()
@@ -280,14 +276,14 @@ def main():
     # Without the viewer there is nobody to take pictures for.
     while os.getppid() == PARENT:
         ask = asked()
-        if not ask or ask.get('id') == done: time.sleep(.02); continue
+        if not ask or ask.get('id') == done: time.sleep(.003); continue
         done, began = ask['id'], time.monotonic()
         try:
-            for samples in (DRAFT, FINE):
-                read(); aim(ask); s.cycles.samples = samples
+            for samples in (QUICK,) if ask.get('quick') else (DRAFT, FINE):
+                read(); aim(ask); s.eevee.taa_render_samples = samples
                 s.render.filepath = str((FOLDER / 'render.new.jpg').absolute()); bpy.ops.render.render(write_still=True)
                 os.replace(FOLDER / 'render.new.jpg', FOLDER / 'render.jpg')
-                say(id=done, fine=samples == FINE, ms=round((time.monotonic() - began) * 1000), trouble='')
+                say(id=done, fine=samples == FINE or bool(ask.get('quick')), ms=round((time.monotonic() - began) * 1000), trouble='')
                 if (asked() or ask).get('id') != done: break
         except Exception as e: say(id=done, fine=True, ms=0, trouble=f'The photograph failed: {e}')
 

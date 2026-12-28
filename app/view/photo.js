@@ -1,8 +1,8 @@
-// The photograph: Blender's picture of the same view, to the right of a line that can be moved. It is taken again whenever the view or the
-// model rests, a rough one first.
+// The photograph: Blender's picture of the same view, to the right of a line that can be moved. While the view moves it follows with small
+// quick pictures; once the view or the model rests a good one is taken.
 const photo = $('photo'), line = $('line'), told = $('told');
-const REST = 150, LOOK = 60, MOST = 1800;
-let on = false, share = .5, sight = '', build = 0, wanted = 0, have = null, due = 0;
+const REST = 120, LOOK = 6, MOST = 1800;
+let on = false, share = .5, sight = '', build = 0, since = 0, busy = false, have = null;
 
 const post = body => fetch('/render', { method: 'POST', body: JSON.stringify(body) });
 function lay() {
@@ -14,34 +14,42 @@ function lay() {
 const look = () => JSON.stringify([cam, spread, [...hidden], canvas.width, canvas.height]);
 painted.push(() => {
   if (!on || !version) return;
-  const now = look();
-  if (now === sight && build === version) return;
-  // A picture from another place is of no use. One of the model before the last change still is, until the new one comes.
-  if (now !== sight) { have = null; lay(); }
-  sight = now; build = version; wanted = 0; clearTimeout(due); due = setTimeout(ask, REST);
+  const now = look(); if (now === sight && build === version) return;
+  sight = now; build = version; since = performance.now(); keepUp();
 });
-async function ask() {
-  const id = wanted = Date.now(), k = Math.min(1, MOST / Math.max(canvas.width, canvas.height));
-  told.textContent = 'Rendering';
-  try {
-    const got = await post({ id, cam, wide: Math.round(canvas.width * k), high: Math.round(canvas.height * k), shifts: Object.fromEntries(parts.map(p => [p.name, p.shift])), hidden: [...hidden] });
-    if (!got.ok) throw Error(got.status);
-    for (let stage = ''; on && wanted === id;) {
-      const r = await (await fetch('/rendered')).json();
-      if (r.trouble && (r.id === id || !r.id)) { told.textContent = r.trouble; return; }
-      if (r.id === id && stage !== `${r.fine}`) {
-        const next = new Image(); next.src = URL.createObjectURL(await (await fetch('/render.jpg')).blob()); await next.decode();
-        if (wanted !== id) return URL.revokeObjectURL(next.src);
-        if (photo.src) URL.revokeObjectURL(photo.src);
-        photo.src = next.src; have = next; stage = `${r.fine}`; lay();
-        told.textContent = r.fine ? `Rendered in ${(r.ms / 1000).toFixed(1)} s` : 'Refining';
-        if (r.fine) return;
-      }
-      await new Promise(go => setTimeout(go, LOOK));
-    }
-  } catch { if (wanted === id) { told.textContent = 'Not rendered, trying again'; due = setTimeout(ask, 2000); } }
+const wait = ms => new Promise(go => setTimeout(go, ms));
+/** Takes pictures until there is a good one of what is on the screen. */
+async function keepUp() {
+  if (busy) return;
+  busy = true;
+  while (on) {
+    const quick = performance.now() - since < REST, seen = sight, from = build;
+    try { if (!await take(quick, () => sight === seen && build === from)) break; }
+    catch { told.textContent = 'Trying again'; await wait(2000); continue; }
+    if (sight === seen && build === from) { if (!quick) break; await wait(Math.max(0, since + REST - performance.now())); }
+  }
+  busy = false;
 }
-$('shoot').onclick = () => { on = !on; $('shoot').setAttribute('aria-pressed', on); sight = ''; wanted = 0; have = null; clearTimeout(due); lay(); draw(); };
+/** Has one picture taken and shows it. False if there will be none. Another page may ask in between: then this one asks again. */
+async function take(quick, still) {
+  const asked = async () => (await fetch('/rendered')).json(), id = Date.now(), k = Math.min(1, MOST / Math.max(canvas.width, canvas.height)) * (quick ? .5 : 1);
+  told.textContent = quick && have ? 'Live' : 'Rendering';
+  const got = await post({ id, quick, cam, wide: Math.round(canvas.width * k), high: Math.round(canvas.height * k), shifts: Object.fromEntries(parts.map(p => [p.name, p.shift])), hidden: [...hidden] });
+  if (!got.ok) throw Error(got.status);
+  for (let stage = ''; on && (quick || still()); await wait(LOOK)) {
+    const r = await asked();
+    if (r.trouble && (r.id === id || !r.id)) { told.textContent = r.trouble; return false; }
+    if (r.id > id) return take(quick, still);
+    if (r.id !== id || stage === `${r.fine}`) continue;
+    const next = new Image(); next.src = URL.createObjectURL(await (await fetch('/render.jpg')).blob()); await next.decode();
+    if ((await asked()).id !== id) { URL.revokeObjectURL(next.src); continue; }
+    if (photo.src) URL.revokeObjectURL(photo.src);
+    photo.src = next.src; have = next; stage = `${r.fine}`; lay();
+    if (r.fine) { if (!quick) told.textContent = `Rendered in ${(r.ms / 1000).toFixed(1)} s`; return true; }
+  }
+  return true;
+}
+$('shoot').onclick = () => { on = !on; $('shoot').setAttribute('aria-pressed', on); sight = ''; have = null; lay(); draw(); };
 
 // The line between the two.
 const put = x => { share = Math.min(1, Math.max(0, x)); lay(); };
