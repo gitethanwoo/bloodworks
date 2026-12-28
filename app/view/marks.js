@@ -83,7 +83,7 @@ function show() {
   ink.style.pointerEvents = tool === 'turn' ? 'none' : 'auto';
   ink.style.cursor = tool === 'text' ? 'text' : 'crosshair';
 }
-function choose(t) { finishNote(); tool = t; show(); }
+function choose(t) { finishNote(); tool = t; if (t !== 'turn') turnTo('markup'); show(); }
 
 // ---- the pointer
 function ring([ax, ay], [bx, by]) {

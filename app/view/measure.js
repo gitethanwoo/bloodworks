@@ -3,22 +3,19 @@
 // triangles. Also the list of the sizes that the design was made with.
 const NEAR = 6, WIDE = 4.5, INKS = [[.18, .49, .96], [.96, .55, .1]];
 document.head.insertAdjacentHTML('beforeend', `<style>
-  .plate { position: fixed; right: 20px; box-sizing: border-box; background: var(--panel); border: 1px solid #8884; border-radius: 8px; font-variant-numeric: tabular-nums; }
-  .plate[hidden] { display: none; }
+  .plate { position: fixed; box-sizing: border-box; background: var(--bar); border: 1px solid var(--rule); font-variant-numeric: tabular-nums; }
   /* As large for one short line as for all of them. */
-  #size { bottom: 16px; width: 272px; height: 158px; padding: 10px 14px; overflow: hidden; }
-  #size > * { display: flex; justify-content: space-between; gap: 10px; height: 23px; line-height: 23px; white-space: nowrap; }
-  #size .what { justify-content: start; font-weight: 600; } #size .what::before { content: ''; flex: none; width: 10px; height: 10px; margin-top: 6.5px; border-radius: 3px; background: var(--hue); }
-  #size span, #sizes span { color: var(--soft); overflow: hidden; text-overflow: ellipsis; }
-  #size .hint b { color: var(--soft); font-size: 12px; font-weight: 400; }
-  #sizes { top: 56px; bottom: 190px; width: 340px; overflow-y: auto; padding: 4px 14px 12px; }
-  #sizes h2 { margin: 14px 0 4px; font-size: 13px; font-weight: 600; } #sizes h2 small { font-weight: 400; color: var(--soft); }
-  #sizes div { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; } #sizes b { font-weight: 500; white-space: nowrap; }
-  #views #list[aria-pressed=true] { background: #2f7df6; color: #fff; }
-  @media (max-width: 1250px) { #size { bottom: 130px; } #sizes { bottom: 300px; } }
+  #size { right: calc(var(--pane) + 10px); bottom: calc(var(--strip) + 10px); width: 252px; height: 146px; padding: 6px 12px; overflow: hidden; }
+  #size > * { display: flex; justify-content: space-between; gap: 10px; height: 22px; line-height: 22px; white-space: nowrap; }
+  #size .what { justify-content: start; font-weight: 600; } #size .what::before { content: ''; flex: none; width: 10px; height: 10px; margin-top: 6px; background: var(--hue); }
+  #size span, #sizes span { color: var(--soft); overflow: hidden; text-overflow: ellipsis; } #size b, #sizes b { font-weight: 500; white-space: nowrap; }
+  #size .hint b { color: var(--soft); font-weight: 400; }
+  #sizes { top: var(--ribbon); right: 0; bottom: var(--strip); width: 300px; overflow-y: auto; padding: 0 12px 12px; border-width: 0 0 0 1px; }
+  #sizes h2 { margin: 10px -12px 4px; padding: 3px 12px; font-size: 12.5px; font-weight: 600; background: #e4e6ea; } #sizes header { position: sticky; top: 0; margin: 0 -12px; padding: 3px 12px; text-align: center; font-weight: 600; background: var(--head); } #sizes header + h2 { margin-top: 0; } #sizes h2 small { font-weight: 400; color: var(--soft); }
+  #sizes div { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; }
+  body:has(#apart:not([hidden])) #size { bottom: calc(var(--strip) + 54px); }
 </style>`);
 document.body.insertAdjacentHTML('beforeend', '<div id="size" class="plate" role="status" aria-label="Size of what is picked" hidden></div><aside id="sizes" class="plate" aria-label="Dimensions" hidden></aside>');
-$('views').insertAdjacentHTML('beforeend', '<button id="list" aria-pressed="false" title="The sizes that the design was made with">Dimensions</button>');
 
 /** What is picked: at most two, each { part, mark, edge or face (its number), at }. */
 let chosen = [], known = null, bands = [];
@@ -142,6 +139,8 @@ picks.push(e => {
 });
 addEventListener('keydown', e => { if (e.key === 'Escape' && chosen.length && e.target.tagName !== 'INPUT') { chosen = []; picked = null; light(); say(); tell(); draw(); } });
 
+addEventListener('part-chosen', () => { chosen = []; light(); say(); });
+
 // ---- showing what is picked
 const band = program(`
   layout(location=0) in vec3 a; layout(location=1) in vec3 b; layout(location=2) in vec2 k; uniform mat4 cam; uniform vec3 eye, shift; uniform vec2 per;
@@ -191,10 +190,10 @@ function renew() {
   if (!known) return;
   const box = $('sizes'), up = box.scrollTop, row = (name, value) => { const d = document.createElement('div'), s = document.createElement('span'), b = document.createElement('b'); s.textContent = name; b.textContent = value; d.append(s, b); box.append(d); };
   const head = (text, more) => { const h = document.createElement('h2'); h.textContent = text; if (more) { const s = document.createElement('small'); s.textContent = ` ${more}`; h.append(s); } box.append(h); };
-  box.replaceChildren(); head('Overall', 'put together'); ['Width', 'Depth', 'Height'].forEach((name, k) => row(name, mm(known.whole[k], known.sharp[k])));
+  box.innerHTML = '<header>Design Dimensions</header>'; head('Overall', 'put together'); ['Width', 'Depth', 'Height'].forEach((name, k) => row(name, mm(known.whole[k], known.sharp[k])));
   let last = '';
   for (const s of known.sizes) { if (s.group !== last) head(last = s.group); row(s.name, `${figure(s.value, 4)} ${s.unit}`); }
   box.scrollTop = up;
 }
-$('list').onclick = () => { const on = $('sizes').hidden; $('sizes').hidden = !on; $('list').setAttribute('aria-pressed', on); };
+$('list').onclick = () => { const on = $('sizes').hidden; $('sizes').hidden = !on; document.body.classList.toggle('paned', on); fit(); draw(); $('list').setAttribute('aria-pressed', on); };
 draw();
