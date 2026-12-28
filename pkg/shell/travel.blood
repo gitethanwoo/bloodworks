@@ -1,0 +1,439 @@
+/// Moves the net to where it ends, and puts it in order on the way: triangles that would turn over change partners, corners
+/// that a border passes are taken up by it, and faces that shrink to nothing are closed up.
+namespace bw.shell
+
+/// A triangle lower than this has no height, in mm.
+const FLAT: f64 = 1e-8
+
+/// Where a corner is at part `t` of the way.
+fn Sheet.spot(k: Sheet, v: u64, t: f64) -> bw.solid.V3 { if t >= 1.0 { k.to[v] } else { k.at[v].add(k.to[v].sub(k.at[v]).scale(t)) } }
+
+/// The height of a triangle with these corners over its longest side: less than nothing when it is turned over.
+fn height(a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3, way: bw.solid.V3) -> f64 {
+    let long = b.sub(a).length().max(c.sub(b).length()).max(a.sub(c).length())
+    if long < 1e-12 { 0.0 } else { b.sub(a).cross(c.sub(a)).dot(way) / long }
+}
+
+fn Move.height(mut m: Move, tri: u64, t: f64) -> f64 {
+    let c = m.sheet.tris[tri]
+    let f = m.sheet.label[tri]
+    if t < 1.0 || m.sides[f].surface.kind is .Plane { .. } {
+        let way = m.facing(tri)
+        return height(m.sheet.spot(c.a, t), m.sheet.spot(c.b, t), m.sheet.spot(c.c, t), way)
+    }
+    // A wide thin triangle on a round face says little about which way it lies, until it is laid out flat.
+    let sum: f64 = 0.0
+    for (p, q, r) in [(c.a, c.b, c.c), (c.b, c.c, c.a), (c.c, c.a, c.b)] {
+        sum += height(bw.solid.ORIGIN, m.along(f, p, q), m.along(f, p, r), m.way_at(p, f)) / 3.0
+    }
+    sum
+}
+
+/// The way from one corner of a face to another along the surface, as it starts at the first, and as long as it is. It is exact on
+/// rounds, balls and cones, and close wherever a face bends evenly.
+fn Move.along(mut m: Move, f: u64, a: u64, b: u64) -> bw.solid.V3 {
+    if m.sides[f].surface.kind is .Cone { .. } && m.sides[f].moved("") is .Some(s) && s.kind is .Cone { apex, axis, slope } {
+        return unrolled(apex, axis.unit(), slope, m.sheet.to[a], m.sheet.to[b])
+    }
+    let chord = m.sheet.to[b].sub(m.sheet.to[a])
+    let from = m.way_at(a, f)
+    let turn = m.way_at(b, f).sub(from)
+    let half = (turn.length() * 0.5).min(1.0)
+    if half < 1e-7 { return chord }
+    let over = turn.unit()
+    let bent = chord.dot(over)
+    let start = over.sub(from.scale(over.dot(from)))
+    if start.length() < 1e-6 { return chord }
+    chord.sub(over.scale(bent)).add(start.unit().scale(bent * half.asin() / half))
+}
+
+/// The same on a cone, laid out flat: a sector whose middle is the tip.
+fn unrolled(apex: bw.solid.V3, axis: bw.solid.V3, slope: f64, p: bw.solid.V3, q: bw.solid.V3) -> bw.solid.V3 {
+    let (a, b) = (p.sub(apex), q.sub(apex))
+    let (u, w) = (a.sub(axis.scale(a.dot(axis))), b.sub(axis.scale(b.dot(axis))))
+    if u.length() < 1e-9 || w.length() < 1e-9 { return q.sub(p) }
+    let turn = axis.dot(u.cross(w)).atan2(u.dot(w)) * slope / (1.0 + slope * slope).sqrt()
+    a.unit().scale(b.length() * turn.cos() - a.length()).add(axis.cross(u.unit()).scale(b.length() * turn.sin()))
+}
+
+fn Move.stays(m: Move, tri: u64) -> bool { m.sheet.live[tri] && m.sides[m.sheet.label[tri]].fate is .Stays }
+
+/// Takes in the corners along a border that its ends pass on the way.
+fn Move.tuck(mut m: Move) {
+    for r in m.runs.clone() {
+        let c = r.corners.clone()
+        if c.len() < 3 || c[0] == c[c.len() - 1] { continue }
+        for turned in [false, true] {
+            if turned { c.reverse() }
+            let end = c[0]
+            for i in 1..c.len() - 1 {
+                if !m.sheet.used[c[i]] { continue }
+                let way = m.sheet.at[c[i + 1]].sub(m.sheet.at[c[i - 1]])
+                let gone = m.sheet.to[c[i]].sub(m.sheet.to[end]).dot(way.unit())
+                if gone > 0.02 * way.length() { break }
+                let .Some(h) = m.sheet.side(c[i], end) else { break }
+                if !m.sheet.close(h) { break }
+            }
+        }
+    }
+}
+
+/// Takes the corners inside a round face out of the way of its borders. They only follow the surface, and `refine` sets new ones.
+fn Move.clear(mut m: Move) {
+    let paths = [Vec.new<(bw.solid.V3, bw.solid.V3)>() for _ in m.sides]
+    for v in 0..m.sheet.at.len() {
+        if !m.sheet.used[v] || m.around[v].len() < 2 { continue }
+        for f in m.around[v] {
+            let s = m.sides[f].clone()
+            if s.surface.kind is .Plane { .. } || !(s.fate is .Stays) { continue }
+            // The place on the old face that the corner ends up over.
+            let go = m.sheet.to[v].sub(s.reading(m.sheet.to[v]).way.scale(s.shift)).sub(m.sheet.at[v])
+            if go.length() > SMALL { paths[f].push((m.sheet.at[v], go)) }
+        }
+    }
+    for _ in 0..12 {
+        let any = false
+        for v in 0..m.sheet.at.len() {
+            if !m.sheet.used[v] || m.around[v].len() != 1 { continue }
+            let p = m.sheet.at[v]
+            let met = for (from, go) in paths[m.around[v][0]] {
+                let q = p.sub(from)
+                if q.length() < 1.2 * go.length() && q.dot(go) > 0.0 { break true }
+            } else { false }
+            if met && m.drop(v) { any = true }
+        }
+        if !any { return }
+    }
+}
+
+/// Takes one corner out of the net where that leaves the best triangles.
+fn Move.drop(mut m: Move, v: u64) -> bool {
+    let best: Option<u64> = .None
+    let most = FLAT
+    let fan = m.sheet.fan(v)
+    for h in fan {
+        let end = m.sheet.at[m.sheet.head(h)]
+        let least: f64 = 1e300
+        for x in fan {
+            let (a, b) = (m.sheet.head(x), m.sheet.tail(behind(x)))
+            if a == m.sheet.head(h) || b == m.sheet.head(h) { continue }
+            least = least.min(height(end, m.sheet.at[a], m.sheet.at[b], m.facing(x / 3)))
+        }
+        if least < 1e299 && least > most {
+            most = least
+            best = .Some(h)
+        }
+    }
+    if best is .Some(h) { m.sheet.close(h) } else { false }
+}
+
+/// Moves the net in even steps and mends what turns over at each. Fails when something stays turned over at the end.
+fn Move.travel(mut m: Move) fails { bw.solid.Error } {
+    m.tuck()
+    m.clear()
+    m.look()
+    let before = m.sheet.clone()
+    for steps in [6u64, 40] {
+        m.sheet = before.clone()
+        for i in 1..steps + 1 { m.mend(i.to_f64() / steps.to_f64()) }
+        m.close_up()?
+        m.mend(1.0)
+        let bad = m.worst()
+        if bad is .None { return }
+        if steps == 40 && bad is .Some((t, _)) {
+            let c = m.sheet.tris[t]
+            fail refused("${m.what}: the walls would meet on \"${m.title(m.sheet.label[t])}\" near ${place(m.sheet.to[c.a])}; use a thinner wall")
+        }
+    }
+}
+
+/// The triangle that is turned over the most, if any is by more than a rough edge explains.
+fn Move.worst(mut m: Move) -> Option<(u64, f64)> {
+    let out: Option<(u64, f64)> = .None
+    let least: f64 = -1e-4
+    for t in 0..m.sheet.tris.len() {
+        if !m.stays(t) { continue }
+        let h = m.height(t, 1.0)
+        if h < least {
+            least = h
+            out = .Some((t, h))
+        }
+    }
+    out
+}
+
+fn Move.mend(mut m: Move, t: f64) {
+    for _ in 0..40 {
+        let any = false
+        for x in 0..m.sheet.tris.len() {
+            if !m.stays(x) { continue }
+            let h = m.height(x, t)
+            if h > FLAT { continue }
+            if m.mend_one(x, h, t) { any = true }
+        }
+        if !any { return }
+    }
+}
+
+/// Mends one triangle, if anything makes it better.
+fn Move.mend_one(mut m: Move, x: u64, now: f64, t: f64) -> bool {
+    let sides: Vec<(f64, u64)> = []
+    for h in [3 * x, 3 * x + 1, 3 * x + 2] { sides.push((m.sheet.spot(m.sheet.tail(h), t).sub(m.sheet.spot(m.sheet.head(h), t)).length(), h)) }
+    sides.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let (_, long) = sides[0]
+    if m.try_turn(long, now, t) { return true }
+    // A corner inside a face may go; one on a border only along that border.
+    for (_, h) in [sides[2], sides[1]] {
+        for g in [h, m.sheet.twin[h]] { if m.try_close(g, t) { return true } }
+    }
+    m.try_turn(sides[1].1, now, t)
+}
+
+fn Move.try_turn(mut m: Move, h: u64, now: f64, t: f64) -> bool {
+    if m.sheet.is_border(h) { return false }
+    let g = m.sheet.twin[h]
+    let low = now.min(m.height(g / 3, t))
+    if !m.sheet.turn(h) { return false }
+    if m.height(h / 3, t).min(m.height(g / 3, t)) > low + 1e-12 { return true }
+    // The other way round brings the old side back.
+    let back = 3 * (h / 3) + 1
+    let _ = m.sheet.turn(back)
+    false
+}
+
+/// Whether the corner at the start of a side may be taken up by the one at its end, without loss of shape.
+fn Move.is_loose(m: Move, h: u64) -> bool {
+    let borders: u64 = 0
+    for x in m.sheet.fan(m.sheet.tail(h)) { if m.sheet.is_border(x) { borders += 1 } }
+    borders == 0 || (borders == 2 && m.sheet.is_border(h))
+}
+
+fn Move.try_close(mut m: Move, h: u64, t: f64) -> bool {
+    if !m.is_loose(h) || m.pinned.contains(m.sheet.tail(h)) { return false }
+    let (u, v) = (m.sheet.tail(h), m.sheet.head(h))
+    let end = m.sheet.spot(v, t)
+    // On a border, only what is as good as the same place goes.
+    if m.sheet.is_border(h) && end.sub(m.sheet.spot(u, t)).length() > 1e-3 { return false }
+    // Where a border passes a whole row of corners, their neighbours are turned over as well, and wait for their turn.
+    let old: f64 = 0.0
+    let new: f64 = 0.0
+    for x in m.sheet.fan(u) {
+        if !m.stays(x / 3) { continue }
+        old = old.min(m.height(x / 3, t))
+        if x / 3 == h / 3 || x / 3 == m.sheet.twin[h] / 3 { continue }
+        let (a, b) = (m.sheet.head(x), m.sheet.tail(behind(x)))
+        let way = m.facing(x / 3)
+        new = new.min(height(end, m.sheet.spot(a, t), m.sheet.spot(b, t), way))
+    }
+    if new < 1.2 * old { return false }
+    m.sheet.close(h)
+}
+
+/// Closes up the faces that are gone: their corners fall together, or lie along one line.
+fn Move.close_up(mut m: Move) fails { bw.solid.Error } {
+    let any = for s in m.sides { if s.fate is .Goes { .. } { break true } } else { false }
+    if !any { return }
+    for _ in 0..200 {
+        let changed = false
+        for h in 0..m.sheet.twin.len() {
+            if !m.sheet.live[h / 3] || m.sheet.to[m.sheet.tail(h)].sub(m.sheet.to[m.sheet.head(h)]).length() > 1e-6 { continue }
+            if m.stays(h / 3) && m.stays(m.sheet.twin[h] / 3) { continue }
+            if m.sheet.close(h) { changed = true }
+        }
+        let left: u64 = 0
+        for x in 0..m.sheet.tris.len() {
+            if !m.sheet.live[x] || m.stays(x) { continue }
+            left += 1
+            let long: u64 = 3 * x
+            let most: f64 = -1.0
+            for h in [3 * x, 3 * x + 1, 3 * x + 2] {
+                let far = m.sheet.to[m.sheet.tail(h)].sub(m.sheet.to[m.sheet.head(h)]).length()
+                if far > most {
+                    most = far
+                    long = h
+                }
+            }
+            let other = m.sheet.twin[long] / 3
+            let home = m.sheet.label[other]
+            if m.sheet.turn(long) {
+                m.sheet.label[x] = home
+                m.sheet.label[other] = home
+                changed = true
+            }
+        }
+        if left == 0 { return }
+        if !changed { break }
+    }
+    for x in 0..m.sheet.tris.len() {
+        if m.sheet.live[x] && !m.stays(x) { fail refused("${m.what}: \"${m.title(m.sheet.label[x])}\" does not close up near ${place(m.sheet.to[m.sheet.tris[x].a])}; use a thinner wall") }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------- finer facets
+
+/// How far the middle of a side is off the faces beside it.
+fn Move.sag(m: Move, a: u64, b: u64, on: Vec<u64>) -> f64 {
+    let p = m.sheet.to[a].add(m.sheet.to[b]).scale(0.5)
+    let worst: f64 = 0.0
+    for f in on { if !(m.sides[f].surface.kind is .Plane { .. }) { worst = worst.max(m.sides[f].reading(p).off.abs()) } }
+    worst
+}
+
+/// How far two corners of a face are apart along the surface, squared.
+fn Move.apart(mut m: Move, f: u64, a: u64, b: u64) -> f64 {
+    let way = m.along(f, a, b)
+    way.dot(way)
+}
+
+/// Whether the corners that face a side from its two triangles see it under more than a half turn together, as measured along the
+/// surface. The other way across makes better triangles then.
+fn Move.is_blunt(mut m: Move, h: u64) -> bool {
+    let f = m.sheet.label[h / 3]
+    let sum: f64 = 0.0
+    for x in [h, m.sheet.twin[h]] {
+        let (a, b, c) = (m.sheet.tail(x), m.sheet.head(x), m.sheet.tail(behind(x)))
+        let (p, q, r) = (m.apart(f, a, c), m.apart(f, b, c), m.apart(f, a, b))
+        let area = (4.0 * p * q - (p + q - r) * (p + q - r)).max(1e-300).sqrt()
+        sum += (p + q - r) / area
+    }
+    sum < -1e-6
+}
+
+/// Puts a corner on every border where a patch was made longer. The patch bends by a jump there, and so does the edge.
+fn Move.mark(mut m: Move) {
+    for h in 0..m.sheet.twin.len() {
+        if !m.sheet.live[h / 3] || !m.sheet.is_border(h) { continue }
+        let label = m.sheet.label[h / 3]
+        let (before, after) = (m.sides[label].short.clone(), m.sides[label].surface.patch.clone())
+        let .Some(short) = before else { continue }
+        let .Some(long) = after else { continue }
+        let on: Vec<u64> = [label, m.sheet.label[m.sheet.twin[h] / 3]]
+        for (along_u, at, now) in [(true, short.us.clone(), long.us.clone()), (false, short.vs.clone(), long.vs.clone())] {
+            for (end, last) in [(at[0], now[0]), (at[at.len() - 1], now[now.len() - 1])] {
+                if end == last { continue }
+                let (a, b) = (m.sheet.to[m.sheet.tail(h)], m.sheet.to[m.sheet.head(h)])
+                let (from, to) = (beyond(long, along_u, end, a), beyond(long, along_u, end, b))
+                let near = 1e-6 * (at[at.len() - 1] - at[0])
+                if from * to >= 0.0 || from.abs() < near || to.abs() < near { continue }
+                let (low, high): (f64, f64) = (0.0, 1.0)
+                let found: Option<bw.solid.V3> = .None
+                for _ in 0..50 {
+                    let f = (low + high) * 0.5
+                    let .Some(p) = aimed(m.sides, on, a.add(b.sub(a).scale(f))) else { break }
+                    found = .Some(p)
+                    if beyond(long, along_u, end, p) * from > 0.0 { low = f } else { high = f }
+                }
+                if found is .Some(p) { let _ = m.sheet.split(h, p) }
+            }
+        }
+    }
+}
+
+/// How far a place is past `end`, counted as the patch does.
+fn beyond(s: bw.solid.Patch, along_u: bool, end: f64, p: bw.solid.V3) -> f64 {
+    let (u, v) = foot(s, p)
+    (if along_u { u } else { v }) - end
+}
+
+/// Splits sides until the facets follow the true faces to within the tolerance: first along borders, then inside.
+fn Move.refine(mut m: Move) fails { bw.solid.Error } {
+    let slack = 1.1 * m.tolerance
+    m.mark()
+    // A border that is split bulges, and may turn the triangles over that lie along it.
+    for bordering in [true, false] {
+        m.mend(1.0)
+        let todo: Vec<u64> = [h for h in 0..m.sheet.twin.len()]
+        if !bordering { m.set_right(todo.clone()) }
+        // Sides that follow their face already. They come by again whenever something near them turns.
+        let fine: Set<u64> = Set.new()
+        let k: u64 = 0
+        while k < todo.len() {
+            let h = todo[k]
+            k += 1
+            if k > 2_000_000 { fail stuck("${m.what}: \"${m.title(m.sheet.label[h / 3])}\" needs too many facets; allow a larger tolerance") }
+            if !m.sheet.live[h / 3] || m.sheet.is_border(h) != bordering { continue }
+            let (a, b) = (m.sheet.tail(h), m.sheet.head(h))
+            let on: Vec<u64> = [m.sheet.label[h / 3]]
+            with(mut on, m.sheet.label[m.sheet.twin[h] / 3])
+            let pair = if a < b { key(a, b) } else { key(b, a) }
+            if fine.contains(pair) { continue }
+            if m.sag(a, b, on) <= slack {
+                let _ = fine.insert(pair)
+                continue
+            }
+            let middle = m.sheet.to[a].add(m.sheet.to[b]).scale(0.5)
+            let .Some(p) = aimed(m.sides, on, middle) else { fail stuck("${m.what}: no facet follows \"${m.title(on[0])}\" near ${place(middle)}") }
+            let v = m.sheet.split(h, p)
+            let near: Vec<u64> = []
+            for x in m.sheet.fan(v) { for y in [x, ahead(x), behind(x)] { near.push(y) } }
+            if !bordering { for x in m.set_right(near.clone()) { todo.push(x) } }
+            for x in near { todo.push(x) }
+        }
+    }
+    m.mend(1.0)
+}
+
+/// Turns the sides inside round faces until no triangle has a better partner, starting from some of them. Hands back all it turned.
+/// This has to be done before any side is split: in thin triangles the new corners would fall on old ones.
+fn Move.set_right(mut m: Move, move todo: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    // Rounding alone could keep four corners on one circle turning for ever.
+    let left = 20 * todo.len() + 1000
+    while !todo.is_empty() && left > 0 {
+        left -= 1
+        let h = todo.pop() ?? 0
+        if !m.stays(h / 3) || m.sheet.is_border(h) || m.sides[m.sheet.label[h / 3]].surface.kind is .Plane { .. } || !m.is_blunt(h) { continue }
+        let g = m.sheet.twin[h]
+        // A side across a wide bend has its middle deep inside the round, and nothing says which way around it goes.
+        let f = m.sheet.label[h / 3]
+        if m.way_at(m.sheet.tail(behind(h)), f).dot(m.way_at(m.sheet.tail(behind(g)), f)) < 0.5 { continue }
+        let low = m.height(h / 3, 1.0).min(m.height(g / 3, 1.0)).min(1e-3)
+        if !m.sheet.turn(h) { continue }
+        if m.height(h / 3, 1.0).min(m.height(g / 3, 1.0)) < low {
+            // It fits only the way it was.
+            let _ = m.sheet.turn(3 * (h / 3) + 1)
+            continue
+        }
+        for x in [3 * (h / 3), 3 * (h / 3) + 1, 3 * (h / 3) + 2, 3 * (g / 3), 3 * (g / 3) + 1, 3 * (g / 3) + 2] {
+            todo.push(x)
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// The net as a solid whose faces have these names.
+fn Move.solid(m: Move, names: Vec<str>) -> bw.solid.Solid fails { bw.solid.Error } {
+    let out = bw.solid.Solid { verts: [], tris: [], face: [], faces: [] }
+    let face_of = Vec.filled<Option<u64>>(m.sides.len(), .None)
+    let place_of = Vec.filled<Option<u64>>(m.sheet.at.len(), .None)
+    for t in 0..m.sheet.tris.len() {
+        if !m.sheet.live[t] { continue }
+        let f = m.sheet.label[t]
+        if face_of[f] is .None {
+            let .Some(s) = m.sides[f].moved(names[f]) else { fail refused("${m.what}: \"${m.title(f)}\" has no smooth surface beside it at that distance; use a thinner wall") }
+            face_of[f] = .Some(out.faces.len())
+            out.faces.push(s)
+        }
+        let at: [u64; 3] = [m.sheet.tris[t].a, m.sheet.tris[t].b, m.sheet.tris[t].c]
+        for x in mut at {
+            let seen = place_of[x]
+            if seen is .None {
+                place_of[x] = .Some(out.verts.len())
+                out.verts.push(m.sheet.to[x])
+            }
+            x = place_of[x] ?? 0
+        }
+        out.tris.push(bw.solid.Tri { a: at[0], b: at[1], c: at[2] })
+        out.face.push(face_of[f] ?? 0)
+        // A patch is only known as far as it goes, and a corner that lies off it would spoil every later step.
+        if out.faces[face_of[f] ?? 0].kind is .Free {
+            for x in at {
+                if !(bw.step.reading(out.faces[face_of[f] ?? 0], out.verts[x]).off.abs() <= bw.step.FIT) {
+                    fail refused("${m.what}: \"${m.title(f)}\" ends before its walls meet near ${place(out.verts[x])}; use a thinner wall")
+                }
+            }
+        }
+    }
+    out
+}

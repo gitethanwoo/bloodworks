@@ -1,0 +1,370 @@
+/// Which faces are left once all have moved, and where every corner of the net ends up.
+///
+/// A rounding with a smaller radius than the wall is gone: the faces beside it meet there instead. So is a bevel that the
+/// wall swallows. A boss that is too thin to be hollow stays solid: the floor under it goes on where it stood. Anything else
+/// that shrinks away means that there is no room for the walls, and is refused.
+namespace bw.shell
+
+/// The net on its way from one skin to the one beside it.
+struct Move {
+    what: str
+    sides: Vec<Side>
+    sheet: Sheet
+    runs: Vec<Run>
+    around: Vec<Vec<u64>>
+    /// Corners whose end is known already.
+    pinned: Map<u64, bw.solid.V3>
+    /// The way out of the metal at a corner of a face, once it was asked for.
+    ways: Map<u64, bw.solid.V3>
+    tolerance: f64
+}
+
+/// Why the faces cannot move that far.
+struct Fault { faces: Vec<u64>, at: bw.solid.V3, why: str }
+
+/// Faces that meet at less than this angle (its sine) go over into each other.
+const SMOOTH: f64 = 2e-3
+
+fn Move.new(what: str, move sides: Vec<Side>, move sheet: Sheet, tolerance: f64) -> Move {
+    let out = Move { what: what.clone(), sides, sheet, runs: [], around: [], pinned: Map.new(), ways: Map.new(), tolerance }
+    out.look()
+    out
+}
+
+/// Reads the borders and corners off the net again.
+fn Move.look(mut m: Move) {
+    m.runs = m.sheet.runs()
+    m.around = m.sheet.around()
+    for r in mut m.runs {
+        let k = (r.corners.len() - 1) / 2
+        let (a, b) = (m.sheet.at[r.corners[k]], m.sheet.at[r.corners[k + 1]])
+        r.smooth = true
+        // At the corners themselves: between them a coarse net is so far off the faces that they seem to meet at an angle.
+        for p in [a, b] {
+            let (out, other) = (m.sides[r.left].reading(p).way, m.sides[r.right].reading(p).way)
+            if out.cross(other).dot(b.sub(a).unit()).abs() > 5.0 * SMOOTH || out.dot(other) < 0.0 { r.smooth = false }
+        }
+    }
+}
+
+fn Move.title(m: Move, face: u64) -> str { m.sides[face].surface.name.clone() }
+
+/// The faces beside a face, and the borders they share.
+fn Move.beside(m: Move, face: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for k in 0..m.runs.len() {
+        if m.runs[k].left == face { out.push((m.runs[k].right, k)) } else if m.runs[k].right == face { out.push((m.runs[k].left, k)) }
+    }
+    out
+}
+
+fn with(mut list: Vec<u64>, x: u64) { if !list.contains(x) { list.push(x) } }
+
+/// Settles the fate of every face and the end of every corner.
+fn Move.plan(mut m: Move) fails { bw.solid.Error } {
+    m.round_off()?
+    let rounds: u64 = 0
+    for _ in 0..3 * m.sides.len() + 10 {
+        let fault = m.aim()
+        let changed = false
+        if fault is .None { match m.shrink() { .Ok(any) => { changed = any }, .Err(f) => { fault = .Some(f) } } }
+        if fault is .Some(f) {
+            if !m.fill(f)? { fail refused("${m.what}: ${f.why} near ${place(f.at)}; use a thinner wall") }
+            changed = true
+        }
+        // The corners are known roughly now: enough to see which patches have to reach further, and with those they are found again.
+        if !changed && rounds < 5 {
+            changed = m.lengthen()
+            rounds += 1
+        }
+        if !changed { return }
+    }
+    fail stuck("${m.what}: the faces that are left cannot be told")
+}
+
+/// Finds the round faces that are gone because the wall is thicker than their radius.
+fn Move.round_off(mut m: Move) fails { bw.solid.Error } {
+    let gone: Vec<u64> = []
+    for f in 0..m.sides.len() {
+        let s = m.sides[f].clone()
+        let d = s.shift * s.hand
+        if is_swallowed(s) {
+            gone.push(f)
+        } else if s.surface.patch is .Some(p) && d != 0.0 {
+            let (bad, _) = overturned(p, d)
+            if bad > 0 { fail refused("${m.what}: \"${m.title(f)}\" curves more tightly than the wall is thick; use a thinner wall") }
+        }
+    }
+    let near: Map<u64, Vec<u64>> = Map.new()
+    for f in gone {
+        let list: Vec<u64> = []
+        for (g, k) in m.beside(f) { if m.runs[k].smooth && !gone.contains(g) { with(mut list, g) } }
+        near.insert(f, list)
+    }
+    for f in gone {
+        let hosts = near.lookup(f) ?? []
+        if hosts.len() < 2 {
+            for (g, k) in m.beside(f) { if m.runs[k].smooth { for x in near.lookup(g) ?? [] { with(mut hosts, x) } } }
+        }
+        m.sides[f].fate = .Goes(hosts)
+    }
+}
+
+/// Whether nothing is left of a round face once it has moved.
+fn is_swallowed(s: Side) -> bool {
+    let d = s.shift * s.hand
+    if radius_of(s.surface.kind) is .Some(r) { return r + d <= SMALL }
+    let .Some(p) = s.surface.patch else { return false }
+    let (bad, all) = overturned(p, d)
+    d != 0.0 && bad == all
+}
+
+/// The faces that stand where a face was.
+fn Move.heirs(m: Move, face: u64, mut out: Vec<u64>, depth: u64) {
+    match m.sides[face].fate {
+        .Stays => with(mut out, face)
+        .Goes { hosts } => { if depth < 6 { for h in hosts { m.heirs(h, mut out, depth + 1) } } }
+        .Gone => {}
+    }
+}
+
+/// Finds where every corner goes, or the first that has nowhere to go.
+fn Move.aim(mut m: Move) -> Option<Fault> {
+    m.ways = Map.new()
+    for v in 0..m.sheet.at.len() {
+        if !m.sheet.used[v] { continue }
+        let p = m.sheet.at[v]
+        if m.pinned.lookup(v) is .Some(q) {
+            m.sheet.to[v] = q
+            continue
+        }
+        let on: Vec<u64> = []
+        for f in m.around[v] {
+            let more: Vec<u64> = []
+            m.heirs(f, mut more, 0)
+            if more.is_empty() || (more.len() < 2 && !(m.sides[f].fate is .Stays)) { return .Some(Fault { faces: [f], at: p, why: "\"${m.title(f)}\" is too narrow for the wall" }) }
+            for x in more { with(mut on, x) }
+        }
+        let still = for f in on { if m.sides[f].shift != 0.0 { break false } } else { true }
+        if still {
+            m.sheet.to[v] = p
+            continue
+        }
+        if on.len() == 1 && m.sides[on[0]].surface.kind is .Cone { apex, .. } && apex.sub(p).length() < 1e-6 {
+            if m.sides[on[0]].moved("") is .Some(s) && s.kind is .Cone { apex: tip, .. } { m.sheet.to[v] = tip }
+            continue
+        }
+        let far: f64 = 0.0
+        for f in on { far = far.max(m.sides[f].shift.abs()) }
+        match led(m.sides, on, p) {
+            .Some(q) if q.sub(p).length() <= 40.0 * far => { m.sheet.to[v] = q }
+            _ => {
+                let names = ""
+                for f in on { names.push("${if names.is_empty() { "" } else { ", " }}\"${m.title(f)}\"") }
+                let faces = m.around[v].clone()
+                for f in on { with(mut faces, f) }
+                return .Some(Fault { faces, at: p, why: "the walls of $names would meet, or do not meet in one corner," })
+            }
+        }
+    }
+    .None
+}
+
+/// A patch ends where its face ended, but outside of an edge the moved face reaches further. Lets such patches go on.
+/// True when there were any.
+fn Move.lengthen(mut m: Move) -> bool {
+    let any = false
+    for f in 0..m.sides.len() {
+        let .Some(old) = m.sides[f].surface.patch.clone() else { continue }
+        if !(m.sides[f].fate is .Stays) { continue }
+        let places: Vec<bw.solid.V3> = []
+        let far: f64 = 0.0
+        for v in 0..m.sheet.at.len() {
+            if !m.sheet.used[v] || !m.around[v].contains(f) || m.around[v].len() < 2 { continue }
+            let to = m.sheet.to[v]
+            places.push(to)
+            far = far.max(2.0 * to.sub(m.sheet.at[v]).length())
+        }
+        if longer_for(old, places, far) is .Some(new) {
+            if m.sides[f].short is .None { m.sides[f].short = .Some(old) }
+            m.sides[f].surface.patch = .Some(new)
+            any = true
+        }
+    }
+    any
+}
+
+/// Finds faces that turned inside out on the way, and hands their place to the faces beside them. True when there were any.
+fn Move.shrink(mut m: Move) -> Result<bool, Fault> {
+    let area = Vec.filled<f64>(m.sides.len(), 0.0)
+    for t in 0..m.sheet.tris.len() {
+        let f = m.sheet.label[t]
+        if !m.sheet.live[t] || !(m.sides[f].fate is .Stays) { continue }
+        let c = m.sheet.tris[t]
+        let (a, b, d) = (m.sheet.to[c.a], m.sheet.to[c.b], m.sheet.to[c.c])
+        area[f] += b.sub(a).cross(d.sub(a)).dot(m.facing(t))
+    }
+    // How long every border still is, along the way it ran.
+    let left: Vec<f64> = []
+    for r in m.runs {
+        let sum: f64 = 0.0
+        for k in 1..r.corners.len() {
+            let (a, b) = (r.corners[k - 1], r.corners[k])
+            sum += m.sheet.to[b].sub(m.sheet.to[a]).dot(m.sheet.at[b].sub(m.sheet.at[a]).unit())
+        }
+        left.push(sum)
+    }
+    let any = false
+    for f in 0..m.sides.len() {
+        if !(m.sides[f].fate is .Stays) { continue }
+        let near = m.beside(f)
+        if near.is_empty() { continue }
+        let hosts: Vec<u64> = []
+        let all: Vec<u64> = []
+        for (g, k) in near {
+            with(mut all, g)
+            if left[k] > SMALL { with(mut hosts, g) }
+        }
+        // A side that was added has no width to begin with.
+        let small = area[f] <= SMALL * SMALL
+        if !small && !hosts.is_empty() { continue }
+        if hosts.len() < 2 { hosts = all }
+        let run = m.runs[near[0].1].corners.clone()
+        let at = m.sheet.at[run[run.len() / 2]]
+        if m.sides[f].open { return .Err(Fault { faces: [f], at, why: "\"${m.title(f)}\" is too narrow to be open between the walls" }) }
+        if hosts.len() < 2 { return .Err(Fault { faces: [f], at, why: "\"${m.title(f)}\" is too narrow for the wall" }) }
+        m.sides[f].fate = .Goes(hosts)
+        any = true
+    }
+    .Ok(any)
+}
+
+/// The way out of the metal over a triangle, as its corners will have it.
+fn Move.facing(mut m: Move, t: u64) -> bw.solid.V3 {
+    let f = m.sheet.label[t]
+    let c = m.sheet.tris[t]
+    let sum = bw.solid.ORIGIN
+    for v in [c.a, c.b, c.c] { sum = sum.add(m.way_at(v, f)) }
+    sum.unit()
+}
+
+/// The way out of the metal at a corner of a face, at the end.
+fn Move.way_at(mut m: Move, v: u64, f: u64) -> bw.solid.V3 {
+    if m.ways.lookup(key(v, f)) is .Some(way) { return way }
+    let p = m.sheet.to[v]
+    let way = m.sides[f].reading(p).way
+    // At the tip of a cone every way is as good as another.
+    if m.sides[f].surface.kind is .Cone { axis, .. } && m.sides[f].moved("") is .Some(s) && s.kind is .Cone { apex, .. } && apex.sub(p).length() < 1e-6 { way = axis.scale(0.0 - m.sides[f].hand) }
+    let _ = m.ways.insert(key(v, f), way)
+    way
+}
+
+// --------------------------------------------------------------------------------------------------- bosses that stay solid
+
+/// Mends a fault by leaving a boss solid, or by closing a cap. False when neither would help.
+fn Move.fill(mut m: Move, f: Fault) -> bool fails { bw.solid.Error } {
+    let best: Option<(Vec<u64>, u64)> = .None
+    for g in 0..m.sides.len() {
+        if !(m.sides[g].fate is .Stays) || m.beside(g).is_empty() { continue }
+        for part in m.parts(g) {
+            let hit = for x in f.faces { if part.contains(x) { break true } } else { false }
+            if !hit || !m.is_boss(part, g) { continue }
+            if best is .Some((old, _)) && old.len() <= part.len() { continue }
+            best = .Some((part.clone(), g))
+        }
+    }
+    if best is .None {
+        // A cap has one face around it, and closes when that one comes to an end of its own.
+        for x in f.faces {
+            let near: Vec<u64> = []
+            for (g, _) in m.beside(x) { with(mut near, g) }
+            if near.len() == 1 && m.sides[near[0]].fate is .Stays && !m.sides[x].open && !(m.sides[near[0]].surface.kind is .Plane { .. }) && !(m.sides[near[0]].surface.kind is .Cylinder { .. }) {
+                best = .Some(([x], near[0]))
+                break
+            }
+        }
+    }
+    let .Some((part, g)) = best else { return false }
+    for x in part { if m.sides[x].open { return false } }
+    m.fold_up(part, g)?
+    true
+}
+
+/// The groups of faces that only hang together through face `g`.
+fn Move.parts(m: Move, g: u64) -> Vec<Vec<u64>> {
+    let seen = Vec.filled<bool>(m.sides.len(), false)
+    seen[g] = true
+    let out: Vec<Vec<u64>> = []
+    for (first, _) in m.beside(g) {
+        if seen[first] { continue }
+        seen[first] = true
+        let part: Vec<u64> = [first]
+        let k: u64 = 0
+        while k < part.len() {
+            for (x, _) in m.beside(part[k]) {
+                if seen[x] { continue }
+                seen[x] = true
+                part.push(x)
+            }
+            k += 1
+        }
+        out.push(part)
+    }
+    out
+}
+
+/// Whether these faces stand on `g`, on the side it moves away from, so that they come together when it goes.
+fn Move.is_boss(m: Move, part: Vec<u64>, g: u64) -> bool {
+    if m.sides[g].shift == 0.0 { return false }
+    let sum: f64 = 0.0
+    let low: f64 = 0.0
+    for v in 0..m.around.len() {
+        if !m.sheet.used[v] { continue }
+        let own = for f in m.around[v] { if part.contains(f) { break true } } else { false }
+        if !own { continue }
+        let off = m.sides[g].reading(m.sheet.at[v]).off + m.sides[g].shift
+        let up = if m.sides[g].shift < 0.0 { off } else { 0.0 - off }
+        sum += up
+        low = low.min(up)
+    }
+    sum > 0.0 && low > -0.25
+}
+
+/// Closes a group of faces up into one corner of face `g`.
+fn Move.fold_up(mut m: Move, part: Vec<u64>, g: u64) fails { bw.solid.Error } {
+    let inside = Vec.filled<bool>(m.around.len(), false)
+    let middle = bw.solid.ORIGIN
+    let count: f64 = 0.0
+    for v in 0..m.around.len() {
+        if !m.sheet.used[v] { continue }
+        for f in m.around[v] { if part.contains(f) { inside[v] = true } }
+        if inside[v] && m.around[v].contains(g) {
+            middle = middle.add(m.sheet.at[v])
+            count += 1.0
+        }
+    }
+    middle = middle.scale(1.0 / count.max(1.0))
+    let what = m.what.clone()
+    loop {
+        let todo: u64 = 0
+        let any = false
+        for h in 0..m.sheet.twin.len() {
+            if !m.sheet.live[h / 3] || !inside[m.sheet.tail(h)] || !inside[m.sheet.head(h)] { continue }
+            todo += 1
+            if m.sheet.close(h) { any = true }
+        }
+        if todo == 0 { break }
+        if !any { fail refused("$what: \"${m.title(part[0])}\" is too narrow for the wall near ${place(middle)}; use a thinner wall") }
+    }
+    for f in part { m.sides[f].fate = .Gone }
+    for v in 0..inside.len() {
+        if !inside[v] || !m.sheet.used[v] { continue }
+        m.sheet.at[v] = middle
+        let tip: Option<bw.solid.V3> = .None
+        if m.sides[g].surface.kind is .Cone { .. } && m.sides[g].moved("") is .Some(s) && s.kind is .Cone { apex, .. } { tip = .Some(apex) } else { tip = aimed(m.sides, [g], middle) }
+        let .Some(p) = tip else { fail stuck("$what: no place for the end of \"${m.title(part[0])}\"") }
+        let _ = m.pinned.insert(v, p)
+    }
+    m.ways = Map.new()
+    m.look()
+}
