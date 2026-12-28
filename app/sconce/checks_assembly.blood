@@ -16,29 +16,42 @@ fn way_in(p: Part) -> Option<(bw.solid.V3, f64)> {
     }
 }
 
-/// Pushes one part home against others and notes whether it gets there. It may slide and rest on them, not more.
-fn Report.push_home(mut r: Report, what: str, s: Sconce, moving: Part, way: (bw.solid.V3, f64), others: Vec<Part>) needs { std.tasks.Tasks } fails { bw.solid.Error } {
-    let stops = ""
+/// One part to push home past those that are there.
+struct Push { what: str, moving: Part, way: (bw.solid.V3, f64), others: Vec<Part> }
+
+/// Whether it gets there. It may slide and rest on the others, not more.
+fn Sconce.push_home(s: Sconce, push: Push) -> Finding needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let (moving, way, others) = (s.solid(push.moving), push.way, push.others.clone())
+    let all: Vec<view bw.solid.Solid> = []
     for other in others {
-        let x = s.solid(moving).insertion(way.0, [s.solid(other)], .Some(way.1))?
-        if !x.seats { stops.push("${bw.report.fixed(x.short, 2)} short, on the ${other.name()}; ") }
+        let lent: view bw.solid.Solid = s.solid(other)
+        all.push(move lent)
     }
-    r.note(Finding { check: 7, what: what.clone(), measured: if stops.is_empty() { "goes home past ${others.len()}" } else { stops.clone() }, limit: "goes home", passed: stops.is_empty() })
+    let stops = ""
+    // Only when something is in the way does it matter what all of it is.
+    if !moving.insertion(way.0, all, .Some(way.1))?.seats {
+        for other in others {
+            let x = moving.insertion(way.0, [s.solid(other)], .Some(way.1))?
+            if !x.seats { stops.push("${bw.report.fixed(x.short, 2)} short, on the ${other.name()}; ") }
+        }
+    }
+    Finding { check: 7, what: push.what.clone(), measured: if stops.is_empty() { "goes home past ${others.len()}" } else { stops.clone() }, limit: "goes home", passed: stops.is_empty() }
 }
 
 /// Check 7, for these parts in this order.
 pub fn Report.check_assembly(mut r: Report, s: Sconce, order: [Part] = PARTS) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let pushes: Vec<Push> = []
     let there: Vec<Part> = []
     for part in order {
         if way_in(part) is .Some(way) {
             let far = "${part.name()}: from ${bw.report.fixed(way.1, 0)} away"
-            r.push_home(far, s, part, way, there)?
+            pushes.push(Push { what: far, moving: part, way, others: there.clone() })
             if part == .Bracket {
                 // Its screws to the wall box are in it by then.
                 let back = (bw.solid.V3.Y.scale(-1.0), 60.0f64)
                 for screw in [Part.BoxScrewA, Part.BoxScrewB] {
-                    r.push_home("${screw.name()}: into the bracket", s, screw, back, [.Bracket])?
-                    r.push_home("${screw.name()}: with the bracket", s, screw, way, there)?
+                    pushes.push(Push { what: "${screw.name()}: into the bracket", moving: screw, way: back, others: [.Bracket] })
+                    pushes.push(Push { what: "${screw.name()}: with the bracket", moving: screw, way, others: there.clone() })
                 }
                 there.push(.BoxScrewA)
                 there.push(.BoxScrewB)
@@ -46,6 +59,9 @@ pub fn Report.check_assembly(mut r: Report, s: Sconce, order: [Part] = PARTS) ne
         } else if part != .Arm { continue }
         there.push(part)
     }
+    let found = std.tasks.par_map_dynamic(pushes, 1) { push => { let f: Result<Finding, bw.solid.Error> = try { s.push_home(push)? }
+        f } }
+    for f in move found { r.note(f?) }
 }
 
 /// Tools: hex keys for the grub screws, drivers for the rest, a flat bar and fingers for the sleeve nut and the lamp.
@@ -61,57 +77,66 @@ const FROM_ABOVE: f64 = 420.0
 const FROM_BEHIND: f64 = -200.0
 const FROM_THE_ROOM: f64 = 300.0
 
-/// Notes how near a space comes to the parts that are there. Only the screw that the tool turns may touch it.
-fn Report.keep_clear(mut r: Report, what: str, space: bw.solid.Solid, s: Sconce, there: Vec<Part>, turns: Option<Part>) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+/// The space that a tool takes up, and the screw that it turns: only that may touch it.
+struct Room { what: str, space: bw.solid.Solid, there: Vec<Part>, turns: Option<Part> }
+
+/// How near the space comes to the parts that are there. `ready` has all of them, in the order of `PARTS`.
+fn Room.kept_clear(room: Room, ready: Vec<bw.solid.ReadySolid>) -> Finding needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let space = room.space.ready("the space for the ${room.what}")?
     let least: f64 = 1e9
     let nearest = ""
     let wrong = ""
-    for part in there {
-        let c = space.clearance(s.solid(part))?
-        if c.state == .Touching && turns is .Some(t) && t == part { continue }
+    for part in room.there {
+        let c = space.clearance(ready[place_in_list(part)], (0, 0))
+        if c.state == .Touching && room.turns is .Some(t) && t == part { continue }
         if c.state != .Apart { wrong.push("in the way: ${part.name()}; ") }
         if c.gap < least {
             least = c.gap
             nearest = part.name()
         }
     }
-    r.note(Finding { check: 8, what: what.clone(), measured: if wrong.is_empty() { "${bw.report.fixed(least, 3)} from the $nearest" } else { wrong.clone() }, limit: "clear", passed: wrong.is_empty() })
+    Finding { check: 8, what: room.what.clone(), measured: if wrong.is_empty() { "${bw.report.fixed(least, 3)} from the $nearest" } else { wrong.clone() }, limit: "clear", passed: wrong.is_empty() }
 }
 
 /// Check 8, the table of section 8.
 pub fn Report.check_tools(mut r: Report, p: Params, s: Sconce) needs { std.tasks.Tasks } fails { bw.solid.Error } {
     let at = p.levels()
+    let rooms: Vec<Room> = []
     let all = [part for part in PARTS]
     let no_lamp = [part for part in PARTS if part != .Lamp && part != .Flex]
     for (y, tip, screw) in [(p.grub_first, at.middle - p.catch_radius, Part.GrubA), (p.grub_second, at.middle - p.spigot_radius, Part.GrubB)] {
         let end = tip - p.grub_length
         let elbow = end - KEY_LONG
-        r.keep_clear("hex key in ${screw.name()}", hole_z(0.0, y, KEY_RADIUS, elbow, end, "key")?, s, all, .Some(screw))?
-        r.keep_clear("its short arm, turning", hole_z(0.0, y, KEY_SHORT, elbow - 2.0 * KEY_RADIUS, elbow, "key arm")?, s, all, .None)?
+        rooms.push(Room { what: "hex key in ${screw.name()}", space: hole_z(0.0, y, KEY_RADIUS, elbow, end, "key")?, there: all.clone(), turns: .Some(screw) })
+        rooms.push(Room { what: "its short arm, turning", space: hole_z(0.0, y, KEY_SHORT, elbow - 2.0 * KEY_RADIUS, elbow, "key arm")?, there: all.clone(), turns: .None })
     }
     let stacked = [PARTS[i] for i in 0..11]
     for (x, screw) in [(0.0 - p.stack_x, Part.StackScrewA), (p.stack_x, Part.StackScrewB)] {
-        r.keep_clear("driver on ${screw.name()}", hole_z(x, at.axis, THIN_DRIVER, at.cap + 4.0, FROM_ABOVE, "driver")?, s, stacked, .Some(screw))?
+        rooms.push(Room { what: "driver on ${screw.name()}", space: hole_z(x, at.axis, THIN_DRIVER, at.cap + 4.0, FROM_ABOVE, "driver")?, there: stacked.clone(), turns: .Some(screw) })
     }
     let cored = [PARTS[i] for i in 0..12]
     let head = s.core_screw.mesh().bounds().1.z
-    r.keep_clear("driver on the core earth screw", hole_z(0.0, at.axis - p.earth_at, THIN_DRIVER, head, FROM_ABOVE, "driver")?, s, cored, .Some(.CoreScrew))?
+    rooms.push(Room { what: "driver on the core earth screw", space: hole_z(0.0, at.axis - p.earth_at, THIN_DRIVER, head, FROM_ABOVE, "driver")?, there: cored.clone(), turns: .Some(.CoreScrew) })
     let plated = [PARTS[i] for i in 0..6]
     let turned_there: [Part; 4] = [.PlateScrewC, .PlateScrewA, .EarthScrew, .PlateScrewB]
     let places = fix_places(p)
     // The head of the earth screw stands highest; the drivers for all four are asked to come no further.
     let heads = s.earth_screw.mesh().bounds().0.y
     for i in 0..4 {
-        r.keep_clear("driver on ${turned_there[i].name()}", hole_y(places[i].0, places[i].1, DRIVER, FROM_BEHIND, heads, "driver")?, s, plated, .Some(turned_there[i]))?
+        rooms.push(Room { what: "driver on ${turned_there[i].name()}", space: hole_y(places[i].0, places[i].1, DRIVER, FROM_BEHIND, heads, "driver")?, there: plated.clone(), turns: .Some(turned_there[i]) })
     }
     for (x, screw) in [(0.0 - p.box_x, Part.BoxScrewA), (p.box_x, Part.BoxScrewB)] {
-        r.keep_clear("driver on ${screw.name()}", hole_y(x, at.middle, DRIVER, p.disc_thickness + 3.0, FROM_THE_ROOM, "driver")?, s, [.Bracket], .Some(screw))?
+        rooms.push(Room { what: "driver on ${screw.name()}", space: hole_y(x, at.middle, DRIVER, p.disc_thickness + 3.0, FROM_THE_ROOM, "driver")?, there: [.Bracket], turns: .Some(screw) })
     }
     let low = at.sleeve_top - p.bar_slot_depth + 0.1
     let bar = bw.solid.Solid.block(width: BAR_WIDTH, depth: BAR_THICKNESS, height: FROM_ABOVE - low, at: bw.solid.v3(0.0, at.axis, low), name: "flat bar")?
-    r.keep_clear("flat bar in the slots of the sleeve", bar, s, no_lamp, .None)?
+    rooms.push(Room { what: "flat bar in the slots of the sleeve", space: bar, there: no_lamp.clone(), turns: .None })
     let round_sleeve = ring(p, p.sleeve_radius + 0.1, p.sleeve_radius + 17.2, at.sleeve_top - 20.0, FROM_ABOVE, "fingers")?
-    r.keep_clear("fingers round the sleeve", round_sleeve, s, no_lamp, .None)?
+    rooms.push(Room { what: "fingers round the sleeve", space: round_sleeve, there: no_lamp.clone(), turns: .None })
     let round_lamp = ring(p, p.lamp_radius + 0.1, p.lamp_radius + 17.0, at.lamp_top - 45.0, FROM_ABOVE, "fingers")?
-    r.keep_clear("fingers round the lamp", round_lamp, s, all, .None)?
+    rooms.push(Room { what: "fingers round the lamp", space: round_lamp, there: all.clone(), turns: .None })
+    let ready = [s.solid(part).ready(part.name())? for part in PARTS]
+    let found = std.tasks.par_map_dynamic(rooms, 1) { room => { let f: Result<Finding, bw.solid.Error> = try { room.kept_clear(ready)? }
+        f } }
+    for f in move found { r.note(f?) }
 }

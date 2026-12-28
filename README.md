@@ -143,6 +143,8 @@ Build the sconce, check it and draw it:
 blood build sconce.main -o ./target/sconce
 # exit 0 passed, 3 differs from its drawings only, 1 fault or not complete, as without --photos DIR
 ./target/sconce ./output/sconce
+# with pictures as in the photos too, 64 rays per pixel: half a minute
+./target/sconce ./output/sconce --pictures 64
 ```
 
 See [PLAN.md](PLAN.md), [ARCHITECTURE.md](ARCHITECTURE.md), [GLOSSARY.md](GLOSSARY.md), and [AGENTS.md](AGENTS.md).
