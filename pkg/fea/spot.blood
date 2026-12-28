@@ -1,0 +1,263 @@
+/// Adding up over a face, or over a part of one whose outline crosses the triangles of the mesh.
+namespace bw.fea
+
+/// A place in a skin triangle, as the shares of its corners, and how much of the triangle's area it stands for. Where an outline is
+/// round, some stand for less than nothing.
+@derive(Copy)
+priv struct Dab { at: [f64; 3], part: f64 }
+
+@derive(Copy, Eq)
+priv enum Side3 { In, Out, Below }
+
+/// One bound of a spot: a round wall about the line through `at` along `way`, or a flat one that `way` points out of.
+@derive(Copy)
+priv struct Wall { at: bw.solid.V3, way: bw.solid.V3, reach: f64, keeps: Side3 }
+
+/// How far a place lies inside.
+priv fn depth_in(w: Wall, p: bw.solid.V3) -> f64 {
+    let q = p.sub(w.at)
+    let along = q.dot(w.way)
+    if w.keeps == .Below { return w.reach - along }
+    let far = q.sub(w.way.scale(along)).length()
+    if w.keeps == .In { w.reach - far } else { far - w.reach }
+}
+
+priv fn unit_of(v: bw.solid.V3, what: str) -> bw.solid.V3 fails { StressError } {
+    let size = v.length()
+    if !(size > 0.0) || !size.is_finite() { fail StressError.BadLoad { message: "$what has no direction" } }
+    v.scale(1.0 / size)
+}
+
+priv fn walls_of(spot: Spot, face: str) -> Vec<Wall> fails { StressError } {
+    let what = "the part of '$face'"
+    match spot {
+        .Circle { centre, axis, radius } => {
+            if !(radius > 0.0) || !radius.is_finite() { fail StressError.BadLoad { message: "$what has no radius" } }
+            [Wall { at: centre, way: unit_of(axis, what)?, reach: radius, keeps: .In }]
+        }
+        .Ring { centre, axis, inner, outer } => {
+            if !(inner >= 0.0 && outer > inner) || !outer.is_finite() { fail StressError.BadLoad { message: "$what is a ring that is not wider outside than inside" } }
+            let way = unit_of(axis, what)?
+            let out = [Wall { at: centre, way, reach: outer, keeps: .In }]
+            if inner > 0.0 { out.push(Wall { at: centre, way, reach: inner, keeps: .Out }) }
+            out
+        }
+        .Box { centre, size, along, across } => {
+            if !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0) || !(size.x + size.y + size.z).is_finite() { fail StressError.BadLoad { message: "$what is a box without size" } }
+            let x = unit_of(along, what)?
+            let y = unit_of(across, what)?
+            if x.dot(y).abs() > 1e-6 { fail StressError.BadLoad { message: "$what is a box whose two directions are not square to each other" } }
+            let out: Vec<Wall> = []
+            for (way, wide) in [(x, size.x), (y, size.y), (x.cross(y), size.z)] {
+                out.push(Wall { at: centre, way, reach: 0.5 * wide, keeps: .Below })
+                out.push(Wall { at: centre, way: way.scale(-1.0), reach: 0.5 * wide, keeps: .Below })
+            }
+            out
+        }
+    }
+}
+
+/// The skin triangles that a load or support covers, the places to add up over in each, and those that its outline crosses.
+priv struct Cover { tris: Vec<u64>, dabs: Vec<Vec<Dab>>, crossed: Vec<u64>, flats: Vec<bw.tet.Facet>, rim: Vec<bw.tet.Facet> }
+
+priv fn whole_dabs() -> Vec<Dab> { [Dab { at, part } for (at, part) in bw.tet.TRIANGLE_SAMPLES] }
+
+/// `flats` and `rim`, the covered area as triangles and its outline as lines (triangles without width), are for measuring distances. The
+/// rim leaves out edges between faces, which only the mesh knows.
+priv fn cover_of(m: ElementMesh, face: str, within: Option<Spot>) -> Cover fails { StressError } {
+    let all = skin_of(m, face)?
+    let .Some(spot) = within else {
+        let flats = [facet_of(m, i) for i in all]
+        return Cover { dabs: Vec.filled(all.len(), whole_dabs()), tris: all, crossed: [], flats, rim: [] }
+    }
+    let walls = walls_of(spot, face)?
+    let out = Cover { tris: [], dabs: [], crossed: [], flats: [], rim: [] }
+    for i in all {
+        let six = six_of(m, i)
+        let c = Carving { six, is_flat: is_flat(six), walls: walls.clone(), dabs: [], flats: [], rim: [] }
+        carve(mut c, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 0)
+        if c.dabs.is_empty() { continue }
+        out.tris.push(i)
+        if !c.rim.is_empty() { out.crossed.push(i) }
+        out.dabs.push(c.dabs.clone())
+        for f in c.flats { out.flats.push(f.clone()) }
+        for f in c.rim { out.rim.push(f.clone()) }
+    }
+    if out.tris.is_empty() { fail StressError.BadLoad { message: "the part of '$face' that is asked for does not lie on that face" } }
+    out
+}
+
+/// The six nodes of a skin triangle; one of three has its middles halfway.
+priv fn six_of(m: ElementMesh, i: u64) -> [bw.solid.V3; 6] {
+    let ids = m.skin[i * m.skin_per..(i + 1) * m.skin_per]
+    let (a, b, c) = (m.nodes[ids[0]], m.nodes[ids[1]], m.nodes[ids[2]])
+    if m.skin_per == 6 { [a, b, c, m.nodes[ids[3]], m.nodes[ids[4]], m.nodes[ids[5]]] } else { [a, b, c, a.add(b).scale(0.5), b.add(c).scale(0.5), c.add(a).scale(0.5)] }
+}
+
+priv fn facet_of(m: ElementMesh, i: u64) -> bw.tet.Facet {
+    let at = i * m.skin_per
+    bw.tet.Facet { a: m.nodes[m.skin[at]], b: m.nodes[m.skin[at + 1]], c: m.nodes[m.skin[at + 2]], face: 0 }
+}
+
+priv fn is_flat(p: [bw.solid.V3; 6]) -> bool {
+    let size = p[1].sub(p[0]).length() + p[2].sub(p[0]).length()
+    for (k, i, j) in [(3u64, 0u64, 1u64), (4u64, 1u64, 2u64), (5u64, 2u64, 0u64)] { if p[k].sub(p[i].add(p[j]).scale(0.5)).length() > 1e-12 * size { return false } }
+    true
+}
+
+/// How much each of six nodes counts at a place.
+priv fn six_weights(at: [f64; 3]) -> [f64; 6] {
+    [
+        at[0] * (2.0 * at[0] - 1.0), at[1] * (2.0 * at[1] - 1.0), at[2] * (2.0 * at[2] - 1.0)
+        4.0 * at[0] * at[1], 4.0 * at[1] * at[2], 4.0 * at[2] * at[0]
+    ]
+}
+
+priv fn place_in(p: [bw.solid.V3; 6], at: [f64; 3]) -> bw.solid.V3 {
+    let w = six_weights(at)
+    let out = bw.solid.ORIGIN
+    for k in 0u64..6 { out = out.add(p[k].scale(w[k])) }
+    out
+}
+
+/// One triangle being cut to the walls.
+priv struct Carving { six: [bw.solid.V3; 6], is_flat: bool, walls: Vec<Wall>, dabs: Vec<Dab>, flats: Vec<bw.tet.Facet>, rim: Vec<bw.tet.Facet> }
+
+/// A round wall is cut in pieces no longer than this part of its radius, each of which counts as a piece of a parabola. The area then comes
+/// out to about eight digits.
+const FINE: f64 = 0.03
+
+/// Halvings at most, for where two walls meet.
+const DEEPEST: u64 = 12
+
+/// The part of the triangle `a b c`, given by shares of the whole one, that lies within all walls. Quarters it until the walls are nearly straight in it.
+priv fn carve(mut c: Carving, a: [f64; 3], b: [f64; 3], d: [f64; 3], level: u64) -> () {
+    let (p, q, r) = (place_in(c.six, a), place_in(c.six, b), place_in(c.six, d))
+    let mid = place_in(c.six, mean3(a, b, d))
+    let wide = mid.sub(p).length().max(mid.sub(q).length()).max(mid.sub(r).length()) * (if c.is_flat { 1.0 + 1e-9 } else { 1.25 })
+    let met: Vec<Wall> = []
+    for w in c.walls {
+        let deep = depth_in(w, mid)
+        if deep < 0.0 - wide { return }
+        if deep < wide { met.push(w) }
+    }
+    if met.is_empty() {
+        add_dabs(mut c, a, b, d, 1.0)
+        c.flats.push(bw.tet.Facet { a: p, b: q, c: r, face: 0 })
+        return
+    }
+    let is_fine = c.is_flat || level >= 3
+    for w in met { if w.keeps != .Below && wide > FINE * w.reach { is_fine = false } }
+    // Two walls in one piece are cut one after the other, which leaves out the bulge between them: so the pieces must be small.
+    if met.len() > 1 && level < DEEPEST && met.any({ w => w.keeps != .Below && wide > 0.05 * FINE * w.reach }) { is_fine = false }
+    if !is_fine {
+        let (ab, bd, da) = (half3(a, b), half3(b, d), half3(d, a))
+        carve(mut c, a, ab, da, level + 1)
+        carve(mut c, ab, b, bd, level + 1)
+        carve(mut c, da, bd, d, level + 1)
+        carve(mut c, ab, bd, da, level + 1)
+        return
+    }
+    let left: Vec<[f64; 3]> = [a, b, d]
+    for w in met { left = cut_to(mut c, w, left, met.len() == 1) }
+    if left.len() < 3 { return }
+    for k in 1..left.len() - 1 {
+        add_dabs(mut c, left[0], left[k], left[k + 1], 1.0)
+        c.flats.push(bw.tet.Facet { a: place_in(c.six, left[0]), b: place_in(c.six, left[k]), c: place_in(c.six, left[k + 1]), face: 0 })
+    }
+}
+
+/// Cuts an outline to one wall. With `bulge` it also adds what lies between the straight cut and the round wall.
+priv fn cut_to(mut c: Carving, w: Wall, ring: Vec<[f64; 3]>, bulge: bool) -> Vec<[f64; 3]> {
+    let deep = [depth_in(w, place_in(c.six, v)) for v in ring]
+    let (out, ends): (Vec<[f64; 3]>, Vec<[f64; 3]>) = ([], [])
+    for i in 0..ring.len() {
+        let j = (i + 1) % ring.len()
+        if deep[i] >= 0.0 { out.push(ring[i]) }
+        if (deep[i] >= 0.0) == (deep[j] >= 0.0) { continue }
+        let at = crossing(c.six, w, ring[i], ring[j], deep[i], deep[j])
+        out.push(at)
+        ends.push(at)
+    }
+    if ends.len() == 2 {
+        let (p, q) = (ends[0], ends[1])
+        c.rim.push(bw.tet.Facet { a: place_in(c.six, p), b: place_in(c.six, q), c: place_in(c.six, q), face: 0 })
+        if bulge && !(w.keeps == .Below && c.is_flat) {
+            let (top, is_out) = furthest(c.six, w, half3(p, q))
+            // The triangle to the furthest point is three quarters of what the parabola holds.
+            add_dabs(mut c, p, top, q, if is_out { 4.0 / 3.0 } else { -4.0 / 3.0 })
+        }
+    }
+    out
+}
+
+/// Where the line from p to q goes through the wall.
+priv fn crossing(six: [bw.solid.V3; 6], w: Wall, p: [f64; 3], q: [f64; 3], at_p: f64, at_q: f64) -> [f64; 3] {
+    let (lo, hi, f_lo, f_hi) = (0.0f64, 1.0f64, at_p, at_q)
+    let s = f_lo / (f_lo - f_hi)
+    for _ in 0..40 {
+        s = (lo * f_hi - hi * f_lo) / (f_hi - f_lo)
+        let f = depth_in(w, place_in(six, mix3(p, q, s)))
+        if f.abs() <= 1e-15 * w.reach || hi - lo < 1e-15 { break }
+        // The end that stays is trusted less each time, so that both close in.
+        if (f >= 0.0) == (f_hi >= 0.0) {
+            hi = s
+            f_hi = f
+            f_lo *= 0.5
+        } else {
+            lo = s
+            f_lo = f
+            f_hi *= 0.5
+        }
+    }
+    mix3(p, q, s)
+}
+
+/// From the middle of a straight cut squarely out to the wall itself, and whether the cut lies inside it.
+priv fn furthest(six: [bw.solid.V3; 6], w: Wall, from: [f64; 3]) -> ([f64; 3], bool) {
+    let at = from
+    let is_in = depth_in(w, place_in(six, from)) >= 0.0
+    let step = 1e-5
+    let here = depth_in(w, place_in(six, from))
+    let (rise_u, rise_v) = ((depth_in(w, place_in(six, [from[0] - step, from[1] + step, from[2]])) - here) / step, (depth_in(w, place_in(six, [from[0] - step, from[1], from[2] + step])) - here) / step)
+    let steep = rise_u * rise_u + rise_v * rise_v
+    if !(steep > 0.0) { return (at, is_in) }
+    for _ in 0..3 {
+        let f = depth_in(w, place_in(six, at)) / steep
+        at = [at[0] + f * (rise_u + rise_v), at[1] - f * rise_u, at[2] - f * rise_v]
+    }
+    (at, is_in)
+}
+
+/// Adds the places of a triangle given by shares, each counted `times`.
+priv fn add_dabs(mut c: Carving, a: [f64; 3], b: [f64; 3], d: [f64; 3], times: f64) -> () {
+    let size = ((b[1] - a[1]) * (d[2] - a[2]) - (b[2] - a[2]) * (d[1] - a[1])).abs()
+    if size == 0.0 { return }
+    for (at, part) in bw.tet.TRIANGLE_SAMPLES {
+        let to: [f64; 3] = [0.0, 0.0, 0.0]
+        for k in 0u64..3 { to[k] = at[0] * a[k] + at[1] * b[k] + at[2] * d[k] }
+        c.dabs.push(Dab { at: to, part: part * size * times })
+    }
+}
+
+priv fn mix3(a: [f64; 3], b: [f64; 3], s: f64) -> [f64; 3] { [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, a[2] + (b[2] - a[2]) * s] }
+priv fn half3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { mix3(a, b, 0.5) }
+priv fn mean3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [f64; 3] { [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0, (a[2] + b[2] + c[2]) / 3.0] }
+
+/// The outward normal at a place, as long as the area that it stands for.
+priv fn square_at(p: [bw.solid.V3; 6], d: Dab) -> bw.solid.V3 { bw.tet.tangent_normal(p, d.at).scale(0.5 * d.part) }
+
+/// The area that is covered, and its middle.
+priv fn middle_of(m: ElementMesh, c: Cover) -> (f64, bw.solid.V3) {
+    let (area, sum) = (0.0f64, bw.solid.ORIGIN)
+    for k in 0..c.tris.len() {
+        let six = six_of(m, c.tris[k])
+        for d in c.dabs[k] {
+            // The part keeps its sign, so that what bulges inwards is taken away.
+            let size = bw.tet.tangent_normal(six, d.at).length() * 0.5 * d.part
+            area += size
+            sum = sum.add(place_in(six, d.at).scale(size))
+        }
+    }
+    (area, sum.scale(1.0 / area))
+}
