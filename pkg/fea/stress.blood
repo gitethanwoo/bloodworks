@@ -1,0 +1,291 @@
+/// How a solid deforms, and how hard it is stressed, under loads that do not move or yield it.
+namespace bw.fea
+
+/// Holds a face still. Faces go by their names in `TetMesh.faces`; a name that several faces share means all of them.
+pub enum Support {
+    Fixed { face: str }
+    /// Held only along `direction`, free to slide across it. With a flat face's own normal this is a frictionless rest or
+    /// the cut of a part that is symmetric.
+    Along { face: str, direction: bw.solid.V3 }
+}
+
+pub enum Load {
+    /// MPa pressing on the face, square to it. Negative pulls.
+    Pressure { face: str, mpa: f64 }
+    /// A force in N, spread evenly over the area of the face.
+    Force { face: str, total: bw.solid.V3 }
+}
+
+pub struct StressStudy {
+    pub material: Material
+    pub supports: Vec<Support>
+    pub loads: Vec<Load>
+    pub order: Order = .Quadratic
+}
+
+pub enum StressError {
+    BadMesh { message: str }
+    /// A stiffness, Poisson's ratio or yield strength that no elastic solid has.
+    BadMaterial { message: str }
+    NoFace { name: str }
+    /// A direction without length, or a load that is not a number, or none at all.
+    BadLoad { message: str }
+    /// The supports leave the part, or a separate piece of it, free to move.
+    Loose { message: str }
+    /// The equations were not solved closely enough, usually because of very thin tetrahedra.
+    NotSolved { message: str }
+}
+
+/// A largest value and where it is.
+@derive(Copy)
+pub struct Peak { pub value: f64, pub node: u64, pub place: bw.solid.V3 }
+
+/// All per-node lists run along `nodes`: first those of the `TetMesh`, in its order, then with ten-node tetrahedra the middles
+/// of the edges. The stress at a node is the average of what the tetrahedra around it say, by volume.
+/// At a sharp inner corner or the rim of a fixed face the true elastic stress has no limit, so a peak there only grows as
+/// the mesh gets finer, and `safety_factor` with it means little.
+pub struct StressResult {
+    pub nodes: Vec<bw.solid.V3>
+    /// Displacement in mm.
+    pub moved: Vec<bw.solid.V3>
+    pub stress: Vec<Stress>
+    /// MPa, one per node, to colour a picture with.
+    pub von_mises: Vec<f64>
+    /// The force in N with which the supports hold each node.
+    pub reactions: Vec<bw.solid.V3>
+    /// All loads and all reactions added up. They cancel.
+    pub load: bw.solid.V3
+    pub reaction: bw.solid.V3
+    pub most_moved: Peak
+    pub most_stressed: Peak
+    /// Largest pull and strongest squeeze (the lowest number) in any direction.
+    pub most_pulled: Peak
+    pub most_squeezed: Peak
+    /// Yield strength over the largest von Mises stress. None when nothing is stressed.
+    pub safety_factor: Option<f64>
+    pub unknowns: u64
+    pub steps: u64
+    pub residual: f64
+}
+
+/// Linear and static: small displacements, one even material that springs back.
+pub fn solve_stress(mesh: bw.tet.TetMesh, study: StressStudy) -> StressResult fails { StressError } {
+    check_material(study.material)?
+    let m = element_mesh(mesh, study.order)?
+    let holds = holds_none(m.nodes.len())
+    for s in study.supports {
+        match s {
+            .Fixed { face } => for i in nodes_on(m, face)? { hold_all(mut holds, i, bw.solid.ORIGIN) }
+            .Along { face, direction } => {
+                let size = direction.length()
+                if !(size > 0.0) || !size.is_finite() { fail StressError.BadLoad { message: "the support on '$face' has no direction" } }
+                for i in nodes_on(m, face)? { hold(mut holds, i, direction.scale(1.0 / size), 0.0) }
+            }
+        }
+    }
+    if study.loads.is_empty() { fail StressError.BadLoad { message: "there are no loads" } }
+    let force = Vec.filled<bw.solid.V3>(m.nodes.len(), bw.solid.ORIGIN)
+    for l in study.loads { add_load(m, l, mut force)? }
+    solve_held(m, study.material, holds, force)?
+}
+
+priv fn check_material(mat: Material) -> () fails { StressError } {
+    let (e, nu, y) = (mat.youngs_modulus_mpa, mat.poisson_ratio, mat.yield_strength_mpa)
+    if !(e > 0.0) || !e.is_finite() { fail StressError.BadMaterial { message: "${mat.name}: Young's modulus must be positive" } }
+    if !(nu > -1.0 && nu < 0.5) { fail StressError.BadMaterial { message: "${mat.name}: Poisson's ratio must lie between -1 and 0.5" } }
+    if !(y > 0.0) || !y.is_finite() { fail StressError.BadMaterial { message: "${mat.name}: yield strength must be positive" } }
+}
+
+/// The skin triangles of a face.
+priv fn skin_of(m: ElementMesh, name: str) -> Vec<u64> fails { StressError } {
+    let out: Vec<u64> = [i for i in 0..m.face.len() if m.faces[m.face[i]] == name]
+    if out.is_empty() { fail StressError.NoFace { name: name.clone() } }
+    out
+}
+
+priv fn nodes_on(m: ElementMesh, name: str) -> Vec<u64> fails { StressError } {
+    let seen = Vec.filled<bool>(m.nodes.len(), false)
+    let out: Vec<u64> = []
+    for i in skin_of(m, name)? {
+        for k in m.skin[i * m.skin_per..(i + 1) * m.skin_per] {
+            if !seen[k] { out.push(k) }
+            seen[k] = true
+        }
+    }
+    out
+}
+
+/// Half the outward normal's length is the triangle's area.
+priv fn skin_normal(m: ElementMesh, i: u64) -> bw.solid.V3 {
+    let at = i * m.skin_per
+    let a = m.nodes[m.skin[at]]
+    m.nodes[m.skin[at + 1]].sub(a).cross(m.nodes[m.skin[at + 2]].sub(a))
+}
+
+/// An even pull on a flat triangle does the same work as a third of it at each corner, or with six nodes a third at each
+/// edge's middle and nothing at the corners.
+priv fn add_load(m: ElementMesh, load: Load, mut force: Vec<bw.solid.V3>) -> () fails { StressError } {
+    let (tris, pressure, pull) = match load {
+        .Pressure { face, mpa } => (skin_of(m, face)?, mpa, bw.solid.ORIGIN)
+        .Force { face, total } => {
+            let tris = skin_of(m, face)?
+            let area: f64 = 0.0
+            for i in tris { area += 0.5 * skin_normal(m, i).length() }
+            (tris, 0.0f64, total.scale(1.0 / area))
+        }
+    }
+    if !(pressure + pull.x + pull.y + pull.z).is_finite() { fail StressError.BadLoad { message: "a load is not a number" } }
+    for i in tris {
+        let n = skin_normal(m, i)
+        let third = n.scale(-0.5 * pressure).add(pull.scale(0.5 * n.length())).scale(1.0 / 3.0)
+        let at = i * m.skin_per + m.skin_per - 3
+        for k in m.skin[at..at + 3] { force[k] = force[k].add(third) }
+    }
+}
+
+/// Turns a node's three rows, and its three columns, of an element's stiffness into the directions it is held in.
+priv fn turn_node(h: Holds, node: u64, at: u64, side: u64, mut local: Vec<f64>) -> () {
+    let (a, b, c) = (h.axes[3 * node], h.axes[3 * node + 1], h.axes[3 * node + 2])
+    for k in 0..side {
+        let v = bw.solid.v3(local[at * side + k], local[(at + 1) * side + k], local[(at + 2) * side + k])
+        local[at * side + k] = a.dot(v)
+        local[(at + 1) * side + k] = b.dot(v)
+        local[(at + 2) * side + k] = c.dot(v)
+    }
+    for k in 0..side {
+        let v = bw.solid.v3(local[k * side + at], local[k * side + at + 1], local[k * side + at + 2])
+        local[k * side + at] = a.dot(v)
+        local[k * side + at + 1] = b.dot(v)
+        local[k * side + at + 2] = c.dot(v)
+    }
+}
+
+/// `force` is what acts on each node besides the supports.
+priv fn solve_held(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>) -> StressResult fails { StressError } {
+    for piece in 0..m.pieces {
+        let ways = loose_motions(m, h, piece) catch { _ => fail StressError.NotSolved { message: "the supports could not be judged" } }
+        if ways.is_empty() { continue }
+        let who = if m.pieces == 1 { "the part" } else { "piece ${piece + 1} of ${m.pieces}" }
+        fail StressError.Loose { message: "$who can still ${std.text.join(ways, ", ")}" }
+    }
+    let (e, nu) = (mat.youngs_modulus_mpa, mat.poisson_ratio)
+    let lambda = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
+    let mu = 0.5 * e / (1.0 + nu)
+    let n = m.nodes.len()
+    let count = m.elems.len() / m.per
+    let side = 3 * m.per
+    let trouble = "the mesh does not fit together"
+    let k = bw.math.Sparse.linking(n, 3, m.elems, m.per) catch { _ => fail StressError.NotSolved { message: trouble } }
+
+    // A held direction keeps a row of its own that touches no other. Its weight is of the size
+    // of the others', so that it does not upset the solver.
+    let right: Vec<f64> = []
+    for i in 0..n { for a in 0..3u64 { right.push(h.axes[3 * i + a].dot(force[i])) } }
+    let weight = e * m.nodes[m.elems[0]].sub(m.nodes[m.elems[1]]).length()
+    let rise: Vec<bw.solid.V3> = []
+    let local: Vec<f64> = []
+    for t in 0..count {
+        element_stiffness(m, t, lambda, mu, mut rise, mut local)
+        let ids = m.elems[t * m.per..(t + 1) * m.per]
+        for i in 0..m.per { if h.turned[ids[i]] { turn_node(h, ids[i], 3 * i, side, mut local) } }
+        for q in 0..side {
+            let col = 3 * ids[q / 3] + q % 3
+            if !h.held[col] { continue }
+            let by = h.given[col]
+            for p in 0..side {
+                let row = 3 * ids[p / 3] + p % 3
+                if !h.held[row] { right[row] -= local[p * side + q] * by }
+                local[p * side + q] = 0.0
+                local[q * side + p] = 0.0
+            }
+        }
+        k.add_group(ids, local) catch { _ => fail StressError.NotSolved { message: trouble } }
+    }
+    let free: u64 = 0
+    let only: Vec<f64> = Vec.filled(9, 0.0)
+    for i in 0..n {
+        for a in 0..3u64 {
+            only[4 * a] = if h.held[3 * i + a] { weight } else { 0.0 }
+            // Zero for now and the given amount afterwards, so that a large one does not loosen the solver's stopping point.
+            if h.held[3 * i + a] { right[3 * i + a] = 0.0 } else { free += 1 }
+        }
+        k.add_group([i], only) catch { _ => fail StressError.NotSolved { message: trouble } }
+    }
+    let got = k.solve_pcg(right, bw.math.PcgOptions { tol: 1e-12 }) catch {
+        bw.math.LinearError.NonConvergent => fail StressError.NotSolved { message: "the solver did not settle" }
+        _ => fail StressError.NotSolved { message: "the stiffness is not positive" }
+    }
+    let moved: Vec<bw.solid.V3> = []
+    for i in 0..n {
+        let u = bw.solid.ORIGIN
+        for a in 3 * i..3 * i + 3 { u = u.add(h.axes[a].scale(if h.held[a] { h.given[a] } else { got.x[a] })) }
+        moved.push(u)
+    }
+    let out = recover(m, mat, h, force, move moved, lambda, mu)?
+    out.unknowns = free
+    out.steps = got.steps
+    out.residual = got.residual
+    out
+}
+
+/// Stresses, reactions and largest values from the displacements.
+priv fn recover(m: ElementMesh, mat: Material, h: Holds, force: Vec<bw.solid.V3>, move moved: Vec<bw.solid.V3>, lambda: f64, mu: f64) -> StressResult fails { StressError } {
+    let n = m.nodes.len()
+    let quadratic = m.per == 10
+    let zero = Stress { xx: 0.0, yy: 0.0, zz: 0.0, xy: 0.0, yz: 0.0, zx: 0.0 }
+    let sum = Vec.filled<Stress>(n, zero)
+    let around: Vec<f64> = Vec.filled(n, 0.0)
+    // The pull of the stressed tetrahedra on each node. The loads and the supports together must match it.
+    let inner = Vec.filled<bw.solid.V3>(n, bw.solid.ORIGIN)
+    let rise: Vec<bw.solid.V3> = []
+    for t in 0..m.elems.len() / m.per {
+        let s = element_slopes(m, t)
+        let ids = m.elems[t * m.per..(t + 1) * m.per]
+        let samples: Vec<[f64; 4]> = if quadratic { [SAMPLES[0], SAMPLES[1], SAMPLES[2], SAMPLES[3]] } else { [MIDDLE] }
+        let part = s.volume / samples.len().to_f64()
+        for at in samples {
+            weights_rise(s, quadratic, at, mut rise)
+            let stress = element_stress(m, t, lambda, mu, rise, moved)
+            for i in 0..m.per { inner[ids[i]] = inner[ids[i]].add(stress.across(rise[i]).scale(part)) }
+        }
+        for i in 0..m.per {
+            let at: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            if i < 4 { at[i] = 1.0 } else {
+                at[EDGES[i - 4].0] = 0.5
+                at[EDGES[i - 4].1] = 0.5
+            }
+            weights_rise(s, quadratic, at, mut rise)
+            let stress = element_stress(m, t, lambda, mu, rise, moved)
+            sum[ids[i]] = sum[ids[i]].add(stress.scale(s.volume))
+            around[ids[i]] += s.volume
+        }
+    }
+    let first = Peak { value: 0.0, node: 0, place: m.nodes[0] }
+    let out = StressResult {
+        nodes: m.nodes.clone(), moved, stress: [], von_mises: [], reactions: []
+        load: bw.solid.ORIGIN, reaction: bw.solid.ORIGIN
+        most_moved: first, most_stressed: first, most_pulled: first, most_squeezed: first
+        safety_factor: .None, unknowns: 0, steps: 0, residual: 0.0
+    }
+    for i in 0..n {
+        let hold = bw.solid.ORIGIN
+        let gap = inner[i].sub(force[i])
+        for a in 3 * i..3 * i + 3 { if h.held[a] { hold = hold.add(h.axes[a].scale(h.axes[a].dot(gap))) } }
+        out.reactions.push(hold)
+        out.reaction = out.reaction.add(hold)
+        out.load = out.load.add(force[i])
+        let s = sum[i].scale(1.0 / around[i])
+        let vm = s.von_mises()
+        let p = s.principal() catch { _ => fail StressError.NotSolved { message: "the stress at node $i is not a number" } }
+        let far = out.moved[i].length()
+        out.stress.push(s)
+        out.von_mises.push(vm)
+        let here = Peak { value: 0.0, node: i, place: m.nodes[i] }
+        if i == 0 || far > out.most_moved.value { out.most_moved = Peak { value: far, ..here } }
+        if i == 0 || vm > out.most_stressed.value { out.most_stressed = Peak { value: vm, ..here } }
+        if i == 0 || p.first > out.most_pulled.value { out.most_pulled = Peak { value: p.first, ..here } }
+        if i == 0 || p.third < out.most_squeezed.value { out.most_squeezed = Peak { value: p.third, ..here } }
+    }
+    if out.most_stressed.value > 0.0 { out.safety_factor = .Some(mat.yield_strength_mpa / out.most_stressed.value) }
+    out
+}

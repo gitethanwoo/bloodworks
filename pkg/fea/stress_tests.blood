@@ -1,0 +1,309 @@
+/// The stress solver against formulas, published benchmarks and its own refusals.
+namespace bw.fea
+
+priv fn metal() -> Material { Material { name: "test metal", youngs_modulus_mpa: 210000.0, poisson_ratio: 0.3, yield_strength_mpa: 250.0, ..Material.steel_304() } }
+
+priv fn off(got: f64, want: f64) -> f64 { (got / want - 1.0).abs() }
+
+/// A block whose inner nodes are pushed about, so that no two tetrahedra are alike.
+priv fn uneven_block(size: bw.solid.V3, n: (u64, u64, u64)) -> bw.tet.TetMesh {
+    let m = bw.tet.TetMesh.block(size, n)
+    let (dx, dy, dz) = (size.x / n.0.to_f64(), size.y / n.1.to_f64(), size.z / n.2.to_f64())
+    let edge = Vec.filled<bool>(m.nodes.len(), false)
+    for s in m.skin { for k in [s.a, s.b, s.c] { edge[k] = true } }
+    for i in 0..m.nodes.len() {
+        if edge[i] { continue }
+        let k = i.to_f64()
+        m.nodes[i] = m.nodes[i].add(bw.solid.v3(0.2 * dx * (k * 1.7).sin(), 0.2 * dy * (k * 2.9).sin(), 0.2 * dz * (k * 4.3).sin()))
+    }
+    m
+}
+
+/// A quarter of a tube about z: across x of the block from the bore outwards, along y a quarter turn from the x axis.
+/// Its faces: left the bore, right the outside, front on the x axis, rear on the y axis.
+priv fn quarter_tube(inner: f64, outer: f64, deep: f64, n: (u64, u64, u64)) -> bw.tet.TetMesh {
+    let m = bw.tet.TetMesh.block(bw.solid.v3(1.0, 1.0, deep), n)
+    for p in mut m.nodes {
+        let (r, a) = (inner * (outer / inner).pow(p.x), p.y * std.f64.HALF_PI)
+        p = bw.solid.v3(r * a.cos(), r * a.sin(), p.z)
+    }
+    m
+}
+
+/// The three rests that hold a block without squeezing it, turned with it.
+priv fn rests(x: bw.solid.V3, y: bw.solid.V3, z: bw.solid.V3) -> Vec<Support> {
+    [.Along { face: "left", direction: x }, .Along { face: "front", direction: y }, .Along { face: "base", direction: z }]
+}
+
+const X: bw.solid.V3 = bw.solid.V3 { x: 1.0, y: 0.0, z: 0.0 }
+const Y: bw.solid.V3 = bw.solid.V3 { x: 0.0, y: 1.0, z: 0.0 }
+const Z: bw.solid.V3 = bw.solid.V3 { x: 0.0, y: 0.0, z: 1.0 }
+
+priv fn largest_part(s: Stress) -> f64 {
+    let most: f64 = 0.0
+    for v in [s.xx, s.yy, s.zz, s.xy, s.yz, s.zx] { most = std.f64.max(most, v.abs()) }
+    most
+}
+
+/// Moves the outer nodes by `path`, lets the solver place the inner ones, and gives the worst error in displacement (mm)
+/// and in stress (MPa).
+priv fn follow(order: Order, path: (bw.solid.V3) -> bw.solid.V3, stress: (bw.solid.V3) -> Stress) -> (f64, f64) fails { StressError } {
+    let m = element_mesh(uneven_block(bw.solid.v3(3.0, 2.0, 4.0), (3, 3, 3)), order)?
+    let h = holds_none(m.nodes.len())
+    for i in m.skin { hold_all(mut h, i, path(m.nodes[i])) }
+    let r = solve_held(m, metal(), h, Vec.filled(m.nodes.len(), bw.solid.ORIGIN))?
+    assert r.unknowns > 0
+    let (far, wrong) = (0.0f64, 0.0f64)
+    for i in 0..m.nodes.len() {
+        far = std.f64.max(far, r.moved[i].sub(path(m.nodes[i])).length())
+        wrong = std.f64.max(wrong, largest_part(r.stress[i].add(stress(m.nodes[i]).scale(-1.0))))
+    }
+    (far, wrong)
+}
+
+test "patch: an even strain passes through uneven tetrahedra unchanged" {
+    // Stretch, shear and a turn at once. The stress follows from Hooke's law by hand.
+    let even = Stress { xx: 646.153846153846154, yy: 323.076923076923077, zz: 1130.769230769230769, xy: 201.923076923076923, yz: 161.538461538461538, zx: -242.307692307692308 }
+    for order in [Order.Linear, Order.Quadratic] {
+        let (far, wrong) = follow(order, { p => bw.solid.v3(0.001 * p.x + 0.002 * p.y - 0.003 * p.z + 0.01, 0.0005 * p.x - 0.001 * p.y, 0.004 * p.z + 0.002 * p.y) }, { _ => even })?
+        assert far < 1e-13
+        assert wrong < 1e-8
+    }
+}
+
+/// Bent about y to a curvature of 0.001 per mm: only xx is stressed, by E times curvature times height.
+priv fn bent(p: bw.solid.V3) -> bw.solid.V3 { bw.solid.v3(0.001 * p.x * p.z, -0.0003 * p.y * p.z, -0.0005 * (p.x * p.x + 0.3 * (p.z * p.z - p.y * p.y))) }
+priv fn bent_stress(p: bw.solid.V3) -> Stress { Stress { xx: 210.0 * p.z, yy: 0.0, zz: 0.0, xy: 0.0, yz: 0.0, zx: 0.0 } }
+
+test "patch: ten nodes carry pure bending unchanged, four do not" {
+    let (far, wrong) = follow(.Quadratic, { p => bent(p) }, { p => bent_stress(p) })?
+    assert far < 1e-13
+    assert wrong < 1e-8
+    assert follow(.Linear, { p => bent(p) }, { p => bent_stress(p) })?.1 > 10.0
+}
+
+test "a bar pulled at one end stretches and thins by the formula, however it lies" {
+    // 20 mm long, 4 x 5 mm across, 2000 N: 100 MPa.
+    for order in [Order.Linear, Order.Quadratic] {
+        for turned in [false, true] {
+            let mesh = uneven_block(bw.solid.v3(20.0, 4.0, 5.0), (5, 3, 3))
+            let (x, y, z) = (X, Y, Z)
+            if turned {
+                x = bw.solid.v3(2.0, 1.0, -2.0).scale(1.0 / 3.0)
+                y = bw.solid.v3(1.0, 2.0, 2.0).scale(1.0 / 3.0)
+                z = x.cross(y)
+            }
+            let flat: Vec<bw.solid.V3> = [p for p in mesh.nodes]
+            for p in mut mesh.nodes { p = x.scale(p.x).add(y.scale(p.y)).add(z.scale(p.z)) }
+            let r = solve_stress(mesh, StressStudy { material: metal(), order, supports: rests(x, y, z), loads: [.Force { face: "right", total: x.scale(2000.0) }] })?
+            let want = Stress { xx: 100.0 * x.x * x.x, yy: 100.0 * x.y * x.y, zz: 100.0 * x.z * x.z, xy: 100.0 * x.x * x.y, yz: 100.0 * x.y * x.z, zx: 100.0 * x.z * x.x }
+            for i in 0..flat.len() {
+                let p = flat[i]
+                let to = x.scale(p.x).add(y.scale(-0.3 * p.y)).add(z.scale(-0.3 * p.z)).scale(100.0 / 210000.0)
+                assert r.moved[i].sub(to).length() < 1e-12
+                assert largest_part(r.stress[i].add(want.scale(-1.0))) < 1e-8
+                assert (r.von_mises[i] - 100.0).abs() < 1e-8
+            }
+            assert r.von_mises.len() == r.nodes.len()
+            let .Some(safety) = r.safety_factor else { fail StressError.NotSolved { message: "no safety factor" } }
+            assert off(safety, 2.5) < 1e-10
+            assert off(r.most_pulled.value, 100.0) < 1e-10 && r.most_squeezed.value.abs() < 1e-8
+            // The far corner moves most.
+            assert r.most_moved.place.dot(x) > 19.999 && r.most_moved.place.dot(y) > 3.999 && r.most_moved.place.dot(z) > 4.999
+            assert r.reaction.add(x.scale(2000.0)).length() < 1e-6
+        }
+    }
+}
+
+test "pressure all round squeezes evenly, and a negative one pulls" {
+    for (order, mpa) in [(Order.Linear, 7.0f64), (Order.Quadratic, -7.0f64)] {
+        let r = solve_stress(uneven_block(bw.solid.v3(3.0, 2.0, 4.0), (3, 3, 3)), StressStudy {
+            material: metal(), order, supports: rests(X, Y, Z)
+            loads: [.Pressure { face: "right", mpa }, .Pressure { face: "rear", mpa }, .Pressure { face: "top", mpa }]
+        })?
+        for s in r.stress { assert largest_part(s.add(Stress { xx: mpa, yy: mpa, zz: mpa, xy: 0.0, yz: 0.0, zx: 0.0 })) < 1e-9 }
+        assert r.load.add(bw.solid.v3(8.0, 12.0, 6.0).scale(mpa)).length() < 1e-12
+        assert r.load.add(r.reaction).length() < 1e-9
+    }
+}
+
+/// 100 mm long, 10 x 10 mm, fixed at the left, 100 N down at the right.
+priv fn cantilever(order: Order, n: (u64, u64, u64)) -> StressResult fails { StressError } {
+    solve_stress(bw.tet.TetMesh.block(bw.solid.v3(100.0, 10.0, 10.0), n), StressStudy {
+        material: metal(), order, supports: [.Fixed { face: "left" }], loads: [.Force { face: "right", total: Z.scale(-100.0) }]
+    })?
+}
+
+/// Error of the tip's sag against F L^3 / 3 E I + F L / (5/6 G A).
+priv fn sag_error(r: StressResult) -> f64 {
+    let i = 10000.0 / 12.0
+    let want = 100.0 * 1e6 / (3.0 * 210000.0 * i) + 100.0 * 100.0 / (5.0 / 6.0 * 100.0 * 210000.0 / 2.6)
+    // Middle of the end face, where the beam's axis comes out.
+    for k in 0..r.nodes.len() { if r.nodes[k].sub(bw.solid.v3(100.0, 5.0, 5.0)).length() < 1e-9 { return off(-r.moved[k].z, want) } }
+    1.0
+}
+
+test "a cantilever sags and is stressed as beam theory says" {
+    let r = cantilever(.Quadratic, (20, 2, 2))?
+    assert sag_error(r) < 0.02
+    // Bending stress on the top and bottom, one depth away from the fixed end, whose rim has no finite stress.
+    let seen: u64 = 0
+    for k in 0..r.nodes.len() {
+        let p = r.nodes[k]
+        if (p.x - 10.0).abs() > 1e-9 || (p.y - 5.0).abs() > 1e-9 || (p.z - 5.0).abs() < 4.999 { continue }
+        seen += 1
+        assert off(r.stress[k].xx, (p.z - 5.0) * 100.0 * 90.0 * 12.0 / 10000.0) < 0.02
+    }
+    assert seen == 2
+    // The supports carry the load and its moment.
+    assert r.load.add(Z.scale(100.0)).length() < 1e-11
+    assert r.reaction.add(r.load).length() < 1e-6
+    let turn = bw.solid.ORIGIN
+    for k in 0..r.nodes.len() { turn = turn.add(r.nodes[k].cross(r.reactions[k])) }
+    assert turn.add(bw.solid.v3(100.0, 5.0, 5.0).cross(r.load)).length() < 1e-4
+    assert r.most_stressed.place.x <= 5.0
+}
+
+test "a cantilever gets closer to beam theory with a finer mesh and with ten nodes" {
+    let coarse = sag_error(cantilever(.Linear, (10, 2, 2))?)
+    let fine = sag_error(cantilever(.Linear, (20, 4, 4))?)
+    assert coarse > 0.4 && fine < 0.6 * coarse
+    assert sag_error(cantilever(.Quadratic, (10, 2, 2))?) < 0.05 * coarse
+}
+
+test "a thick tube under pressure follows Lame, and the error falls with the mesh" {
+    // Bore 10, outside 20, 100 MPa inside, ends kept from moving along the tube.
+    let grow = 1.3 * 100.0 * 10.0 / (210000.0 * 300.0) * (0.4 * 100.0 + 400.0)
+    let hoop = 100.0 * 500.0 / 300.0
+    for order in [Order.Linear, Order.Quadratic] {
+        let (last_grow, last_hoop) = (1.0f64, 1.0f64)
+        for n in [2u64, 4u64, 8u64] {
+            let r = solve_stress(quarter_tube(10.0, 20.0, 2.0, (n, 2 * n, 1)), StressStudy {
+                material: metal(), order
+                supports: [.Along { face: "front", direction: Y }, .Along { face: "rear", direction: X }, .Along { face: "base", direction: Z }, .Along { face: "top", direction: Z }]
+                loads: [.Pressure { face: "left", mpa: 100.0 }]
+            })?
+            // Node 0 is where the bore meets the x axis.
+            let (e_grow, e_hoop) = (off(r.moved[0].x, grow), off(r.stress[0].yy, hoop))
+            assert e_grow < last_grow / 2.5 && e_hoop < last_hoop / 2.0
+            last_grow = e_grow
+            last_hoop = e_hoop
+            if n == 8 && order == .Quadratic {
+                assert e_grow < 0.002 && e_hoop < 0.01
+                assert off(r.stress[0].xx, -100.0) < 0.01
+                // The ends push back as if the tube could not lengthen: Poisson's ratio times the other two together.
+                assert off(r.stress[0].zz, 0.3 * (hoop - 100.0)) < 0.05
+            }
+        }
+    }
+}
+
+/// The quarter of an elliptic plate with an elliptic hole that NAFEMS uses for LE1 and LE10, in units of 1 m = 1 mm, which
+/// leaves stresses as they are. Node 0 is point D at (2, 0) on the base. Finer towards D and both flat
+/// sides. Finer still, up to 200,000 unknowns, LE10 stays between -5.40 and -5.43 and LE1 between 92.7 and 93.4.
+priv fn elliptic_plate(thick: f64, n: (u64, u64, u64)) -> bw.tet.TetMesh {
+    let m = bw.tet.TetMesh.block(bw.solid.v3(1.0, 1.0, thick), n)
+    for p in mut m.nodes {
+        let (s, a) = (p.x.pow(1.5), p.y * p.y * std.f64.HALF_PI)
+        p = bw.solid.v3(a.cos() * (2.0 + 1.25 * s), a.sin() * (1.0 + 1.75 * s), thick * (0.5 - 0.5 * (p.z / thick * std.f64.PI).cos()))
+    }
+    m
+}
+
+test "NAFEMS LE1: elliptic membrane, 92.7 MPa at D" {
+    // 0.1 thick, pulled outwards by 10 MPa. Half the thickness stands on its middle plane.
+    let r = solve_stress(elliptic_plate(0.05, (6, 12, 1)), StressStudy {
+        material: metal(), supports: [.Along { face: "front", direction: Y }, .Along { face: "rear", direction: X }, .Along { face: "base", direction: Z }]
+        loads: [.Pressure { face: "right", mpa: -10.0 }]
+    })?
+    assert off(r.stress[0].yy, 92.7) < 0.02
+}
+
+test "NAFEMS LE10: thick elliptic plate, -5.38 MPa at D" {
+    // 0.6 thick, 1 MPa on top. The outer edge cannot move sideways, and its middle line cannot move up or down: a line has
+    // no face name, so this one sets its supports by hand.
+    let m = element_mesh(elliptic_plate(0.6, (6, 12, 4)), .Quadratic)?
+    let h = holds_none(m.nodes.len())
+    for i in nodes_on(m, "front")? { hold(mut h, i, Y, 0.0) }
+    for i in nodes_on(m, "rear")? { hold(mut h, i, X, 0.0) }
+    for i in nodes_on(m, "right")? {
+        hold(mut h, i, X, 0.0)
+        hold(mut h, i, Y, 0.0)
+        if (m.nodes[i].z - 0.3).abs() < 1e-9 { hold(mut h, i, Z, 0.0) }
+    }
+    let force = Vec.filled(m.nodes.len(), bw.solid.ORIGIN)
+    add_load(m, .Pressure { face: "top", mpa: 1.0 }, mut force)?
+    let r = solve_held(m, metal(), h, force)?
+    let at_d: Vec<f64> = [r.stress[i].yy for i in 0..r.nodes.len() if r.nodes[i].sub(bw.solid.v3(2.0, 0.0, 0.6)).length() < 1e-9]
+    assert at_d.len() == 1 && off(at_d[0], -5.38) < 0.02
+}
+
+test "stress by hand: pure shear and an even squeeze" {
+    let shear = Stress { xx: 0.0, yy: 0.0, zz: 0.0, xy: 50.0, yz: 0.0, zx: 0.0 }
+    let p = shear.principal()?
+    assert off(shear.von_mises(), 50.0 * 3.0f64.sqrt()) < 1e-14
+    assert (p.first - 50.0).abs() < 1e-12 && p.second.abs() < 1e-12 && (p.third + 50.0).abs() < 1e-12
+    assert Stress { xx: -9.0, yy: -9.0, zz: -9.0, xy: 0.0, yz: 0.0, zx: 0.0 }.von_mises() == 0.0
+}
+
+priv fn refusal(mesh: bw.tet.TetMesh, move supports: Vec<Support>) -> str {
+    let study = StressStudy { material: metal(), supports, loads: [.Pressure { face: "top", mpa: 1.0 }] }
+    match try solve_stress(mesh, study) {
+        .Ok(_) => "none"
+        .Err(e) => match e {
+            .BadMesh(m) => "mesh: $m"
+            .BadMaterial(m) => "material: $m"
+            .NoFace(m) => "face: $m"
+            .BadLoad(m) => "load: $m"
+            .Loose(m) => "loose: $m"
+            .NotSolved(m) => "solver: $m"
+        }
+    }
+}
+
+test "a part that can still move is refused, with the motions named" {
+    let cube = bw.tet.TetMesh.block(bw.solid.v3(2.0, 2.0, 2.0), (2, 2, 2))
+    assert refusal(cube, []) == "loose: the part can still slide along x, slide along y, slide along z, turn about x, turn about y, turn about z"
+    assert refusal(cube, [.Along { face: "left", direction: X }]) == "loose: the part can still slide along y, slide along z, turn about x"
+    assert refusal(cube, [.Along { face: "left", direction: X }, .Along { face: "base", direction: Z }]) == "loose: the part can still slide along y"
+    assert refusal(cube, [.Along { face: "left", direction: X }, .Along { face: "right", direction: bw.solid.v3(1.0, 1.0, 0.0) }]) == "loose: the part can still slide along z"
+    assert refusal(cube, rests(X, Y, Z)) == "none"
+    // A second block beside it that nothing holds.
+    let two = bw.tet.TetMesh.block(bw.solid.v3(2.0, 2.0, 2.0), (2, 2, 2))
+    let n = two.nodes.len()
+    for p in cube.nodes { two.nodes.push(p.add(X.scale(5.0))) }
+    for t in cube.tets { two.tets.push(bw.tet.Tet { a: t.a + n, b: t.b + n, c: t.c + n, d: t.d + n }) }
+    for s in cube.skin { two.skin.push(bw.tet.Skin { a: s.a + n, b: s.b + n, c: s.c + n, face: s.face + 6 }) }
+    for f in ["left 2", "right 2", "front 2", "rear 2", "base 2", "top 2"] { two.faces.push(f.clone()) }
+    assert refusal(two, [.Fixed { face: "base" }]) == "loose: piece 2 of 2 can still slide along x, slide along y, slide along z, turn about x, turn about y, turn about z"
+    assert refusal(two, [.Fixed { face: "base" }, .Fixed { face: "base 2" }]) == "none"
+}
+
+priv fn small_block() -> bw.tet.TetMesh { bw.tet.TetMesh.block(bw.solid.v3(2.0, 2.0, 2.0), (1, 1, 1)) }
+
+test "a broken mesh, an unknown face and an impossible material are refused" {
+    let fixed: Vec<Support> = [.Fixed { face: "base" }]
+    assert refusal(small_block(), [.Fixed { face: "bottom" }]) == "face: bottom"
+    assert refusal(small_block(), [.Along { face: "base", direction: bw.solid.ORIGIN }]) == "load: the support on 'base' has no direction"
+    let inside_out = small_block()
+    let t = inside_out.tets[2]
+    inside_out.tets[2] = bw.tet.Tet { a: t.b, b: t.a, c: t.c, d: t.d }
+    assert refusal(inside_out, fixed.clone()) == "mesh: tetrahedron 2 is flat or inside out"
+    let open = small_block()
+    let _ = open.skin.pop()?
+    assert refusal(open, fixed.clone()) == "mesh: 12 sides are on the outside, but the skin has 11 triangles"
+    let twice = small_block()
+    twice.skin[4] = twice.skin[3]
+    assert refusal(twice, fixed.clone()) == "mesh: skin triangle 4 is not an outer side, or faces inwards, or is there twice"
+    let inwards = small_block()
+    let s = inwards.skin[0]
+    inwards.skin[0] = bw.tet.Skin { a: s.b, b: s.a, c: s.c, face: s.face }
+    assert refusal(inwards, fixed.clone()) == "mesh: skin triangle 0 is not an outer side, or faces inwards, or is there twice"
+    let stray = small_block()
+    stray.nodes.push(bw.solid.ORIGIN)
+    assert refusal(stray, fixed.clone()) == "mesh: node 8 belongs to no tetrahedron"
+    let rubber = StressStudy { material: Material { poisson_ratio: 0.5, ..metal() }, supports: fixed, loads: [] }
+    assert (try solve_stress(small_block(), rubber)).err() is .Some(.BadMaterial(_))
+    rubber.material.poisson_ratio = 0.3
+    assert (try solve_stress(small_block(), rubber)).err() is .Some(.BadLoad(_))
+}

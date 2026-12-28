@@ -1,0 +1,117 @@
+/// What holds a part still, and whether it suffices.
+namespace bw.fea
+
+/// Which displacements are given. Each node has three directions at right angles, x, y and z unless a slanted support
+/// turned them, and in each it is either free or moves by a given amount.
+priv struct Holds {
+    axes: Vec<bw.solid.V3>
+    held: Vec<bool>
+    given: Vec<f64>
+    turned: Vec<bool>
+}
+
+priv fn holds_none(nodes: u64) -> Holds {
+    let h = Holds { axes: [], held: Vec.filled(3 * nodes, false), given: Vec.filled(3 * nodes, 0.0), turned: Vec.filled(nodes, false) }
+    for _ in 0..nodes {
+        h.axes.push(bw.solid.v3(1.0, 0.0, 0.0))
+        h.axes.push(bw.solid.v3(0.0, 1.0, 0.0))
+        h.axes.push(bw.solid.v3(0.0, 0.0, 1.0))
+    }
+    h
+}
+
+/// Makes a node move by `by` along the unit vector `dir`. What it already does along earlier directions stays.
+priv fn hold(mut h: Holds, node: u64, dir: bw.solid.V3, by: f64) -> () {
+    let at = 3 * node
+    let kept: Vec<(bw.solid.V3, f64)> = []
+    let (rest, left) = (dir, by)
+    for k in at..at + 3 {
+        if !h.held[k] { continue }
+        let along = dir.dot(h.axes[k])
+        rest = rest.sub(h.axes[k].scale(along))
+        left -= along * h.given[k]
+        kept.push((h.axes[k], h.given[k]))
+    }
+    let size = rest.length()
+    // Within a millionth of what is held already, for example two flats of one plane that rounding set apart.
+    if size < 1e-6 { return }
+    rest = rest.scale(1.0 / size)
+    left /= size
+    if !h.turned[node] {
+        for k in 0..3u64 {
+            let along = rest.dot(h.axes[at + k])
+            if along.abs() > 1.0 - 1e-14 {
+                h.held[at + k] = true
+                h.given[at + k] = left * along
+                return
+            }
+        }
+    }
+    kept.push((rest, left))
+    let frame: Vec<bw.solid.V3> = [k.0 for k in kept]
+    if frame.len() == 1 {
+        let side = if rest.x.abs() < 0.6 { bw.solid.v3(1.0, 0.0, 0.0) } else { bw.solid.v3(0.0, 1.0, 0.0) }
+        frame.push(rest.cross(side).unit())
+    }
+    if frame.len() == 2 { frame.push(frame[0].cross(frame[1]).unit()) }
+    h.turned[node] = true
+    for k in 0..3u64 {
+        h.axes[at + k] = frame[k]
+        h.held[at + k] = k < kept.len()
+        h.given[at + k] = if k < kept.len() { kept[k].1 } else { 0.0 }
+    }
+}
+
+priv fn hold_all(mut h: Holds, node: u64, by: bw.solid.V3) -> () {
+    hold(mut h, node, bw.solid.v3(1.0, 0.0, 0.0), by.x)
+    hold(mut h, node, bw.solid.v3(0.0, 1.0, 0.0), by.y)
+    hold(mut h, node, bw.solid.v3(0.0, 0.0, 1.0), by.z)
+}
+
+/// The ways in which a piece can still move without bending, in words. Empty when the supports hold it.
+/// A held direction d at p stops the motion t + w × q unless d · t + (q × d) · w is zero, with q measured from the middle.
+priv fn loose_motions(m: ElementMesh, h: Holds, piece: u64) -> Vec<str> fails { bw.math.LinearError } {
+    let (middle, count) = (bw.solid.ORIGIN, 0.0f64)
+    for i in 0..m.nodes.len() {
+        if m.piece[i] != piece { continue }
+        middle = middle.add(m.nodes[i])
+        count += 1.0
+    }
+    middle = middle.scale(1.0 / count)
+    let reach: f64 = 0.0
+    for i in 0..m.nodes.len() { if m.piece[i] == piece { reach = std.f64.max(reach, m.nodes[i].sub(middle).length()) } }
+    let gram: Vec<f64> = Vec.filled(36, 0.0)
+    for i in 0..m.nodes.len() {
+        if m.piece[i] != piece { continue }
+        let q = m.nodes[i].sub(middle).scale(1.0 / reach)
+        for k in 0..3u64 {
+            if !h.held[3 * i + k] { continue }
+            let d = h.axes[3 * i + k]
+            let turn = q.cross(d)
+            let row = [d.x, d.y, d.z, turn.x, turn.y, turn.z]
+            for a in 0..6u64 { for b in 0..6u64 { gram[a * 6 + b] += row[a] * row[b] } }
+        }
+    }
+    let e = bw.math.symmetric_eigen(6, gram)?
+    // Free motions, and what they turn about, made square to one another.
+    let free: Vec<u64> = [k for k in 0..6u64 if e.values[k] <= 1e-10 * e.values[0]]
+    let turns: Vec<bw.solid.V3> = []
+    for k in free {
+        let w = bw.solid.v3(e.vectors[k * 6 + 3], e.vectors[k * 6 + 4], e.vectors[k * 6 + 5])
+        for t in turns { w = w.sub(t.scale(w.dot(t))) }
+        if w.length() > 1e-3 { turns.push(w.unit()) }
+    }
+    let out: Vec<str> = []
+    for (axis, name) in [(0u64, "x"), (1u64, "y"), (2u64, "z")] {
+        let share: f64 = 0.0
+        for k in free { share += e.vectors[k * 6 + axis] * e.vectors[k * 6 + axis] }
+        if share > 0.999 { out.push("slide along $name") }
+    }
+    for (axis, name) in [(bw.solid.v3(1.0, 0.0, 0.0), "x"), (bw.solid.v3(0.0, 1.0, 0.0), "y"), (bw.solid.v3(0.0, 0.0, 1.0), "z")] {
+        let share: f64 = 0.0
+        for t in turns { share += t.dot(axis) * t.dot(axis) }
+        if share > 0.999 { out.push("turn about $name") }
+    }
+    if out.is_empty() && !free.is_empty() { out.push("move in a slanted direction") }
+    out
+}

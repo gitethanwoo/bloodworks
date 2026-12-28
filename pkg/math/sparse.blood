@@ -1,0 +1,221 @@
+/// Large symmetric matrices that are mostly zero, and an iterative solver for them.
+namespace bw.math
+
+/// A symmetric matrix kept as its lower half in compressed rows: row `i` holds its columns in rising order, and the last of
+/// them is `i` itself. The unknowns come in blocks of `width`, for example three to a node.
+pub struct Sparse {
+    priv width: u64
+    priv start: Vec<u64>
+    priv col: Vec<u32>
+    priv value: Vec<f64>
+}
+
+@derive(Copy)
+pub struct PcgOptions {
+    /// Stop when the residual is this small a part of the right-hand side.
+    pub tol: f64 = 1e-10
+    /// Usually far fewer steps are needed than there are unknowns, but rounding can cost some extra on small systems.
+    pub max_steps: u64 = 20000
+}
+
+pub struct PcgResult {
+    pub x: Vec<f64>
+    pub steps: u64
+    /// Length of b - A x over the length of b, worked out afresh from the answer.
+    pub residual: f64
+}
+
+/// A zero matrix with room for every pair of blocks that meet in a group. `groups` lists the blocks of each group in turn,
+/// `per` to a group: the nodes of each finite element, for example.
+pub fn Sparse.linking(blocks: u64, width: u64, groups: [u64], per: u64) -> Sparse fails { LinearError } {
+    if blocks == 0 || width == 0 || per == 0 || groups.len() % per != 0 || blocks * width > 4_000_000_000 { fail .DimensionMismatch }
+    for g in groups { if g >= blocks { fail .DimensionMismatch } }
+    // Which groups is each block in?
+    let first: Vec<u64> = Vec.filled(blocks + 1, 0)
+    for g in groups { first[g + 1] += 1 }
+    for b in 0..blocks { first[b + 1] += first[b] }
+    let next = first.clone()
+    let member: Vec<u64> = Vec.filled(groups.len(), 0)
+    for i in 0..groups.len() {
+        let g = groups[i]
+        member[next[g]] = i / per
+        next[g] += 1
+    }
+    let out = Sparse { width, start: [0], col: [], value: [] }
+    // `mark[c] == b + 1` once block c is in the row of block b.
+    let mark: Vec<u64> = Vec.filled(blocks, 0)
+    let row: Vec<u64> = []
+    for b in 0..blocks {
+        row.clear()
+        row.push(b)
+        mark[b] = b + 1
+        for k in first[b]..first[b + 1] {
+            let at = member[k] * per
+            for c in groups[at..at + per] {
+                if c < b && mark[c] != b + 1 {
+                    mark[c] = b + 1
+                    row.push(c)
+                }
+            }
+        }
+        row.sort()
+        for r in 0..width {
+            for c in row {
+                let last = if c == b { r + 1 } else { width }
+                for w in 0..last { out.col.push((c * width + w).to_u32()) }
+            }
+            out.start.push(out.col.len())
+        }
+    }
+    out.value = Vec.filled(out.col.len(), 0.0)
+    out
+}
+
+pub fn Sparse.size(m: Sparse) -> u64 { m.start.len() - 1 }
+
+/// How many numbers are stored: the lower half with the diagonal.
+pub fn Sparse.stored(m: Sparse) -> u64 { m.value.len() }
+
+/// Where entry (row, col) of the lower half is stored.
+priv fn sparse_slot(m: Sparse, row: u64, col: u64) -> Option<u64> {
+    let lo = m.start[row]
+    let hi = m.start[row + 1]
+    let want = col.to_u32()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.col[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < m.start[row + 1] && m.col[lo] == want { .Some(lo) } else { .None }
+}
+
+/// Entry (row, col), which is also entry (col, row). Zero where nothing is stored.
+pub fn Sparse.at(m: Sparse, row: u64, col: u64) -> f64 {
+    let (r, c) = if row > col { (row, col) } else { (col, row) }
+    if sparse_slot(m, r, c) is .Some(k) { m.value[k] } else { 0.0 }
+}
+
+/// Adds a small full symmetric matrix that belongs to the blocks of `group`. `local` is row by row, in the order of `group`.
+pub fn Sparse.add_group(mut m: Sparse, group: [u64], local: [f64]) -> () fails { LinearError } {
+    let w = m.width
+    let side = group.len() * w
+    if local.len() != side * side { fail .DimensionMismatch }
+    for i in 0..group.len() {
+        for j in 0..group.len() {
+            let (bi, bj) = (group[i], group[j])
+            if bj > bi { continue }
+            if (bi + 1) * w >= m.start.len() { fail .DimensionMismatch }
+            let .Some(slot) = sparse_slot(m, bi * w, bj * w) else { fail .DimensionMismatch }
+            // The block's other rows hold the same blocks in the same order.
+            let offset = slot - m.start[bi * w]
+            for r in 0..w {
+                let to = m.start[bi * w + r] + offset
+                let from = (i * w + r) * side + j * w
+                let last = if bi == bj { r + 1 } else { w }
+                for c in 0..last { m.value[to + c] += local[from + c] }
+            }
+        }
+    }
+}
+
+/// y = A x.
+pub fn Sparse.times(m: Sparse, x: [f64], mut y: Vec<f64>) -> () {
+    let n = m.size()
+    y.clear()
+    for i in 0..n {
+        let xi = x[i]
+        let last = m.start[i + 1] - 1
+        let sum: f64 = m.value[last] * xi
+        for k in m.start[i]..last {
+            let c = m.col[k].to_u64()
+            let v = m.value[k]
+            sum += v * x[c]
+            y[c] += v * xi
+        }
+        y.push(sum)
+    }
+}
+
+/// z = r divided by an easy stand-in for A: one sweep forwards and one back (symmetric Gauss-Seidel).
+priv fn sweep(m: Sparse, r: [f64], mut z: Vec<f64>) -> () {
+    let n = m.size()
+    z.clear()
+    for i in 0..n {
+        let last = m.start[i + 1] - 1
+        let sum = r[i]
+        for k in m.start[i]..last { sum -= m.value[k] * z[m.col[k].to_u64()] }
+        z.push(sum / m.value[last])
+    }
+    for i in 0..n { z[i] *= m.value[m.start[i + 1] - 1] }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let last = m.start[i + 1] - 1
+        let zi = z[i] / m.value[last]
+        z[i] = zi
+        for k in m.start[i]..last { z[m.col[k].to_u64()] -= m.value[k] * zi }
+    }
+}
+
+/// The largest sum of absolute values in a row, which no stretch of the matrix exceeds.
+priv fn row_bound(m: Sparse) -> f64 {
+    let sums: Vec<f64> = Vec.filled(m.size(), 0.0)
+    for i in 0..m.size() {
+        for k in m.start[i]..m.start[i + 1] {
+            let c = m.col[k].to_u64()
+            let v = m.value[k].abs()
+            sums[i] += v
+            if c != i { sums[c] += v }
+        }
+    }
+    let most: f64 = 0.0
+    for s in sums { if s > most { most = s } }
+    most
+}
+
+/// Solves A x = b for a positive definite A by conjugate gradients. It stops when the residual is small enough, or as small as
+/// rounding lets it be, and that is judged on a residual worked out afresh, not on the running one, which drifts.
+/// Fails with `NonConvergent` when `max_steps` do not suffice, and with `SingularMatrix` when A shows that it is not positive
+/// definite. A singular A with a right-hand side that fits it can go unnoticed: rule that out before calling.
+pub fn Sparse.solve_pcg(m: Sparse, b: [f64], options: PcgOptions) -> PcgResult fails { LinearError } {
+    let n = m.size()
+    if b.len() != n { fail .DimensionMismatch }
+    for i in 0..n { if !(m.value[m.start[i + 1] - 1] > 0.0) { fail .SingularMatrix } }
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    let size = vec_dot(b, b).sqrt()
+    if size == 0.0 { return PcgResult { x, steps: 0, residual: 0.0 } }
+    if !(size < std.f64.INFINITY) { fail .DimensionMismatch }
+    let floor = 4.0 * std.f64.EPSILON * row_bound(m)
+
+    let r: Vec<f64> = Vec.with_capacity(n)
+    for v in b { r.push(v) }
+    let z: Vec<f64> = Vec.with_capacity(n)
+    let q: Vec<f64> = Vec.with_capacity(n)
+    sweep(m, r, mut z)
+    let p = z.clone()
+    let rz = vec_dot(r, z)
+    for step in 1..=options.max_steps {
+        m.times(p, mut q)
+        let curve = vec_dot(p, q)
+        if !(curve > 0.0) || !(rz > 0.0) { fail .SingularMatrix }
+        let alpha = rz / curve
+        for i in 0..n {
+            x[i] += alpha * p[i]
+            r[i] -= alpha * q[i]
+        }
+        let enough = std.f64.max(options.tol * size, floor * vec_dot(x, x).sqrt())
+        let afresh = vec_dot(r, r).sqrt() <= enough
+        if afresh {
+            m.times(x, mut q)
+            for i in 0..n { r[i] = b[i] - q[i] }
+            let left = vec_dot(r, r).sqrt()
+            if left <= enough { return PcgResult { x, steps: step, residual: left / size } }
+        }
+        sweep(m, r, mut z)
+        let rz_new = vec_dot(r, z)
+        // After a fresh residual the old direction no longer fits, so start again from here.
+        let beta = if afresh { 0.0 } else { rz_new / rz }
+        rz = rz_new
+        for i in 0..n { p[i] = z[i] + beta * p[i] }
+    }
+    fail .NonConvergent
+}
