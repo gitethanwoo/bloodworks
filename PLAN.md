@@ -91,9 +91,9 @@ app/<next> (robotic actuator & hardware benchmarks)
 - [ ] **Variable-radius fillets, variable chamfers,** and corners where outer and inner edges meet.
 - [ ] **Shell / offset-solid** operation (constant-thickness hollowing of arbitrary solids with open faces).
 - [x] **2D Geometric Constraint Solver (`bw.kin` / `bw.solid`):** Levenberg-Marquardt / L-BFGS-B solver for coincident, tangent, concentric, parallel, perpendicular, distance, and angle constraints (with under/over-constrained diagnostics).
-- [ ] **Multi-process DFM rulebooks (`bw.dfm`):**
+- [x] **Multi-process DFM rulebooks (`bw.dfm`):**
   - [x] **FDM/SLA/SLS:** overhangs, bridging spans, bed contact, min wall, clearance for print-in-place joints.
-  - [ ] **3-Axis CNC:** internal vertical corner radii vs. endmill diameter, deep pocket aspect ratio, tool accessibility / undercuts from setup directions (`+Z`, `-Z`, `±X`, `±Y`).
+  - [x] **3-Axis CNC:** internal vertical corner radii vs. endmill diameter, deep pocket aspect ratio, tool accessibility / undercuts from setup directions (`+Z`, `-Z`, `±X`, `±Y`).
   - [x] **Fastener & Bearing Standard Library:** ISO metric (`M2`–`M12`) clearance/tap/counterbore/countersink holes, heat-set insert bosses, standard radial bearings (`608`, `6806`, `6708`, etc.) with H7/g6 press & slip fit tolerances.
 - [x] **STEP AP242 reader (`bw.step`):** Round-trip import of STEP files (enabling off-the-shelf vendor models like motors/bearings AND automated STEP round-trip tests).
 

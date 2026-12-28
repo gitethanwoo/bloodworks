@@ -71,7 +71,8 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### Layer 5 — Manufacturing & DFM Analyzers (`pkg/dfm`, `bw.dfm`)
 - **Scope (implemented):** `check_print` for FDM, SLA and SLS, and `check_cnc` for three-axis milling. Each finding names the rule, the faces, a place, the value and its limit. `Report.unseen` says what could not be judged, and a report with any of that does not pass. `audit_for_print` is the older, shorter audit.
-- **Known fault:** on solids read from STEP, `check_cnc` reports walls parallel to the tool as out of reach, in thousands of pieces: their facets lean a little across a round wall. Solids made here are not affected.
+- **True surfaces:** the checks judge by the true surface of a face, or the patch of a free form, not by its facets. A solid read from STEP, whose facets run any way across a round, gets the same verdict as one made here. A free form without a patch is judged by its facets. `check_cnc` lists free forms in `Report.unseen`, because it does not look for rounded inner corners on them.
+- **One fault, one finding:** the same rule broken on the same faces in several places is one finding, with the number of places and the worst of them, or the total area for surface out of reach.
 - **Limits:** the tool is a line without thickness. Warping, clamping and tolerances are not looked at.
 - **Next:** five-axis milling, sheet metal, moulding with draft angles.
 - **Oracle:** Synthetic golden parts with known intentional defects and exact expected defect coordinates.
