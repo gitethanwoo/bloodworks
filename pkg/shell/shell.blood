@@ -1,2 +1,234 @@
 /// Hollowing a solid: walls of one thickness, open at the faces that are named.
+///
+///     let cup = bw.shell.hollow(part, open: ["block top"], wall: 2.0)?
+///
+/// The walls lie inside the solid, or around it with `outward`; then the solid itself becomes the room inside. Without open
+/// faces the hollow is closed. Every new face is named after the one it runs beside, `inside of "block +x side"` or `outside of
+/// "block +x side"`, and is a true surface of the same kind: later steps can use both.
+///
+/// How it works: the true faces of the solid (`bw.step.trace`) all move by the thickness of the wall, except for the open ones.
+/// The corners of the facets go to where the moved faces meet (`plan`, `aim`), and the net between them is mended on the way
+/// (`travel`). That gives the room inside as a solid of its own, which is cut out. Sharp edges stay sharp, so the wall is
+/// thicker than asked at an inner edge, and never thinner anywhere: that is measured on every result (`measure`).
+///
+/// An open face that its neighbour runs into smoothly has no edge to stop the wall at. The wall then ends square to it, in a face
+/// named `rim of "block top"`.
+///
+/// A rounding that the wall is thicker than is gone on the other side, where the walls beside it meet in a sharp edge. A boss that
+/// is too thin for a room of its own stays solid. A swept or wavy side goes straight on past its end where the walls beside it
+/// lie further out.
+///
+/// Refused, with the reason and the place: walls that meet or run into each other, faces that curve more tightly than the wall is
+/// thick without being gone altogether, corners that would come apart into several, a round opening without an outer edge all
+/// around it, and faces whose true shape is not known.
 namespace bw.shell
+
+pub struct Hollow {
+    /// The names of the faces to leave open. A face that is flush with a named one, and touches it, is one face with it.
+    pub open: Vec<str> = []
+    /// The thickness of the wall, in mm.
+    pub wall: f64
+    /// Puts the wall around the solid instead of inside it.
+    pub outward: bool = false
+    pub name: str = "shell"
+    /// How far the new facets may stray from the true shape, in mm.
+    pub tolerance: f64 = 0.01
+}
+
+pub fn hollow(s: bw.solid.Solid, o: Hollow) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if !(o.wall >= 0.01 && o.wall <= 1e5) { fail refused("${o.name}: wall must be from 0.01 to 100000 mm") }
+    if !(o.tolerance >= 1e-4 && o.tolerance <= 10.0) { fail refused("${o.name}: tolerance must be from 0.0001 to 10 mm") }
+    let health = s.inspect()
+    if !health.sound { fail refused("${o.name}: the solid to hollow is not sound") }
+    let brep = bw.step.trace(s)?
+    let open = opened(s, brep, o)?
+    let rough = roughness(s, brep)
+    let curved = for k in 0..open.len() { if open[k] && !(brep.faces[k].surface.kind is .Plane { .. }) { break true } } else { false }
+    // Past a curved opening the room goes on a little, so that no skin is left between two sets of facets.
+    let past: f64 = if curved { 4.0 * rough + 0.02 } else { 0.0 }
+    let what = o.name.clone()
+    let (body, room) = if o.outward {
+        let around = beside_all(s, brep, open, o, o.wall, 0.0, health)?
+        measured(around, s, brep, open, o, rough)?
+        (around, if curved { beside_all(s, brep, open, o, 0.0, past, health)? } else { s.clone() })
+    } else {
+        let inside = beside_all(s, brep, open, o, 0.0 - o.wall, past, health)?
+        measured(inside, s, brep, open, o, rough)?
+        (s.clone(), inside)
+    }
+    let cut = body.cut(room) catch {
+        bw.solid.Error.Empty => fail refused("$what: nothing is left of the walls")
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => fail stuck("$what: the room inside could not be cut out: $message")
+    }
+    pruned(cut, body.faces.len())
+}
+
+/// Which true faces are open.
+fn opened(s: bw.solid.Solid, brep: bw.step.Brep, o: Hollow) -> Vec<bool> fails { bw.solid.Error } {
+    let out = Vec.filled<bool>(brep.faces.len(), false)
+    for name in o.open {
+        let any = false
+        for k in 0..brep.faces.len() {
+            for t in brep.faces[k].facets {
+                if s.faces[s.face[t]].name == name {
+                    out[k] = true
+                    any = true
+                    break
+                }
+            }
+        }
+        if !any { fail refused("${o.name}: there is no face \"$name\" to leave open") }
+    }
+    if !out.contains(false) { fail refused("${o.name}: every face is open, so there is no wall") }
+    for k in 0..out.len() {
+        let f = brep.faces[k].surface.clone()
+        if f.kind is .Free && f.patch is .None { fail refused("${o.name}: the true shape of \"${f.name}\" is not known") }
+    }
+    out
+}
+
+/// How far the facets of a solid stray from its true faces.
+fn roughness(s: bw.solid.Solid, brep: bw.step.Brep) -> f64 {
+    let worst: f64 = 0.0
+    for f in brep.faces {
+        if f.surface.kind is .Plane { .. } { continue }
+        for t in f.facets {
+            let c = s.tris[t]
+            let (a, b, d) = (s.verts[c.a], s.verts[c.b], s.verts[c.c])
+            for p in [a, a.add(b).scale(0.5), b.add(d).scale(0.5), d.add(a).scale(0.5), a.add(b).add(d).scale(1.0 / 3.0)] {
+                worst = worst.max(bw.step.reading(f.surface, p).off.abs())
+            }
+        }
+    }
+    worst
+}
+
+/// The solid with its closed faces moved out by `shift`, or in when that is less than nothing, and its open faces by `past`.
+fn beside_all(
+    s: bw.solid.Solid, brep: bw.step.Brep, open: Vec<bool>, o: Hollow, shift: f64, past: f64, health: bw.solid.Health
+) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let sides: Vec<Side> = []
+    for k in 0..brep.faces.len() {
+        let f = brep.faces[k].clone()
+        sides.push(Side { surface: f.surface.clone(), hand: if f.flipped { -1.0 } else { 1.0 }, shift: if open[k] { past } else { shift }, open: open[k] })
+    }
+    let sheet = Sheet.of(s, brep)?
+    let names: Vec<str> = []
+    for k in 0..sides.len() {
+        let name = brep.faces[k].surface.name.clone()
+        names.push(if open[k] || shift == 0.0 { name } else if shift < 0.0 { "inside of \"$name\"" } else { "outside of \"$name\"" })
+    }
+    add_rims(mut sheet, mut sides, mut names, brep, shift, o.name)?
+    let m = Move.new(o.name, move sides, move sheet, o.tolerance)
+    m.check_inner_edges(past)?
+    m.plan()?
+    m.travel()?
+    m.refine()?
+    let out = m.solid(names)?
+    if out.tris.is_empty() { fail refused("${o.name}: the wall leaves no room inside; use a thinner wall") }
+    let got = out.inspect()
+    if got.sound && got.bodies == health.bodies && got.voids == health.voids { return out }
+    for f in got.flaws {
+        if f.kind == .Crossing || f.kind == .Folded {
+            fail refused("${o.name}: the walls of \"${out.faces[out.face[f.tri]].name}\" and \"${out.faces[out.face[f.other]].name}\" would run into each other near ${place(f.at)}; use a thinner wall")
+        }
+    }
+    let at = if got.flaws.is_empty() { "" } else { " near ${place(got.flaws[0].at)}" }
+    fail refused("${o.name}: the wall leaves no room inside$at; use a thinner wall")
+}
+
+/// A wall that stands on an opening from outside would lose its foot when the room goes on past it.
+fn Move.check_inner_edges(m: Move, past: f64) fails { bw.solid.Error } {
+    if past == 0.0 { return }
+    for r in m.runs {
+        for (f, g) in [(r.left, r.right), (r.right, r.left)] {
+            if !m.sides[f].open || m.sides[g].open || m.sides[f].surface.kind is .Plane { .. } { continue }
+            let k = (r.corners.len() - 1) / 2
+            let (a, b) = (m.sheet.at[r.corners[k]], m.sheet.at[r.corners[k + 1]])
+            let (p, way) = (a.add(b).scale(0.5), b.sub(a).unit())
+            let fold = m.sides[r.left].reading(p).way.cross(m.sides[r.right].reading(p).way).dot(way)
+            if fold <= SMOOTH { fail refused("${m.what}: \"${m.title(f)}\" cannot be open, because it is round and \"${m.title(g)}\" does not leave it at an outer edge near ${place(p)}") }
+        }
+    }
+}
+
+/// Gives the wall an end where an open flat face runs smoothly into a closed one: a strip that starts without width along the
+/// line where they touch, square to the open face.
+fn add_rims(mut sheet: Sheet, mut sides: Vec<Side>, mut names: Vec<str>, brep: bw.step.Brep, shift: f64, what: str) fails { bw.solid.Error } {
+    if shift == 0.0 { return }
+    let strip_of: Map<u64, u64> = Map.new()
+    let faces = brep.faces.len()
+    let first = sides.clone()
+    let seams: Vec<(u64, Vec<u64>)> = []
+    for e in brep.edges {
+        let h = e.sides[0]
+        let (one, other) = (sheet.label[h / 3], sheet.label[sheet.twin[h] / 3])
+        if first[one].open == first[other].open { continue }
+        let (f, g) = if first[one].open { (one, other) } else { (other, one) }
+        let (p, way) = e.spot(brep.corners[e.from], brep.corners[e.to], 0.5)
+        let (out_f, out_g) = (first[f].reading(p).way, first[g].reading(p).way)
+        if out_f.cross(out_g).length() > 5.0 * SMOOTH || out_f.dot(out_g) < 0.0 { continue }
+        // A rounding that the wall swallows leaves the sharp edge of the walls behind it, which ends at the opening by itself.
+        if is_swallowed(first[g]) { continue }
+        if !(first[f].surface.kind is .Plane { .. }) {
+            fail refused("$what: \"${names[f]}\" cannot be open, because it is round and runs smoothly into \"${first[g].surface.name}\" near ${place(p)}")
+        }
+        // Into the open face, square to the edge. `way` has the face of the first side on its left.
+        let into = out_f.cross(way).scale(if f == one { 1.0 } else { -1.0 }).unit()
+        // Seen from the moved skin, the strip faces away from the opening when the skin moved in, and into it when it moved out.
+        let out = into.scale(if shift < 0.0 { -1.0 } else { 1.0 })
+        let kind: bw.solid.SurfaceKind = match e.curve {
+            .Line => .Plane { normal: out, offset: out.dot(p) }
+            .Circle { centre, axis, radius } => .Cylinder { origin: centre, axis: axis.unit(), radius }
+            .Ellipse { .. } | .Spline { .. } => fail refused("$what: \"${first[f].surface.name}\" cannot be open, because it runs smoothly into \"${first[g].surface.name}\" along a curve that is not round, near ${place(p)}")
+        }
+        let surface = bw.solid.Surface { name: "rim of \"${first[f].surface.name}\"", kind }
+        let hand = if bw.step.reading(surface, p).way.dot(out) < 0.0 { -1.0 } else { 1.0 }
+        let number = sides.len()
+        sides.push(Side { surface, hand, shift: 0.0, open: false })
+        names.push("rim of \"${first[f].surface.name}\"")
+        let row: Vec<u64> = []
+        for x in e.sides {
+            for (a, b) in [(sheet.tail(x), sheet.head(x)), (sheet.head(x), sheet.tail(x))] { strip_of.insert(key(a, b), number) }
+            with(mut row, sheet.tail(x))
+            with(mut row, sheet.head(x))
+        }
+        seams.push((f, row))
+    }
+    let done: Set<u64> = Set.new()
+    let first_of: Map<u64, u64> = Map.new()
+    for (f, row) in seams {
+        for v in row {
+            if !done.insert(key(f, v)) { continue }
+            let old = first_of.clone()
+            let edged = false
+            let round: Vec<u64> = []
+            for h in sheet.fan(v) {
+                let g = sheet.label[h / 3]
+                if g < faces && !first[g].open && first[g].reading(sheet.at[v]).way.dot(first[f].reading(sheet.at[v]).way) > 1.0 - SMOOTH { with(mut round, g) }
+                let x = sheet.head(h)
+                let across = sheet.label[sheet.twin[h] / 3]
+                if g != across && (g == f || across == f) && strip_of.lookup(key(v, old.lookup(x) ?? x)) is .None { edged = true }
+            }
+            // The walls outside stand out past the open face. Where that ends at an edge as well, the room for the strip is on
+            // their side of the line, so they get the new corner and the open face keeps the old one.
+            let mine: Vec<u64> = if shift > 0.0 && edged { round } else { [f] }
+            let w = sheet.part(v, mine, { x, across => if across >= faces { across } else { strip_of.lookup(key(v, old.lookup(x) ?? x)) ?? across } })
+            let .Some(own) = w else { fail refused("$what: \"${names[f]}\" cannot be open, because it comes to one corner twice near ${place(sheet.at[v])}") }
+            first_of.insert(own, v)
+        }
+    }
+}
+
+/// Drops the faces of the room that no triangle uses any more.
+fn pruned(s: bw.solid.Solid, own: u64) -> bw.solid.Solid {
+    let used = Vec.filled<bool>(s.faces.len(), false)
+    for f in s.face { used[f] = true }
+    let number: Vec<u64> = []
+    let faces: Vec<bw.solid.Surface> = []
+    for k in 0..s.faces.len() {
+        number.push(faces.len())
+        if k < own || used[k] { faces.push(s.faces[k].clone()) }
+    }
+    bw.solid.Solid { verts: s.verts.clone(), tris: s.tris.clone(), face: [number[f] for f in s.face], faces }
+}

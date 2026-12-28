@@ -1,0 +1,129 @@
+/// Measures every result: no place of the new skin may be nearer to the old one than the wall is thick.
+namespace bw.shell
+
+/// Triangles sorted into boxes within boxes.
+struct Boxes { tris: Vec<[bw.solid.V3; 3]>, nodes: Vec<Bin> }
+
+/// `from` and `to` are the triangles inside. A box with few of them has no smaller ones.
+struct Bin { lo: bw.solid.V3, hi: bw.solid.V3, from: u64, to: u64, inner: Option<(u64, u64)> }
+
+fn Boxes.of(move tris: Vec<[bw.solid.V3; 3]>) -> Boxes {
+    let out = Boxes { tris, nodes: [] }
+    let n = out.tris.len()
+    let _ = out.build(0, n)
+    out
+}
+
+fn Boxes.build(mut b: Boxes, from: u64, to: u64) -> u64 {
+    let lo = bw.solid.v3(1e30, 1e30, 1e30)
+    let hi = bw.solid.v3(-1e30, -1e30, -1e30)
+    for i in from..to {
+        for p in b.tris[i] {
+            lo = bw.solid.v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z))
+            hi = bw.solid.v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z))
+        }
+    }
+    let me = b.nodes.len()
+    b.nodes.push(Bin { lo, hi, from, to, inner: .None })
+    if to - from > 6 {
+        let size = hi.sub(lo)
+        let way = if size.x >= size.y && size.x >= size.z { bw.solid.V3.X } else if size.y >= size.z { bw.solid.V3.Y } else { bw.solid.V3.Z }
+        let part: Vec<[bw.solid.V3; 3]> = [b.tris[i] for i in from..to]
+        part.sort_by { p, q =>
+            let (x, y) = (p[0].add(p[1]).add(p[2]).dot(way), q[0].add(q[1]).add(q[2]).dot(way))
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        for i in 0..part.len() { b.tris[from + i] = part[i] }
+        let mid = (from + to) / 2
+        let one = b.build(from, mid)
+        let two = b.build(mid, to)
+        b.nodes[me].inner = .Some((one, two))
+    }
+    me
+}
+
+/// The distance to the nearest triangle, as far as `limit`: nothing when all are further away.
+fn Boxes.within(b: Boxes, p: bw.solid.V3, limit: f64) -> Option<f64> {
+    let best = limit
+    let found = false
+    let todo: Vec<u64> = [0]
+    while !todo.is_empty() {
+        let k = todo.pop() ?? 0
+        let n = b.nodes[k].clone()
+        let out = bw.solid.v3((n.lo.x - p.x).max(p.x - n.hi.x).max(0.0), (n.lo.y - p.y).max(p.y - n.hi.y).max(0.0), (n.lo.z - p.z).max(p.z - n.hi.z).max(0.0))
+        if out.length() >= best { continue }
+        if n.inner is .Some((one, two)) {
+            todo.push(one)
+            todo.push(two)
+            continue
+        }
+        for i in n.from..n.to {
+            let t = b.tris[i]
+            let far = gap(p, t[0], t[1], t[2])
+            if far < best {
+                best = far
+                found = true
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+/// How far a point is from a triangle.
+fn gap(p: bw.solid.V3, a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3) -> f64 {
+    let n = b.sub(a).cross(c.sub(a)).unit()
+    // A line has no inside.
+    let inside = n.length() > 0.5
+    let near: f64 = 1e300
+    for (q, r) in [(a, b), (b, c), (c, a)] {
+        if n.cross(r.sub(q)).dot(p.sub(q)) < 0.0 { inside = false }
+        let d = r.sub(q)
+        let f = (p.sub(q).dot(d) / d.dot(d).max(1e-300)).clamp(0.0, 1.0)
+        near = near.min(p.sub(q.add(d.scale(f))).length())
+    }
+    if inside { n.dot(p.sub(a)).abs() } else { near }
+}
+
+/// Refuses a new skin that comes too near to the closed faces of the old one. The wall ends at an opening, so where the nearest
+/// place is the edge of one, there is nothing to measure.
+fn measured(made: bw.solid.Solid, s: bw.solid.Solid, brep: bw.step.Brep, open: Vec<bool>, o: Hollow, rough: f64) fails { bw.solid.Error } {
+    let skin: Vec<[bw.solid.V3; 3]> = []
+    for k in 0..brep.faces.len() {
+        if open[k] { continue }
+        for t in brep.faces[k].facets { skin.push([s.verts[s.tris[t].a], s.verts[s.tris[t].b], s.verts[s.tris[t].c]]) }
+    }
+    let boxes = Boxes.of(move skin)
+    let ends: Vec<[bw.solid.V3; 3]> = []
+    let around: Set<u64> = Set.new()
+    for k in 0..brep.faces.len() {
+        if !open[k] { continue }
+        for t in brep.faces[k].facets { for (a, b) in corners_of(s.tris[t]) { let _ = around.insert(key(a, b)) } }
+    }
+    for k in 0..brep.faces.len() {
+        if !open[k] { continue }
+        for t in brep.faces[k].facets {
+            for (a, b) in corners_of(s.tris[t]) { if !around.contains(key(b, a)) { ends.push([s.verts[a], s.verts[b], s.verts[b]]) } }
+        }
+    }
+    let gates = Boxes.of(move ends)
+    let least = o.wall - rough - 1.2 * o.tolerance - 1e-6
+    for t in 0..made.tris.len() {
+        let f = made.faces[made.face[t]].name.clone()
+        if !f.starts_with("inside of ") && !f.starts_with("outside of ") { continue }
+        let c = made.tris[t]
+        let (a, b, d) = (made.verts[c.a], made.verts[c.b], made.verts[c.c])
+        for p in [a, b, d, a.add(b).scale(0.5), b.add(d).scale(0.5), d.add(a).scale(0.5), a.add(b).add(d).scale(1.0 / 3.0)] {
+            let .Some(far) = boxes.within(p, least) else { continue }
+            if gates.within(p, far + rough + 1e-9) is .Some(_) { continue }
+            fail refused("${o.name}: the wall would be only ${thick(far)} mm thick at \"$f\" near ${place(p)}; use a thinner wall")
+        }
+    }
+}
+
+fn corners_of(t: bw.solid.Tri) -> [(u64, u64); 3] { [(t.a, t.b), (t.b, t.c), (t.c, t.a)] }
+
+fn thick(x: f64) -> str {
+    let s = ""
+    s.push_f64_trimmed(x, 3)
+    s
+}
