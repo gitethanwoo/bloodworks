@@ -10,6 +10,7 @@
 - **Moment / Torque:** `N·mm` (`n_mm`)
 - **Stress / Modulus:** Megapascals (`MPa` = `N/mm²`, `mpa`)
 - **Density:** `kg/m³` (`kg_m3`)
+- **Flow** — dynamic viscosity in Pa·s (`viscosity_pa_s`), pressure in Pa (`pa`), pressure drop per metre in Pa/m (`gradient_pa_m`), velocity in m/s (`m_s`), flow rate in m³/s (`flow_m3_s`)
 - **Mass:** grams (`g`, `grams`)
 - **Angles:** radians (`rad`) in solvers; degrees (`deg`) explicitly suffixed in DFM options
 
@@ -88,6 +89,10 @@
 - `JointForce` — What one `Bond` carries
 - `Spot` — Part of a face, for a load or support: circle, ring or box
 - `Suspect` — Why a peak stress cannot be trusted
+- `Fluid` — Constant density and dynamic viscosity of one Newtonian fluid
+- `DuctStudy`, `DuctResult` — A straight cross section, pressure drop and length, and the axial speeds and flow rate they give
+- `PlaneStudy`, `PlaneResult` — A grid of square cells and its `Drive`, and the settled velocity and pressure fields
+- `Drive` — A moving lid on a cavity or a pressure drop per metre along a periodic channel
 
 ## Closed Suffixes & Style Laws
 - **`Spec`** — Input geometry/design definition (`LBracketSpec`)

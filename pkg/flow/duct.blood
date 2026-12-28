@@ -1,0 +1,140 @@
+/// Steady flow along a straight duct with a constant cross section.
+namespace bw.flow
+
+/// A rectangular cross section in mm. A blocked cell is a solid running the full length of the duct.
+pub struct DuctStudy {
+    pub fluid: Fluid
+    pub width_mm: f64
+    pub height_mm: f64
+    pub length_mm: f64
+    /// Inlet pressure minus outlet pressure in Pa, zero or positive.
+    pub drop_pa: f64
+    /// At least two cells on each axis, at most 1,048,576 cells in all.
+    pub nx: u64 = 32
+    pub ny: u64 = 32
+    /// Empty for an open rectangle. Otherwise one flag per cell at y * nx + x, true in solid.
+    pub blocked: Vec<bool> = []
+    /// Requested relative residual of the discrete equations, between zero and one.
+    pub tol: f64 = 1e-9
+    /// Iteration budget from 1 through 100,000.
+    pub max_steps: u64 = 20000
+}
+
+/// Axial velocity at cell centres and its integral over the open area.
+pub struct DuctResult {
+    /// In the same row order as the mask, zero inside solid.
+    pub speed_m_s: Vec<f64>
+    pub mean_m_s: f64
+    pub peak_m_s: f64
+    pub flow_m3_s: f64
+    /// Four times the open area divided by wetted perimeter. Mask edges follow the cell faces.
+    pub hydraulic_mm: f64
+    /// Based on mean speed and hydraulic diameter across all open cells.
+    pub reynolds: f64
+    pub steps: u64
+    /// Relative L2 residual of the linear system, zero for a fluid at rest.
+    pub residual: f64
+}
+
+priv fn check_duct(s: DuctStudy) -> () fails { Error } {
+    if !valid_fluid(s.fluid) { fail .InvalidFluid }
+    if s.nx < 2 || s.ny < 2 || s.nx > 1_048_576 / s.ny { fail .InvalidGrid }
+    if !s.width_mm.is_finite() || !s.height_mm.is_finite() || !s.length_mm.is_finite() ||
+        s.width_mm <= 0.0 || s.height_mm <= 0.0 || s.length_mm <= 0.0 { fail .InvalidGrid }
+    if !s.drop_pa.is_finite() || s.drop_pa < 0.0 { fail .InvalidDrive }
+    if s.blocked.len() != 0 && s.blocked.len() != s.nx * s.ny { fail .InvalidMask }
+    if !(s.tol > 0.0 && s.tol < 1.0) || s.max_steps == 0 || s.max_steps > 100_000 { fail .InvalidLimit }
+}
+
+priv fn open_cell(s: DuctStudy, i: u64) -> bool {
+    s.blocked.len() == 0 || !s.blocked[i]
+}
+
+/// Each link carries equal and opposite viscous fluxes. A wall lies half a cell away,
+/// so it adds twice the conductance of a link to the diagonal and no neighbour term.
+/// Give each solid its own equation u = 0, keeping matrix rows in the order of the grid.
+priv fn duct_system(s: DuctStudy, dx: f64, dy: f64) -> (bw.math.Sparse, f64, u64) fails { Error } {
+    let cells = s.nx * s.ny
+    let links: Vec<u64> = []
+    let wall: Vec<f64> = Vec.filled(cells, 1.0)
+    let perimeter: f64 = 0.0
+    let count: u64 = 0
+    let wx = dy / dx
+    let wy = dx / dy
+    for i in 0..cells {
+        if !open_cell(s, i) { continue }
+        count += 1
+        let x = i % s.nx
+        let sides: f64 = 0.0
+        let ends: f64 = 0.0
+        if x == 0 || !open_cell(s, i - 1) { sides += 1.0 }
+        if i < s.nx || !open_cell(s, i - s.nx) { ends += 1.0 }
+        if x + 1 == s.nx || !open_cell(s, i + 1) { sides += 1.0 } else {
+            links.push(i)
+            links.push(i + 1)
+        }
+        if i + s.nx >= cells || !open_cell(s, i + s.nx) { ends += 1.0 } else {
+            links.push(i)
+            links.push(i + s.nx)
+        }
+        wall[i] = 2.0 * (sides * wx + ends * wy)
+        perimeter += sides * dy + ends * dx
+    }
+    if count == 0 { fail .InvalidMask }
+    let a = bw.math.Sparse.linking(cells, 1, links, 2) catch { _ => fail Error.Unstable }
+    for j in 0..links.len() / 2 {
+        let pair = links[2 * j..2 * j + 2]
+        let w = if pair[1] == pair[0] + 1 { wx } else { wy }
+        a.add_group(pair, [w, -w, -w, w]) catch { _ => fail Error.Unstable }
+    }
+    for i in 0..cells {
+        if wall[i] > 0.0 { a.add_group([i], [wall[i]]) catch { _ => fail Error.Unstable } }
+    }
+    (a, perimeter, count)
+}
+
+/// Solve fully developed laminar flow with no slip at all walls by finite volumes.
+/// Each open cell satisfies -Laplacian(u) = pressure drop / (viscosity * length).
+/// This assumes constant density and no entrance losses. Check the Reynolds number and
+/// repeat on a finer grid before relying on the result, especially for thin passages.
+pub fn solve_duct(study: DuctStudy) -> DuctResult fails { Error } {
+    check_duct(study)?
+    let dx = study.width_mm * 0.001 / study.nx.to_f64()
+    let dy = study.height_mm * 0.001 / study.ny.to_f64()
+    let area = dx * dy
+    if !(area > 0.0) || !area.is_finite() || !(4.0 * (dx / dy + dy / dx)).is_finite() { fail .InvalidGrid }
+    // Solve for unit forcing first so the residual remains meaningful at very small pressure drops.
+    let scale = study.drop_pa * area / (study.length_mm * 0.001 * study.fluid.viscosity_pa_s)
+    if !scale.is_finite() || (study.drop_pa > 0.0 && scale <= 0.0) { fail .Unstable }
+    let (a, perimeter, count) = duct_system(study, dx, dy)?
+    let hydraulic = 4.0 * area * count.to_f64() / perimeter
+    if !(hydraulic > 0.0) || !(hydraulic * 1000.0).is_finite() { fail .Unstable }
+    let rhs: Vec<f64> = Vec.filled(a.size(), 0.0)
+    if study.drop_pa > 0.0 {
+        for i in 0..a.size() { if open_cell(study, i) { rhs[i] = 1.0 } }
+    }
+    let options = bw.math.PcgOptions { tol: study.tol, max_steps: study.max_steps }
+    let got = a.solve_pcg(rhs, options) catch {
+        bw.math.LinearError.NonConvergent => fail Error.Unconverged
+        _ => fail Error.Unstable
+    }
+    if !got.residual.is_finite() { fail .Unstable }
+    if got.residual > study.tol { fail .Unconverged }
+    let sum: f64 = 0.0
+    let peak: f64 = 0.0
+    for i in 0..got.x.len() {
+        let speed = got.x[i] * scale
+        if !speed.is_finite() || speed < 0.0 { fail .Unstable }
+        got.x[i] = speed
+        sum += speed
+        if speed > peak { peak = speed }
+    }
+    let flow = sum * area
+    let mean = sum / count.to_f64()
+    let reynolds = mean * hydraulic * study.fluid.density_kg_m3 / study.fluid.viscosity_pa_s
+    if !flow.is_finite() || !reynolds.is_finite() || (study.drop_pa > 0.0 && flow == 0.0) { fail .Unstable }
+    DuctResult {
+        speed_m_s: got.x, mean_m_s: mean, peak_m_s: peak, flow_m3_s: flow,
+        hydraulic_mm: hydraulic * 1000.0, reynolds, steps: got.steps, residual: got.residual
+    }
+}

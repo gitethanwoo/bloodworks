@@ -104,6 +104,12 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Next:** modal frequencies, steady-state thermal.
 - **Oracle:** **Roark's & NAFEMS benchmarks** (cantilever beam tip deflection & root stress `< 1e-9` for beam FEM, `< 2%` for 3D tet FEM vs. NAFEMS LE1/LE10). The LE10 result depends on how the mesh is graded: the test's mesh is within 1 %, others tried were still 2 to 3 % off at 34,000 unknowns.
 
+### Layer 6 — Laminar flow (`pkg/flow`, `bw.flow`)
+
+The pure flow kernel depends only on `bw.math`. `solve_duct` solves the axial momentum equation over the cross section of a uniform straight duct by finite volumes and conjugate gradients. `solve_plane` advances a D2Q9 lattice Boltzmann model from rest until the velocity change settles in two successive windows. It accepts a moving lid on a closed cavity or a constant pressure gradient along a periodic channel. Both solvers accept solid cell masks.
+
+The [verification cases](docs/flow-references.md) check pressure-driven flow, recirculation, resolution and conservation. CLI summaries include the residual and Reynolds number. Only `--field` emits cell arrays. A solve that exhausts its budget returns an error. These cases exclude three-dimensional rotating machinery, turbulent flow, interfaces between fluids, acoustics and heat transfer.
+
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.
 - **Questions about any STEP file (`app/bw`):** `inspect`, `pick`, `verify`, `compare` and `draw` read our files and foreign ones. `verify` never says CLEAN when a check could not run. Exit codes: 0 good, 1 faults or differences, 2 called wrongly, 3 something could not be checked, 4 bad file. `inspect` weighs by the true faces and says so where it could not. `catalog` finds calls by plain words in a list made from the source (`bw index`), which a test holds against the code; materials and standard parts are asked of the engine itself.

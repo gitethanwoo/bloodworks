@@ -1,0 +1,87 @@
+/// Independent analytic and numerical benchmarks. Sources and conventions in docs/flow-references.md.
+namespace bw.flow
+
+// Compare against the parabola at every cell centre. Divide by the analytic peak so
+// small speeds next to a wall and the zero transverse velocity have a useful scale.
+priv fn channel_error(r: PlaneResult, ny: u64, peak: f64) -> f64 {
+    let worst: f64 = 0.0
+    for y in 0..ny {
+        let f = (y.to_f64() + 0.5) / ny.to_f64()
+        let want = 4.0 * f * (1.0 - f)
+        for x in 0..4u64 {
+            let i = y * 4 + x
+            worst = worst.max((r.u_m_s[i] / peak - want).abs())
+            worst = worst.max((r.v_m_s[i] / peak).abs())
+        }
+    }
+    worst
+}
+
+test "plane Poiseuille velocity and flux converge for air and water in opposite directions" {
+    // Full gap h = 2 mm. G = +0.5 Pa/m for air and −1 Pa/m for water.
+    // From Caltech Bib10–13, peak = G h²/(8 μ), flux per span = G h³/(12 μ).
+    for (fluid, gradient, peak) in [(air(), 0.5f64, 0.0138121546961326f64), (water(), -1.0, -0.000499001996008)] {
+        let study = PlaneStudy { fluid, nx: 4, ny: 12, height_mm: 2.0, drive: .Channel { gradient_pa_m: gradient } }
+        let coarse = solve_plane(study)?
+        let fine = solve_plane(PlaneStudy { ny: 24, ..study })?
+        let err = channel_error(fine, 24, peak)
+        assert err < 0.005 && err < 0.5 * channel_error(coarse, 12, peak)
+        let flow = 0.002 * (2.0 / 3.0) * peak
+        let flux_err = (0.002 * fine.mean_u_m_s / flow - 1.0).abs()
+        assert flux_err < 0.005 && flux_err < 0.5 * (0.002 * coarse.mean_u_m_s / flow - 1.0).abs()
+        for v in fine.v_m_s { assert v.abs() < peak.abs() * 1e-8 }
+        assert (fine.peak_m_s / peak.abs() - 1.0).abs() < 0.005
+        assert fine.mass_drift < 1e-9 && fine.residual <= 1e-6
+    }
+}
+
+// Bilinear interpolation on the unit square at interior points. The first sample
+// lies half a cell inside the boundary on each axis.
+priv fn cavity_sample(values: Vec<f64>, n: u64, x: f64, y: f64) -> f64 {
+    let col = n.to_f64() * x - 0.5
+    let row = n.to_f64() * y - 0.5
+    let i = row.floor().to_u64() * n + col.floor().to_u64()
+    let (a, b) = (col - col.floor(), row - row.floor())
+    let low = values[i] * (1.0 - a) + values[i + 1] * a
+    let high = values[i + n] * (1.0 - a) + values[i + n + 1] * a
+    low * (1.0 - b) + high * b
+}
+
+priv fn cavity_errors(r: PlaneResult, n: u64, speed: f64) -> (f64, f64) {
+    // Ghia et al., Tables I and II. Each row gives y, u/U at x = 1/2 and x, v/U at y = 1/2.
+    let profiles: Vec<(f64, f64, f64, f64)> = [
+        (0.1719, -0.10150, 0.0938, 0.12317)
+        (0.2813, -0.15662, 0.1563, 0.16077)
+        (0.4531, -0.21090, 0.2344, 0.17527)
+        (0.5000, -0.20581, 0.5000, 0.05454)
+        (0.6172, -0.13641, 0.8047, -0.24533)
+        (0.7344,  0.00332, 0.8594, -0.22445)
+        (0.8516,  0.23151, 0.9063, -0.16914)
+    ]
+    let worst: f64 = 0.0
+    for (y, u, x, v) in profiles {
+        worst = worst.max((cavity_sample(r.u_m_s, n, 0.5, y) / speed - u).abs())
+        worst = worst.max((cavity_sample(r.v_m_s, n, x, 0.5) / speed - v).abs())
+    }
+    // Botella and Peyret, Table 2. Reflect x and negate u for a rightward lid.
+    let u = (cavity_sample(r.u_m_s, n, 0.5, 0.4581) / speed + 0.2140424).abs()
+    let left = (cavity_sample(r.v_m_s, n, 0.2370, 0.5) / speed - 0.1795728).abs()
+    let right = (cavity_sample(r.v_m_s, n, 0.8104, 0.5) / speed + 0.2538030).abs()
+    (worst, u.max(left).max(right))
+}
+
+test "plane lid at Re 100 matches Ghia and approaches the spectral reference on refinement" {
+    let fluid = water()
+    let speed = 100.0 * fluid.viscosity_pa_s / (fluid.density_kg_m3 * 0.01)
+    let study = PlaneStudy { fluid, nx: 32, ny: 32, height_mm: 10.0, drive: .Lid { speed_m_s: speed } }
+    let coarse = solve_plane(study)?
+    assert (try solve_plane(PlaneStudy { max_steps: 64, blocked: [], ..study })) is .Err(.Unconverged)
+    let fine = solve_plane(PlaneStudy { nx: 48, ny: 48, ..study })?
+    assert (fine.reynolds - 100.0).abs() < 1e-9
+    assert coarse.mass_drift < 1e-9 && coarse.residual <= 1e-6 && coarse.mach < 0.1
+    assert fine.mass_drift < 1e-9 && fine.residual <= 1e-6 && fine.mach < 0.1
+    let (ghia, spectral) = cavity_errors(coarse, 32, speed)
+    let (ghia_fine, spectral_fine) = cavity_errors(fine, 48, speed)
+    assert ghia < 0.02 && spectral < 0.02
+    assert ghia_fine < 0.01 && spectral_fine < spectral && spectral_fine < 0.012
+}

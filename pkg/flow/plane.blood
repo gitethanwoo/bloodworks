@@ -1,0 +1,258 @@
+/// Steady, single-phase flow on a plane. Uses the low-Mach limit of D2Q9 lattice Boltzmann.
+namespace bw.flow
+
+/// Positive drive is to the right. Both cases have no slip at stationary solid boundaries.
+@derive(Copy, Show)
+pub enum Drive {
+    /// Closed cavity. Only the top wall moves.
+    Lid { speed_m_s: f64 }
+    /// Repeating channel. The pressure drop per metre is imposed as a uniform force.
+    Channel { gradient_pa_m: f64 }
+}
+
+/// Square cells. Height covers all rows, width is height times nx / ny. Row zero is at the bottom.
+pub struct PlaneStudy {
+    pub fluid: Fluid
+    pub nx: u64
+    pub ny: u64
+    pub height_mm: f64
+    pub drive: Drive
+    /// Empty or nx * ny entries. True at stationary solids. Index from the bottom left by y * nx + x.
+    pub blocked: Vec<bool> = []
+    /// Required change in velocity divided by peak speed over 32 steps, twice in succession.
+    pub tol: f64 = 1e-6
+    pub max_steps: u64 = 50000
+}
+
+/// Velocities at cell centres, to the right and up. All fields have the mask's order and are zero inside solids.
+pub struct PlaneResult {
+    pub u_m_s: Vec<f64>
+    pub v_m_s: Vec<f64>
+    /// Relative to the fluid mean. For a channel this is the periodic part, excluding the imposed linear pressure drop.
+    pub pressure_pa: Vec<f64>
+    pub peak_m_s: f64
+    /// Mean horizontal velocity over fluid cells only.
+    pub mean_u_m_s: f64
+    /// Based on height and absolute lid speed or the empty channel's peak speed.
+    pub reynolds: f64
+    pub steps: u64
+    /// Largest change in the velocity vector over the last 32 steps divided by peak speed.
+    pub residual: f64
+    /// Absolute fractional change of total mass.
+    pub mass_drift: f64
+    /// Peak lattice Mach number at the final step. This measures numerical compressibility.
+    pub mach: f64
+    /// Seconds per lattice step.
+    pub dt_s: f64
+    /// BGK relaxation time in lattice steps.
+    pub tau: f64
+}
+
+@derive(Copy)
+priv struct Scale {
+    dt: f64, speed: f64, force: f64, lid: f64, tau: f64, reynolds: f64
+}
+
+priv fn scaling(s: PlaneStudy) -> Scale fails { Error } {
+    if !valid_fluid(s.fluid) { fail .InvalidFluid }
+    if s.nx < 4 || s.ny < 4 || s.nx > 512 || s.ny > 512 { fail .InvalidGrid }
+    if s.blocked.len() != 0 && s.blocked.len() != s.nx * s.ny { fail .InvalidMask }
+    if !(s.tol > 0.0 && s.tol < 1.0) || s.max_steps == 0 || s.max_steps > 1_000_000 { fail .InvalidLimit }
+    let h = s.height_mm * 0.001
+    let dx = h / s.ny.to_f64()
+    if !(dx > 0.0 && dx.is_finite()) { fail .InvalidGrid }
+    let rho = s.fluid.density_kg_m3
+    let nu = s.fluid.viscosity_pa_s / rho
+    let (lid, gradient): (f64, f64) = match s.drive {
+        .Lid { speed_m_s } => (speed_m_s, 0.0)
+        .Channel { gradient_pa_m } => (0.0, gradient_pa_m)
+    }
+    if !lid.is_finite() || !gradient.is_finite() { fail .InvalidDrive }
+    // Use the empty passage to set the time scale, never as a solution or an initial profile.
+    let reference = lid.abs() + gradient.abs() * h * h / (8.0 * s.fluid.viscosity_pa_s)
+    // A moving lid meets a stationary wall at the corners. Limit lattice viscosity there
+    // to reduce the density jump at the change of wall speed, especially at low Re.
+    let factor: f64 = if s.drive is .Lid { .. } { 24.0 } else { 6.0 }
+    let speed = std.f64.max(factor * nu / dx, reference / 0.045)
+    let dt = dx / speed
+    let tau = 0.5 + 3.0 * nu / (dx * speed)
+    let force = gradient / rho * dt / speed
+    let re = reference * h / nu
+    if !(tau >= 0.52 && tau <= 1.001 && dt > 0.0 && dt.is_finite() && re.is_finite() && force.is_finite()) { fail .Unstable }
+    if !(rho * speed * speed > 0.0 && (rho * speed * speed).is_finite()) { fail .Unstable }
+    // Collision adds the drive to populations of order one. A change below roundoff
+    // can leave them unchanged and produce a spurious zero residual. Keep guard digits.
+    if (gradient != 0.0 && force.abs() < 1e-12) || (lid != 0.0 && lid.abs() / speed < 1e-12) { fail .InvalidDrive }
+    Scale { dt, speed, force, lid: lid / speed, tau, reynolds: re }
+}
+
+// Each outgoing population has exactly one destination. Missing links reflect into the opposite slot of
+// their own cell. A diagonal cannot connect two pockets of fluid whose only contact is a corner.
+@derive(Copy)
+priv struct Links {
+    e: u64, n: u64, w: u64, s: u64, ne: u64, nw: u64, sw: u64, se: u64
+}
+
+priv fn wall(s: PlaneStudy, i: u64) -> bool { !s.blocked.is_empty() && s.blocked[i] }
+
+priv fn routes(s: PlaneStudy) -> Vec<Links> fails { Error } {
+    let periodic = s.drive is .Channel { .. }
+    let links: Vec<Links> = []
+    let cells = s.nx * s.ny
+    for i in 0..cells {
+        if wall(s, i) { continue }
+        let east = i % s.nx + 1 == s.nx
+        let west = i % s.nx == 0
+        let e = if east { i + 1 - s.nx } else { i + 1 }
+        let w = if west { i + s.nx - 1 } else { i - 1 }
+        let right = !periodic && east
+        let left = !periodic && west
+        let top = i + s.nx >= cells
+        let bottom = i < s.nx
+        let be = right || wall(s, e)
+        let bwall = left || wall(s, w)
+        let bn = top || wall(s, i + s.nx)
+        let bs = bottom || wall(s, i - s.nx)
+        let b = i * 9
+        links.push(Links {
+            e: if be { b + 3 } else { e * 9 + 1 }
+            n: if bn { b + 4 } else { (i + s.nx) * 9 + 2 }
+            w: if bwall { b + 1 } else { w * 9 + 3 }
+            s: if bs { b + 2 } else { (i - s.nx) * 9 + 4 }
+            ne: if top || right || (bn && be) || wall(s, e + s.nx) { b + 7 } else { (e + s.nx) * 9 + 5 }
+            nw: if top || left || (bn && bwall) || wall(s, w + s.nx) { b + 8 } else { (w + s.nx) * 9 + 6 }
+            sw: if bottom || left || (bs && bwall) || wall(s, w - s.nx) { b + 5 } else { (w - s.nx) * 9 + 7 }
+            se: if bottom || right || (bs && be) || wall(s, e - s.nx) { b + 6 } else { (e - s.nx) * 9 + 8 }
+        })
+    }
+    if links.is_empty() { fail .InvalidMask }
+    links
+}
+
+// Population order is rest, E N W S NE NW SW SE. Guo's half-force shift is needed
+// both here and when the same velocities are returned to the caller.
+@derive(Copy)
+priv struct State { density: f64, u: f64, v: f64 }
+
+priv fn state(f: [f64], b: u64, force: f64) -> State {
+    let right = f[b + 1] + f[b + 5] + f[b + 8]
+    let left = f[b + 3] + f[b + 6] + f[b + 7]
+    let density = f[b] + right + left + f[b + 2] + f[b + 4]
+    let up = f[b + 2] + f[b + 5] + f[b + 6]
+    let down = f[b + 4] + f[b + 7] + f[b + 8]
+    State { density, u: (right - left + force * 0.5) / density, v: (up - down) / density }
+}
+
+// Equilibrium and the x-directed Guo source, expanded once into a quadratic in c_i dot u.
+// The x-independent part of the source is already included in base.
+priv fn relax(old: f64, keep: f64, weight: f64, base: f64, slope: f64, dot: f64, push: f64) -> f64 {
+    keep * old + weight * (base + dot * slope * (1.0 + 1.5 * dot) + push * (3.0 + 9.0 * dot))
+}
+
+priv fn advance(f: [f64], mut next: Vec<f64>, sites: [u64], links: [Links], top: u64, units: Scale) -> () fails { Error } {
+    let omega = 1.0 / units.tau
+    let keep = 1.0 - omega
+    let push = (1.0 - omega * 0.5) * units.force
+    for k in 0..sites.len() {
+        let i = sites[k]
+        let b = i * 9
+        let link = links[k]
+        let p = state(f, b, units.force)
+        let u = p.u
+        let v = p.v
+        let speed_sq = u * u + v * v
+        if !(p.density > 0.95 && p.density < 1.05 && speed_sq * 3.0 < 0.01) { fail .Unstable }
+        let base = omega * p.density * (1.0 - 1.5 * speed_sq) - 3.0 * u * push
+        let slope = 3.0 * omega * p.density
+        // The lid owns both upward diagonals even at a corner. Their mass corrections cancel.
+        let wall_shift = if i >= top { p.density * units.lid / 6.0 } else { 0.0 }
+        next[b] = keep * f[b] + (4.0 / 9.0) * base
+        next[link.e] = relax(f[b + 1], keep, 1.0 / 9.0, base, slope, u, push)
+        next[link.n] = relax(f[b + 2], keep, 1.0 / 9.0, base, slope, v, 0.0)
+        next[link.w] = relax(f[b + 3], keep, 1.0 / 9.0, base, slope, -u, -push)
+        next[link.s] = relax(f[b + 4], keep, 1.0 / 9.0, base, slope, -v, 0.0)
+        next[link.ne] = relax(f[b + 5], keep, 1.0 / 36.0, base, slope, u + v, push) - wall_shift
+        next[link.nw] = relax(f[b + 6], keep, 1.0 / 36.0, base, slope, v - u, -push) + wall_shift
+        next[link.sw] = relax(f[b + 7], keep, 1.0 / 36.0, base, slope, -u - v, -push)
+        next[link.se] = relax(f[b + 8], keep, 1.0 / 36.0, base, slope, u - v, push)
+    }
+}
+
+priv fn resting(cells: u64, sites: [u64]) -> Vec<f64> {
+    let f: Vec<f64> = Vec.filled(cells * 9, 0.0)
+    for i in sites {
+        f[9 * i] = 4.0 / 9.0
+        for q in 1..5u64 { f[9 * i + q] = 1.0 / 9.0 }
+        for q in 5..9u64 { f[9 * i + q] = 1.0 / 36.0 }
+    }
+    f
+}
+
+priv fn measure(f: [f64], sites: [u64], scale: Scale, mut previous: Vec<State>) -> (f64, f64, f64) fails { Error } {
+    let mass: f64 = 0.0
+    let peak: f64 = 0.0
+    let change: f64 = 0.0
+    for i in sites {
+        let p = state(f, i * 9, scale.force)
+        let du = p.u - previous[i].u
+        let dv = p.v - previous[i].v
+        let speed_sq = p.u * p.u + p.v * p.v
+        if !(p.density > 0.95 && p.density < 1.05 && speed_sq * 3.0 < 0.01) { fail .Unstable }
+        change = std.f64.max(change, du * du + dv * dv)
+        peak = std.f64.max(peak, speed_sq)
+        mass += p.density
+        previous[i] = p
+    }
+    let mean = mass / sites.len().to_f64()
+    if (mean - 1.0).abs() > 1e-8 { fail .Unstable }
+    let residual = if peak > 0.0 { std.f64.sqrt(change / peak) } else if change == 0.0 { 0.0 } else { 1.0 }
+    (residual, mean, std.f64.sqrt(peak))
+}
+
+priv fn finish(s: PlaneStudy, sites: [u64], units: Scale, samples: [State], steps: u64, residual: f64, mean: f64, peak: f64) -> PlaneResult fails { Error } {
+    let u: Vec<f64> = Vec.filled(samples.len(), 0.0)
+    let v: Vec<f64> = Vec.filled(samples.len(), 0.0)
+    let pressure: Vec<f64> = Vec.filled(samples.len(), 0.0)
+    let sum: f64 = 0.0
+    let to_pa = s.fluid.density_kg_m3 * units.speed * units.speed / 3.0
+    for i in sites {
+        u[i] = samples[i].u * units.speed
+        v[i] = samples[i].v * units.speed
+        pressure[i] = to_pa * (samples[i].density - mean)
+        sum += u[i]
+    }
+    if !(sum.is_finite() && (peak * units.speed).is_finite()) { fail .Unstable }
+    PlaneResult {
+        u_m_s: u, v_m_s: v, pressure_pa: pressure, peak_m_s: peak * units.speed,
+        mean_u_m_s: sum / sites.len().to_f64(), reynolds: units.reynolds, steps, residual,
+        mass_drift: (mean - 1.0).abs(), mach: std.f64.sqrt(3.0) * peak, dt_s: units.dt, tau: units.tau
+    }
+}
+
+/// Solve a lid-driven cavity or periodic pressure-driven channel from rest. Each axis needs 4 to 512 cells.
+/// Wall links reflect halfway between cell centres. Increase resolution for thin obstacles and large Reynolds numbers.
+/// Refuses runs outside the numerical limits (tau below 0.52, lattice Mach at least 0.1, or density changing by 5%).
+/// A nonzero force or lid speed below 1e-12 in lattice units gives InvalidDrive.
+pub fn solve_plane(study: PlaneStudy) -> PlaneResult fails { Error } {
+    let units = scaling(study)?
+    let links = routes(study)?
+    let cells = study.nx * study.ny
+    let top = cells - study.nx
+    let sites: Vec<u64> = [i for i in 0..cells if !wall(study, i)]
+    let f = resting(cells, sites)
+    let scratch: Vec<f64> = Vec.filled(9 * cells, 0.0)
+    let samples: Vec<State> = Vec.filled(cells, State { density: 1.0, u: 0.0, v: 0.0 })
+    let settled = false
+    for window in 0..study.max_steps / 32 {
+        for _ in 0..16u64 {
+            advance(f, mut scratch, sites, links, top, units)?
+            advance(scratch, mut f, sites, links, top, units)?
+        }
+        let (residual, mean, peak) = measure(f, sites, units, mut samples)?
+        if residual <= study.tol && settled {
+            return finish(study, sites, units, samples, (window + 1) * 32, residual, mean, peak)?
+        }
+        settled = residual <= study.tol
+    }
+    fail .Unconverged
+}

@@ -10,7 +10,9 @@ SolidWorks and traditional desktop CAD were built around a single human clicking
 
 `{ bw.math, bw.solid }` → `{ bw.dfm, bw.tet }`, `bw.solid` → `bw.kin`, `{ bw.math, bw.solid, bw.tet }` → `bw.fea`
 
-`{ bw.dfm, bw.fea, bw.io }` → `bw` (CLI & Pure-Blood Oracle)
+`bw.math` → `bw.flow`
+
+`{ bw.dfm, bw.fea, bw.flow, bw.io }` → `bw` (CLI & Pure-Blood Oracle)
 
 Parts are Blood programs in `app/` that call the engine.
 
@@ -27,6 +29,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `bw.dfm` | `pkg/dfm` | `caps: []` | Layer 5: Checks for printing (FDM, SLA, SLS) and three-axis milling, with the faces, place and value of every finding |
 | `bw.tet` | `pkg/tet` | `caps: []` | Fills a solid with tetrahedra for the stress solver |
 | `bw.fea` | `pkg/fea` | `caps: []` | Layer 6: Prefab material library (PLA, PETG-CF, PA12, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V) & multi-element Euler-Bernoulli FEM verified vs. Roark's beam theory; mass, centre and inertia of any solid, and beam sections measured on it; 3D stress in tetrahedra with loads by face name, held against NAFEMS LE1 and LE10 |
+| `bw.flow` | `pkg/flow` | `caps: []` | Steady laminar duct, channel and cavity flow for a single fluid, with [reference tests](docs/flow-references.md) |
 | `bw.io` | `pkg/io` | `caps: []` | Layer 7: 3MF 1.2.3 writer, text STL writer, and audits of 3MF, binary STL and STEP files |
 | `sconce` | `app/sconce` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A brass wall sconce of 26 parts with its acceptance checks, drawings, and STL and STEP files |
 | `enclosure` | `app/enclosure` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A two-piece bolted box for a circuit board, printed or milled from one source, that checks its fit, tolerances, making and strength |
@@ -58,6 +61,20 @@ blood build bw.main -o ./target/bw
 ./target/bw verify part.step --process cnc --material al6061_t6
 ./target/bw catalog "M4 screw"
 ```
+
+### Air and water
+
+Use `duct` for the volume flow through a straight passage, `channel` for flow between plates and `cavity` for recirculation under a moving lid. These models assume steady laminar flow at constant temperature. The [reference cases](docs/flow-references.md) cover analytical solutions, published cavity velocities, units and limits.
+
+```sh
+./target/bw flow duct --params --json
+./target/bw flow duct --set fluid=water --set drop_pa=10 --json
+./target/bw flow channel --set fluid=air --set gradient_pa_m=0.5
+./target/bw flow cavity --set fluid=water --set nx=48 --set ny=48 --field
+blood test bw.flow
+```
+
+### Example designs
 
 Build the enclosure, printed or milled, and check it. `--params` lists the sizes that `--set SIZE=VALUE` can change:
 
