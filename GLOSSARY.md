@@ -70,6 +70,7 @@
 - `PlayReport` — How far a part moves both ways before it touches, and what stops it
 - `Doubt` — How far a weighed number may be off, on the safe side (`bw.mass`)
 - `Shelf` — Where finished work is kept, under a name made of all that went into it (`bw.reuse`)
+- `Work`, `Memory` — A solid in the making, and where its finished steps are kept while the program runs (`bw.reuse`)
 - `Packer`, `Opener` — Write what work reads, or gives, as bytes, and read it back (`bw.reuse`)
 - `Basis` — Whether a weight comes from true faces or from facets
 - `Stand` — Where a part stands: the ways of its axes and its origin
