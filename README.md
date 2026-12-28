@@ -19,6 +19,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `bw.math` | `pkg/math` | `caps: []` | Layer 0: `Vec2`/`Vec3`/`Mat3`/`Aabb`, Shewchuk adaptive exact predicates (`orient2d`, `orient3d`), dense & SPD CG linear solvers |
 | `bw.solid` | `pkg/solid` | `caps: []` | Solids that remember their true surfaces: `shape/` builds them, `cut/` joins, cuts and intersects them, `check/` measures walls, clearance, passages, insertion and sections, `draw/` renders them |
 | `bw.step` | `pkg/step` | `caps: []` | Turns the facets of a `bw.solid` solid back into true faces and curves, and writes parts and coloured assemblies as STEP AP214 |
+| `bw.blend` | `pkg/blend` | `caps: []` | Rolling-ball fillets, and chamfers, on edges named by their two faces |
 | `bw.kin` | `pkg/kin` | `caps: []` | Sketch constraints solved to exact outlines, positions of parts, and mates between named surfaces |
 | `bw.dfm` | `pkg/dfm` | `caps: []` | Layer 5: Print audit of any solid: bed seating, contact area, overhang, minimum wall and feature |
 | `bw.fea` | `pkg/fea` | `caps: []` | Layer 6: Prefab material library (PLA, PETG-CF, PA12, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V) & multi-element Euler-Bernoulli FEM verified vs. Roark's beam theory; mass, centre and inertia of any solid, and beam sections measured on it; 3D stress in tetrahedra with loads by face name, held against NAFEMS LE1 and LE10 |

@@ -31,7 +31,7 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### The solid engine (`pkg/solid`, `bw.solid`)
 - **Scope (implemented):** A `Solid` is a closed triangle mesh in which every triangle names its true surface: a plane, cylinder, cone, ball or ring, or a `Patch` of cubic pieces for drawn curves, smooth sweeps and slanting corners. `combine` joins, cuts and intersects; it refuses with `Error.Stuck` rather than return a wrong answer. Sketches, extrude, revolve, sweep, stacks and chamfers; wall thickness, clearance, passage, insertion and section checks; drawings and path-traced pictures.
-- **Limits:** curved surfaces are cut as facets. No fillets, lofts or shells. A smooth sweep still dips a little at a real corner between long steps.
+- **Limits:** curved surfaces are cut as facets. No lofts or shells. A smooth sweep still dips a little at a real corner between long steps.
 - **House rules still open:** index sentinels (`PLN_NONE`, `CHK_NONE`) and the `pln_`, `chk_` and `shapes_` name prefixes.
 
 ### True solids and STEP (`pkg/step`, `bw.step`)
@@ -40,10 +40,17 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Oracle:** `blood test` checks that every edge lies on both of its faces and is used once each way, and Euler-Poincaré with holes and hollows. Before the merge, Open CASCADE 8 read 42 awkward shapes and all 26 sconce parts as valid solids. Where the exact volume is known it agreed to 1 part in 40,000, or 1 in 1,000 where two equal rods cross.
 - **Limits:** a face without a known surface, as in `Solid.of(mesh)`, is written as flat facets. Slivers thinner than 0.05 mm that only the facets have are dropped. There is no STEP reader.
 
+### Fillets and chamfers (`pkg/blend`, `bw.blend`)
+- **Scope (implemented):** `fillet` rolls a ball along edges named by their two faces, or along all of them; `chamfer` cuts flats of one width. An edge that runs on smoothly is taken as a whole. The new faces are true rounds, rings, balls, cones or patches, and later steps can use their names. Facets elsewhere do not change.
+- **Corners:** an edge may run on smoothly, end at a face across it, meet another at an equal angle, or meet two others at a corner of three faces.
+- **Refuses:** a ball that does not fit, roundings that run into each other or into another face, an outer edge that meets an inner one, unequal mitres, and more than three edges at a corner. A chamfer must be flat, or a cone or cylinder.
+- **Oracle:** exact volumes for boxes, brackets and pockets, Pappus for rods, bosses and holes, and a separate integral for crossing rods. Open CASCADE 8 read all 42 sample shapes as valid solids, and agreed with the exact volume to 1e-4 mm³ on the nine that have one.
+- **Next:** a radius that changes along the edge.
+
 ### Layer 3 — Feature & Boolean Engine (`pkg/solid`)
 - **Scope (implemented):** sketches, extrude, revolve, sweep, stacks, chamfers and exact Booleans, described above.
 - **Sketch constraints (`pkg/kin`, implemented):** a `Figure` of named points, lines, circles and arcs is solved to the shape nearest to the drawing. It reports what can still move and which constraints repeat, and names a small set that contradicts. "Nearest" is a search: with drawings 10 % off, about 1 in 4000 random figures ended in the second-nearest shape.
-- **Next:** loft, shell, rolling-ball fillets.
+- **Next:** loft, shell.
 - **Oracle:** Boolean algebra laws, volume conservation, randomized coplanar/grazing torture suite, SolidWorks feature-equivalence differential oracle.
 
 ### Layer 4 — Assemblies, Mates & Kinematics (`pkg/solid`, `pkg/kin`)

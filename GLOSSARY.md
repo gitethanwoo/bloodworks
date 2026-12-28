@@ -18,6 +18,7 @@
 - `Surface` — Named plane, cylinder, cone, ball, ring or free form that triangles lie on
 - `Patch` — Smooth surface of cubic pieces that a free form follows
 - `Brep` — A solid as its true faces, edges and corners, without facets; made by `bw.step.trace`
+- `Rim` — One edge of a patch, as the cubic pieces that the patch itself has there
 - `Curve` — Line, circle, ellipse or spline in which two faces of a `Brep` meet
 - `Clearance` — Whether two solids are `Apart`, `Touching` or `Overlapping`, and by how much
 - `Seating` — How a pin sits in a hole: how deep it gets, how much room is left, and whether a wall surrounds it

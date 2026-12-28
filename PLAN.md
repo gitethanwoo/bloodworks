@@ -87,7 +87,8 @@ app/<next> (robotic actuator & hardware benchmarks)
 ### Phase 2 — Parametric Modeling, Fillets & Manufacturing DFM (`bw.solid` + `bw.dfm`)
 **Goal:** Close the remaining day-to-day SolidWorks modeling gaps needed for real CNC, 3D-printed, and sheet-metal hardware.
 
-- [ ] **True rolling-ball fillets & variable chamfers** on `bw.solid` edges (preserving `Torus`/`Cylinder`/`Free` analytic surface provenance in `bw.step`).
+- [x] **True rolling-ball fillets & chamfers** on `bw.solid` edges (preserving `Torus`/`Cylinder`/`Free` analytic surface provenance in `bw.step`).
+- [ ] **Variable-radius fillets, variable chamfers,** and corners where outer and inner edges meet.
 - [ ] **Shell / offset-solid** operation (constant-thickness hollowing of arbitrary solids with open faces).
 - [x] **2D Geometric Constraint Solver (`bw.kin` / `bw.solid`):** Levenberg-Marquardt / L-BFGS-B solver for coincident, tangent, concentric, parallel, perpendicular, distance, and angle constraints (with under/over-constrained diagnostics).
 - [ ] **Multi-process DFM rulebooks (`bw.dfm`):**
