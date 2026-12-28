@@ -16,12 +16,15 @@ priv struct Track {
     mate: u64
     bond: u64
     knots: Vec<Knot>
+    from: f64
     /// The end of the last knot's reach. For a joint driven down, sizes go with the opposite sign everywhere here.
     end: f64
     down: bool
     /// Positions solved between knots, by the bits of their size.
     between: Map<u64, Vec<f64>>
     grip: Option<Grip>
+    /// The motion in closed form, where it is known. There is one knot then, and it holds for the whole way.
+    wheels: Option<Wheels>
 }
 
 /// The slopes at a knot, solved for once and for all: `pull` turns gaps into moves, `free` are held rows for what nothing else holds. `sizes`
@@ -31,7 +34,7 @@ priv struct Grip { knot: u64, pull: Vec<f64>, rows: u64, width: u64, drive: u64,
 /// How much the map of the fixed point problem may stretch a distance. Less gives tighter speeds but shorter steps.
 priv const STRETCH: f64 = 0.25
 
-/// More positions than this mean that the joint creeps towards a dead centre.
+/// More positions than this are not kept. Towards a dead centre the steps shrink so fast that it is found long before.
 priv const MOST_KNOTS: u64 = 100000
 
 /// How the numbers of a quaternion change for a small turn about x, y and z.
@@ -249,6 +252,7 @@ priv fn moved_to(mut s: AssemblyLinkage, x: [f64], g: Grip, mate: u64, bond: u64
 priv fn track_at(mut t: Track, size: f64) -> Vec<f64> {
     let k = knot_before(t, size)
     if t.knots[k].at == size { return t.knots[k].x.clone() }
+    if t.wheels is .Some(w) { return wheels_at(w, t.s, t.knots[0].x, size) }
     if t.between.get_cloned(size.to_bits()) is .Some(x) { return x }
     let same = if t.grip is .Some(g) { g.knot == k } else { false }
     let s = t.s.clone()
@@ -279,16 +283,31 @@ priv fn knot_before(t: Track, size: f64) -> u64 {
 priv fn point_bend(k: Knot, part: u64, far: f64) -> f64 { k.bends[part].shift + k.bends[part].turn * far + 1.5 * k.paces[part].turn * k.paces[part].turn * far }
 
 /// Drives a joint of a solved assembly from its size now to another one, both in the units of `Knot.at`. `fine` is how far, in the units of the
-/// assembly, points may be off the straight way between two knots. Fails with the size at which it cannot go on.
+/// assembly, points may be off the straight way between two knots. Fails with the size at which it cannot go on. Where everything turns about
+/// parallel axes the motion is known in closed form, and then nothing is solved on the way.
 priv fn tracked(a: Assembly, mate: u64, from: f64, to: f64, fine: f64) -> Track fails { Stopped } {
+    let t = track_from(a, mate, from, to)
+    let x = t.s.start.clone()
+    let .Some(w) = wheels_of(t.s, x, [p.body for p in a.parts], mate, t.bond, t.down, signed(t, from)) else { return stepped(a, move t, fine)? }
+    t.knots.push(wheels_knot(w, t.s, x))
+    t.wheels = .Some(w)
+    t
+}
+
+/// A track that has not set off yet.
+priv fn track_from(a: Assembly, mate: u64, from: f64, to: f64) -> Track {
     let s = linkage_of_parts(a)
     let bond = s.mates[mate].bonds.find_index({ b => asked_size(Mate { a: 0, b: 0, one: .Free, two: .Free, about: .None, bonds: [b] }).is_some() }) ?? 0
     let down = to < from
-    let (at, end) = if down { (0.0 - from, 0.0 - to) } else { (from, to) }
-    let x = s.start.clone()
-    let t = Track { s, mate, bond, knots: [], end, down, between: [], grip: .None }
+    Track { s, mate, bond, knots: [], end: if down { 0.0 - to } else { to }, down, between: [], grip: .None, wheels: .None, from: if down { 0.0 - from } else { from } }
+}
+
+/// Follows any mechanism from knot to knot.
+priv fn stepped(a: Assembly, move t: Track, fine: f64) -> Track fails { Stopped } {
+    let (mate, bond, down, end) = (t.mate, t.bond, t.down, t.end)
+    let (x, at) = (t.s.start.clone(), t.from)
     let s2 = t.s.clone()
-    set_drive(mut s2, mate, bond, from)
+    set_drive(mut s2, mate, bond, signed(t, at))
     let reach: Vec<f64> = [p.room / t.s.size for p in a.parts]
     let span: f64 = 0.05
     loop {
@@ -327,7 +346,8 @@ priv fn tracked(a: Assembly, mate: u64, from: f64, to: f64, fine: f64) -> Track 
         }
         t.knots.push(knot)
         if at + step >= end { return t }
-        if step < 1e-9 * (end - at).abs().max(1e-3) || t.knots.len() >= MOST_KNOTS { fail Stopped { at: signed(t, at) } }
+        if step < 1e-9 * (end - at).abs().max(1e-3) { fail Stopped { at: signed(t, at) } }
+        if t.knots.len() >= MOST_KNOTS { fail Stopped { at: signed(t, at), tired: true } }
         let .Some(next) = moved_to(mut s2, x, g, mate, bond, signed(t, at + step)) else { fail Stopped { at: signed(t, at) } }
         x = next
         at += step
@@ -344,6 +364,6 @@ priv fn by_parts(s: AssemblyLinkage, groups: Vec<f64>) -> Vec<Pace> {
     [if slot is .Some(k) { Pace { turn: groups[k / 7 * 2], shift: groups[k / 7 * 2 + 1] } } else { NO_PACE } for slot in s.slots]
 }
 
-/// The joint cannot be driven on from here.
+/// The joint cannot be driven on from here, or, when it is `tired`, there is no dead centre but the way takes too many positions.
 @derive(Copy)
-priv struct Stopped { at: f64 }
+priv struct Stopped { at: f64, tired: bool = false }
