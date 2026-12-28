@@ -1,0 +1,82 @@
+/// Which packages a change can reach. A package has to be tested again unless it passed before with exactly the text that it and
+/// everything under it have now. That holds across branches and merges, because nothing is compared with git.
+namespace guard
+
+/// Tests of these read the source of the whole engine, so any change there reaches them.
+const READS_ENGINE: str = "app/bw"
+
+struct Package { folder: str, name: str, needs: Vec<str>, text: str }
+
+/// What tells one state of a package from another. Two states with the same key pass the same tests.
+struct Key { folder: str, key: str }
+
+fn packages(sources: Vec<Source>) -> Vec<Package> {
+    let out: Vec<Package> = []
+    for s in sources {
+        if !s.path.ends_with("/package.blood") { continue }
+        let folder = folder_of(s.path)
+        let text = ""
+        for x in sources { if x.path.starts_with("$folder/") { text.push("${x.path}\n${x.text.len()}\n${x.text}") } }
+        let names = quoted_names(s.text)
+        if names.is_empty() { continue }
+        out.push(Package { folder, name: names[0].clone(), needs: [names[k].clone() for k in 1..names.len()], text })
+    }
+    out
+}
+
+/// The package's own name, and then those that it declares.
+fn quoted_names(text: str) -> Vec<str> {
+    let parts = text.split("name: \"")
+    [parts[k].split("\"")[0].clone() for k in 1..parts.len()]
+}
+
+/// The state of every package. `with` is what else decides how tests come out, such as the version of the compiler.
+fn keys(sources: Vec<Source>, with: str) -> Vec<Key> {
+    let all = packages(sources)
+    let shared = with.clone()
+    for s in sources { if s.path == "workspace.blood" || s.path == "scripts/gate.sh" { shared.push(s.text) } }
+    let out: Vec<Key> = []
+    for p in all {
+        let reached: Set<str> = Set.new()
+        let todo: Vec<str> = [p.name.clone()]
+        if p.folder == READS_ENGINE { for q in all { if q.folder.starts_with("pkg/") { todo.push(q.name.clone()) } } }
+        while todo.len() > 0 {
+            let name = todo.pop() ?? ""
+            if reached.contains(name) { continue }
+            for q in all { if q.name == name { for n in q.needs { todo.push(n.clone()) } } }
+            reached.insert(name)
+        }
+        let text = shared.clone()
+        for q in all { if reached.contains(q.name) { text.push(q.text) } }
+        let key = "${p.folder} ${std.text.to_hex(std.hash.blake3(std.bytes.of_str(text)).to_vec())}"
+        out.push(Key { folder: p.folder.clone(), key })
+    }
+    out
+}
+
+/// Code that uses a package which `package.blood` does not name. Blood compiles it, but then nobody can tell what a change reaches.
+fn undeclared(sources: Vec<Source>, mut out: Vec<Finding>) {
+    let all = packages(sources)
+    let engine = [p.name.clone() for p in all if p.folder.starts_with("pkg/")]
+    for p in all {
+        for s in sources {
+            if !s.path.starts_with("${p.folder}/") || !s.path.ends_with(".blood") || s.path.starts_with("app/bw/index/") { continue }
+            for name in engine {
+                if name == p.name || p.needs.contains(name) || !s.text.contains("$name.") { continue }
+                let lines = lines_of(s.text)
+                for k in 0..lines.len() {
+                    if lines[k].contains("$name.") && !lines[k].trim().starts_with("//") { out.push(Finding { path: s.path.clone(), line: k + 1, rule: "undeclared_package", advice: "add \"$name\" to deps in ${p.folder}/package.blood, or do not use it" }) }
+                }
+            }
+        }
+    }
+}
+
+/// Tests that read the real disk may depend on anything.
+fn reads_disk(s: Source, mut out: Vec<Finding>) {
+    if s.path.starts_with("$READS_ENGINE/") || s.path.starts_with("app/guard/") { return }
+    let lines = lines_of(s.text)
+    for k in 0..lines.len() {
+        if lines[k].contains("SystemFs") || lines[k].contains("std.sys.Host") { out.push(Finding { path: s.path.clone(), line: k + 1, rule: "real_disk", advice: "use std.sys.MemFs: a test that reads the disk is not run again when what it reads changes" }) }
+    }
+}

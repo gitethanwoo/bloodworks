@@ -44,7 +44,7 @@ Parts are Blood programs in `app/` that call the engine.
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Finish gate: limits, types, lint, every test and the work limits. It also turns on the commit hook
+# Finish gate: limits, types, lint and the tests that your change can reach. It also turns on the commit and push hooks
 scripts/gate.sh
 
 # Build native CLI binary
