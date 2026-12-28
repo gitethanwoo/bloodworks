@@ -31,7 +31,7 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### The solid engine (`pkg/solid`, `bw.solid`)
 - **Scope (implemented):** A `Solid` is a closed triangle mesh in which every triangle names its true surface: a plane, cylinder, cone, ball or ring, or a `Patch` of cubic pieces for drawn curves, smooth sweeps and slanting corners. `combine` joins, cuts and intersects; it refuses with `Error.Stuck` rather than return a wrong answer. Sketches, extrude, revolve, sweep, stacks and chamfers; wall thickness, clearance, passage, insertion and section checks; drawings and path-traced pictures.
-- **Limits:** curved surfaces are cut as facets. No fillets, lofts, shells or constraint solver. A smooth sweep still dips a little at a real corner between long steps.
+- **Limits:** curved surfaces are cut as facets. No fillets, lofts or shells. A smooth sweep still dips a little at a real corner between long steps.
 - **House rules still open:** index sentinels (`PLN_NONE`, `CHK_NONE`) and the `pln_`, `chk_` and `shapes_` name prefixes.
 
 ### True solids and STEP (`pkg/step`, `bw.step`)
@@ -42,12 +42,14 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### Layer 3 — Feature & Boolean Engine (`pkg/solid`)
 - **Scope (implemented):** sketches, extrude, revolve, sweep, stacks, chamfers and exact Booleans, described above.
-- **Next:** 2D geometric constraint solver, loft, shell, rolling-ball fillets.
+- **Sketch constraints (`pkg/kin`, implemented):** a `Figure` of named points, lines, circles and arcs is solved to the shape nearest to the drawing. It reports what can still move and which constraints repeat, and names a small set that contradicts. "Nearest" is a search: with drawings 10 % off, about 1 in 4000 random figures ended in the second-nearest shape.
+- **Next:** loft, shell, rolling-ball fillets.
 - **Oracle:** Boolean algebra laws, volume conservation, randomized coplanar/grazing torture suite, SolidWorks feature-equivalence differential oracle.
 
 ### Layer 4 — Assemblies, Mates & Kinematics (`pkg/solid`, `pkg/kin`)
 - **Scope (implemented):** exact shared volume, gap and contact between solids (`Solid.clearance`), and whether a part can be put in (`insertion`).
-- **Next:** 3D mate constraint solver (coincident, concentric, gear/screw ratios, joint limits), swept motion envelopes, worst-case & Monte Carlo tolerance stack-up.
+- **Mates (`pkg/kin`, implemented):** coincident, concentric, distance, angle and parallel between surfaces by name, with the ways each part can still turn and slide.
+- **Next:** gear and screw ratios, joint limits, swept motion envelopes, worst-case & Monte Carlo tolerance stack-up.
 - **Oracle:** Analytical 4-bar & planetary gear kinematics; SolidWorks `Interference Detection` differential match.
 
 ### Layer 5 — Manufacturing & DFM Analyzers (`pkg/dfm`, `bw.dfm`)

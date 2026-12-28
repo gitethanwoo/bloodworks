@@ -20,7 +20,7 @@ blood build bw.main -o ./target/bw
 
 1. **Strict package DAG (never import upward):**
    `bw.solid` → `bw.step` → `{ bw.blend, bw.io, bw, sconce }`
-   `{ bw.math, bw.solid }` → `{ bw.dfm, bw.tet, bw.kin }`, `{ bw.math, bw.solid, bw.tet }` → `bw.fea`
+   `{ bw.math, bw.solid }` → `{ bw.dfm, bw.tet }`, `bw.solid` → `bw.kin`, `{ bw.math, bw.solid, bw.tet }` → `bw.fea`
    `{ bw.dfm, bw.fea, bw.io }` → `bw` (CLI & oracle)
    New parts go in `app/` and use `bw.solid`.
    Verify with `blood map --deps`.

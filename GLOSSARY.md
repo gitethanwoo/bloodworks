@@ -25,6 +25,11 @@
 - `Group` — Parts and their names in one order, for every check that takes a list
 - `Palette` — The colours of the parts in a drawing
 - `Handle` — A hole in one closed surface; `Health.holes` adds them up without the voids
+- `Figure` — Points, lines, circles and arcs with constraints, solved to its true shape
+- `Pose` — A turn, then a shift, of a part
+- `Assembly` — Parts held together by mates
+- `FreedomReport` — What can still move, and which constraints add nothing
+- `Motion` — The ways in which one part can turn and slide
 - `Walls` — Every place where a solid is thinner than a limit
 - `Sketch` — Outline of lines and arcs to extrude, revolve or sweep
 - `Sketch.Ramp` — How a groove's floor rises to the surface: `Curved` or `Straight`
