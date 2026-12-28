@@ -50,6 +50,8 @@
 - `openness` — How far a tetrahedron is from folding: 1 when straight, 0 or less when it folds
 - `PrintRules`, `CncRules` — What a process allows; plain data with common shop defaults
 - `Finding` — One fault a manufacturing check found: its rule, faces, place, value, limit and what to do
+- `hollow` — Leaves only a `wall` of a solid; an `open` face has none, and a `rim` is where the wall ends beside a smooth one
+- `Settled` — A solid with its corners moved onto its true surfaces; `LeftCorner` is one that stayed, and why
 - `Metric` — An ISO metric thread size, and the parts and holes that go with it
 - `Limits` — The least and greatest deviation of a size, in mm
 - `Fit` — How a bearing sits in its seat: press, slip or an ISO zone

@@ -89,7 +89,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 
 - [x] **True rolling-ball fillets & chamfers** on `bw.solid` edges (preserving `Torus`/`Cylinder`/`Free` analytic surface provenance in `bw.step`).
 - [ ] **Variable-radius fillets, variable chamfers,** and corners where outer and inner edges meet.
-- [ ] **Shell / offset-solid** operation (constant-thickness hollowing of arbitrary solids with open faces).
+- [x] **Shell / offset-solid** operation (constant-thickness hollowing of arbitrary solids with open faces).
 - [x] **2D Geometric Constraint Solver (`bw.kin` / `bw.solid`):** Levenberg-Marquardt / L-BFGS-B solver for coincident, tangent, concentric, parallel, perpendicular, distance, and angle constraints (with under/over-constrained diagnostics).
 - [x] **Multi-process DFM rulebooks (`bw.dfm`):**
   - [x] **FDM/SLA/SLS:** overhangs, bridging spans, bed contact, min wall, clearance for print-in-place joints.

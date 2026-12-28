@@ -31,7 +31,8 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### The solid engine (`pkg/solid`, `bw.solid`)
 - **Scope (implemented):** A `Solid` is a closed triangle mesh in which every triangle names its true surface: a plane, cylinder, cone, ball or ring, or a `Patch` of cubic pieces for drawn curves, smooth sweeps and slanting corners. `combine` joins, cuts and intersects; it refuses with `Error.Stuck` rather than return a wrong answer. Sketches, extrude, revolve, sweep, stacks and chamfers; wall thickness, clearance, passage, insertion and section checks; drawings and path-traced pictures.
-- **Limits:** curved surfaces are cut as facets. No lofts or shells. A smooth sweep still dips a little at a real corner between long steps.
+- **True corners:** Booleans put corners on the facets of a round face, up to about the tolerance off its true surface. `Solid.settled` moves them onto the true surfaces, once, on a finished solid: doing it after every cut loses exact fits and lets shapes drift. Corners it cannot move safely stay, and are listed with a reason in `left`. STEP files and meshes have true corners without it.
+- **Limits:** curved surfaces are cut as facets. No lofts. A face that is pinched to a single point, where an edge just touches a round surface, is exported as one loop that touches itself, and Open CASCADE calls that invalid. A smooth sweep still dips a little at a real corner between long steps.
 - **House rules still open:** index sentinels (`PLN_NONE`, `CHK_NONE`) and the `pln_`, `chk_` and `shapes_` name prefixes.
 
 ### True solids and STEP (`pkg/step`, `bw.step`)
@@ -52,6 +53,11 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Oracle:** exact volumes for boxes, brackets and pockets, Pappus for rods, bosses and holes, and a separate integral for crossing rods. Open CASCADE 8 read all 42 sample shapes as valid solids, and agreed with the exact volume to 1e-4 mm³ on the nine that have one.
 - **Next:** a radius that changes along the edge.
 
+### Shells (`pkg/shell`, `bw.shell`)
+- **Scope (implemented):** `hollow` leaves a wall of one thickness inside or outside a solid, with any flat faces open and round ones where they end at an edge. The true faces move, so a cylinder stays a cylinder and a free form gets a new patch. The engine measures the wall of every result and refuses one that is too thin.
+- **Refuses:** opening a round face that runs smoothly into its neighbour, and walls so thick that other faces would meet at a corner than before. Some of these have a valid answer.
+- **Oracle:** Open CASCADE 8 read 55 samples as valid solids. Measured there, the wall of the closed ones is right to 0.00001 mm.
+
 ### Standard parts and gears (`pkg/parts`, `bw.parts`)
 - **Scope (implemented):** metric screws, nuts and washers M2 to M12 and the holes for them; heat-set inserts and their bosses; 52 ball bearings with press and slip seats; ISO 286 limits; involute gears, outer, ring and helical, and whether two of them mesh; a cycloidal disc.
 - **Limits:** shanks are plain, without a thread. Insert sizes are examples, not a maker's. The tables were written from memory. Rules confirm part of them; hold the rest against a catalogue before anything is made, first of all the counterbores of M2 and M2.5.
@@ -60,7 +66,7 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 ### Layer 3 — Feature & Boolean Engine (`pkg/solid`)
 - **Scope (implemented):** sketches, extrude, revolve, sweep, stacks, chamfers and exact Booleans, described above.
 - **Sketch constraints (`pkg/kin`, implemented):** a `Figure` of named points, lines, circles and arcs is solved to the shape nearest to the drawing. It reports what can still move and which constraints repeat, and names a small set that contradicts. "Nearest" is a search: with drawings 10 % off, about 1 in 4000 random figures ended in the second-nearest shape.
-- **Next:** loft, shell.
+- **Next:** loft.
 - **Oracle:** Boolean algebra laws, volume conservation, randomized coplanar/grazing torture suite, SolidWorks feature-equivalence differential oracle.
 
 ### Layer 4 — Assemblies, Mates & Kinematics (`pkg/solid`, `pkg/kin`)
