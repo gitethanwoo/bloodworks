@@ -110,6 +110,22 @@ fn Params.look_or_why(p: Params) -> (Option<(Report, f64)>, str) needs { std.tas
     }
 }
 
+/// Failed findings in words. Those that say the same of many places are told once, with their number.
+fn told(failed: Vec<Finding>) -> Vec<str> {
+    let (out, names, counts): (Vec<str>, Vec<str>, Vec<u64>) = ([], [], [])
+    for f in failed {
+        let name = "${f.check} ${f.about()}"
+        if names.find_index({ n => n == name }) is .Some(i) {
+            counts[i] += 1
+            continue
+        }
+        names.push(name)
+        counts.push(1)
+        out.push("${f.check}, ${f.what}: ${f.measured}, wanted ${f.limit}; ${f.mending()}")
+    }
+    [if counts[i] > 1 { "${out[i]} (and ${counts[i] - 1} more like it)" } else { out[i].clone() } for i in 0..out.len()]
+}
+
 /// One line of the table. `level` says which checks it passed.
 @derive(std.Json)
 pub struct Design { pub mass: f64, pub level: str, pub parameters: Vec<Named>, pub ratio: f64, pub teeth: str, pub failed: Vec<str> }
@@ -119,7 +135,7 @@ fn Params.as_design(p: Params, mass: f64, level: str, failed: Vec<Finding>) -> D
     let (one, two) = teeth ?? (Teeth { sun: 1, planet: 0 }, Teeth { sun: 1, planet: 0 })
     Design {
         mass: rounded(mass), level: level.clone(), parameters: [Named { name: t.0.clone(), text: t.1.clone() } for t in p.texts()], ratio: rounded(one.ratio() * two.ratio())
-        teeth: "${one.sun}/${one.planet} and ${two.sun}/${two.planet} in ${p.ring_teeth}", failed: ["${f.check}, ${f.what}: ${f.measured}, wanted ${f.limit}; ${f.mending()}" for f in failed]
+        teeth: "${one.sun}/${one.planet} and ${two.sun}/${two.planet} in ${p.ring_teeth}", failed: told(failed)
     }
 }
 
@@ -248,7 +264,7 @@ fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, s
     }
     let .Some(best) = winner else {
         if found.best.is_empty() {
-            if found.closest is .Some(d) { out.closest = .Some(d.params.as_design(d.mass, "calculation", d.failed)) }
+            if s.all_but(found.closest) is .Some(d) { out.closest = .Some(d.params.as_design(d.mass, "calculation", d.failed)) }
             out.nearest = s.nearest_tasks()?
         }
         return out
@@ -265,6 +281,21 @@ fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, s
     out
 }
 
+/// The lightest design that passes all but the findings which nothing in this space can mend, with those findings. `closest` is where the
+/// search came nearest.
+fn Space.all_but(s: Space, closest: Option<Judged>) -> Option<Judged> needs { std.tasks.Tasks } {
+    let (easier, near) = (Space { ..s.clone() }, closest.clone())
+    // Every round takes at least one kind of finding away, and there are far fewer kinds than this.
+    for _ in 0..20 {
+        let .Some(d) = near else { return .None }
+        for f in d.failed { if s.steps(d.at, f).is_empty() { easier.ignoring.push(f.about()) } }
+        let found = easier.search(1)
+        if !found.best.is_empty() { return .Some(s.judge(found.best[0].params, found.best[0].at, 0.0)) }
+        near = found.closest
+    }
+    .None
+}
+
 /// Every parameter of a design taken one step down.
 fn Space.holds_of(s: Space, d: Judged) -> Vec<Hold> {
     let out: Vec<Hold> = []
@@ -278,8 +309,8 @@ fn Space.holds_of(s: Space, d: Judged) -> Vec<Hold> {
         at[i] = at[i] - 1
         let less = s.judge(d.params, at, 0.0)
         let why: Vec<str> = if !less.fault.is_empty() { [refused_for(less.fault)] } else { [f.about() for f in less.failed] }
-        // A smaller play is not lighter, and what a built design asked for is not in the calculation.
-        let stopped: Vec<str> = if why.is_empty() { ["a check of the built design"] } else { why }
+        // What a built design asked for is not in the calculation.
+        let stopped: Vec<str> = if why.is_empty() { [if d.mass - less.mass < WORTH { "nothing by formula, and it saves nothing" } else { "a check of the built design" }] } else { why }
         out.push(Hold { parameter: a.key.clone(), from: a.values[d.at[i]], to: a.values[at[i]], saves: rounded(if less.fault.is_empty() { d.mass - less.mass } else { 0.0 }), stopped_by: stopped })
     }
     out
@@ -415,7 +446,7 @@ pub fn Search.text(s: Search) -> str {
     } else if s.nearest.is_empty() { out.push("No design passed. That does not prove that there is none: see below what failed.\n") } else {
         out.push("The task cannot be met: no design in the range of the search passes even the calculation. No limit was bent.\n")
         if s.closest is .Some(d) {
-            out.push("\nThe design that lacks least, ratio ${fixed(d.ratio, 2)}, ${d.teeth}, module ${std.text.join([n.text.clone() for n in d.parameters if n.name == "module"], "")}:\n")
+            out.push("\nThe lightest design that passes all else, with ${fixed(d.mass, 0)} g, ratio ${fixed(d.ratio, 2)}, ${d.teeth}, module ${std.text.join([n.text.clone() for n in d.parameters if n.name == "module"], "")}:\n")
             for f in d.failed { out.push("  $f\n") }
         }
         out.push("\nTasks near it, each with one point changed, by formula. Give one that passes as the goal to have it built and checked in full.\n")
@@ -427,8 +458,19 @@ pub fn Search.text(s: Search) -> str {
     for d in s.dropped { out.push("  ${padded("${d.count}", 8)}${d.why}\n") }
     if !s.dropped_when_built.is_empty() {
         out.push("Designs that passed the calculation and then failed:\n")
+        // The lightest of those with the same trouble speaks for the others.
+        let (names, first, counts): (Vec<str>, Vec<Design>, Vec<u64>) = ([], [], [])
         for d in s.dropped_when_built {
-            out.push("  ${fixed(d.mass, 0)} g, ${d.teeth}, ${d.level}\n")
+            let name = "${d.level} ${std.text.join([about(f) for f in d.failed], " ")}"
+            if names.find_index({ n => n == name }) is .Some(i) { counts[i] += 1 } else {
+                names.push(name)
+                first.push(Design { ..d.clone() })
+                counts.push(1)
+            }
+        }
+        for i in 0..first.len() {
+            let d = first[i]
+            out.push("  ${fixed(d.mass, 0)} g, ${d.teeth}, ${d.level}${if counts[i] > 1 { ", and ${counts[i] - 1} more with the same trouble" } else { "" }}\n")
             for f in d.failed { out.push("      $f\n") }
         }
     }
