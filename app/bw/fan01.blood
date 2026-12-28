@@ -1,0 +1,271 @@
+/// Compare the blade model and an optional rotating 3D wake against FAN-01.
+namespace bw
+
+fn fan_spec() -> CommandSpec {
+    CommandSpec {
+        name: "fan01"
+        usage: "bw fan01 [--cascade] [--wake | --moving] [--params] [--set KEY=VALUE]... [--json] [--field]"
+        about: "Compare blade elements with the FAN-01 curve. Add --wake for a 3D actuator wake or use --moving alone for a transient immersed blade with an adaptive tip mesh. Both approximate the rig."
+        flags: [
+            Flag { name: "--moving", help: "run a moving CAD blade at the design point. See --moving --params for grid and time controls" }
+            Flag { name: "--wake", help: "run the 3D design-point case and compare velocities with LDA" }
+            Flag { name: "--params", help: "list inputs as JSON without solving" }
+            Flag { name: "--cascade", help: "include blade interference and thickness blockage in all calculations" }
+            Flag { name: "--set", value: "KEY=VALUE", help: "wake settings: even grid 24..96, cw 0..1, passages 4 or 6, substeps 1..4 (time refinement), sweeps 1..12, rotating or limited true/false, measured_flow=true to use the exact curve point in place of nominal LDA flow" }
+            Flag { name: "--field", help: "include mean velocities as JSON (angle averaged for --moving, otherwise 3D with mask and periodic pressure)" }
+            JSON_FLAG
+        ]
+        examples: ["bw fan01", "bw fan01 --wake --set grid=32 --json", "bw fan01 --wake --set cw=0"]
+        exits: "0 comparison ran (no accuracy guarantee), 2 invalid request, 3 simulation failed"
+    }
+}
+
+@derive(Copy, std.Json)
+struct FanParams {
+    grid: u64 = 32
+    cw: f64 = 0.325
+    passages: u64 = 4
+    substeps: u64 = 1
+    rotating: bool = true
+    limited: bool = false
+    sweeps: u64 = 1
+    cascade: bool = false
+    measured_flow: bool = false
+}
+
+fn fan_parameters(settings: Vec<str>) -> FanParams fails { CommandError } {
+    let p = FanParams {}
+    for setting in settings {
+        let (key, value) = split_last(setting, "--set", "--set KEY=VALUE")?
+        match key {
+            "grid" => { p.grid = flow_count(key, value)? }
+            "cw" => { p.cw = number(value, key)? }
+            "passages" => { p.passages = flow_count(key, value)? }
+            "substeps" => { p.substeps = flow_count(key, value)? }
+            "sweeps" => { p.sweeps = flow_count(key, value)? }
+            "rotating" | "limited" | "measured_flow" => {
+                if value != "true" && value != "false" { fail called_wrong("invalid $key", "choose true or false") }
+                if key == "rotating" { p.rotating = value == "true" }
+                else if key == "limited" { p.limited = value == "true" }
+                else { p.measured_flow = value == "true" }
+            }
+            _ => fail called_wrong("unknown wake input $key", "see bw fan01 --params")
+        }
+    }
+    if p.grid < 24 || p.grid > 96 || p.grid % 2 != 0 || p.cw < 0.0 || p.cw > 1.0 ||
+       p.sweeps < 1 || p.sweeps > 12 || p.substeps < 1 || p.substeps > 4 || (p.passages != 4 && p.passages != 6) {
+        fail called_wrong("invalid wake inputs", "see bw fan01 --help for limits")
+    }
+    p
+}
+
+@derive(std.Json)
+struct CurvePoint {
+    flow_m3_s: f64
+    measured_pa: f64
+    predicted_pa: f64
+    measured_w: f64
+    predicted_w: f64
+    measured_efficiency: f64
+    predicted_efficiency: Option<f64>
+    extrapolated_strips: u64
+}
+
+@derive(Copy, std.Json)
+struct WakePoint {
+    radius_mm: f64
+    measured_axial_m_s: f64
+    predicted_axial_m_s: f64
+    measured_swirl_m_s: f64
+    predicted_swirl_m_s: f64
+    measured_radial_m_s: f64
+    predicted_radial_m_s: f64
+}
+
+@derive(std.Json)
+struct WakeReport {
+    params: FanParams
+    profile_error: f64
+    rotor_static_pa: f64
+    rotor_power_w: f64
+    rotor_efficiency: Option<f64>
+    extrapolated_strips: u64
+    lda_flow_m3_s: f64 = 1.4
+    tip_gap_cells: f64
+    steps: u64
+    dt_s: f64
+    cell_mm: f64
+    flow_m3_s: f64
+    peak_m_s: f64
+    max_eddy_m2_s: f64
+    cfl: f64
+    divergence_s: f64
+    pressure_residual: f64
+    mean_gradient_pa_m: f64
+    axial_rmse_m_s: f64
+    swirl_rmse_m_s: f64
+    radial_rmse_m_s: f64
+    probe_from_hub_mm: f64
+    probes: Vec<WakePoint>
+    @std.Json(omit_empty) blocked: Vec<bool> = []
+    @std.Json(omit_empty) mean_u_m_s: Vec<f64> = []
+    @std.Json(omit_empty) mean_v_m_s: Vec<f64> = []
+    @std.Json(omit_empty) mean_w_m_s: Vec<f64> = []
+    @std.Json(omit_empty) pressure_pa: Vec<f64> = []
+}
+
+@derive(std.Json)
+struct FanReport {
+    source: str = "https://doi.org/10.5281/zenodo.8418341"
+    model: str = "NACA 4510 blade elements, no stall, leakage or diffuser. Wake uses a rotating or uniform actuator in a periodic duct."
+    cascade: bool
+    rpm: f64 = 1486.0
+    blades: u64 = 9
+    design: CurvePoint
+    curve: Vec<CurvePoint>
+    pressure_rmse_pa: f64
+    power_rmse_w: f64
+    @std.Json(omit_empty) wake: Option<WakeReport> = .None
+}
+
+// A completed comparison need not agree. Keep the measurements out of the model.
+fn fan_curve(cascade: bool) -> FanReport fails { CommandError } {
+    let curve: Vec<CurvePoint> = []
+    let p2: f64 = 0.0
+    let w2: f64 = 0.0
+    let nearest: u64 = 0
+    for (q, pa, w) in fan_measurements() {
+        let model = benchmark_rotor(q)
+        model.cascade = cascade
+        let r = bw.flow.solve_rotor(model) catch { e => fail flow_failure(e) }
+        if !curve.is_empty() && (q - 1.4).abs() < (curve[nearest].flow_m3_s - 1.4).abs() { nearest = curve.len() }
+        p2 += (r.static_pa - pa) * (r.static_pa - pa)
+        w2 += (r.power_w - w) * (r.power_w - w)
+        curve.push(CurvePoint {
+            flow_m3_s: q, measured_pa: pa, predicted_pa: r.static_pa, measured_w: w, predicted_w: r.power_w
+            measured_efficiency: q * pa / w, predicted_efficiency: r.efficiency, extrapolated_strips: r.extrapolated
+        })
+    }
+    let count = curve.len().to_f64()
+    FanReport { design: curve[nearest].clone(), curve, cascade, pressure_rmse_pa: (p2/count).sqrt(), power_rmse_w: (w2/count).sqrt() }
+}
+
+// Linearly interpolate the axial location and average over the circumference.
+// Radial triangular sampling extends one cell either side. Do not fill in the walls with a target value.
+priv fn sample_wake(study: bw.flow.VolumeStudy, r: bw.flow.VolumeResult, radius: f64, offset: f64) -> (f64, f64, f64) fails { CommandError } {
+    let n = study.nx
+    let h = study.cell_mm
+    let layer = n*n
+    let pos = 0.5 * study.nz.to_f64() - 0.5 + offset/h
+    let low = pos.floor().to_u64()
+    let t = pos - pos.floor()
+    let sum: f64 = 0.0
+    let axial: f64 = 0.0
+    let swirl: f64 = 0.0
+    let radial: f64 = 0.0
+    for i in 0..layer {
+        if study.blocked[i] { continue }
+        let x = (i%n).to_f64() + 0.5 - 0.5*n.to_f64()
+        let y = (i/n).to_f64() + 0.5 - 0.5*n.to_f64()
+        let distance = (x*x + y*y).sqrt()
+        let weight = 1.0 - (distance - radius/h).abs()
+        if weight <= 0.0 { continue }
+        let j = i + low*layer
+        let u = r.mean_u_m_s[j] * (1.0-t) + r.mean_u_m_s[j+layer] * t
+        let v = r.mean_v_m_s[j] * (1.0-t) + r.mean_v_m_s[j+layer] * t
+        let w = r.mean_w_m_s[j] * (1.0-t) + r.mean_w_m_s[j+layer] * t
+        sum += weight
+        axial += weight * w
+        swirl += weight * (v*x - u*y) / distance
+        radial += weight * (u*x + v*y) / distance
+    }
+    if !(sum > 0.0) { fail called_wrong("no cells at probe", "increase grid") }
+    (axial/sum, swirl/sum, radial/sum)
+}
+
+fn fan_wake(p: FanParams, field: bool) -> WakeReport fails { CommandError } {
+    let rotor = benchmark_rotor(if p.measured_flow { 1.40324 } else { 1.4 })
+    rotor.cascade = p.cascade
+    // Integer number of blade passages. Hold the duration fixed under time or grid refinement.
+    let per_pass = p.grid * p.substeps
+    let steps = per_pass * p.passages
+    let dt = 60.0 / (rotor.rpm * rotor.blades.to_f64() * per_pass.to_f64())
+    let disk = bw.flow.solve_disk(bw.flow.DiskStudy {
+        rotor, across: p.grid, nz: p.grid, steps, dt_s: dt, cw: p.cw, rotating: p.rotating, limited: p.limited
+    }, p.sweeps) catch {
+        bw.flow.Error.Unstable => fail CommandError { message: "wake unstable", next: "increase substeps or check the throughflow profile", exit: NOT_ALL_CHECKED }
+        bw.flow.Error.Unconverged => fail CommandError { message: "unfinished wake or rotor solve", next: "check the grid and rotor conditions", exit: NOT_ALL_CHECKED }
+        e => fail flow_failure(e)
+    }
+    let study = disk.volume
+    let r = disk.field
+    let probes: Vec<WakePoint> = []
+    let a2: f64 = 0.0
+    let b2: f64 = 0.0
+    let c2: f64 = 0.0
+    for (relative, a, b, c) in wake_measurements() {
+        let radius = relative * 250.0
+        let (u,v,w) = sample_wake(study, r, radius, 90.0 - 52.0)?
+        a2 += (u-a)*(u-a)
+        b2 += (v-b)*(v-b)
+        c2 += (w-c)*(w-c)
+        probes.push(WakePoint {
+            radius_mm: radius, measured_axial_m_s: a, predicted_axial_m_s: u
+            measured_swirl_m_s: b, predicted_swirl_m_s: v, measured_radial_m_s: c, predicted_radial_m_s: w
+        })
+    }
+    let count = probes.len().to_f64()
+    let area: f64 = 0.0
+    for i in 0..p.grid*p.grid { if !study.blocked[i] { area += study.cell_mm * study.cell_mm * 1e-6 } }
+    WakeReport {
+        profile_error: disk.profile_error, rotor_static_pa: disk.rotor.static_pa, rotor_power_w: disk.rotor.power_w, rotor_efficiency: disk.rotor.efficiency
+        extrapolated_strips: disk.rotor.extrapolated, tip_gap_cells: 2.5 / study.cell_mm
+        params: p, steps, dt_s: dt, cell_mm: study.cell_mm, flow_m3_s: r.bulk_m_s * area
+        peak_m_s: r.peak_m_s, max_eddy_m2_s: r.max_eddy_m2_s, cfl: r.cfl
+        divergence_s: r.divergence_s, pressure_residual: r.residual, mean_gradient_pa_m: r.mean_gradient_pa_m
+        axial_rmse_m_s: (a2/count).sqrt(), swirl_rmse_m_s: (b2/count).sqrt(), radial_rmse_m_s: (c2/count).sqrt()
+        probe_from_hub_mm: 90.0, probes
+        blocked: if field { study.blocked } else { [] }
+        mean_u_m_s: if field { r.mean_u_m_s } else { [] }
+        mean_v_m_s: if field { r.mean_v_m_s } else { [] }
+        mean_w_m_s: if field { r.mean_w_m_s } else { [] }
+        pressure_pa: if field { r.pressure_pa } else { [] }
+    }
+}
+
+fn fan_command(words: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CommandError, std.sys.IoError } {
+    let c = fan_spec()
+    let args = c.read(words)?
+    let _ = args.operands_of(c, 0)?
+    if args.has("--moving") { return moving_command(args)? }
+    let field = args.has("--field")
+    let wake = field || args.has("--wake")
+    let p = fan_parameters(args.all("--set"))?
+    p.cascade = args.has("--cascade")
+    if args.has("--params") {
+        if field { fail called_wrong("--params skips the solve", "omit --params for field data") }
+        std.sys.Stdio.write_out("${std.json.encode(p)}\n")?
+        return 0
+    }
+    if !wake && args.has("--set") { fail called_wrong("settings affect the wake only", "add --wake") }
+    let report = fan_curve(p.cascade)?
+    if wake { report.wake = .Some(fan_wake(p, field)?) }
+    if args.has("--json") || field { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+    else {
+        let d = report.design
+        let out = "FAN-01 at ${d.flow_m3_s} m³/s, 1486 rpm (blade model vs measurement, cascade ${p.cascade})\n"
+        out.push("Static rise ${said(d.predicted_pa)} vs ${said(d.measured_pa)} Pa, shaft ${said(d.predicted_w)} vs ${said(d.measured_w)} W\n")
+        if d.predicted_efficiency is .Some(eff) {
+            out.push("Efficiency ${said(100.0*eff)} vs ${said(100.0*d.measured_efficiency)} %\n")
+        }
+        out.push("RMSE across ${report.curve.len()} measurements: ${said(report.pressure_rmse_pa)} Pa and ${said(report.power_rmse_w)} W\n")
+        if report.wake is .Some(w) {
+            out.push("Wake RMSE (${p.grid}³, ${w.steps} steps): axial ${said(w.axial_rmse_m_s)}, swirl ${said(w.swirl_rmse_m_s)}, radial ${said(w.radial_rmse_m_s)} m/s\n")
+            out.push("Rotor at ${tidy(w.flow_m3_s)} m³/s (${p.sweeps} sweeps): ${said(w.rotor_static_pa)} Pa, ${said(w.rotor_power_w)} W. Axial profile mismatch ${said(100.0*w.profile_error)} %\n")
+            out.push("Tip gap ${said(w.tip_gap_cells)} cells (unresolved). LDA at 1.4 m³/s.\n")
+        }
+        out.push("${report.model}\n")
+        std.sys.Stdio.write_out(out)?
+    }
+    0
+}

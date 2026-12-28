@@ -1,0 +1,185 @@
+/// Spread axial thrust and torque into a circular duct for a transient wake calculation.
+namespace bw.flow
+
+/// Resolution across the casing diameter and downstream length in cells.
+/// Use even nz to centre the disk between two layers. Disable rotating for a uniform disk.
+pub struct DiskStudy {
+    pub rotor: RotorStudy
+    pub across: u64
+    pub nz: u64
+    pub steps: u64
+    pub dt_s: f64
+    pub rotating: bool = true
+    pub cw: f64 = 0.325
+    pub limited: bool = false
+    pub tol: f64 = 1e-5
+}
+
+@derive(Copy)
+priv struct Site {
+    index: u64
+    x: f64
+    y: f64
+    radius: f64
+    arm: f64
+}
+
+// Each supplied acceleration contributes half to either incident fluid face.
+// For torque, account for the missing half on faces touching the casing or hub.
+priv fn disk_sites(mask: [bool], n: u64, cell: f64, tip: f64) -> Vec<Site> {
+    let sites: Vec<Site> = []
+    for i in 0..n*n {
+        if mask[i] { continue }
+        let col = i % n
+        let row = i / n
+        let x = (col.to_f64() + 0.5 - n.to_f64() / 2.0) * cell
+        let y = (row.to_f64() + 0.5 - n.to_f64() / 2.0) * cell
+        let radius = (x*x + y*y).sqrt()
+        if radius > tip || radius == 0.0 { continue }
+        let arm: f64 = 0.0
+        if col > 0 && !mask[i-1] { arm += y*y }
+        if col+1 < n && !mask[i+1] { arm += y*y }
+        if row > 0 && !mask[i-n] { arm += x*x }
+        if row+1 < n && !mask[i+n] { arm += x*x }
+        sites.push(Site { index: i, x, y, radius, arm: arm / (2.0 * radius) })
+    }
+    sites
+}
+
+/// Build a one-way rotating actuator model for solve_volume. The z domain is periodic.
+/// Start at the specified volume flow. Distribute each strip's force conservatively
+/// over two central layers. Use a time window short enough to avoid recirculating the wake.
+/// The angular modulation has exact discrete integral for odd blade counts by grid symmetry.
+/// With even counts, check the instantaneous torque ripple from angular sampling.
+pub fn disk_volume(study: DiskStudy) -> VolumeStudy fails { Error } {
+    let n = study.across
+    let nz = study.nz
+    if n < 8 || nz < 6 || nz % 2 != 0 || n > 1048576 / nz / n { fail .InvalidGrid }
+    let rotor = study.rotor
+    let result = solve_rotor(rotor)?
+    let cell = 2.0 * (rotor.casing_mm ?? rotor.tip_mm) / n.to_f64()
+    let h = cell * 0.001
+    let mass = rotor.fluid.density_kg_m3 * h*h*h
+    if !(mass > 0.0 && mass.is_finite()) { fail .InvalidGrid }
+    let layer = n*n
+    let cells = layer*nz
+    let mask: Vec<bool> = Vec.filled(cells, false)
+    let open: u64 = 0
+    for i in 0..layer {
+        let x = (i % n).to_f64() + 0.5 - n.to_f64()/2.0
+        let y = (i / n).to_f64() + 0.5 - n.to_f64()/2.0
+        let r = (x*x + y*y).sqrt()
+        if r * cell < rotor.hub_mm || r >= n.to_f64()/2.0 {
+            for z in 0..nz { mask[i + z*layer] = true }
+        } else { open += 1 }
+    }
+    if open == 0 { fail .InvalidMask }
+    let sites = disk_sites(mask, n, cell, rotor.tip_mm)
+    let ax = Vec.filled(cells, 0.0f64)
+    let ay = Vec.filled(cells, 0.0f64)
+    let az = Vec.filled(cells, 0.0f64)
+    for strip in result.strips {
+        let width = cell.max(strip.outer_mm - strip.inner_mm)
+        let weights: f64 = 0.0
+        let arms: f64 = 0.0
+        for site in sites {
+            let weight = (width - (site.radius - strip.radius_mm).abs()).max(0.0)
+            weights += weight
+            arms += site.arm * weight
+        }
+        if !(weights > 0.0 && arms > 0.0) { fail .InvalidGrid }
+        let lift = strip.thrust_n / (2.0 * mass * weights)
+        let spin = strip.torque_n_mm / (2.0 * mass * arms)
+        for site in sites {
+            let weight = width - (site.radius - strip.radius_mm).abs()
+            if weight <= 0.0 { continue }
+            let i = site.index + (nz/2 - 1) * layer
+            ax[i] -= weight * spin * site.y / site.radius
+            ay[i] += weight * spin * site.x / site.radius
+            az[i] += weight * lift
+        }
+    }
+    for i in (nz/2 - 1)*layer..nz/2*layer {
+        ax[i+layer] = ax[i]
+        ay[i+layer] = ay[i]
+        az[i+layer] = az[i]
+    }
+    let rotation: Option<Rotation> = if study.rotating {
+        .Some(Rotation { rpm: rotor.rpm, blades: rotor.blades })
+    } else { .None }
+    VolumeStudy {
+        fluid: rotor.fluid, nx: n, ny: n, nz, cell_mm: cell, dt_s: study.dt_s, steps: study.steps
+        blocked: mask, ax_m_s2: ax, ay_m_s2: ay, az_m_s2: az, rotation
+        bulk_m_s: .Some(rotor.flow_m3_s / (open.to_f64() * h*h))
+        cw: study.cw, limited: study.limited, tol: study.tol, max_steps: 400
+    }
+}
+
+/// Last coupled sweep. Loads are predictions of the blade model, not pressure taps in the duct.
+pub struct DiskResult {
+    pub volume: VolumeStudy
+    pub field: VolumeResult
+    pub rotor: RotorResult
+    /// Largest mismatch between strip and rescaled 3D disk axial speeds divided by bulk speed.
+    pub profile_error: f64
+    pub sweeps: u64
+}
+
+// Gather with the same weights used to distribute axial force. Correct for the
+// difference between the gridded area and the annular area before relaxing the update.
+priv fn feedback(v: VolumeStudy, field: VolumeResult, rotor: RotorStudy, loads: RotorResult) -> (Vec<f64>, f64) fails { Error } {
+    let sites = disk_sites(v.blocked, v.nx, v.cell_mm, rotor.tip_mm)
+    let slab = v.nx*v.ny
+    let front = (v.nz/2 - 1)*slab
+    let speed: Vec<f64> = []
+    let flux: f64 = 0.0
+    let area: f64 = 0.0
+    for b in loads.strips {
+        let width = v.cell_mm.max(b.outer_mm - b.inner_mm)
+        let sum: f64 = 0.0
+        let weight: f64 = 0.0
+        for site in sites {
+            let w = (width - (site.radius - b.radius_mm).abs()).max(0.0)
+            let i = site.index + front
+            sum += w * (field.mean_w_m_s[i] + field.mean_w_m_s[i+slab]) * 0.5
+            weight += w
+        }
+        let through = sum / weight
+        // The blade model only accepts forward flow.
+        if !(through > 0.0 && through.is_finite()) { fail .Unstable }
+        speed.push(through)
+        flux += through * b.area_m2
+        area += b.area_m2
+    }
+    let q = rotor.flow_m3_s - loads.gap_flow_m3_s
+    let factor = q/flux
+    let change: f64 = 0.0
+    for i in 0..speed.len() {
+        let old = loads.strips[i].axial_m_s
+        let difference = factor*speed[i] - old
+        change = change.max(difference.abs())
+        speed[i] = old + 0.5*difference
+    }
+    let mismatch = change*area/q
+    if !mismatch.is_finite() { fail .Unstable }
+    (speed, mismatch)
+}
+
+/// Run one-way forcing (one sweep) or iterate the radial throughflow profile.
+/// Each sweep starts a fresh transient with updated strip loads at the same imposed flow.
+/// The blade model closes swirl internally. Use zero inlet swirl and inspect profile_error
+/// for convergence. The sweep count alone provides no guarantee of convergence.
+pub fn solve_disk(study: DiskStudy, sweeps: u64) -> DiskResult fails { Error } {
+    if sweeps == 0 || sweeps > 32 { fail .InvalidLimit }
+    if study.rotor.inlet_swirl_m_s.any({ speed => speed != 0.0 }) { fail .InvalidDrive }
+    let s = study.clone()
+    for sweep in 0..sweeps {
+        let volume = disk_volume(s)?
+        let field = solve_volume(volume)?
+        let rotor = solve_rotor(s.rotor)?
+        let (speeds, profile_error) = feedback(volume, field, s.rotor, rotor)?
+        if sweep+1 == sweeps { return DiskResult { volume, field, rotor, profile_error, sweeps } }
+        s.rotor.axial_m_s = speeds
+    }
+    fail .InvalidLimit
+}

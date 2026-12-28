@@ -1,0 +1,303 @@
+/// Linear cascade comparison, without a hub, tip gap or rotating frame terms.
+namespace bw
+
+fn cascade_spec() -> CommandSpec {
+    CommandSpec {
+        name: "cascade"
+        usage: "bw cascade [--panels] [--study] [--params] [--set KEY=VALUE]... [--json] [--field]"
+        about: "Test transport and blade coupling on a translating periodic row at 189 mm radius."
+        flags: [
+            Flag { name: "--panels", help: "inviscid reference with grid panels per side (8..512), accepts only grid, axial and tangential" }
+            Flag { name: "--study", help: "check three grids ending at grid, plus time step, shift and wall spacing for the flow solver. See docs/cascade.md" }
+            Flag { name: "--field", help: "include signed surface speeds in a single --panels --json calculation" }
+            Flag { name: "--params", help: "show inputs without solving" }
+            Flag { name: "--set", value: "KEY=VALUE", help: "grid 16..512 (2^k or 3*2^k, at least 64 for --study), pitches even 2..128, cfl 0.025..0.5, wall volume/contour/sharp/sheet, transport limited/upwind, cf 0..0.1, phase 0..0.5, spacing 1..2 cells, axial and tangential in m/s" }
+            JSON_FLAG
+        ]
+        examples: ["bw cascade --json", "bw cascade --study --set grid=64", "bw cascade --panels --study --set grid=256", "bw cascade --set grid=32 --set wall=volume --set transport=limited"]
+        exits: "0 calculation ran or study passed, 1 study failed, 2 invalid input, 3 numerical failure"
+    }
+}
+
+@derive(std.Json)
+struct CascadeParams {
+    grid: u64 = 64
+    pitches: u64 = 16
+    cfl: f64 = 0.35
+    wall: str = "contour"
+    transport: str = "upwind"
+    cf: f64 = 0.0
+    phase: f64 = 0.0
+    spacing: f64 = 1.25
+    axial: f64
+    tangential: f64
+}
+
+priv fn cascade_inputs(settings: Vec<str>, panels: bool, study: bool) -> CascadeParams fails { CommandError } {
+    let p = CascadeParams { axial: 1.4/(std.f64.PI*(0.25*0.25-0.124*0.124)), tangential: 0.189*1486.0*std.f64.TAU/60.0 }
+    for setting in settings {
+        let (key, value) = split_last(setting, "--set", "--set KEY=VALUE")?
+        if panels && key != "grid" && key != "axial" && key != "tangential" {
+            fail called_wrong("$key has no effect on the inviscid reference","use only grid, axial and tangential with --panels")
+        }
+        match key {
+            "grid" => { p.grid = flow_count(key,value)? }
+            "pitches" => { p.pitches = flow_count(key,value)? }
+            "cfl" => { p.cfl = number(value,key)? }
+            "cf" => { p.cf = number(value,key)? }
+            "phase" => { p.phase = number(value,key)? }
+            "spacing" => { p.spacing = number(value,key)? }
+            "axial" => { p.axial = number(value,key)? }
+            "tangential" => { p.tangential = number(value,key)? }
+            "wall" => { p.wall = value }
+            "transport" => { p.transport = value }
+            _ => fail called_wrong("unknown cascade input $key", "see bw cascade --params")
+        }
+    }
+    if p.axial <= 0.0 || !(p.axial*p.axial+p.tangential*p.tangential).is_finite() || (!panels && p.tangential <= 0.0) {
+        fail called_wrong("invalid velocity", "use positive inlet speeds in m/s for a transient cascade")
+    }
+    if panels {
+        if p.grid < (if study { 32 } else { 8 }) || p.grid > 512 || (study && p.grid%4 != 0) {
+            fail called_wrong("invalid panel count", "use 8..512 panels per side, a multiple of four of at least 32 for --study")
+        }
+        return p
+    }
+    let m = if p.grid%3 == 0 { p.grid/3 } else { p.grid }
+    if p.grid < 16 || p.grid > 512 || (m & (m-1)) != 0 || (study && p.grid < 64) {
+        fail called_wrong("invalid cascade grid", "use 16, 24, 32, 48, 64, 96, 128, 192, 256, 384 or 512 and at least 64 for --study")
+    }
+    if p.pitches < 2 || p.pitches > 128 || p.pitches%2 != 0 || !(p.cfl >= 0.025 && p.cfl <= 0.5 && p.cf >= 0.0 && p.cf <= 0.1 && p.phase >= 0.0 && p.phase <= 0.5 && p.spacing >= 1.0 && p.spacing <= 2.0) {
+        fail called_wrong("invalid cascade settings","check the ranges in bw cascade --help")
+    }
+    if study && (p.phase != 0.0 || p.cfl < 0.05) {
+        fail called_wrong("invalid study settings","start at phase=0 and cfl>=0.05 for the half-cell and half-step checks")
+    }
+    if p.wall == "volume" && p.cf != 0.0 { fail called_wrong("volume already imposes no slip","set cf=0") }
+    if p.wall != "volume" && p.wall != "contour" && p.wall != "sharp" && p.wall != "sheet" { fail called_wrong("unknown wall", "use volume, contour, sharp or sheet") }
+    if p.transport != "limited" && p.transport != "upwind" { fail called_wrong("unknown transport", "use limited or upwind") }
+    p
+}
+
+fn cascade_case(p: CascadeParams) -> bw.flow.CascadeStudy {
+    bw.flow.CascadeStudy {
+        section: fan_sections()[10].clone(), pitch_mm: 189.0*std.f64.TAU/9.0
+        fluid: bw.flow.air(), axial_m_s: p.axial, tangential_m_s: p.tangential
+        pitches: p.pitches, cells: p.grid, cfl: p.cfl, cf: p.cf
+        limited: p.transport == "limited", phase: p.phase, spacing: p.spacing
+        wall: match p.wall { "volume" => .Volume, "sheet" => .Sheet, "sharp" => .Sharp, _ => .Contour }
+    }
+}
+
+priv fn cascade_failure(e: bw.flow.Error) -> CommandError {
+    match e {
+        .Unstable | .Unconverged | .InvalidMask => CommandError {
+            message: "cascade solve failed ($e)", next: "check the inlet speeds and repeat on a different grid or with a smaller cfl", exit: NOT_ALL_CHECKED
+        }
+        _ => called_wrong("invalid cascade ($e)", "check bw cascade --help")
+    }
+}
+
+@derive(std.Json)
+struct RowReport {
+    params: CascadeParams
+    result: bw.flow.CascadeResult
+    lift_drag: Option<f64>
+}
+
+priv fn row_report(p: CascadeParams) -> RowReport fails { CommandError } {
+    let result = bw.flow.solve_cascade(cascade_case(p)) catch { e => fail cascade_failure(e) }
+    let m = result.mean
+    RowReport { params: p.clone(), result, lift_drag: if m.drag > 0.0 { .Some(m.lift/m.drag) } else { .None } }
+}
+
+priv fn row_summary(r: RowReport) -> str {
+    let n = r.params.grid
+    let ratio = match r.lift_drag { .Some(x) => said(x), .None => "undefined" }
+    "$n × ${2*n}, Re ${said(r.result.reynolds)}, ${r.result.steps} steps, CL ${said(r.result.mean.lift)}, CD ${said(r.result.mean.drag)}, L/D $ratio, between-point RMS ${said(r.result.between_rms_m_s)} m/s\n"
+}
+
+@derive(std.Json)
+struct RowCheck {
+    name: str
+    value: f64
+    limit: f64
+    passed: bool
+}
+
+priv fn check_row(mut checks: Vec<RowCheck>, name: str, value: f64, limit: f64) {
+    checks.push(RowCheck { name: name.clone(), value, limit, passed: value <= limit })
+}
+
+priv fn row_passed(checks: [RowCheck]) -> bool {
+    for check in checks { if !check.passed { return false } }
+    true
+}
+
+priv fn check_loads(mut checks: Vec<RowCheck>, name: str, a: bw.flow.CascadeMean, b: bw.flow.CascadeMean, lift: f64, drag: f64) {
+    check_row(mut checks,"$name lift",(a.lift-b.lift).abs()/b.lift.abs().max(1e-12),lift)
+    check_row(mut checks,"$name drag",(a.drag-b.drag).abs()/b.drag.abs().max(1e-12),drag)
+}
+
+@derive(std.Json)
+struct RowStudy {
+    passed: bool
+    checks: Vec<RowCheck>
+    cases: Vec<RowReport>
+}
+
+priv fn study_rows(p: CascadeParams) -> RowStudy needs { std.tasks.Tasks } fails { CommandError } {
+    let jobs: Vec<CascadeParams> = []
+    for step in [4u64,2,1] {
+        let trial = p.clone()
+        trial.grid /= step
+        jobs.push(trial)
+    }
+    let shorter = p.clone()
+    shorter.cfl *= 0.5
+    jobs.push(shorter)
+    let shifted = p.clone()
+    shifted.phase = 0.5
+    jobs.push(shifted)
+    if p.wall != "volume" {
+        let alternate = p.clone()
+        alternate.spacing *= if p.spacing >= 1.25 { 0.8 } else { 1.25 }
+        jobs.push(alternate)
+    }
+    let results = std.tasks.par_map_dynamic(jobs,1) { job => try row_report(job) }
+    let cases: Vec<RowReport> = []
+    for result in results {
+        match result {
+            .Err(e) => fail e.clone()
+            .Ok(value) => cases.push(value.clone())
+        }
+    }
+    let a = cases[0].result.mean
+    let b = cases[1].result.mean
+    let c = cases[2].result.mean
+    let checks: Vec<RowCheck> = []
+    check_row(mut checks,"transit time / warm-up duration",2.0/cases[2].result.axial_transits,1.0)
+    check_loads(mut checks,"mesh",b,c,0.02,0.05)
+    check_row(mut checks,"lift change shrinking",(c.lift-b.lift).abs(),(b.lift-a.lift).abs())
+    check_row(mut checks,"drag change shrinking",(c.drag-b.drag).abs(),(b.drag-a.drag).abs())
+    check_loads(mut checks,"half CFL",cases[3].result.mean,c,0.01,0.01)
+    check_loads(mut checks,"half-cell shift",cases[4].result.mean,c,0.02,0.05)
+    if cases.len() > 5 { check_loads(mut checks,"marker spacing",cases[5].result.mean,c,0.02,0.05) }
+    let speed = (p.tangential*p.tangential+p.axial*p.axial).sqrt()
+    let labels = ["coarse","medium","fine","half CFL","half-cell shift","marker spacing"]
+    for i in 2..cases.len() {
+        let name = labels[i]
+        let r = cases[i].result
+        check_loads(mut checks,"$name drift",r.early,r.late,0.02,0.05)
+        check_row(mut checks,"$name between-point normal",r.between_rms_m_s/speed,0.02)
+        check_row(mut checks,"$name divergence",r.divergence_s*r.cell_mm*0.001/speed,1e-9)
+        check_row(mut checks,"$name discharge",(r.axial_m_s-p.axial).abs()/p.axial,1e-9)
+        let e = r.energy
+        let throughput = e.reset_w_m.abs()+e.drive_w_m.abs()+e.time_w_m.abs()+e.wall_w_m.abs()+r.mean.advection_w_m.abs()+r.mean.viscous_w_m.abs()
+        check_row(mut checks,"$name energy residual",e.residual_w_m.abs()/throughput.max(1e-25),1e-8)
+        if r.normal_rms_m_s is .Some(normal) {
+            check_row(mut checks,"$name normal residual",normal/speed,1e-9)
+        }
+        check_row(mut checks,"$name drag positive",if r.mean.drag > 0.0 { 0.0 } else { 1.0 },0.0)
+    }
+    RowStudy { passed: row_passed(checks), checks, cases }
+}
+
+priv fn show_checks(checks: [RowCheck]) -> str {
+    let lines = ""
+    for c in checks {
+        if !c.passed { lines.push("FAIL ${c.name}  ${c.value} > ${c.limit}\n") }
+    }
+    if lines == "" { "Passed numerical checks. Physical accuracy still requires validation.\n" } else { lines }
+}
+
+@derive(Copy, std.Json)
+struct PanelParams { grid: u64, axial: f64, tangential: f64 }
+
+@derive(std.Json)
+struct PanelReport {
+    grid: u64
+    axial: f64
+    tangential: f64
+    result: bw.flow.PanelResult
+}
+
+@derive(std.Json)
+struct PanelStudy {
+    passed: bool
+    checks: Vec<RowCheck>
+    cases: Vec<PanelReport>
+}
+
+priv fn panel_report(p: CascadeParams, field: bool) -> PanelReport fails { CommandError } {
+    let result = bw.flow.solve_panels(cascade_case(p)) catch { e => fail cascade_failure(e) }
+    if !field { result.velocities = [] }
+    PanelReport { grid: p.grid, axial: p.axial, tangential: p.tangential, result }
+}
+
+priv fn panel_summary(r: PanelReport) -> str {
+    "${r.grid} panels per side, inviscid CL ${r.result.lift}, pressure CL ${r.result.pressure_lift}, residual CD ${r.result.pressure_drag}\n"
+}
+
+priv fn study_panels(p: CascadeParams) -> PanelStudy fails { CommandError } {
+    let cases: Vec<PanelReport> = []
+    for step in [4u64,2,1] {
+        let trial = p.clone()
+        trial.grid /= step
+        cases.push(panel_report(trial,false)?)
+    }
+    let a = cases[0].result.lift
+    let b = cases[1].result.lift
+    let r = cases[2].result
+    let checks: Vec<RowCheck> = []
+    check_row(mut checks,"lift change",(r.lift-b).abs(),0.002)
+    check_row(mut checks,"lift change shrinking",(r.lift-b).abs(),(b-a).abs())
+    check_row(mut checks,"pressure and circulation lift",(r.pressure_lift-r.lift).abs(),0.005)
+    check_row(mut checks,"pressure drag residual",r.pressure_drag.abs(),0.001)
+    check_row(mut checks,"mass imbalance",r.mass_error.abs(),0.001)
+    PanelStudy { passed: row_passed(checks), checks, cases }
+}
+
+fn cascade_command(words: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
+    let c = cascade_spec()
+    let args = c.read(words)?
+    let _ = args.operands_of(c,0)?
+    let panels = args.has("--panels")
+    let study = args.has("--study")
+    let json = args.has("--json")
+    let field = args.has("--field")
+    let p = cascade_inputs(args.all("--set"),panels,study)?
+    if field && (!panels || !json || study || args.has("--params")) {
+        fail called_wrong("field requires a single inviscid calculation","use --panels --field --json")
+    }
+    let output = ""
+    let code: u8 = 0
+    if args.has("--params") {
+        output = if panels { std.json.encode(PanelParams { grid: p.grid, axial: p.axial, tangential: p.tangential }) } else { std.json.encode(p) }
+    } else if panels && study {
+        let r = study_panels(p)?
+        if !r.passed { code = FOUND_FAULTS }
+        if json { output = std.json.encode(r) }
+        else {
+            for item in r.cases { output.push(panel_summary(item)) }
+            output.push(show_checks(r.checks))
+        }
+    } else if panels {
+        let r = panel_report(p,field)?
+        output = if json { std.json.encode(r) } else { panel_summary(r) }
+    } else if study {
+        let r = study_rows(p)?
+        if !r.passed { code = FOUND_FAULTS }
+        if json { output = std.json.encode(r) }
+        else {
+            let labels = ["Coarse","Medium","Fine","Half CFL","Half-cell shift","Marker spacing"]
+            for i in 0..r.cases.len() { output.push("${labels[i]}  ${row_summary(r.cases[i])}") }
+            output.push(show_checks(r.checks))
+        }
+    } else {
+        let r = row_report(p)?
+        output = if json { std.json.encode(r) } else { row_summary(r) }
+    }
+    std.sys.Stdio.write_out(if output.ends_with("\n") { output } else { "$output\n" })?
+    code
+}

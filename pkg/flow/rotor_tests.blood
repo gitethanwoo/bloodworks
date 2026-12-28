@@ -1,0 +1,138 @@
+/// Rotor checks constructed independently of fan performance measurements.
+namespace bw.flow
+
+priv fn single_ring() -> RotorStudy {
+    RotorStudy {
+        fluid: Fluid { density_kg_m3: 1.0, viscosity_pa_s: 6.5e-6 }
+        blades: 5, rpm: 853.5336061040467, flow_m3_s: 0.37699111843077515
+        hub_mm: 110.0, tip_mm: 190.0, polar: .Naca4510
+        stations: [BladeStation { radius_mm: 150.0, chord_mm: 70.0, pitch_deg: 28.619864948040426, camber: 0.04 }]
+    }
+}
+
+test "rotor prescribed triangle closes thrust torque and the shaft energy budget" {
+    // Construct the operating point backwards. At 6° the rounded section data
+    // give CL=1.13, CD=0.015. A 5-12-13 m/s triangle gives Re 140000.
+    // With 0.028 m² of blade area, Fθ = 0.5*13*0.028*(5*1.13+12*0.015).
+    // Set angular speed so that U = 12 + Fθ/(2*mass flow) at the mean radius.
+    let r = solve_rotor(single_ring())?
+    let b = r.strips[0]
+    assert bw.math.approx_eq(b.attack_deg, 6.0, 1e-9)
+    assert bw.math.approx_eq(b.reynolds, 140000.0, 1e-6)
+    assert bw.math.approx_eq(b.axial_m_s, 5.0, 1e-10)
+    assert bw.math.approx_eq(b.swirl_m_s, 2.81454906528477, 1e-10)
+    assert bw.math.approx_eq(r.thrust_n, 2.45427, 1e-10)
+    assert bw.math.approx_eq(r.torque_n_mm, 159.159, 1e-8)
+    assert bw.math.approx_eq(r.power_w, 14.22592271560553, 1e-9)
+    assert bw.math.approx_eq(b.loss_w, 0.46137, 1e-9)
+    assert bw.math.approx_eq(r.static_pa, 20.05076684851217, 1e-9)
+    assert r.efficiency is .Some(_) && r.residual <= 1e-13 && r.extrapolated == 0
+}
+
+priv fn several_rings() -> RotorStudy {
+    RotorStudy {
+        fluid: air(), blades: 6, rpm: 1250.0, flow_m3_s: 0.88, hub_mm: 95.0, tip_mm: 220.0, casing_mm: .Some(222.0)
+        stations: [
+            BladeStation { radius_mm: 110.0, chord_mm: 68.0, pitch_deg: 38.0, camber: 0.025 }
+            BladeStation { radius_mm: 156.0, chord_mm: 57.0, pitch_deg: 29.0, camber: 0.025 }
+            BladeStation { radius_mm: 204.0, chord_mm: 46.0, pitch_deg: 22.0, camber: 0.025 }
+        ]
+    }
+}
+
+test "rotor annuli preserve mass angular momentum and static work for distorted inflow" {
+    let s = RotorStudy { axial_m_s: [6.0, 7.0, 7.5], inlet_swirl_m_s: [0.25, -0.2, 0.5], ..several_rings() }
+    let r = solve_rotor(s)?
+    let rho = s.fluid.density_kg_m3
+    let bulk = s.flow_m3_s / (std.f64.PI * (0.222 * 0.222 - 0.095 * 0.095))
+    let flux = r.gap_flow_m3_s
+    let torque: f64 = 0.0
+    let work = 0.0 - 0.5 * rho * bulk * bulk * r.gap_flow_m3_s
+    let previous = s.hub_mm
+    for b in r.strips {
+        assert b.inner_mm == previous && b.outer_mm > previous
+        previous = b.outer_mm
+        let q = b.area_m2 * b.axial_m_s
+        let incoming = b.axial_m_s * b.axial_m_s + b.inlet_swirl_m_s * b.inlet_swirl_m_s
+        work += b.thrust_n * b.axial_m_s - 0.5 * rho * q * incoming
+        flux += q
+        torque += rho * q * b.radius_mm * (b.swirl_m_s - b.inlet_swirl_m_s)
+    }
+    assert previous == s.tip_mm && r.gap_flow_m3_s > 0.0
+    assert bw.math.approx_eq(r.strips[0].axial_m_s / r.strips[2].axial_m_s, 0.8, 1e-12)
+    assert bw.math.approx_eq(flux, s.flow_m3_s, 1e-12)
+    assert bw.math.approx_eq(torque, r.torque_n_mm, 1e-9)
+    assert bw.math.approx_eq(work, s.flow_m3_s * r.static_pa, 1e-9)
+    assert r.loss_pa > 0.0 && r.total_pa < r.ideal_pa && r.static_pa < r.total_pa
+}
+
+test "rotor obeys the fan affinity laws at equal Reynolds number" {
+    let s = several_rings()
+    let a = solve_rotor(s)?
+    let liquid = Fluid { viscosity_pa_s: 2.0 * s.fluid.viscosity_pa_s, ..s.fluid }
+    let b = solve_rotor(RotorStudy { fluid: liquid, rpm: 2.0 * s.rpm, flow_m3_s: 2.0 * s.flow_m3_s, ..s })?
+    assert a.static_pa > 0.0 && a.power_w > 0.0
+    assert bw.math.approx_eq(b.static_pa / a.static_pa, 4.0, 1e-9)
+    assert bw.math.approx_eq(b.power_w / a.power_w, 8.0, 1e-9)
+    assert bw.math.approx_eq(b.strips[1].swirl_m_s / a.strips[1].swirl_m_s, 2.0, 1e-9)
+}
+
+test "rotor uniform inlet pressure jump equals thrust over full duct annulus" {
+    let s = several_rings()
+    let r = solve_rotor(s)?
+    let area = std.f64.PI * (0.222 * 0.222 - 0.095 * 0.095)
+    let v = s.flow_m3_s / area
+    assert bw.math.approx_eq(r.static_pa, r.thrust_n / area - 0.5 * s.fluid.density_kg_m3 * v * v, 1e-9)
+    assert bw.math.approx_eq((r.efficiency ?? 0.0) * r.power_w, s.flow_m3_s * r.static_pa, 1e-9)
+}
+
+test "rotor identifies polar extrapolation and negative shaft power" {
+    let flat = BladeStation { radius_mm: 150.0, chord_mm: 70.0, pitch_deg: 0.0 }
+    let r = solve_rotor(RotorStudy { stations: [flat], ..single_ring() })?
+    assert r.extrapolated == 1 && r.strips[0].extrapolated
+    assert r.power_w < 0.0 && r.efficiency is .None
+    let steep = BladeStation { pitch_deg: 50.0, ..flat }
+    let high = solve_rotor(RotorStudy { stations: [steep], ..single_ring() })?
+    assert high.extrapolated == 1 && high.strips[0].cd > 0.05
+}
+
+test "rotor rejects invalid geometry flow and inflow profiles" {
+    let b = single_ring().stations[0]
+    assert (try solve_rotor(RotorStudy { stations: [], ..single_ring() })) is .Err(.InvalidGrid)
+    assert (try solve_rotor(RotorStudy { stations: [b, b], ..single_ring() })) is .Err(.InvalidGrid)
+    assert (try solve_rotor(RotorStudy { casing_mm: .Some(180.0), ..single_ring() })) is .Err(.InvalidGrid)
+    assert (try solve_rotor(RotorStudy { flow_m3_s: 0.0, ..single_ring() })) is .Err(.InvalidDrive)
+    assert (try solve_rotor(RotorStudy { axial_m_s: [1.0], ..several_rings() })) is .Err(.InvalidDrive)
+    assert (try solve_rotor(RotorStudy { axial_m_s: [-0.1], ..single_ring() })) is .Err(.InvalidDrive)
+    assert (try solve_rotor(RotorStudy { inlet_swirl_m_s: [20.0], ..single_ring() })) is .Err(.InvalidDrive)
+    assert (try solve_rotor(RotorStudy { fluid: Fluid { viscosity_pa_s: 0.0, ..water() }, ..single_ring() })) is .Err(.InvalidFluid)
+}
+
+test "rotor cascade matches Wallis interference and the finite thickness correction" {
+    // Liu et al., Fig. 1, spacing/chord=1 at 30 degrees reads about 0.76.
+    // Half the difference between 30 and atan(tan(30) - 0.1/cos(30)) is 2.60436 degrees.
+    let b = BladeStation { radius_mm: 100.0, chord_mm: 70.0, pitch_deg: 30.0 }
+    let (factor, blockage) = cascade(b, .Naca4510, 1.0)?
+    assert bw.math.approx_eq(factor, 0.76, 1e-12)
+    assert bw.math.approx_eq(blockage * 180.0 / std.f64.PI, 2.604359551427555, 1e-10)
+    let (thin, none) = cascade(b, .Thin, 1.0)?
+    assert thin == factor && none == 0.0
+    assert bw.math.approx_eq(lift_factor(20.0, 2.0), 0.48, 1e-12)
+    assert bw.math.approx_eq(lift_factor(60.0, 1.0 / 0.9), 0.89, 1e-12)
+    assert bw.math.approx_eq(lift_factor(45.0, 1.0 / 1.2), 0.92, 1e-12)
+    assert lift_factor(30.0, 0.3) == 1.0
+    assert (try cascade(b, .Thin, 2.1)) is .Err(.InvalidGrid)
+    assert (try cascade(BladeStation { pitch_deg: 10.0, ..b }, .Thin, 1.0)) is .Err(.InvalidGrid)
+}
+
+test "rotor cascade feeds the swirl solve and preserves the pressure work balance" {
+    let s = RotorStudy { blades: 12, ..single_ring() }
+    let base = solve_rotor(s)?
+    let r = solve_rotor(RotorStudy { cascade: true, ..s })?
+    assert base.strips[0].lift_factor == 1.0 && base.strips[0].blockage_deg == 0.0
+    let b = r.strips[0]
+    assert b.lift_factor < 1.0 && b.blockage_deg > 0.0
+    assert r.power_w < base.power_w && b.swirl_m_s < base.strips[0].swirl_m_s
+    assert bw.math.approx_eq(r.static_pa + 12.5, r.thrust_n / b.area_m2, 1e-8)
+    assert bw.math.approx_eq(b.cl, b.lift_factor * naca_coefficients(b.attack_deg).cl, 1e-12)
+}

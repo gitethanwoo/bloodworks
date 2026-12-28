@@ -1,0 +1,72 @@
+namespace bw
+
+priv fn run_row(line: str) -> (u8,str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    std.sys.Stdio.Capture.clear_stdout()
+    let code = answer("cascade",line.split(" "))?
+    (code,std.sys.Stdio.Capture.stdout_text()?)
+}
+
+test "cascade CLI uses the CAD section and refuses inconsistent studies" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (code,text) = run_row("--params --json --set phase=0.5 --set grid=192 --set cf=0.003")?
+        let p = std.json.decode<CascadeParams>(text)?
+        assert code == 0 && p.grid == 192 && p.phase == 0.5 && p.cf == 0.003
+        let s = cascade_case(p)
+        assert s.section.radius_mm == 189.0 && s.section.arc_mm.len() == 65 && (s.pitch_mm-131.94689).abs() < 0.00001
+        for line in ["--study --set grid=48","--set grid=80","--set wall=volume --set cf=0.003","--set pitches=3",
+                     "--study --set cfl=0.025","--field","--set spacing=0","--set phase=0.6","--set axial=0","--panels --set cf=0",
+                     "--set grid=1024","--set transport=none","--set wall=unknown","--panels --study --set grid=33","--set cl=1.45"] {
+            let (rc,error) = run_row("$line --params --json")?
+            assert rc == CALLED_WRONG && std.json.decode<ErrorReport>(error)?.command == "cascade"
+        }
+    }
+}
+
+test "cascade compares independent circulation and pressure and exposes surface speeds on request" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (code,text) = run_row("--panels --study --set grid=256 --json")?
+        let r = std.json.decode<PanelStudy>(text)?
+        assert code == 0 && r.passed && r.cases.len() == 3
+        let fit = r.cases[2].result
+        assert fit.velocities.is_empty() && fit.lift > 1.44 && fit.lift < 1.46
+        assert (fit.pressure_lift-fit.lift).abs() < (r.cases[0].result.pressure_lift-r.cases[0].result.lift).abs()
+        assert fit.pressure_drag.abs() < 0.001 && fit.normal_m_s < 1e-9
+        let (rc,data) = run_row("--panels --field --json --set grid=32")?
+        assert rc == 0 && std.json.decode<PanelReport>(data)?.result.velocities.len() == 64
+        let (bad,coarse) = run_row("--panels --study --json --set grid=32")?
+        assert bad == FOUND_FAULTS && !std.json.decode<PanelStudy>(coarse)?.passed
+    }
+}
+
+test "cascade accounts for wall impulse, transport and finite time step work separately" {
+    for wall in ["volume","sheet","contour","sharp"] {
+        for transport in ["limited","upwind"] {
+            let p = CascadeParams {
+                grid: 16, pitches: 2, axial: 9.45662, tangential: 29.411
+                wall: wall.clone(), transport: transport.clone(), cf: if wall == "volume" { 0.0 } else { 0.00365 }
+            }
+            let r = bw.flow.solve_cascade(cascade_case(p))?
+            assert r.reynolds > 132200.0 && r.reynolds < 132210.0 && (r.chord_mm-64.33246).abs() < 0.0001
+            assert (r.axial_m_s-p.axial).abs() < 1e-9 && r.divergence_s < 1e-7
+            assert r.energy.residual_w_m.abs() < 1e-7 && r.energy.time_w_m > 0.0
+            assert r.mean.viscous_w_m > 0.0 && r.between_rms_m_s > 0.0 && r.peak_cfl < 0.351
+            if wall == "volume" { assert r.normal_rms_m_s is .None && r.markers == 0 }
+            else { assert (r.normal_rms_m_s ?? 1.0) < 1e-9 && r.markers > 0 }
+        }
+    }
+}
+
+test "cascade study fails on coarse grids even with tiny projected normal residuals" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (code,text) = run_row("--study --set grid=64 --set pitches=2 --json")?
+        let r = std.json.decode<RowStudy>(text)?
+        assert code == FOUND_FAULTS && !r.passed && r.cases.len() == 6
+        assert r.cases[0].params.grid == 16 && r.cases[1].params.grid == 32 && r.cases[2].params.grid == 64
+        assert r.cases[3].params.cfl == 0.175 && r.cases[4].params.phase == 0.5 && r.cases[5].params.spacing == 1.0
+        assert (r.cases[2].result.normal_rms_m_s ?? 1.0) < 1e-9
+        assert !r.checks[0].passed && (!r.checks[1].passed || !r.checks[2].passed)
+    }
+}

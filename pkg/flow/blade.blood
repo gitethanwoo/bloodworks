@@ -1,0 +1,287 @@
+/// Moving solid fractions from blade contours unwrapped on cylinders.
+namespace bw.flow
+
+/// A simple, ordered section polygon, implicitly closed. Both coordinates are in mm.
+/// Arc is radius times unwrapped angle relative to one common ray, increasing with rotation.
+/// Use the same number, order and correspondence of points at every radius.
+pub struct BladeSection {
+    pub radius_mm: f64
+    pub axial_mm: Vec<f64>
+    pub arc_mm: Vec<f64>
+}
+
+/// One periodic pitch. Angle starts at zero and z at z0_mm, both on cell faces.
+/// The radial faces may be nonuniform. The blade ends at hub_mm and tip_mm.
+pub struct BladeStudy {
+    pub sections: Vec<BladeSection>
+    pub blades: u64
+    pub hub_mm: f64
+    pub tip_mm: f64
+    pub radial_mm: Vec<f64>
+    pub nt: u64
+    pub nz: u64
+    pub z0_mm: f64
+    pub dz_mm: f64
+    /// Angular phases per cell and radial quadrature panels per smooth interval, 1 to 16.
+    pub samples: u64 = 4
+}
+
+/// One blade and the angular phases of its solid volume fractions, reusable at any shaft angle.
+pub struct BladeRaster {
+    pub nr: u64
+    pub nt: u64
+    pub nz: u64
+    pub blades: u64
+    pub volume_mm3: f64
+    priv phases: u64
+    priv rows: Vec<u64>
+    priv values: Vec<f64>
+}
+
+priv fn blade_grid(s: BladeStudy) -> () fails { Error } {
+    if s.blades == 0 || s.blades > 1024 || s.nt < 2 || s.nz == 0 || s.radial_mm.len() < 2 { fail .InvalidGrid }
+    if s.samples < 1 || s.samples > 16 { fail .InvalidLimit }
+    let nr = s.radial_mm.len() - 1
+    if s.nt > 67108864 / s.samples / s.nz / nr { fail .InvalidGrid }
+    if !(s.hub_mm > 0.0 && s.tip_mm > s.hub_mm && s.dz_mm > 0.0 &&
+         (s.z0_mm + s.dz_mm * s.nz.to_f64()).is_finite()) { fail .InvalidGrid }
+    for i in 0..s.radial_mm.len() {
+        let r = s.radial_mm[i]
+        if !r.is_finite() || r < 0.0 || (i > 0 && r <= s.radial_mm[i-1]) { fail .InvalidGrid }
+    }
+    if s.hub_mm < s.radial_mm[0] || s.tip_mm > s.radial_mm[nr] { fail .InvalidGrid }
+}
+
+// Green's theorem in (arc, axial). Also check consistent winding and that no
+// section spans more than a pitch. A polygon may straddle the periodic seam.
+priv fn blade_winding(s: BladeStudy) -> f64 fails { Error } {
+    if s.sections.is_empty() { fail .InvalidMask }
+    let count = s.sections[0].axial_mm.len()
+    let pitch = std.f64.TAU / s.blades.to_f64()
+    let winding: f64 = 0.0
+    for i in 0..s.sections.len() {
+        let b = s.sections[i]
+        if count < 3 || b.axial_mm.len() != count || b.arc_mm.len() != count ||
+            !(b.radius_mm >= s.hub_mm && b.radius_mm <= s.tip_mm) ||
+            (i > 0 && b.radius_mm <= s.sections[i-1].radius_mm) { fail .InvalidMask }
+        let low = b.arc_mm[0]
+        let high = low
+        let twice: f64 = 0.0
+        for j in 0..count {
+            let z = b.axial_mm[j]
+            let t = b.arc_mm[j]
+            if !(z >= s.z0_mm && z <= s.z0_mm + s.nz.to_f64()*s.dz_mm &&
+                 (t / b.radius_mm).abs() < 100.0 * std.f64.TAU) { fail .InvalidMask }
+            low = low.min(t)
+            high = high.max(t)
+            let k = (j+1) % count
+            twice += (t + b.arc_mm[k] - 2.0*b.arc_mm[0]) * (b.axial_mm[k] - z)
+        }
+        if !(twice.is_finite() && twice != 0.0 && high-low < b.radius_mm*pitch) { fail .InvalidMask }
+        if i == 0 { winding = if twice > 0.0 { 1.0 } else { -1.0 } }
+        if twice * winding < 0.0 { fail .InvalidMask }
+    }
+    winding
+}
+
+// Mean of clamp(x,0,1) as x traverses [a,b] linearly. The constant cases
+// include vertical edges. The middle branch integrates a sloping edge exactly.
+priv fn cut_mean(a: f64, b: f64) -> f64 {
+    if a >= 1.0 { return 1.0 }
+    if b <= 0.0 { return 0.0 }
+    if a >= 0.0 && b <= 1.0 { return 0.5*(a+b) }
+    let left = a.max(0.0)
+    let right = b.min(1.0)
+    (0.5*(left+right)*(right-left) + (b-1.0).max(0.0)) / (b-a)
+}
+
+// Integral of clamp(t-j,0,1) dz along this directed edge in each axial row.
+// Its tangential derivative is the indicator of angular subcell j. Sum these
+// integrals around the polygon to get the area cut from each rectangle.
+// Units here are angular subcells and axial cells.
+priv fn cut_edge(mut bins: Vec<f64>, n: u64, t0: f64, z0: f64, t1: f64, z1: f64, weight: f64) {
+    if z0 == z1 { return }
+    let lo = z0.min(z1)
+    let hi = z0.max(z1)
+    let sign = if z1 > z0 { weight } else { -weight }
+    for k in lo.floor().to_u64()..hi.ceil().to_u64() {
+        let start = lo.max(k.to_f64())
+        let end = hi.min(k.to_f64()+1.0)
+        let u = t0 + (t1-t0)*((start-z0)/(z1-z0))
+        let v = t0 + (t1-t0)*((end-z0)/(z1-z0))
+        let a = u.min(v)
+        let b = u.max(v)
+        for j in 0..b.ceil().max(0.0).to_u64() {
+            bins[k*n + j%n] += sign*(end-start)*cut_mean(a-j.to_f64(), b-j.to_f64())
+        }
+    }
+}
+
+// Interpolate in physical (arc,z) coordinates to preserve linear taper. Where
+// the input stations end short, extend at constant angle and axial position.
+priv fn cut_section(mut bins: Vec<f64>, s: BladeStudy, r: f64, upper: u64, weight: f64) {
+    let i = if upper == 0 { 0 } else { upper-1 }
+    let j = if upper == s.sections.len() { i } else { upper }
+    let a = s.sections[i]
+    let b = s.sections[j]
+    let f = if i == j { 0.0 } else { (r-a.radius_mm)/(b.radius_mm-a.radius_mm) }
+    let radius = if i == j { a.radius_mm } else { r }
+    let n = s.nt*s.samples
+    let width = n.to_f64()
+    let scale = (s.blades.to_f64()/std.f64.TAU) * width
+    let t: Vec<f64> = []
+    let z: Vec<f64> = []
+    for k in 0..a.arc_mm.len() {
+        t.push(((1.0-f)*a.arc_mm[k] + f*b.arc_mm[k]) / radius * scale)
+        let axial = (1.0-f)*a.axial_mm[k] + f*b.axial_mm[k]
+        z.push(((axial-s.z0_mm)/s.dz_mm).max(0.0).min(s.nz.to_f64()))
+    }
+    let low = t[0]
+    for x in t { low = low.min(x) }
+    let origin = (low/width).floor()*width
+    for k in 0..t.len() {
+        let next = (k+1)%t.len()
+        cut_edge(mut bins, n, t[k]-origin, z[k], t[next]-origin, z[next], weight)
+    }
+}
+
+// Split cells exactly at the hub, tip and station radii. The two-point Gauss
+// rule integrates the total volume exactly for each linearly lofted interval:
+// at fixed radius arc = r*angle, so dV = dr d(arc) dz. Local fractions still
+// have radial quadrature error where a grid line cuts through a section.
+priv fn blade_layer(s: BladeStudy, r0: f64, r1: f64, winding: f64) -> Vec<f64> fails { Error } {
+    let bins: Vec<f64> = Vec.filled(s.nt*s.samples*s.nz, 0.0)
+    let norm = (r1-r0)*(0.5*r1+0.5*r0)
+    if !(norm > 0.0 && norm.is_finite()) { fail .InvalidGrid }
+    let lo = r0.max(s.hub_mm)
+    let end = r1.min(s.tip_mm)
+    let upper: u64 = 0
+    while lo < end {
+        while upper < s.sections.len() && s.sections[upper].radius_mm <= lo { upper += 1 }
+        let hi = if upper == s.sections.len() { end } else { end.min(s.sections[upper].radius_mm) }
+        let dr = (hi-lo)/s.samples.to_f64()
+        for p in 0..s.samples {
+            let mid = lo+(p.to_f64()+0.5)*dr
+            for sign in [-1.0f64, 1.0] {
+                let radius = mid+sign*dr*0.28867513459481287
+                cut_section(mut bins, s, radius, upper, winding * radius * (0.5*dr/norm))
+            }
+        }
+        lo = hi
+    }
+    for i in 0..bins.len() {
+        if !(bins[i] >= -1e-9 && bins[i] <= 1.0+1e-9) { fail .InvalidMask }
+        bins[i] = bins[i].max(0.0).min(1.0)
+    }
+    bins
+}
+
+/// Integrate a linearly lofted section polygon over nonuniform cylindrical cells.
+/// Each contour must fit in one blade pitch. The result stores only occupied rings.
+pub fn raster_blade(study: BladeStudy) -> BladeRaster fails { Error } {
+    blade_grid(study)?
+    let winding = blade_winding(study)?
+    let nr = study.radial_mm.len()-1
+    let out = BladeRaster {
+        nr, nt: study.nt, nz: study.nz, blades: study.blades, volume_mm3: 0.0
+        phases: study.samples, rows: [], values: []
+    }
+    let n = study.nt*study.samples
+    let width = std.f64.TAU / (study.blades.to_f64()*n.to_f64())
+    for i in 0..nr {
+        let r0 = study.radial_mm[i]
+        let r1 = study.radial_mm[i+1]
+        if r0 >= study.tip_mm || r1 <= study.hub_mm { continue }
+        let bins = blade_layer(study, r0, r1, winding)?
+        let cell = width * study.dz_mm * (r1-r0) * (0.5*r1+0.5*r0)
+        for z in 0..study.nz {
+            let start = z*n
+            let total: f64 = 0.0
+            for j in 0..n { total += bins[start+j] }
+            if total == 0.0 { continue }
+            out.volume_mm3 += cell * total
+            out.rows.push((i*study.nz + z)*study.nt)
+            // Store each possible one-cell window average and one duplicate for wraparound.
+            for j in 0..n+1 {
+                let covered: f64 = 0.0
+                for k in 0..study.samples { covered += bins[start+(j+k)%n] }
+                out.values.push(covered/study.samples.to_f64())
+            }
+        }
+    }
+    if !(out.volume_mm3 > 0.0 && out.volume_mm3.is_finite()) { fail .InvalidMask }
+    out
+}
+
+/// Overwrite one blade pitch at shaft angle in radians. Positive rotation moves
+/// toward increasing t. Allocate nt*nz*nr values, indexed t + nt*(z + nz*r).
+/// Translation interpolates adjacent subcell phases and conserves each ring's volume.
+pub fn blade_fraction(raster: BladeRaster, angle_rad: f64, mut fraction: Vec<f64>) -> () fails { Error } {
+    translate_blade(raster, angle_rad, false, mut fraction)?
+}
+
+priv fn translate_blade(raster: BladeRaster, angle_rad: f64, radial: bool, mut fraction: Vec<f64>) -> () fails { Error } {
+    if raster.nt < 2 || raster.nr == 0 || raster.nz == 0 || raster.nt > 67108864 / raster.phases / raster.nz / raster.nr { fail .InvalidGrid }
+    let n = raster.nt*raster.phases
+    let slab = raster.nt*raster.nz
+    let start = if radial { slab } else { 0 }
+    let end = if radial { slab*(raster.nr-1) } else { slab*raster.nr }
+    if fraction.len() != end || raster.values.len() / (n+1) != raster.rows.len() { fail .InvalidGrid }
+    let turns = -angle_rad * (raster.blades.to_f64()/std.f64.TAU)
+    if !turns.is_finite() { fail .InvalidDrive }
+    let shift = (turns-turns.floor())*n.to_f64()
+    let first = shift.floor().to_u64()%n
+    let mix = shift-shift.floor()
+    for i in 0..fraction.len() { fraction[i] = 0.0 }
+    for k in 0..raster.rows.len() {
+        let pos = raster.rows[k]
+        if pos < start || pos >= end { continue }
+        let row = pos-start
+        if row+raster.nt > fraction.len() { fail .InvalidGrid }
+        let base = k*(n+1)
+        let j = first
+        for t in 0..raster.nt {
+            fraction[row+t] = (1.0-mix)*raster.values[base+j] + mix*raster.values[base+j+1]
+            j += raster.phases
+            if j >= n { j -= n }
+        }
+    }
+}
+
+// The three MAC velocities have different dual volumes. Count the volume
+// per blade once using the tangential partition, which spans the entire grid.
+struct MovingFaces {
+    volume_mm3: f64
+    radial: BladeRaster
+    theta: BladeRaster
+    axial: BladeRaster
+}
+
+// The axial velocity is stored on the downstream face. Its dual is centred
+// half a cell downstream, so pad the upstream domain by at least half a cell.
+// The extra end half-cell wraps into this empty upstream padding.
+fn moving_faces(study: BladeStudy) -> MovingFaces fails { Error } {
+    let theta = raster_blade(study)?
+    let axial = raster_blade(BladeStudy { z0_mm: study.z0_mm + 0.5*study.dz_mm, ..study.clone() })?
+    // The radial momentum equation combines half of each adjacent volume.
+    // Split at equal annular areas, not at the arithmetic mean radius.
+    // Include the two half-cells beside walls for geometric integration.
+    // Neither wall has a free radial velocity.
+    let faces: Vec<f64> = [study.radial_mm[0]]
+    for k in 0..theta.nr {
+        let a = study.radial_mm[k]
+        let b = study.radial_mm[k+1]
+        faces.push((0.5*a*a+0.5*b*b).sqrt())
+    }
+    faces.push(study.radial_mm[theta.nr])
+    let radial = raster_blade(BladeStudy { radial_mm: faces, ..study.clone() })?
+    MovingFaces { volume_mm3: theta.volume_mm3, radial, theta, axial }
+}
+
+fn face_fractions(blade: MovingFaces, angle_rad: f64, mut mask: SpinField) -> () fails { Error } {
+    translate_blade(blade.radial, angle_rad, true, mut mask.u)?
+    // A positive-face sample sees the blade shifted back by half a grid cell.
+    let half = std.f64.PI / (blade.theta.nt*blade.theta.blades).to_f64()
+    blade_fraction(blade.theta, angle_rad - half, mut mask.v)?
+    blade_fraction(blade.axial, angle_rad, mut mask.w)?
+}

@@ -1,0 +1,144 @@
+namespace bw.flow
+
+priv fn small_volume() -> VolumeStudy {
+    VolumeStudy { fluid: air(), nx: 8, ny: 8, nz: 10, cell_mm: 10.0, dt_s: 0.0008, steps: 10, tol: 1e-9 }
+}
+
+test "volume pressure balances a conservative body force in two axes" {
+    let a = Vec.filled(640, 3.0f64)
+    let b = Vec.filled(640, -2.0f64)
+    let r = solve_volume(VolumeStudy { ax_m_s2: a, ay_m_s2: b, ..small_volume() })?
+    assert r.residual < 1e-9 && r.peak_m_s < 1e-9 && r.divergence_s < 1e-7
+    for i in 0..640u64 {
+        let x = (i % 8).to_f64() - 3.5
+        let y = ((i / 8) % 8).to_f64() - 3.5
+        let exact = air().density_kg_m3 * 0.01 * (3.0*x - 2.0*y)
+        assert (r.pressure_pa[i] - exact).abs() < 1e-8
+    }
+}
+
+test "volume square duct settles to the independent Fourier solution and duct solver" {
+    // Viscous test fluid. G h² / mu = 3.24 m/s for 40 Pa/m in a 9 mm square.
+    let fluid = Fluid { density_kg_m3: 1.0, viscosity_pa_s: 0.001 }
+    let s = VolumeStudy { fluid, nx: 9, ny: 9, nz: 3, cell_mm: 1.0, steps: 730, dt_s: 0.00007 }
+    let r = solve_volume(VolumeStudy { az_m_s2: Vec.filled(243, 40.0), blocked: [], ax_m_s2: [], ay_m_s2: [], ..s })?
+    let d = solve_duct(DuctStudy { fluid, width_mm: 9.0, height_mm: 9.0, nx: 9, ny: 9, length_mm: 3.0, drop_pa: 0.12 })?
+    // Mortensen et al. (2005) equations 10-11, series given in docs/flow-references.md.
+    assert bw.math.rel_approx_eq(r.bulk_m_s, 3.24 * 0.03514425373879, 0.05, 0.0)
+    assert bw.math.rel_approx_eq(r.peak_m_s, 3.24 * 0.07367135328145, 0.03, 0.0)
+    assert r.steady_change < 1e-6 && r.divergence_s < 1e-9
+    for i in 0..243u64 { assert (r.w_m_s[i] - d.speed_m_s[i % 81]).abs() < 2e-6 }
+    let back = solve_volume(VolumeStudy { bulk_m_s: .Some(d.mean_m_s), steps: 250, ..s })?
+    assert (back.bulk_m_s - d.mean_m_s).abs() < 1e-12
+    assert bw.math.rel_approx_eq(back.mean_gradient_pa_m, 40.0, 0.001, 0.0)
+}
+
+test "volume forcing concentrated in one plane makes the predicted balancing pressure rise" {
+    // A single 10 mm layer at 30 m/s², no net flow. The rest of the duct supplies
+    // the opposing pressure gradient. The two actuator faces each get half a jump.
+    let force = [if i / 64 == 4 { 30.0f64 } else { 0.0 } for i in 0..640u64]
+    let r = solve_volume(VolumeStudy { bulk_m_s: .Some(0.0), az_m_s2: force, ..small_volume() })?
+    let rho = air().density_kg_m3
+    assert (r.gradient_pa_m + rho * 3.0).abs() < 1e-9
+    assert (r.mean_gradient_pa_m + rho * 3.0).abs() < 1e-9
+    assert (r.pressure_pa[5*64] - r.pressure_pa[3*64] - rho*0.01*24.0).abs() < 1e-8
+    assert r.peak_m_s < 1e-8
+}
+
+test "volume constrained flux remains solenoidal through an offset throat" {
+    let mask = [i / 64 == 4 && i % 8 < 3 for i in 0..640u64]
+    let r = solve_volume(VolumeStudy { blocked: mask.clone(), bulk_m_s: .Some(0.8), ..small_volume() })?
+    assert (r.bulk_m_s - 0.8).abs() < 1e-10 && r.divergence_s < 1e-5
+    assert r.u_m_s.any({ v => v.abs() > 0.01 }) && r.peak_m_s > 1.2
+    for k in 0..10u64 {
+        let w: f64 = 0.0
+        let mean: f64 = 0.0
+        for i in k*64..(k+1)*64 {
+            if mask[i] { assert r.u_m_s[i] == 0.0 && r.v_m_s[i] == 0.0 && r.w_m_s[i] == 0.0 }
+            w += r.w_m_s[i]
+            mean += r.mean_w_m_s[i]
+        }
+        assert (w - 0.8 * 61.6).abs() < 1e-6
+        assert (mean - 0.8 * 61.6).abs() < 1e-6
+    }
+}
+
+test "volume spin transports angular momentum with WALE stresses" {
+    let ax = [if i / 64 == 3 { 30.0 * (3.5 - ((i / 8) % 8).to_f64()) } else { 0.0 } for i in 0..640u64]
+    let ay = [if i / 64 == 3 { 30.0 * ((i % 8).to_f64() - 3.5) } else { 0.0 } for i in 0..640u64]
+    let s = VolumeStudy { ax_m_s2: ax, ay_m_s2: ay, bulk_m_s: .Some(0.8), ..small_volume() }
+    let off = solve_volume(s)?
+    let r = solve_volume(VolumeStudy { cw: 0.325, ..s })?
+    assert off.max_eddy_m2_s == 0.0 && r.max_eddy_m2_s > 0.0
+    let spin: f64 = 0.0
+    let difference: f64 = 0.0
+    for i in 0..640u64 {
+        let x = (i % 8).to_f64() - 3.5
+        let y = ((i / 8) % 8).to_f64() - 3.5
+        spin += x * r.v_m_s[i] - y * r.u_m_s[i]
+        difference += (off.u_m_s[i] - r.u_m_s[i]).abs()
+    }
+    assert spin > 1.0 && difference > 1e-6
+    assert r.residual <= 1e-9 && r.divergence_s < 1e-6
+    assert r.cfl > 0.0 && r.cfl < 1.0
+}
+
+test "volume refuses invalid grids and drives, failed projections and excessive time steps" {
+    assert (try solve_volume(VolumeStudy { nx: 0, ..small_volume() })) is .Err(.InvalidGrid)
+    assert (try solve_volume(VolumeStudy { ny: 100000000000, ..small_volume() })) is .Err(.InvalidGrid)
+    assert (try solve_volume(VolumeStudy { blocked: [false], ..small_volume() })) is .Err(.InvalidMask)
+    assert (try solve_volume(VolumeStudy { blocked: Vec.filled(640, true), ..small_volume() })) is .Err(.InvalidMask)
+    let closed = [i < 64 for i in 0..640u64]
+    assert (try solve_volume(VolumeStudy { blocked: closed, bulk_m_s: .Some(1.0), ..small_volume() })) is .Err(.InvalidMask)
+    assert (try solve_volume(VolumeStudy { ax_m_s2: [1.0], ..small_volume() })) is .Err(.InvalidDrive)
+    assert (try solve_volume(VolumeStudy { cw: -0.01, ..small_volume() })) is .Err(.InvalidLimit)
+    assert (try solve_volume(VolumeStudy { dt_s: 1.0, ..small_volume() })) is .Err(.Unstable)
+    assert (try solve_volume(VolumeStudy { bulk_m_s: .Some(20.0), ..small_volume() })) is .Err(.Unstable)
+    let force = Vec.filled(640, 1.0f64)
+    assert (try solve_volume(VolumeStudy { max_steps: 1, ax_m_s2: force, ..small_volume() })) is .Err(.Unconverged)
+}
+
+// A weak transverse circulation in a 2 x 2 cross-section translates with the
+// uniform bulk flow. At vanishing amplitude and viscosity the transverse face
+// speed solves du/dt + U du/dz = A sin(k z) from rest. Its integral at time t
+// is A [cos(k (z - U t)) - cos(k z)] / (k U). Cell centres see half this speed
+// because their other face is on the wall.
+priv fn translated_error(bulk: f64, limited: bool) -> f64 fails { Error } {
+    let size: f64 = 1e-5
+    let h: f64 = 0.01
+    let k = std.f64.TAU / (32.0 * h)
+    let ax: Vec<f64> = []
+    let ay: Vec<f64> = []
+    for z in 0..32u64 {
+        let a = size * (k * z.to_f64() * h).sin()
+        for i in 0..4u64 {
+            ax.push(if i < 2 { a } else { -a })
+            ay.push(if i % 2 == 0 { -a } else { a })
+        }
+    }
+    let s = VolumeStudy {
+        fluid: Fluid { density_kg_m3: 1.0, viscosity_pa_s: 1e-10 }
+        nx: 2, ny: 2, nz: 32, cell_mm: h * 1000.0, steps: 32, dt_s: 0.0025
+        ax_m_s2: ax, ay_m_s2: ay, bulk_m_s: .Some(bulk), limited, tol: 1e-8
+    }
+    let r = solve_volume(s)?
+    let err: f64 = 0.0
+    let ref: f64 = 0.0
+    for z in 0..32u64 {
+        let phase = k * z.to_f64() * h
+        let u = 0.5 * size * ((phase - k * bulk * 0.08).cos() - phase.cos()) / (k * bulk)
+        err += (r.u_m_s[4*z] - u).abs()
+        ref += u.abs()
+    }
+    err / ref
+}
+
+test "volume limited flux preserves a travelling wave in either direction" {
+    for bulk in [1.0f64, -1.0] {
+        let donor = translated_error(bulk, false)?
+        let limited = translated_error(bulk, true)?
+        assert limited < 0.04 && limited < 0.5 * donor
+    }
+    let fast = VolumeStudy { bulk_m_s: .Some(7.0), limited: true, ..small_volume() }
+    assert (try solve_volume(fast)) is .Err(.Unstable)
+}

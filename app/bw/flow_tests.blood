@@ -1,0 +1,59 @@
+/// Exercise the actual command parser, exit codes, and JSON output.
+namespace bw
+
+priv fn flow_run(line: str) -> (u8, str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    std.sys.Stdio.Capture.clear_stdout()
+    let code = answer("flow", line.split(" "))?
+    (code, std.sys.Stdio.Capture.stdout_text()?)
+}
+
+test "flow CLI lists effective inputs and preserves explicit lid speeds" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (code, text) = flow_run("cavity --set=fluid=water --set height_mm=2 --params --json")?
+        let p = std.json.decode<FlowParams>(text)?
+        assert code == 0 && p.nx == 32 && p.fluid == "water" && !text.contains("gradient_pa_m")
+        let water = bw.flow.water()
+        let re = (p.speed_m_s ?? 0.0) * 0.002 * water.density_kg_m3 / water.viscosity_pa_s
+        assert (re - 100.0).abs() < 1e-9
+        let (_, text) = flow_run("cavity --set speed_m_s=-0.01 --set fluid=water --params")?
+        assert std.json.decode<FlowParams>(text)?.speed_m_s is .Some(speed) && speed == -0.01
+    }
+}
+
+test "flow CLI reports converged results and returns cell fields only on request" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (code, text) = flow_run("duct --set fluid=water --set drop_pa=10 --json")?
+        let r = std.json.decode<FlowReport>(text)?
+        assert code == 0 && r.converged && r.steps > 0 && r.residual <= r.params.tol
+        assert r.reynolds > 20.0 && r.reynolds < 40.0 && !text.contains("speed_m_s")
+        assert r.flow_m3_s is .Some(rate) && rate > 5e-8 && rate < 6e-8
+        let (_, text) = flow_run("duct --set nx=8 --set ny=4 --field")?
+        let r = std.json.decode<FlowReport>(text)?
+        assert r.speed_m_s.len() == 32 && r.speed_m_s[0] < r.speed_m_s[11] && r.u_m_s.is_empty()
+        let (code, text) = flow_run("channel --set gradient_pa_m=-1 --set nx=5 --set ny=8 --field --json")?
+        let r = std.json.decode<FlowReport>(text)?
+        assert code == 0 && r.u_m_s.len() == 40 && r.v_m_s.len() == 40 && r.pressure_pa.len() == 40
+        assert r.u_m_s[0] < 0.0 && r.u_m_s[0] > r.u_m_s[15] && r.speed_m_s.is_empty()
+        let (code, text) = flow_run("cavity --set speed_m_s=0 --json")?
+        let r = std.json.decode<FlowReport>(text)?
+        assert code == 0 && r.mode == "cavity" && r.peak_m_s == 0.0 && r.reynolds == 0.0
+    }
+}
+
+test "flow CLI refuses invalid cases, unstable grids and unfinished solutions" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        for line in ["pipe", "cavity --set nx=1", "duct --set nx=1.5", "duct --set fluid=steam", "duct --set width_mm=-2",
+                     "duct --set drop_pa=-1", "channel --set length_mm=10", "channel --set tol=1", "cavity --params --field"] {
+            let (code, text) = flow_run("$line --json")?
+            assert code == CALLED_WRONG && std.json.decode<ErrorReport>(text)?.command == "flow"
+        }
+        for (line, why_) in [("duct --set drop_pa=1000", "2000"), ("cavity --set speed_m_s=10", "2000"), ("cavity --set speed_m_s=1", "grid"), ("channel --set max_steps=1", "converge")] {
+            let (code, text) = flow_run("$line --field")?
+            let r = std.json.decode<ErrorReport>(text)?
+            assert code == NOT_ALL_CHECKED && r.error.message.contains(why_) && !text.contains("converged")
+        }
+    }
+}

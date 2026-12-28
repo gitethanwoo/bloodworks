@@ -113,6 +113,18 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Next:** modal frequencies, steady-state thermal.
 - **Oracle:** **Roark's & NAFEMS benchmarks** (cantilever beam tip deflection & root stress `< 1e-9` for beam FEM, `< 2%` for 3D tet FEM vs. NAFEMS LE1/LE10). The LE10 result depends on how the mesh is graded: the test's mesh is within 1 %, others tried were still 2 to 3 % off at 34,000 unknowns.
 
+### Layer 6 — Fluid flow (`pkg/flow`, `bw.flow`)
+
+The pure flow kernel depends only on `bw.math`. `solve_duct` solves the axial momentum equation over the cross section of a uniform straight duct by finite volumes and conjugate gradients. `solve_plane` advances a D2Q9 lattice Boltzmann model from rest until the velocity change settles in two successive windows. It accepts a moving lid on a closed cavity or a constant pressure gradient along a periodic channel. Both solvers accept solid cell masks.
+
+The [laminar verification cases](docs/flow-references.md) check pressure-driven flow, recirculation, resolution and conservation. Only `--field` emits cell arrays. A solve that exhausts its pressure or steady iteration budget returns an error.
+
+The [3D solver](docs/flow-3d.md) advances face velocities and projects out divergence in a periodic duct. The optional WALE closure supplies eddy viscosity. `solve_rotor` computes strip loads from geometry. `disk_volume` maps them onto the staggered grid. `solve_disk` can feed the 3D axial profile back to the rotor. The [FAN-01 command](docs/fan01.md) holds experimental values outside the kernel and reports errors separately from solver residuals. Neither blade surfaces nor the complete rig are resolved. These models exclude fluid interfaces, acoustics and heat transfer.
+
+The separate [moving-blade path](docs/moving-blades.md) passes `BladeStudy` contours and graded `radial_faces` to `solve_passage`. It advances absolute velocities on an annular grid and projects with periodic Fourier transforms and a radial tridiagonal solve. The CLI can use the resulting pilot velocities for a second, refined solve. A single pitch, a simplified rig and approximate wall conditions limit what can be inferred from the numbers.
+
+The [2D cascade](docs/cascade.md) shares the section geometry, neighbor indexing and periodic transform primitives. `solve_cascade` projects a planar staggered velocity field and blade fluxes together. `solve_panels` supplies an independent inviscid reference. The CLI runs independent refinement and sensitivity cases concurrently and applies acceptance limits outside the kernel. The new wall and transport choices remain confined to this benchmark.
+
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.
 - **Questions about any STEP file (`app/bw`):** `inspect`, `pick`, `verify`, `compare` and `draw` read our files and foreign ones. `verify` never says CLEAN when a check could not run. Exit codes: 0 good, 1 faults or differences, 2 called wrongly, 3 something could not be checked, 4 bad file. `inspect` weighs by the true faces and says so where it could not. `catalog` finds calls by plain words in a list made from the source (`bw index`), which a test holds against the code; materials and standard parts are asked of the engine itself.

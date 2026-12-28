@@ -1,0 +1,180 @@
+namespace bw.flow
+
+priv fn trial_blade(wall: BladeBoundary) -> PassageStudy {
+    let a = BladeSection { radius_mm: 12.0, axial_mm: [6.1,4.3,2.0,4.0,6.0], arc_mm: [-3.2,0.0,2.0,0.6,-3.0] }
+    let b = BladeSection { radius_mm: 19.0, axial_mm: [5.8,4.1,2.1,3.9,5.7], arc_mm: [-3.5,0.0,2.0,0.7,-3.1] }
+    PassageStudy {
+        blade: BladeStudy {
+            blades: 4, nt: 8, nz: 16, z0_mm: -4.0, dz_mm: 1.0
+            radial_mm: [12.0,14.0,17.0,19.0,20.0], hub_mm: 12.0, tip_mm: 19.0
+            sections: [a,b]
+        }
+        fluid: air(), flow_m3_s: 0.001, rpm: 3000.0, wall, passages: 2, fringe_mm: 4.0
+    }
+}
+
+test "passage advection balances angular and axial momentum with either mesh motion" {
+    for wall in [BladeBoundary.Fixed, .Following] {
+        let g = make_annulus(trial_blade(wall))?
+        let n = g.nt*g.nz
+        let q = spin_field(n*g.rings)
+        let x = spin_field(n*g.rings)
+        for i in 0..n*g.rings {
+            let t = i.to_f64()
+            if i < n*(g.rings-1) { q.u[i] = 0.1*(0.31*t).sin() }
+            q.v[i] = (0.6*t).cos()+0.2
+            q.w[i] = (1.7*t).sin()+0.1
+        }
+        spin_advect(g,q,1e-5,mut x)
+        let angular: f64 = 0.0
+        let axial: f64 = 0.0
+        for k in 0..g.rings {
+            let r = 0.5*(g.faces[k]+g.faces[k+1])
+            let a = (g.faces[k+1]-g.faces[k])*r
+            for i in k*n..(k+1)*n {
+                angular += a*r*(x.v[i]-q.v[i])
+                axial += a*(x.w[i]-q.w[i])
+            }
+        }
+        assert angular.abs() < 1e-17 && axial.abs() < 1e-16
+    }
+}
+
+test "graded radial transport and projection share the same dual areas" {
+    let g = make_annulus(trial_blade(.Following))?
+    let n = g.nt*g.nz
+    let q = spin_field(n*g.rings)
+    let x = spin_field(n*g.rings)
+    // Both boundary fluxes vanish. Internal exchanges must telescope.
+    for i in 0..2*n { q.u[i] = 0.1+0.03*(0.31*i.to_f64()).sin() }
+    spin_advect(g,q,1e-5,mut x)
+    let change: f64 = 0.0
+    for k in 0..g.rings-1 {
+        let dual = 0.5*g.faces[k+1]*(g.faces[k+2]-g.faces[k])
+        for i in k*n..(k+1)*n { change += dual*(x.u[i]-q.u[i]) }
+    }
+    assert change.abs() < 1e-17
+    let plan = sector_plan(g.faces,g.nt,g.nz,g.angle,g.dz)?
+    for i in 0..n*g.rings {
+        x.v[i] = (0.23*i.to_f64()).sin()
+        x.w[i] = (0.17*i.to_f64()).cos()
+    }
+    let before = x.clone()
+    sector_project(mut plan,mut x.u,mut x.v,mut x.w)?
+    let work: f64 = 0.0
+    for k in 0..g.rings {
+        let a = g.faces[k]
+        let b = g.faces[k+1]
+        let area = 0.5*(b*b-a*a)
+        let dual = if k+1 == g.rings { 0.0 } else { 0.5*b*(g.faces[k+2]-a) }
+        for i in k*n..(k+1)*n {
+            work += dual*x.u[i]*(x.u[i]-before.u[i])
+            work += area*(x.v[i]*(x.v[i]-before.v[i])+x.w[i]*(x.w[i]-before.w[i]))
+        }
+    }
+    assert work.abs() < 1e-14
+}
+
+test "rigid rotation is balanced by pressure on a graded radial mesh" {
+    for wall in [BladeBoundary.Fixed, .Following] {
+        let g = make_annulus(trial_blade(wall))?
+        let plan = sector_plan(g.faces,g.nt,g.nz,g.angle,g.dz)?
+        let n = g.nt*g.nz
+        let q = spin_field(n*g.rings)
+        let x = spin_field(n*g.rings)
+        for k in 0..g.rings {
+            for i in k*n..(k+1)*n {
+                q.v[i] = 0.5*g.omega*(g.faces[k]+g.faces[k+1])
+                q.w[i] = 3.0
+            }
+        }
+        spin_advect(g,q,1e-5,mut x)
+        assert x.u[0] > 0.0
+        sector_project(mut plan,mut x.u,mut x.v,mut x.w)?
+        for band in 0..g.rings-1 {
+            let a = 0.5*(g.faces[band]+g.faces[band+1])
+            let b = 0.5*(g.faces[band+1]+g.faces[band+2])
+            let exact = 0.5*1e-5*g.omega*g.omega*(b*b-a*a)
+            assert (plan.phi[(band+1)*n]-plan.phi[band*n]-exact).abs() < 1e-10
+        }
+        for i in 0..n*g.rings {
+            assert x.u[i].abs() < 1e-10
+            assert (x.v[i]-q.v[i]).abs() < 1e-10 && (x.w[i]-3.0).abs() < 1e-10
+        }
+    }
+}
+
+// v = A r + B/r for a rotating inner wall and a stationary casing.
+// This checks the sign and dimensional scale of the integrated wall torque.
+priv fn couette_error(bands: u64) -> f64 fails { Error } {
+    let s = trial_blade(.Following)
+    let faces: Vec<f64> = []
+    for k in 0..bands+1 {
+        let t = k.to_f64()/bands.to_f64()
+        faces.push(12.0+4.0*t*(1.0+t))
+    }
+    s.blade.radial_mm = faces
+    let g = make_annulus(s)?
+    let n = g.nt*g.nz
+    let q = spin_field(n*g.rings)
+    let x = spin_field(n*g.rings)
+    let normal = spin_field(n*g.rings)
+    let shear = spin_field(n*g.rings)
+    let viscosity = Vec.filled(n*g.rings,g.nu)
+    let a = g.faces[0]
+    let b = g.faces[g.rings]
+    let c = g.omega/(1.0/(a*a)-1.0/(b*b))
+    let exact = 2.0*g.nu*c*g.angle*g.dz*n.to_f64()
+    for k in 0..g.rings {
+        let r = 0.5*(g.faces[k]+g.faces[k+1])
+        for i in k*n..(k+1)*n { q.v[i] = c*(1.0/r-r/(b*b)) }
+    }
+    spin_stress(g,q,viscosity,mut normal,mut shear)
+    let hub = spin_diffuse(g,q,1e-6,normal,shear,mut x)
+    let casing = -b*b*shear.u[(g.rings-1)*n]*g.angle*g.dz*n.to_f64()
+    let change: f64 = 0.0
+    for k in 0..g.rings {
+        let r = 0.5*(g.faces[k]+g.faces[k+1])
+        change += x.v[k*n]*r*r*(g.faces[k+1]-g.faces[k])*g.dz*g.angle*n.to_f64()/1e-6
+    }
+    assert (change-hub+casing).abs() < exact*1e-10
+    (hub/exact-1.0).abs().max((casing/exact-1.0).abs())
+}
+
+test "annular Couette torque converges and equals the angular momentum change plus casing loss" {
+    let coarse = couette_error(16)?
+    let fine = couette_error(64)?
+    assert coarse > 0.0 && fine < 0.3*coarse && fine < 0.01
+}
+
+test "passage runs keep flux, report matching work and integrate both quarters" {
+    for wall in [BladeBoundary.Fixed,.Following,.Slip,.Paired] {
+        let s = trial_blade(wall)
+        let r = solve_passage(s)?
+        let omega = s.rpm*std.f64.TAU/60.0
+        assert r.divergence_s < 1e-6 && (r.flow_m3_s-s.flow_m3_s).abs() < 1e-12
+        assert r.steps >= 64 && r.cfl <= 0.420001 && (r.duration_s*omega-std.f64.PI).abs() < 1e-10
+        assert (r.mean.power_w-r.mean.torque_n_mm*0.001*omega).abs() < 1e-10
+        assert (r.mean.power_w-0.5*(r.early.power_w+r.late.power_w)).abs() < 1e-10
+        assert (r.mean.static_pa-0.5*(r.early.static_pa+r.late.static_pa)).abs() < 1e-9
+        assert r.mean.power_w > 0.0 && r.mean.slip_m_s > 0.0 && r.axial_m_s.len() == 64
+    }
+}
+
+test "passage rejects unstable controls, unsupported grids and overlapping inflow reset" {
+    let s = trial_blade(.Fixed)
+    s.passages = 3
+    assert (try solve_passage(s)) is .Err(.InvalidLimit)
+    s.passages = 2
+    s.corrections = 0
+    assert (try solve_passage(s)) is .Err(.InvalidLimit)
+    s.corrections = 1
+    s.fringe_mm = 7.0
+    assert (try solve_passage(s)) is .Err(.InvalidGrid)
+    s.fringe_mm = 0.0
+    s.blade.nt = 12
+    assert (try solve_passage(s)) is .Err(.InvalidGrid)
+    s.blade.nt = 8
+    s.rpm = 0.0
+    assert (try solve_passage(s)) is .Err(.InvalidDrive)
+}

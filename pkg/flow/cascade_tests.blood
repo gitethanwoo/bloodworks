@@ -1,0 +1,252 @@
+namespace bw.flow
+
+// A manufactured potential containing mixed modes, Nyquist components,
+// and constant mean velocity. Test the radix-two and mixed-radix plans.
+test "cascade projection removes every gradient and preserves the two throughflows" {
+    for n in [16u64,24,32,48,96,192] {
+        let g = row_grid(n,0.132,0.0,0.0)
+        let q = row_field(g)
+        let phi = [((i*37+13*i*i)%127).to_f64()/17.0 for i in 0..g.size]
+        let work = Vec.filled(g.size,0.0f64)
+        for i in 0..g.size {
+            q.v[i] = 5.0+phi[g.around[i].tp]-phi[i]
+            q.w[i] = 2.0+phi[g.around[i].zp]-phi[i]
+        }
+        row_project(g,mut q,mut work,3.0)
+        assert row_divergence(g,q) < 1e-7
+        for i in 0..g.size {
+            assert (q.v[i]-5.0).abs() < 1e-10 && (q.w[i]-3.0).abs() < 1e-10
+            assert (work[i]-work[0]-phi[i]+phi[0]).abs() < 1e-9
+        }
+    }
+}
+
+// The projected force is the impulse on the fluid. Check its sign,
+// the wall constraint and pressure together, then reapply the operation.
+test "cascade normal projection blocks penetration and preserves tangential translation" {
+    let g = row_grid(32,0.1,0.0,0.0)
+    let x: Vec<f64> = [-0.03,0.0,0.03,0.0,-0.03]
+    let z: Vec<f64> = [0.0,0.0,0.0,0.0,0.0]
+    let wall = row_wall(g,x,z,.Sheet,1.25)?
+    let q = row_field(g)
+    for i in 0..g.size { q.v[i] = 12.0 }
+    let phi = Vec.filled(g.size,0.0f64)
+    let (x0,z0,_) = constrain_row(g,q.clone(),mut wall,mut q,mut phi,0.0,0.0,0.0001)
+    assert x0.abs() < 1e-12 && z0.abs() < 1e-12
+    let (x1,z1,_) = constrain_row(g,q.clone(),mut wall,mut q,mut phi,3.0,0.0,0.0001)
+    assert x1.abs() < 1e-12 && z1 < 0.0
+    assert row_divergence(g,q) < 1e-8
+    for p in wall.points { assert row_normal(p,q).abs() < 1e-10 }
+    let (x2,z2,_) = constrain_row(g,q.clone(),mut wall,mut q,mut phi,3.0,0.0,0.0001)
+    assert x2.abs() < 1e-9 && z2.abs() < 1e-9
+    let (x3,_,_) = constrain_row(g,q.clone(),mut wall,mut q,mut phi,3.0,0.004,0.0001)
+    assert x3 < 0.0
+}
+
+test "cascade transport conserves both momenta and diffuses a shear wave by the expected amount" {
+    let g = row_grid(24,0.12,0.0,0.0)
+    let q = row_field(g)
+    let next = row_field(g)
+    let nu = 0.0001
+    let dt = 0.00002
+    for i in 0..g.size { q.v[i] = (std.f64.TAU*(i/g.n).to_f64()/g.nz.to_f64()).cos() }
+    let rate = 4.0*(std.f64.PI/g.nz.to_f64()).sin().pow(2.0)*nu/(g.h*g.h)
+    let (adv,visc) = row_advance(g,q,dt,nu,false,mut next)
+    assert adv.abs() < 1e-10 && visc > 0.0
+    for i in 0..g.size { assert (next.v[i]-q.v[i]*(1.0-rate*dt)).abs() < 1e-12 }
+    for i in 0..g.size {
+        q.v[i] += 0.01*((i*3)%71).to_f64()
+        q.w[i] = 0.05*((i*19)%79).to_f64()
+    }
+    for limited in [true,false] {
+        let _ = row_advance(g,q,dt,nu,limited,mut next)
+        let x: f64 = 0.0
+        let z: f64 = 0.0
+        for i in 0..g.size {
+            x += q.v[i]-next.v[i]
+            z += q.w[i]-next.w[i]
+        }
+        assert x.abs() < 1e-10 && z.abs() < 1e-10
+    }
+}
+
+priv fn test_foil(thickness: f64) -> CascadeStudy {
+    let x: Vec<f64> = []
+    let z: Vec<f64> = []
+    for j in 0..129u64 {
+        let a = std.f64.TAU*j.to_f64()/128.0
+        x.push(-thickness*50.0*(0.5*a).cos()*(1.0-a.cos()))
+        z.push(50.0*(1.0+a.cos()))
+    }
+    CascadeStudy {
+        section: BladeSection { radius_mm: 100.0, arc_mm: x, axial_mm: z }
+        pitch_mm: 200.0, axial_m_s: 10.0, tangential_m_s: 2.0, fluid: air()
+        cells: 128
+    }
+}
+
+test "cascade inviscid symmetric section mirrors lift at reversed incidence" {
+    let s = test_foil(0.07)
+    let a = solve_panels(s)?
+    s.tangential_m_s = -2.0
+    let b = solve_panels(s)?
+    assert a.lift > 0.0 && (a.lift+b.lift).abs() < 1e-7
+    assert (a.pressure_lift-a.lift).abs() < 0.01
+    assert a.pressure_drag.abs() < 0.01
+    s.tangential_m_s = 0.0
+    let c = solve_panels(s)?
+    assert c.lift.abs() < 1e-8
+}
+
+test "cascade panels tend toward exact unstaggered thin plate turning" {
+    let s = test_foil(0.005)
+    let r = solve_panels(s)?
+    let exact = s.tangential_m_s*(-std.f64.PI*0.5).exp()
+    assert (r.outlet_m_s-exact).abs() < 0.03
+}
+
+// A translated Taylor-Green vortex diffuses and drifts at known rates.
+// Exercise both flux directions, the full two-stage advance and pressure.
+priv fn vortex(g: RowGrid, time: f64) -> RowField {
+    let q = row_field(g)
+    let k = std.f64.TAU
+    let amplitude = (-2.0*k*k*0.002*time).exp()
+    for i in 0..g.size {
+        let x = k*((i%g.n).to_f64()*g.h-0.8*time)
+        let z = k*((i/g.n).to_f64()*g.h-0.3*time)
+        let h = k*g.h
+        q.v[i] = 0.8+amplitude*(x+h).cos()*(z+0.5*h).sin()
+        q.w[i] = 0.3-amplitude*(x+0.5*h).sin()*(z+h).cos()
+    }
+    q
+}
+
+priv fn vortex_error(n: u64) -> f64 {
+    let g = row_grid(n,1.0,0.0,0.0)
+    let q = vortex(g,0.0)
+    let a = row_field(g)
+    let b = row_field(g)
+    let phi = Vec.filled(g.size,0.0f64)
+    let dt = 0.1/n.to_f64()
+    for step in 0..n {
+        let _ = row_advance(g,q,dt,0.002,false,mut a)
+        row_project(g,mut a,mut phi,0.3)
+        let _ = row_advance(g,a,dt,0.002,false,mut b)
+        row_project(g,mut b,mut phi,0.3)
+        for i in 0..g.size {
+            q.v[i] = 0.5*(q.v[i]+b.v[i])
+            q.w[i] = 0.5*(q.w[i]+b.w[i])
+        }
+    }
+    let exact = vortex(g,0.1)
+    let sum: f64 = 0.0
+    for i in 0..g.size {
+        let x = q.v[i]-exact.v[i]
+        let z = q.w[i]-exact.w[i]
+        sum += x*x+z*z
+    }
+    (sum/g.size.to_f64()).sqrt()
+}
+
+test "cascade transport and projection converge at second order on a moving vortex" {
+    let a = vortex_error(16)
+    let b = vortex_error(32)
+    let c = vortex_error(64)
+    assert b < 0.32*a && c < 0.32*b && c < 0.001
+}
+
+test "cascade fluxes close around arbitrary polygons and spreading is the adjoint" {
+    let g = row_grid(24,1.0,0.0,0.0)
+    let q = row_field(g)
+    let impulse = row_field(g)
+    let phi = Vec.filled(g.size,0.0f64)
+    for i in 0..g.size {
+        q.v[i] = (17*i%67).to_f64()
+        q.w[i] = (11*i%79).to_f64()
+    }
+    row_project(g,mut q,mut phi,1.7)
+    let x: Vec<f64> = [22.73,25.2,24.53,23.8]
+    let z: Vec<f64> = [1.89,2.31,3.478,2.94]
+    let flux: f64 = 0.0
+    let work: f64 = 0.0
+    for i in 0..x.len() {
+        let j = (i+1)%x.len()
+        let p = row_arc(g,x[i],z[i],x[j],z[j],0.1)
+        let speed = row_normal(p,q)
+        flux += p.length*speed
+        row_scatter(p,mut impulse,speed,0.0)
+        work += speed*speed
+    }
+    assert flux.abs() < 1e-10
+    for i in 0..g.size { work -= q.v[i]*impulse.v[i]+q.w[i]*impulse.w[i] }
+    assert work.abs() < 1e-9
+}
+
+test "cascade refuses invalid grids, constraints and controls before marching" {
+    let s = test_foil(0.07)
+    s.cells = 40
+    assert (try solve_cascade(s)) is .Err(.InvalidGrid)
+    s.cells = 32
+    s.pitches = 3
+    assert (try solve_cascade(s)) is .Err(.InvalidLimit)
+    s.pitches = 2
+    s.phase = 0.6
+    assert (try solve_cascade(s)) is .Err(.InvalidLimit)
+    s.phase = 0.0
+    s.cf = 0.003
+    s.wall = .Volume
+    assert (try solve_cascade(s)) is .Err(.InvalidLimit)
+    s.cf = 0.0
+    s.section.arc_mm = [0.0]
+    assert (try solve_cascade(s)) is .Err(.InvalidMask)
+    assert (try solve_panels(s)) is .Err(.InvalidMask)
+}
+
+// Unit pitch, unit density, unit normal velocity. Newman, Marine
+// Hydrodynamics, eq. 157 gives the added mass in an infinite channel.
+// A periodic row is equivalent by symmetry, up to the distant axial repeat.
+priv fn plate_error(n: u64, phase: f64, sharp: bool) -> f64 fails { Error } {
+    let g = row_grid(n,1.0,0.0,0.0)
+    g.offset += phase*g.h
+    g.sharp = sharp
+    let x: Vec<f64> = [-0.25,0.0,0.25,0.0,-0.25]
+    let z: Vec<f64> = [0.0,0.0,0.0,0.0,0.0]
+    let wall = row_wall(g,x,z,.Sheet,1.25)?
+    let q = row_field(g)
+    for i in 0..g.size { q.w[i] = 1.0 }
+    let phi = Vec.filled(g.size,0.0f64)
+    let (_,impulse,_) = constrain_row(g,q.clone(),mut wall,mut q,mut phi,1.0,0.0,0.0)
+    let exact = -2.0*(0.25*std.f64.PI).cos().ln()/std.f64.PI
+    ((-impulse*g.h*g.h)/exact-1.0).abs()
+}
+
+test "cascade wall impulse converges toward the exact channel added mass on both shifts" {
+    for phase in [0.0f64,0.5] {
+        let coarse = plate_error(32,phase,false)?
+        let medium = plate_error(64,phase,false)?
+        let fine = plate_error(128,phase,false)?
+        assert medium < 0.57*coarse && fine < 0.57*medium
+        assert fine < 0.13
+        let a = plate_error(64,phase,true)?
+        let b = plate_error(128,phase,true)?
+        assert b < 0.57*a && b < 0.065 && b < 0.55*fine
+    }
+}
+
+test "cascade face losses sum to the measured advection work" {
+    let g = row_grid(32,0.131,0.0,0.0)
+    let q = row_field(g)
+    let next = row_field(g)
+    let phi = Vec.filled(g.size,0.0f64)
+    let all = [i for i in 0..g.size]
+    for i in all {
+        q.v[i] = (31*i%37).to_f64()-15.0
+        q.w[i] = (29*i%43).to_f64()-17.0
+    }
+    row_project(g,mut q,mut phi,3.0)
+    for limited in [true,false] {
+        let (adv,_) = row_advance(g,q,0.00001,0.000015,limited,mut next)
+        let sum = row_loss(g,q,all,0.00001,limited)
+        assert (adv-sum).abs() < 1e-8
+    }
+}

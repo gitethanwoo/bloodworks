@@ -1,0 +1,265 @@
+/// Orthogonal MAC projection in an annular sector with periodic angle and axial direction.
+namespace bw.flow
+
+// Real radix-2 decomposition. For a block of length 4q, the first half contains
+// the real input to the even frequencies. For the odd frequencies the complex
+// input of length q is (d_j + i d_{j+q}) exp(2πij/(4q)), with d_j = x_j - x_{j+2q}.
+// Store modes 4k+1. Their complex conjugates give the omitted modes 4k+3.
+// The same butterfly also carries out each subsequent complex DIF stage.
+@derive(Copy)
+priv struct SectorTurn {
+    a: u64, b: u64, c: u64, d: u64
+    cosine: f64, sine: f64, inverse_scale: f64
+}
+
+priv fn turn_indices(a: u64, b: u64, c: u64, d: u64, stride: u64, angle: f64, inverse_scale: f64) -> SectorTurn {
+    SectorTurn { a: a*stride, b: b*stride, c: c*stride, d: d*stride, cosine: angle.cos(), sine: -angle.sin(), inverse_scale }
+}
+
+// No bit-reversal passes. The radial solver uses the same packed frequency order.
+// waves holds the exact eigenvalues of the positive periodic difference stencil
+// (2 f_j - f_{j-1} - f_{j+1}) in that basis, for unit spacing.
+priv fn periodic_plan(n: u64, stride: u64) -> (Vec<SectorTurn>, Vec<f64>) {
+    let turns: Vec<SectorTurn> = []
+    let waves: Vec<f64> = Vec.filled(n, 0.0)
+    waves[1] = 4.0
+    let len = n
+    while len > 2 {
+        let h = len/2
+        let q = h/2
+        for j in 0..q {
+            let angle = std.f64.TAU * j.to_f64() / len.to_f64()
+            turns.push(turn_indices(j, j+q, j+h, j+h+q, stride, angle, 2.0))
+            let rev: u64 = 0
+            let bits = j
+            let width = q
+            while width > 1 {
+                rev = 2*rev + bits%2
+                bits /= 2
+                width /= 2
+            }
+            let rate = 2.0 * (std.f64.PI * (4*rev+1).to_f64() / len.to_f64()).sin()
+            waves[h+j] = rate*rate
+            waves[h+q+j] = rate*rate
+        }
+        let block = q
+        while block > 1 {
+            for group in 0..q/block {
+                for j in 0..block/2 {
+                    let angle = std.f64.TAU * j.to_f64() / block.to_f64()
+                    let i = h + group*block + j
+                    turns.push(turn_indices(i, i+q, i+block/2, i+block/2+q, stride, angle, 1.0))
+                }
+            }
+            block /= 2
+        }
+        len = h
+    }
+    (turns, waves)
+}
+
+priv fn transform_sector(turns: [SectorTurn], width: u64, base: u64, mut f: Vec<f64>) {
+    for t in turns {
+        for i in base..base+width {
+            let a = f[i+t.a]
+            let b = f[i+t.b]
+            let c = f[i+t.c]
+            let d = f[i+t.d]
+            f[i+t.a] = a+c
+            f[i+t.b] = b+d
+            f[i+t.c] = t.cosine*(a-c) + t.sine*(b-d)
+            f[i+t.d] = t.cosine*(b-d) - t.sine*(a-c)
+        }
+    }
+    for i in base..base+width {
+        let a = f[i]
+        let b = f[i+width]
+        f[i] = a+b
+        f[i+width] = a-b
+    }
+}
+
+// Complex inverse contributes q. Double each recovered real odd contribution
+// so the even and odd branches both contribute 2q before their final sum.
+priv fn inverse_sector(turns: [SectorTurn], width: u64, base: u64, mut f: Vec<f64>) {
+    for i in base..base+width {
+        let a = f[i]
+        let b = f[i+width]
+        f[i] = a+b
+        f[i+width] = a-b
+    }
+    let k = turns.len()
+    while k > 0 {
+        k -= 1
+        let t = turns[k]
+        let cosine = t.inverse_scale * t.cosine
+        let sine = t.inverse_scale * t.sine
+        for i in base..base+width {
+            let a = f[i+t.a]
+            let b = f[i+t.b]
+            let c = f[i+t.c]
+            let d = f[i+t.d]
+            let x = cosine*c - sine*d
+            let y = cosine*d + sine*c
+            f[i+t.a] = a+x
+            f[i+t.b] = b+y
+            f[i+t.c] = a-x
+            f[i+t.d] = b-y
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SectorRing {
+    area: f64, inner: f64, outer: f64, angle: f64, radial: f64, lower: f64
+}
+
+struct SectorPlan {
+    nt: u64, nz: u64
+    axial: f64
+    ring: Vec<SectorRing>
+    angle_turns: Vec<SectorTurn>
+    axial_turns: Vec<SectorTurn>
+    pivot: Vec<f64>
+    upper: Vec<f64>
+    // Work storage during projection. Afterwards phi = dt * p / rho in m²/s.
+    phi: Vec<f64>
+}
+
+// Radial conductance at each shared face uses the distance between neighbouring
+// cell centres. Dividing by r * dr gives the face flux divergence in each ring.
+// Precompute the Thomas pivots for the negative discrete Laplacian.
+fn sector_plan(faces_m: [f64], nt: u64, nz: u64, dtheta: f64, dz_m: f64) -> SectorPlan fails { Error } {
+    if faces_m.len() < 3 || nt < 2 || nz < 2 || (nt & (nt-1)) != 0 || (nz & (nz-1)) != 0 { fail .InvalidGrid }
+    let nr = faces_m.len() - 1
+    if nr > 4194304 / nt / nz || !(dtheta > 0.0 && dz_m > 0.0 && dtheta.is_finite() && dz_m.is_finite()) { fail .InvalidGrid }
+    let slab = nt * nz
+    let ring: Vec<SectorRing> = []
+    let (angle_turns, angle_wave) = periodic_plan(nt, 1)
+    let (axial_turns, axial_wave) = periodic_plan(nz, nt)
+    let axial = 1.0 / dz_m
+    let pivot: Vec<f64> = Vec.filled(nr*slab, 0.0)
+    let upper: Vec<f64> = Vec.filled(nr*slab, 0.0)
+    let prev: f64 = 0.0
+    for i in 0..nr {
+        let a = faces_m[i]
+        let b = faces_m[i+1]
+        if !(a > 0.0 && b > a && b.is_finite()) { fail .InvalidGrid }
+        let mid = 0.5*(a+b)
+        let area = mid*(b-a)
+        let angle = 1.0/(mid*dtheta)
+        let radial = if i+1 < nr { 2.0/(faces_m[i+2]-a) } else { 0.0 }
+        let lower = prev*a/area
+        let higher = radial*b/area
+        prev = radial
+        if !(area > 0.0 && (area + angle + radial + lower + higher + axial).is_finite()) { fail .InvalidGrid }
+        ring.push(SectorRing { area, inner: a/area, outer: b/area, angle, radial, lower })
+        for p in 0..slab {
+            // The constant Fourier mode is singular. Temporarily pin the last ring.
+            if i+1 == nr && p == 0 { continue }
+            let index = i*slab+p
+            let factor = if i > 0 { upper[index-slab] } else { 0.0 }
+            let diag = lower * (1.0-factor) + higher + angle_wave[p%nt]*angle*angle + axial_wave[p/nt]*axial*axial
+            if !(diag > 0.0 && diag.is_finite() && (1.0/diag).is_finite()) { fail .InvalidGrid }
+            pivot[index] = 1.0/diag
+            upper[index] = higher/diag
+        }
+    }
+    SectorPlan { nt, nz, axial, ring, angle_turns, axial_turns, pivot, upper, phi: Vec.filled(nr*slab, 0.0) }
+}
+
+// Solve the independent radial systems, then remove the volume-weighted mean of
+// the constant mode. The right hand side contains the inverse FFT normalization.
+priv fn sector_radial_solve(slab: u64, ring: [SectorRing], pivot: [f64], upper: [f64], mut phi: Vec<f64>) {
+    for p in 0..slab { phi[p] *= pivot[p] }
+    for i in 1..ring.len() {
+        let lower = ring[i].lower
+        for p in i*slab..(i+1)*slab {
+            phi[p] = (phi[p] + lower*phi[p-slab])*pivot[p]
+        }
+    }
+    let i = ring.len() - 1
+    let area = ring[i].area
+    let sum: f64 = 0.0
+    while i > 0 {
+        i -= 1
+        for p in i*slab..(i+1)*slab { phi[p] += upper[p]*phi[p+slab] }
+        area += ring[i].area
+        sum += ring[i].area * phi[i*slab]
+    }
+    let gauge = sum / area
+    for k in 0..ring.len() { phi[k*slab] -= gauge }
+}
+
+fn sector_project(mut plan: SectorPlan, mut u: Vec<f64>, mut v: Vec<f64>, mut w: Vec<f64>) -> () fails { Error } {
+    let nt = plan.nt
+    let nz = plan.nz
+    let slab = nt*nz
+    let nr = plan.ring.len()
+    let size = nr*slab
+    if u.len() != size || v.len() != size || w.len() != size { fail .InvalidGrid }
+    for p in size-slab..size { u[p] = 0.0 }
+    let scale = -1.0/slab.to_f64()
+    for i in 0..nr {
+        let ring = plan.ring[i]
+        let base = i*slab
+        for k in 0..nz {
+            let row = base+k*nt
+            let prev = if k == 0 { row+slab-nt } else { row-nt }
+            for j in 0..nt {
+                let p = row+j
+                let left = if j == 0 { row+nt-1 } else { p-1 }
+                let dr = ring.outer*u[p] - (if i == 0 { 0.0 } else { ring.inner*u[p-slab] })
+                let rhs = dr + ring.angle*(v[p]-v[left]) + plan.axial*(w[p]-w[prev+j])
+                plan.phi[p] = scale*rhs
+            }
+            transform_sector(plan.angle_turns, 1, row, mut plan.phi)
+        }
+        transform_sector(plan.axial_turns, nt, base, mut plan.phi)
+    }
+    sector_radial_solve(slab, plan.ring, plan.pivot, plan.upper, mut plan.phi)
+    // Invert from outside in so the next outward potential is available for u.
+    let i = nr
+    while i > 0 {
+        i -= 1
+        let base = i*slab
+        let ring = plan.ring[i]
+        inverse_sector(plan.axial_turns, nt, base, mut plan.phi)
+        for k in 0..nz { inverse_sector(plan.angle_turns, 1, base+k*nt, mut plan.phi) }
+        for k in 0..nz {
+            let row = base+k*nt
+            let next = if k+1 == nz { base } else { row+nt }
+            for j in 0..nt {
+                let p = row+j
+                let right = if j+1 == nt { row } else { p+1 }
+                let phi = plan.phi[p]
+                if !phi.is_finite() { fail .Unstable }
+                if i+1 < nr { u[p] += ring.radial*(phi-plan.phi[p+slab]) }
+                v[p] += ring.angle*(phi-plan.phi[right])
+                w[p] += plan.axial*(phi-plan.phi[next+j])
+            }
+        }
+    }
+}
+
+fn sector_divergence(plan: SectorPlan, u: [f64], v: [f64], w: [f64]) -> f64 {
+    let nt = plan.nt
+    let nz = plan.nz
+    let slab = nt*nz
+    let peak: f64 = 0.0
+    for i in 0..plan.ring.len() {
+        let r = plan.ring[i]
+        for k in 0..nz {
+            let row = i*slab+k*nt
+            let prev = if k == 0 { row+slab-nt } else { row-nt }
+            for j in 0..nt {
+                let p = row+j
+                let left = if j == 0 { row+nt-1 } else { p-1 }
+                let radial = u[p]*r.outer - (if i > 0 { u[p-slab]*r.inner } else { 0.0 })
+                let div = radial + r.angle*(v[p]-v[left]) + plan.axial*(w[p]-w[prev+j])
+                peak = peak.max(div.abs())
+            }
+        }
+    }
+    peak
+}

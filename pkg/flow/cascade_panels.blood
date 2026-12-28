@@ -1,0 +1,191 @@
+/// Surface-fitted inviscid comparison for a periodic linear cascade.
+namespace bw.flow
+
+@derive(Copy)
+struct RowPanel {
+    x: f64, z: f64, tx: f64, tz: f64, length: f64
+}
+
+// Hermite interpolation in length along the skin, including one-sided
+// tangents at the sharp trailing edge.
+fn skin_point(s: [f64], x: [f64], u: f64) -> (f64,f64) {
+    let j: u64 = 0
+    let last = s.len()-1
+    while j+1 < last && s[j+1] < u { j += 1 }
+    let h = s[j+1]-s[j]
+    let a = (u-s[j])/h
+    let l = if j == 0 { j } else { j-1 }
+    let r = if j+1 == last { last } else { j+2 }
+    let t0 = h*(x[j+1]-x[l])/(s[j+1]-s[l])
+    let t1 = h*(x[r]-x[j])/(s[r]-s[j])
+    let delta = x[j+1]-x[j]
+    let pos = x[j]+a*((3.0-2.0*a)*a*delta+(1.0-a)*((1.0-a)*t0-a*t1))
+    let derivative = (6.0*a*(1.0-a)*delta+(1.0-a)*(1.0-3.0*a)*t0+a*(3.0*a-2.0)*t1)/h
+    (pos,derivative)
+}
+
+fn skin_panels(section: BladeSection, half: u64) -> Vec<RowPanel> fails { Error } {
+    let x = [-0.001*t for t in section.arc_mm]
+    let z = [0.001*t for t in section.axial_mm]
+    let last = x.len()-1
+    let s: Vec<f64> = [0.0]
+    for i in 0..last {
+        let a = x[i+1]-x[i]
+        let b = z[i+1]-z[i]
+        let h = (a*a+b*b).sqrt()
+        if !(h > 0.0 && h.is_finite()) { fail .InvalidMask }
+        s.push(s[i]+h)
+    }
+    // Close the cut-back trailing edge at its midpoint, spreading the
+    // adjustment smoothly over each side instead of adding a blunt base panel.
+    let nose = s[last/2]
+    let a = 0.5*(x[last]-x[0])
+    let b = 0.5*(z[last]-z[0])
+    for i in 0..last+1 {
+        let blend = if i <= last/2 { (1.0-s[i]/nose).pow(12.0) }
+            else { -((s[i]-nose)/(s[last]-nose)).pow(12.0) }
+        x[i] += a*blend
+        z[i] += b*blend
+    }
+    let panels: Vec<RowPanel> = []
+    let left = x[0]
+    let low = z[0]
+    let winding: f64 = 0.0
+    for i in 1..2*half+1 {
+        let j = if i > half { i-half } else { i }
+        let fraction = (1.0-(std.f64.PI*j.to_f64()/half.to_f64()).cos())*0.5
+        let pos = if i <= half { fraction*nose } else { nose+fraction*(s[last]-nose) }
+        let (right,_) = skin_point(s,x,pos)
+        let (high,_) = skin_point(s,z,pos)
+        let dx = right-left
+        let dz = high-low
+        let length = (dx*dx+dz*dz).sqrt()
+        if !(length > 0.0) { fail .InvalidMask }
+        winding += right*low-left*high
+        panels.push(RowPanel { x: (right+left)*0.5, z: (high+low)*0.5, tx: dx/length, tz: dz/length, length })
+        left = right
+        low = high
+    }
+    if !(winding > 0.0) { fail .InvalidMask }
+    panels
+}
+
+// Periodic images of a source on a line parallel to pitch. Subtract the
+// local singularity and the upstream constant. Integrate the remaining
+// smooth velocity over each panel with two Gaussian samples.
+priv fn images(x: f64, z: f64, spacing: f64) -> (f64,f64) {
+    let k = std.f64.TAU/spacing
+    let e = (k*z).exp()
+    let a = 1.0/(spacing*(e+1.0/e-2.0*(k*x).cos()))
+    let b = 1.0/(std.f64.TAU*(x*x+z*z))
+    (a*(k*x).sin()-b*x, 0.5*a*(e-1.0/e)-b*z+0.5/spacing)
+}
+
+priv fn row_source(p: RowPanel, q: RowPanel, spacing: f64, own: bool) -> (f64,f64) {
+    let x = p.x-q.x
+    let z = p.z-q.z
+    let a = q.tx*x+q.tz*z
+    let b = q.tx*z-q.tz*x
+    let h = 0.5*q.length
+    let t = 0.5*((((a+h)*(a+h)+b*b)/((a-h)*(a-h)+b*b)).ln())/std.f64.TAU
+    let normal = if own { 0.5 } else { (2.0*b*h).atan2(a*a+b*b-h*h)/std.f64.TAU }
+    let delta = h*0.5773502691896258
+    let (u0,v0) = images(x-q.tx*delta,z-q.tz*delta,spacing)
+    let (u1,v1) = images(x+q.tx*delta,z+q.tz*delta,spacing)
+    (q.tx*t-q.tz*normal+h*(u0+u1), q.tz*t+q.tx*normal+h*(v0+v1))
+}
+
+struct PanelFlow {
+    velocity: Vec<f64>
+    circulation: f64
+    leakage: f64
+    residual: f64
+}
+
+// One source strength per face and a common vortex strength. The final
+// equation sets opposite signed edge velocities on the two trailing panels.
+fn panel_flow(panels: [RowPanel], pitch: f64, u: f64, w: f64) -> PanelFlow fails { Error } {
+    let n = panels.len()
+    let m = n+1
+    let a = Vec.filled(m*m,0.0f64)
+    let b = Vec.filled(m,0.0f64)
+    let tangent = Vec.filled(n*m,0.0f64)
+    let velocity = Vec.filled(n,0.0f64)
+    let perimeter: f64 = 0.0
+    for i in 0..n {
+        let p = panels[i]
+        b[i] = p.tz*u-p.tx*w
+        velocity[i] = p.tx*u+p.tz*w
+        perimeter += p.length
+        for j in 0..n {
+            let (x,z) = row_source(p,panels[j],pitch,i == j)
+            let normal = p.tx*z-p.tz*x
+            let along = p.tx*x+p.tz*z
+            a[i*m+j] = normal
+            a[i*m+n] += along
+            tangent[i*m+j] = along
+            tangent[i*m+n] -= normal
+        }
+    }
+    for j in 0..m { a[n*m+j] = tangent[j]+tangent[(n-1)*m+j] }
+    b[n] = -velocity[0]-velocity[n-1]
+    let sol = bw.math.solve_dense(m,a,b) catch { _ => fail .Unconverged }
+    let leakage: f64 = 0.0
+    let residual: f64 = 0.0
+    for i in 0..n {
+        leakage += sol[i]*panels[i].length
+        let error = -b[i]
+        for j in 0..m {
+            velocity[i] += sol[j]*tangent[i*m+j]
+            error += sol[j]*a[i*m+j]
+        }
+        if !(velocity[i]+error).is_finite() { fail .Unstable }
+        residual = residual.max(error.abs())
+    }
+    PanelFlow { velocity, circulation: sol[n]*perimeter, leakage, residual }
+}
+
+@derive(std.Json)
+pub struct PanelResult {
+    pub lift: f64
+    pub pressure_lift: f64
+    pub pressure_drag: f64
+    pub mass_error: f64
+    pub normal_m_s: f64
+    pub outlet_m_s: f64
+    pub mean_speed_m_s: f64
+    pub circulation_m2_s: f64
+    pub velocities: Vec<f64>
+}
+
+/// Potential flow around a row of identical profiles, rounded nose and sharp tail.
+/// Compare the integrated surface pressure with independent far-field momentum.
+/// The inviscid force has zero drag in the mean-flow frame.
+pub fn solve_panels(s: CascadeStudy) -> PanelResult fails { Error } {
+    let chord = row_chord(s.section)?
+    let pitch = s.pitch_mm*0.001
+    let u = s.tangential_m_s
+    let w = s.axial_m_s
+    if !(pitch > chord && u.is_finite() && w > 0.0 && (pitch+u+w).is_finite()) { fail .InvalidDrive }
+    if s.cells < 8 || s.cells > 512 { fail .InvalidLimit }
+    let panels = skin_panels(s.section,s.cells)?
+    let r = panel_flow(panels,pitch,u,w)?
+    let outlet = u-r.circulation/pitch
+    let mean = 0.5*(u+outlet)
+    let speed = (mean*mean+w*w).sqrt()
+    let x: f64 = 0.0
+    let z: f64 = 0.0
+    for i in 0..panels.len() {
+        let p = panels[i]
+        let dp = 0.5*(u*u+w*w-r.velocity[i]*r.velocity[i])*p.length
+        x -= p.tz*dp
+        z += p.tx*dp
+    }
+    let scale = 2.0/(speed*speed*speed*chord)
+    PanelResult {
+        lift: 2.0*r.circulation/(speed*chord), pressure_lift: (mean*z-w*x)*scale
+        pressure_drag: -(mean*x+w*z)*scale, mass_error: r.leakage/(pitch*w)
+        normal_m_s: r.residual, outlet_m_s: outlet, mean_speed_m_s: speed
+        circulation_m2_s: r.circulation, velocities: r.velocity
+    }
+}

@@ -1,0 +1,140 @@
+/// Uniform MAC grid in the translating blade frame. v is along pitch, w downstream.
+namespace bw.flow
+
+struct RowGrid {
+    n: u64
+    nz: u64
+    size: u64
+    h: f64
+    start: f64
+    offset: f64
+    sharp: bool = false
+    around: Vec<Around>
+    turns: RowTransform
+    axial: RowTransform
+    inverse: Vec<f64>
+}
+
+fn row_grid(n: u64, pitch: f64, center: f64, nose: f64) -> RowGrid {
+    let nz = 2*n
+    let h = pitch/n.to_f64()
+    let (turns, a) = row_spectrum(n,1)
+    let (axial, b) = row_spectrum(nz,n)
+    let inverse: Vec<f64> = []
+    for k in 0..nz {
+        for j in 0..n {
+            let wave = a[j]+b[k]
+            inverse.push(if wave == 0.0 { 0.0 } else { -1.0/((n*nz).to_f64()*wave) })
+        }
+    }
+    RowGrid { n, nz, size: n*nz, h, offset: 0.5*pitch-center, start: nose-0.75*pitch, around: spin_neighbours(n,nz), turns, axial, inverse }
+}
+
+struct RowField { v: Vec<f64>, w: Vec<f64> }
+
+fn row_field(g: RowGrid) -> RowField {
+    RowField { v: Vec.filled(g.size,0.0), w: Vec.filled(g.size,0.0) }
+}
+
+// Orthogonal projection onto constant discharge and zero discrete divergence.
+// h is common to both directions and cancels in grad(laplace^-1 div).
+fn row_project(g: RowGrid, mut q: RowField, mut phi: Vec<f64>, axial: f64) {
+    let sum: f64 = 0.0
+    for i in 0..g.size {
+        let a = g.around[i]
+        phi[i] = q.v[i]-q.v[a.tm]+q.w[i]-q.w[a.zm]
+        sum += q.w[i]
+    }
+    for k in 0..g.nz { row_fft(g.turns,g.n*k,mut phi) }
+    row_fft(g.axial,0,mut phi)
+    for i in 0..g.size { phi[i] *= g.inverse[i] }
+    row_inverse(g.axial,0,mut phi)
+    for k in 0..g.nz { row_inverse(g.turns,g.n*k,mut phi) }
+    let shift = axial-sum/g.size.to_f64()
+    for i in 0..g.size {
+        let a = g.around[i]
+        q.v[i] += phi[i]-phi[a.tp]
+        q.w[i] += phi[i]-phi[a.zp]+shift
+    }
+}
+
+fn row_divergence(g: RowGrid, q: RowField) -> f64 {
+    let peak: f64 = 0.0
+    for i in 0..g.size {
+        let a = g.around[i]
+        let d = q.v[i]-q.v[a.tm]+q.w[i]-q.w[a.zm]
+        peak = peak.max(d.abs())
+    }
+    peak/g.h
+}
+
+// Central MAC flux preserves semi-discrete kinetic energy. The third-order
+// upstream reconstruction adds high-wave-number damping. Both faces use
+// exactly the same flux in their two adjacent control volumes.
+priv fn upstream(q: [f64], left: u64, right: u64, lo: u64, hi: u64, speed: f64) -> f64 {
+    let mid = (q[left]+q[right])*0.5
+    let curve = if speed > 0.0 { q[lo]-2.0*q[left]+q[right] } else { q[left]-2.0*q[right]+q[hi] }
+    speed*(mid-curve/6.0)
+}
+
+priv fn row_flux(q: [f64], lm: f64, rp: f64, i: u64, before: u64, after: u64, lo: u64, hi: u64, dt_h: f64, limited: bool) -> f64 {
+    if limited { return transport(q,lm,rp,i,before,after,lo,hi,dt_h) }
+    upstream(q,before,i,lo,after,lm) - upstream(q,i,after,before,hi,rp)
+}
+
+// Euler predictor for a single stage. Signed removal by each spatial
+// operator is minus the old velocity dotted into its increment. The
+// quadratic time-integration remainder is counted once per full step.
+fn row_advance(g: RowGrid, q: RowField, dt: f64, nu: f64, limited: bool, mut next: RowField) -> (f64,f64) {
+    let t = dt/g.h
+    let d = t*nu/g.h
+    let adv: f64 = 0.0
+    let visc: f64 = 0.0
+    for i in 0..g.size {
+        let a = g.around[i]
+        let b = g.around[a.tm]
+        let c = g.around[a.tp]
+        let e = g.around[a.zm]
+        let f = g.around[a.zp]
+        let v = q.v[i]
+        let w = q.w[i]
+        let dv = t*(row_flux(q.v,0.5*(q.v[a.tm]+v),0.5*(q.v[a.tp]+v),i,a.tm,a.tp,b.tm,c.tp,t,limited)
+            + row_flux(q.v,0.5*(q.w[a.zm]+q.w[c.zm]),0.5*(w+q.w[a.tp]),i,a.zm,a.zp,e.zm,f.zp,t,limited))
+        let dw = t*(row_flux(q.w,0.5*(q.v[a.tm]+q.v[b.zp]),0.5*(v+q.v[a.zp]),i,a.tm,a.tp,b.tm,c.tp,t,limited)
+            + row_flux(q.w,0.5*(q.w[a.zm]+w),0.5*(q.w[a.zp]+w),i,a.zm,a.zp,e.zm,f.zp,t,limited))
+        let sv = d*(q.v[a.tm]+q.v[a.tp]+q.v[a.zm]+q.v[a.zp]-4.0*v)
+        let sw = d*(q.w[a.tm]+q.w[a.tp]+q.w[a.zm]+q.w[a.zp]-4.0*w)
+        next.v[i] = v+dv+sv
+        next.w[i] = w+dw+sw
+        adv -= dv*v+dw*w
+        visc -= sv*v+sw*w
+    }
+    (adv,visc)
+}
+
+// Decompose the work of a conservative pair of face fluxes. The central
+// flux telescopes to zero work over a divergence-free periodic grid.
+// Allocate only the departure from that flux to the face between a and b.
+priv fn face_loss(q: [f64], before: u64, a: u64, b: u64, after: u64, speed: f64, t: f64, limited: bool) -> f64 {
+    let flux = if !limited { upstream(q,a,b,before,after,speed) }
+        else if speed > 0.0 { speed*(q[a]+0.5*(1.0-speed*t)*limited_slope(q[a]-q[before],q[b]-q[a])) }
+        else { speed*(q[b]-0.5*(1.0+speed*t)*limited_slope(q[b]-q[a],q[after]-q[b])) }
+    (flux-0.5*speed*(q[a]+q[b]))*(q[a]-q[b])
+}
+
+// Each listed MAC index owns its two outgoing faces in each component.
+// A signed contribution can be negative and is not a positive viscosity.
+fn row_loss(g: RowGrid, q: RowField, sites: [u64], dt: f64, limited: bool) -> f64 {
+    let t = dt/g.h
+    let loss: f64 = 0.0
+    for i in sites {
+        let a = g.around[i]
+        let b = g.around[a.tp]
+        let c = g.around[a.zp]
+        loss += face_loss(q.v,a.tm,i,a.tp,b.tp,0.5*(q.v[i]+q.v[a.tp]),t,limited)
+        loss += face_loss(q.v,a.zm,i,a.zp,c.zp,0.5*(q.w[i]+q.w[a.tp]),t,limited)
+        loss += face_loss(q.w,a.tm,i,a.tp,b.tp,0.5*(q.v[i]+q.v[a.zp]),t,limited)
+        loss += face_loss(q.w,a.zm,i,a.zp,c.zp,0.5*(q.w[i]+q.w[a.zp]),t,limited)
+    }
+    loss*t
+}

@@ -10,6 +10,7 @@
 - **Moment / Torque:** `N·mm` (`n_mm`)
 - **Stress / Modulus:** Megapascals (`MPa` = `N/mm²`, `mpa`)
 - **Density:** `kg/m³` (`kg_m3`)
+- **Flow** — dynamic viscosity in Pa·s (`viscosity_pa_s`), pressure in Pa (`pa`), pressure drop per metre in Pa/m (`gradient_pa_m`), velocity in m/s (`m_s`), flow rate in m³/s (`flow_m3_s`)
 - **Mass:** grams (`g`, `grams`)
 - **Angles:** radians (`rad`) in solvers; degrees (`deg`) explicitly suffixed in DFM options
 
@@ -92,6 +93,22 @@
 - `JointForce` — What one `Bond` carries
 - `Spot` — Part of a face, for a load or support: circle, ring or box
 - `Suspect` — Why a peak stress cannot be trusted
+- `Fluid` — Constant density and dynamic viscosity of one Newtonian fluid
+- `DuctStudy`, `DuctResult` — A straight cross section, pressure drop and length, and the axial speeds and flow rate they give
+- `PlaneStudy`, `PlaneResult` — A grid of square cells and its `Drive`, and the settled velocity and pressure fields
+- `Drive` — A moving lid on a cavity or a pressure drop per metre along a periodic channel
+- `VolumeStudy`, `VolumeResult` — A transient cubic grid study and its velocity, pressure and conservation diagnostics
+- `Rotation` — Angular speed and blade count for a rotating load about the grid axis
+- `BladeStation`, `BladePolar` — Blade geometry at one radius and the section lift and drag model
+- `RotorStudy`, `RotorResult`, `RotorStrip` — Operating point and blade sections, integrated rotor performance and loading on each annulus
+- `DiskStudy`, `DiskResult` — A rotor in an annular duct and its predicted loads, 3D wake and feedback mismatch
+- `RadialStudy` — Annular mesh dimensions, clearance resolution, cell budget and optional computed pilot profile
+- `BladeSection`, `BladeStudy`, `BladeRaster` — A contour unwrapped on a cylinder, a stack of contours on a pitch grid and the sampled volume fractions
+- `BladeBoundary` — Choice of blade motion and wall treatment for one periodic pitch
+- `PassageStudy`, `PassageResult`, `PassageMean` — A transient annular calculation, its mean velocity fields and the loads over a time window
+- `CascadeStudy`, `CascadeWall` — One section in a periodic translating blade row and its boundary treatment
+- `CascadeResult`, `CascadeMean`, `CascadeEnergy` — Resolution and residuals, windowed loads per unit span, and the discrete energy balance
+- `PanelResult` — Independent inviscid cascade lift, pressure integration and conservation checks
 
 ## Closed Suffixes & Style Laws
 - **`Spec`** — Input geometry/design definition (`LBracketSpec`)

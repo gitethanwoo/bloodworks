@@ -1,0 +1,184 @@
+/// Steady flow studies. Only return the grid data on request.
+namespace bw
+
+fn flow_spec() -> CommandSpec {
+    CommandSpec {
+        name: "flow"
+        usage: "bw flow duct|channel|cavity [--params] [--set KEY=VALUE]... [--json] [--field]"
+        about: "Solves steady laminar flow of air or water near 20 °C.\nDuct uses a rectangular section and fully developed axial flow. Channel uses a periodic plane with a pressure drop per metre. Cavity has a moving lid at Re 100 unless speed_m_s is given.\nThe plane width is height_mm * nx / ny. Check the Reynolds number and repeat on a finer grid. The CLI conservatively declines Re above 2000. This is no guarantee of laminar flow below that value."
+        flags: [
+            Flag { name: "--params", help: "show the effective inputs as JSON without solving" }
+            Flag { name: "--set", value: "KEY=VALUE", help: "change one input, repeat for more" }
+            Flag { name: "--field", help: "include arrays in JSON, indexed by y * nx + x from the lower left. Pressure is relative to the mean and excludes the imposed drop" }
+            JSON_FLAG
+        ]
+        examples: ["bw flow duct --params --json", "bw flow duct --set fluid=water --set drop_pa=10", "bw flow channel --set gradient_pa_m=-1 --field", "bw flow cavity --json"]
+        exits: "0 converged or listed, 2 invalid input, 3 outside the model or solver stopped"
+    }
+}
+
+@derive(std.Json)
+struct FlowParams {
+    fluid: str = "air"
+    nx: u64
+    ny: u64
+    height_mm: f64
+    max_steps: u64 = 50000
+    tol: f64 = 1e-6
+    @std.Json(omit_empty) width_mm: Option<f64> = .None
+    @std.Json(omit_empty) length_mm: Option<f64> = .None
+    @std.Json(omit_empty) drop_pa: Option<f64> = .None
+    @std.Json(omit_empty) gradient_pa_m: Option<f64> = .None
+    @std.Json(omit_empty) speed_m_s: Option<f64> = .None
+}
+
+fn FlowParams.medium(p: FlowParams) -> bw.flow.Fluid {
+    if p.fluid == "water" { bw.flow.water() } else { bw.flow.air() }
+}
+
+priv fn flow_count(key: str, value: str) -> u64 fails { CommandError } {
+    std.num.parse_u64(value) catch { _ => fail called_wrong("$key must be an integer", "give a positive count, such as --set $key=32") }
+}
+
+fn flow_parameters(mode: str, settings: Vec<str>) -> FlowParams fails { CommandError } {
+    let duct = mode == "duct"
+    let p = match mode {
+        "duct" => FlowParams { nx: 32, ny: 32, height_mm: 2.0, width_mm: .Some(2.0), length_mm: .Some(100.0), drop_pa: .Some(1.0), tol: 1e-9, max_steps: 20000 }
+        "channel" => FlowParams { nx: 8, ny: 24, height_mm: 2.0, gradient_pa_m: .Some(1.0) }
+        "cavity" => FlowParams { nx: 32, ny: 32, height_mm: 10.0 }
+        _ => fail called_wrong("unknown flow case \"$mode\"", "choose duct, channel or cavity")
+    }
+    let help = "see bw flow $mode --params"
+    for setting in settings {
+        let (key, value) = split_last(setting, "--set", "--set KEY=VALUE")?
+        if key == "fluid" {
+            if value != "air" && value != "water" { fail called_wrong("unknown fluid \"$value\"", "choose air or water") }
+            p.fluid = value.clone()
+        } else if key == "nx" { p.nx = flow_count(key, value)? }
+        else if key == "ny" { p.ny = flow_count(key, value)? }
+        else if key == "max_steps" { p.max_steps = flow_count(key, value)? }
+        else if key == "tol" { p.tol = number(value, key)? }
+        else if key == "height_mm" { p.height_mm = number(value, key)? }
+        else if duct && key == "width_mm" { p.width_mm = .Some(number(value, key)?) }
+        else if duct && key == "length_mm" { p.length_mm = .Some(number(value, key)?) }
+        else if duct && key == "drop_pa" { p.drop_pa = .Some(number(value, key)?) }
+        else if mode == "channel" && key == "gradient_pa_m" { p.gradient_pa_m = .Some(number(value, key)?) }
+        else if mode == "cavity" && key == "speed_m_s" { p.speed_m_s = .Some(number(value, key)?) }
+        else { fail called_wrong("$mode has no input \"$key\"", help.clone()) }
+    }
+    if !(p.height_mm > 0.0) || (p.width_mm ?? 1.0) <= 0.0 || (p.length_mm ?? 1.0) <= 0.0 {
+        fail called_wrong("dimensions must be positive", "give lengths in mm")
+    }
+    if (p.drop_pa ?? 0.0) < 0.0 { fail called_wrong("negative duct pressure drop", "give drop_pa of zero or more") }
+    if duct {
+        if p.nx < 2 || p.ny < 2 || p.nx > 1_048_576 / p.ny {
+            fail called_wrong("invalid duct grid", "use at least 2 cells per side and at most 1048576 in all")
+        }
+    } else if p.nx < 4 || p.nx > 512 || p.ny < 4 || p.ny > 512 {
+        fail called_wrong("invalid plane grid", "use 4 to 512 cells per side")
+    }
+    let limit: u64 = if duct { 100000 } else { 1000000 }
+    if p.max_steps == 0 || p.max_steps > limit || !(p.tol > 0.0 && p.tol < 1.0) {
+        fail called_wrong("invalid solver limits", "use max_steps from 1 to $limit and tol strictly between 0 and 1")
+    }
+    if mode == "cavity" && p.speed_m_s is .None {
+        let fluid = p.medium()
+        let speed = 100.0 * fluid.viscosity_pa_s / (fluid.density_kg_m3 * (p.height_mm * 0.001))
+        if !speed.is_finite() { fail called_wrong("height is too small for the default lid speed", help) }
+        p.speed_m_s = .Some(speed)
+    }
+    p
+}
+
+@derive(std.Json)
+struct FlowReport {
+    command: str = "flow"
+    mode: str
+    params: FlowParams
+    converged: bool = true
+    steps: u64
+    residual: f64
+    reynolds: f64
+    peak_m_s: f64
+    @std.Json(omit_empty) mean_m_s: Option<f64> = .None
+    @std.Json(omit_empty) hydraulic_mm: Option<f64> = .None
+    @std.Json(omit_empty) flow_m3_s: Option<f64> = .None
+    @std.Json(omit_empty) mean_u_m_s: Option<f64> = .None
+    @std.Json(omit_empty) mass_drift: Option<f64> = .None
+    @std.Json(omit_empty) mach: Option<f64> = .None
+    @std.Json(omit_empty) tau: Option<f64> = .None
+    @std.Json(omit_empty) dt_s: Option<f64> = .None
+    @std.Json(omit_empty) speed_m_s: Vec<f64> = []
+    @std.Json(omit_empty) u_m_s: Vec<f64> = []
+    @std.Json(omit_empty) v_m_s: Vec<f64> = []
+    @std.Json(omit_empty) pressure_pa: Vec<f64> = []
+}
+
+priv fn flow_failure(error: bw.flow.Error) -> CommandError {
+    match error {
+        .Unconverged => CommandError { message: "flow did not converge", next: "increase max_steps or check the grid and drive", exit: NOT_ALL_CHECKED }
+        .Unstable => CommandError { message: "unstable flow or grid too coarse", next: "reduce the drive or increase ny and nx together", exit: NOT_ALL_CHECKED }
+        .InvalidDrive => called_wrong("drive outside the solver range", "check pressure or lid speed")
+        _ => called_wrong("invalid flow inputs ($error)", "check bw flow --help and list the inputs with --params")
+    }
+}
+
+/// A conservative CLI scope limit. The transition to turbulence depends on the geometry.
+priv fn check_reynolds(re: f64) -> () fails { CommandError } {
+    if re > 2000.0 {
+        fail CommandError { message: "Re $re exceeds the laminar study limit of 2000", next: "reduce the drive or use a model for higher Reynolds numbers", exit: NOT_ALL_CHECKED }
+    }
+}
+
+fn run_flow(mode: str, p: FlowParams, field: bool) -> FlowReport fails { CommandError } {
+    if mode == "duct" {
+        let s = bw.flow.DuctStudy {
+            fluid: p.medium(), nx: p.nx, ny: p.ny, tol: p.tol, max_steps: p.max_steps
+            width_mm: p.width_mm ?? p.height_mm, height_mm: p.height_mm, length_mm: p.length_mm ?? p.height_mm, drop_pa: p.drop_pa ?? 0.0
+        }
+        let r = bw.flow.solve_duct(s) catch { e => fail flow_failure(e) }
+        check_reynolds(r.reynolds)?
+        return FlowReport {
+            mode: mode.clone(), params: p.clone(), steps: r.steps, residual: r.residual, reynolds: r.reynolds, peak_m_s: r.peak_m_s
+            mean_m_s: .Some(r.mean_m_s), hydraulic_mm: .Some(r.hydraulic_mm), flow_m3_s: .Some(r.flow_m3_s)
+            speed_m_s: if field { r.speed_m_s } else { [] }
+        }
+    }
+    // The lid speed and the unobstructed channel peak are known before any stepping.
+    let h = p.height_mm * 0.001
+    let fluid = p.medium()
+    let reference = (p.speed_m_s ?? 0.0).abs() + (p.gradient_pa_m ?? 0.0).abs() * h * h / (8.0 * fluid.viscosity_pa_s)
+    check_reynolds(reference * h / (fluid.viscosity_pa_s / fluid.density_kg_m3))?
+    let drive: bw.flow.Drive = if p.speed_m_s is .Some(speed) { .Lid { speed_m_s: speed } } else { .Channel { gradient_pa_m: p.gradient_pa_m ?? 0.0 } }
+    let study = bw.flow.PlaneStudy { fluid: p.medium(), nx: p.nx, ny: p.ny, height_mm: p.height_mm, drive, max_steps: p.max_steps, tol: p.tol }
+    let r = bw.flow.solve_plane(study) catch { e => fail flow_failure(e) }
+    FlowReport {
+        mode: mode.clone(), params: p.clone(), steps: r.steps, residual: r.residual, reynolds: r.reynolds, peak_m_s: r.peak_m_s
+        mean_u_m_s: .Some(r.mean_u_m_s), mass_drift: .Some(r.mass_drift), mach: .Some(r.mach), tau: .Some(r.tau), dt_s: .Some(r.dt_s)
+        u_m_s: if field { r.u_m_s } else { [] }, v_m_s: if field { r.v_m_s } else { [] }, pressure_pa: if field { r.pressure_pa } else { [] }
+    }
+}
+
+fn flow_command(words: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CommandError, std.sys.IoError } {
+    let c = flow_spec()
+    let args = c.read(words)?
+    let mode = args.operands_of(c, 1)?[0].clone()
+    let p = flow_parameters(mode, args.all("--set"))?
+    if args.has("--params") {
+        if args.has("--field") { fail called_wrong("--params skips the solve", "omit --params to get a field") }
+        std.sys.Stdio.write_out("${std.json.encode(p)}\n")?
+        return 0
+    }
+    let field = args.has("--field")
+    let r = run_flow(mode, p, field)?
+    if field || args.has("--json") { std.sys.Stdio.write_out("${std.json.encode(r)}\n")? }
+    else {
+        let out = "$mode (${p.fluid}, ${p.nx} x ${p.ny}) converged in ${r.steps} steps, residual ${r.residual}\n"
+        out.push("Re ${said(r.reynolds)}, peak ${r.peak_m_s} m/s")
+        if r.flow_m3_s is .Some(q) { out.push(", flow $q m³/s") }
+        if r.mean_u_m_s is .Some(u) { out.push(", mean x velocity $u m/s") }
+        out.push("\n")
+        std.sys.Stdio.write_out(out)?
+    }
+    0
+}

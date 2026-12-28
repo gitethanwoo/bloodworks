@@ -1,0 +1,360 @@
+/// Annular blade elements for an axial rotor in a straight, constant-area duct.
+namespace bw.flow
+
+/// One radial section. Pitch runs from tangential (0°) to axial (90°).
+@derive(Copy, Show)
+pub struct BladeStation {
+    pub radius_mm: f64
+    pub chord_mm: f64
+    pub pitch_deg: f64
+    /// Signed maximum height / chord at mid-chord for the Thin polar. Positive increases lift.
+    pub camber: f64 = 0.0
+}
+
+/// Isolated section estimates. Both are approximations for attached, incompressible flow.
+@derive(Copy, Show)
+pub enum BladePolar {
+    /// Thin parabolic camber line with a bounded lift coefficient and approximate profile drag.
+    Thin
+    /// NACA 4510 at Re 140,000, with a drag correction for Reynolds number. Camber is fixed by this profile.
+    Naca4510
+}
+
+/// Positive shaft speed and prescribed throughflow. Supply radii (not diameters) in mm.
+pub struct RotorStudy {
+    pub fluid: Fluid
+    pub blades: u64
+    pub rpm: f64
+    pub flow_m3_s: f64
+    pub hub_mm: f64
+    pub tip_mm: f64
+    /// Defaults to tip radius. The gap is an unloaded annulus at bulk speed, with no swirl.
+    pub casing_mm: Option<f64> = .None
+    /// Increasing radii within the blade span. Boundaries lie halfway between samples.
+    pub stations: Vec<BladeStation>
+    pub polar: BladePolar = .Thin
+    /// Optional Wallis interference and thickness blockage for low-pressure axial fans.
+    /// Requires pitch 20°–60° from the rotation plane and chord / spacing at most 2.
+    pub cascade: bool = false
+    /// One positive speed per station, rescaled together to preserve flow. Empty for uniform inflow.
+    pub axial_m_s: Vec<f64> = []
+    /// Absolute tangential inlet speeds per station, positive along rotation. Empty for zero.
+    pub inlet_swirl_m_s: Vec<f64> = []
+}
+
+/// Forces and torque on the fluid over this annulus, summed across all blades.
+pub struct RotorStrip {
+    pub inner_mm: f64
+    pub outer_mm: f64
+    pub radius_mm: f64
+    pub area_m2: f64
+    pub thrust_n: f64
+    pub torque_n_mm: f64
+    pub loss_w: f64
+    pub axial_m_s: f64
+    pub inlet_swirl_m_s: f64
+    /// Absolute tangential velocity at rotor exit.
+    pub swirl_m_s: f64
+    pub reynolds: f64
+    /// Effective angle of attack after subtracting the blockage correction.
+    pub attack_deg: f64
+    pub blockage_deg: f64
+    /// Ratio of cascade lift to isolated lift at the effective angle.
+    pub lift_factor: f64
+    pub cl: f64
+    pub cd: f64
+    /// Blade chord / spacing. Near or above one, isolated section data may have large errors.
+    pub solidity: f64
+    /// Incidence outside the polar's range. Values there are useful only for sensitivity studies.
+    pub extrapolated: bool
+}
+
+/// Energy per volume of throughflow. Kinetic heads are flow-weighted across the exit, including the gap.
+pub struct RotorResult {
+    pub strips: Vec<RotorStrip>
+    pub thrust_n: f64
+    pub torque_n_mm: f64
+    /// Mechanical power delivered to the blades. Excludes drive and bearing losses.
+    pub power_w: f64
+    /// Shaft power / volume flow.
+    pub ideal_pa: f64
+    /// Profile drag power / volume flow.
+    pub loss_pa: f64
+    /// Total pressure increase, including swirl energy, after profile drag.
+    pub total_pa: f64
+    pub axial_pa: f64
+    pub swirl_pa: f64
+    /// Exit static minus inlet total pressure. Assumes no downstream recovery or rig losses.
+    pub static_pa: f64
+    /// Ratio of total-to-static fluid power to shaft power, defined for positive shaft power.
+    pub efficiency: Option<f64>
+    pub gap_flow_m3_s: f64
+    /// Number of strips outside the polar's incidence range.
+    pub extrapolated: u64
+    /// Worst mismatch of tangential momentum flux divided by mass flow times relative inlet speed.
+    pub residual: f64
+}
+
+@derive(Copy)
+priv struct Coefficients {
+    cl: f64, cd: f64, extrapolated: bool
+}
+
+// Independent approximate read-off from Team Sturm, Informe Técnico, Fig. 6 (blue,
+// isolated section XFLR5 simulation at Re 140k). https://xtra2upv.com/informes/catalogo/technical_report_pepe.pdf#page=10
+// Piecewise linear fit. The extensions continue from the endpoints without jumping.
+priv fn naca_coefficients(degrees: f64) -> Coefficients {
+    let points: [(f64, f64, f64); 9] = [
+        (-2.0, 0.16, 0.019), (0.0, 0.43, 0.017), (2.0, 0.70, 0.016),
+        (4.0, 0.94, 0.015), (6.0, 1.13, 0.015), (7.0, 1.19, 0.017),
+        (8.0, 1.20, 0.023), (10.0, 1.29, 0.037), (12.0, 1.41, 0.057)
+    ]
+    if degrees < -2.0 {
+        let below = (degrees + 2.0) * std.f64.PI / 180.0
+        return Coefficients { cl: (0.16 + 2.0 * std.f64.PI * below).max(-1.2), cd: 0.019 + 2.0 * below.sin() * below.sin(), extrapolated: true }
+    }
+    for i in 1..points.len() {
+        let (end, cl, cd) = points[i]
+        if degrees <= end {
+            let (start, lift, drag) = points[i - 1]
+            let t = (degrees - start) / (end - start)
+            return Coefficients { cl: lift + t * (cl - lift), cd: drag + t * (cd - drag), extrapolated: false }
+        }
+    }
+    let above = (degrees - 12.0) * std.f64.PI / 180.0
+    Coefficients { cl: 1.41, cd: 0.057 + 2.0 * above.sin() * above.sin(), extrapolated: true }
+}
+
+// Parabolic camber gives CL = 2π(α+2m), see MIT 16. Unified Fluids, Lecture 4, p.2.
+// Quadratic profile drag and low-Re power law follow the model form in
+// https://web.mit.edu/drela/Public/web/qprop/qprop_doc.txt (prop file, items 3–6).
+// The generic drag and lift limits below are screening assumptions, not measured data.
+priv fn thin_coefficients(attack: f64, camber: f64) -> Coefficients {
+    let slope = 2.0 * std.f64.PI
+    let raw = slope * (attack + 2.0 * camber)
+    let cl = raw.max(-1.2).min(1.2)
+    let offset = cl - 2.0 * slope * camber
+    let beyond = ((raw - cl) / slope).sin()
+    Coefficients { cl, cd: 0.015 + 0.02 * offset * offset + 2.0 * beyond * beyond, extrapolated: raw != cl }
+}
+
+// Wallis interference curves as plotted by Liu et al. (2025), Fig. 1,
+// https://kqdlxxb.xml-journal.net/cn/article/pdf/preview/10.7638/kqdlxxb-2025.0025.pdf#page=5
+// Approximate CL / CL_isolated from the graph. The angle here follows their definition
+// below Eq. 6 (from the rotation plane). Substituting degrees in the printed polynomial
+// does not reproduce the graph. Rows 20,30,...,60 degrees. Columns s/c = 0.5,0.7,...,1.5.
+priv const WALLIS: [[f64; 6]; 5] = [
+    [0.48, 0.58, 0.69, 0.79, 0.89, 0.98]
+    [0.50, 0.60, 0.71, 0.81, 0.91, 0.99]
+    [0.53, 0.64, 0.75, 0.85, 0.94, 1.00]
+    [0.58, 0.70, 0.81, 0.91, 0.98, 1.00]
+    [0.68, 0.79, 0.89, 0.98, 1.00, 1.00]
+]
+
+// Continue the final spacing slope to the isolated limit. For s/c >= 1.6
+// all tabulated rows reach this limit, apart from roundoff.
+priv fn lift_factor(pitch_deg: f64, solidity: f64) -> f64 {
+    let row = (pitch_deg - 20.0) * 0.1
+    let col = (1.0 / solidity - 0.5) * 5.0
+    if col >= 5.5 { return 1.0 }
+    let i = row.min(3.0).floor().to_u64()
+    let j = col.min(4.0).floor().to_u64()
+    let u = row - i.to_f64()
+    let v = col - j.to_f64()
+    let lo = WALLIS[i][j] * (1.0 - v) + WALLIS[i][j+1] * v
+    let hi = WALLIS[i+1][j] * (1.0 - v) + WALLIS[i+1][j+1] * v
+    (lo * (1.0 - u) + hi * u).min(1.0)
+}
+
+// Marcinowski's blockage angle from Carolus and Starzmann, GT2011-45243,
+// https://torroja.dmt.upm.es/congresos/asme_2011/data/pdfs/trk-9/GT2011-45243.pdf#page=6
+// Eqs. 22–23, solved for incidence at fixed pitch. Thin has zero thickness.
+priv fn cascade(b: BladeStation, polar: BladePolar, solidity: f64) -> (f64, f64) fails { Error } {
+    if !(b.pitch_deg >= 20.0 && b.pitch_deg <= 60.0 && solidity > 0.0 && solidity <= 2.0) { fail .InvalidGrid }
+    let gamma = b.pitch_deg * std.f64.PI / 180.0
+    let blockage = match polar {
+        .Thin => 0.0
+        .Naca4510 => 0.5 * (gamma - (gamma.sin() - 0.10 * solidity).atan2(gamma.cos()))
+    }
+    (lift_factor(b.pitch_deg, solidity), blockage)
+}
+
+priv fn ring_area(inner_mm: f64, outer_mm: f64) -> f64 {
+    std.f64.PI * (outer_mm - inner_mm) * (outer_mm + inner_mm) * 1e-6
+}
+
+priv fn limits(s: RotorStudy, i: u64) -> (f64, f64) {
+    let r = s.stations[i].radius_mm
+    let inner = if i == 0 { s.hub_mm } else { 0.5 * (s.stations[i - 1].radius_mm + r) }
+    let outer = if i + 1 == s.stations.len() { s.tip_mm } else { 0.5 * (s.stations[i + 1].radius_mm + r) }
+    (inner, outer)
+}
+
+priv fn profile(s: RotorStudy) -> (f64, f64) fails { Error } {
+    if !valid_fluid(s.fluid) { fail .InvalidFluid }
+    if !(s.rpm > 0.0 && s.rpm.is_finite() && s.flow_m3_s > 0.0 && s.flow_m3_s.is_finite()) { fail .InvalidDrive }
+    let casing = s.casing_mm ?? s.tip_mm
+    if !(s.hub_mm > 0.0 && s.hub_mm < s.tip_mm && s.tip_mm <= casing && casing.is_finite()) { fail .InvalidGrid }
+    let n = s.stations.len()
+    if s.blades == 0 || n == 0 { fail .InvalidGrid }
+    if (!s.axial_m_s.is_empty() && s.axial_m_s.len() != n) ||
+        (!s.inlet_swirl_m_s.is_empty() && s.inlet_swirl_m_s.len() != n) { fail .InvalidDrive }
+    let bulk = s.flow_m3_s / ring_area(s.hub_mm, casing)
+    if !(bulk > 0.0 && bulk.is_finite()) { fail .Unstable }
+    let supplied: f64 = 0.0
+    for i in 0..n {
+        let b = s.stations[i]
+        if !(b.radius_mm >= s.hub_mm && b.radius_mm <= s.tip_mm && b.chord_mm > 0.0 && b.chord_mm.is_finite()
+            && b.pitch_deg >= 0.0 && b.pitch_deg <= 90.0 && b.camber.is_finite()) { fail .InvalidGrid }
+        if i > 0 && b.radius_mm <= s.stations[i - 1].radius_mm { fail .InvalidGrid }
+        if !s.inlet_swirl_m_s.is_empty() && !s.inlet_swirl_m_s[i].is_finite() { fail .InvalidDrive }
+        if !s.axial_m_s.is_empty() {
+            let (inner, outer) = limits(s, i)
+            let axial = s.axial_m_s[i]
+            if !(axial > 0.0 && axial.is_finite()) { fail .InvalidDrive }
+            supplied += axial * ring_area(inner, outer)
+        }
+    }
+    let scale = if s.axial_m_s.is_empty() { 1.0 } else { bulk * ring_area(s.hub_mm, s.tip_mm) / supplied }
+    if !(scale > 0.0 && scale.is_finite()) { fail .Unstable }
+    (bulk, scale)
+}
+
+priv struct Element {
+    fluid: Fluid
+    blade: BladeStation
+    polar: BladePolar
+    blade_area: f64
+    mass_flow: f64
+    axial: f64
+    relative: f64
+    lift_factor: f64
+    blockage: f64
+}
+
+@derive(Copy)
+priv struct Loading {
+    thrust: f64, tangent: f64, drag_power: f64, reynolds: f64, degrees: f64, polar: Coefficients
+}
+
+// Angular momentum requires Fθ = mass_flow * change in swirl. Evaluate the section at
+// the vector mean of relative inlet and exit velocity, with no change in axial speed.
+// See Zenger et al., FAN 2015, Eq. 4, https://fan2025.org/archives/fan2015/papers/fp-pdf-38-ZENGER.pdf#page=3
+priv fn loading(e: Element, change: f64) -> Loading fails { Error } {
+    let tangential = e.relative - 0.5 * change
+    let speed = (tangential * tangential + e.axial * e.axial).sqrt()
+    let reynolds = e.fluid.density_kg_m3 * speed * (e.blade.chord_mm * 0.001) / e.fluid.viscosity_pa_s
+    if !(reynolds > 0.0 && reynolds.is_finite()) { fail .Unstable }
+    let attack = e.blade.pitch_deg * std.f64.PI / 180.0 - e.axial.atan2(tangential) - e.blockage
+    let degrees = attack * 180.0 / std.f64.PI
+    let polar = match e.polar {
+        .Thin => thin_coefficients(attack, e.blade.camber)
+        .Naca4510 => naca_coefficients(degrees)
+    }
+    polar.cl *= e.lift_factor
+    polar.cd *= (140000.0 / reynolds).sqrt()
+    let q = 0.5 * e.fluid.density_kg_m3 * speed * e.blade_area
+    let thrust = q * (polar.cl * tangential - polar.cd * e.axial)
+    let tangent = q * (polar.cl * e.axial + polar.cd * tangential)
+    let drag_power = q * polar.cd * speed * speed
+    if !(thrust.is_finite() && tangent.is_finite() && drag_power.is_finite()) { fail .Unstable }
+    Loading { thrust, tangent, drag_power, reynolds, degrees, polar }
+}
+
+// Bracket the swirl root in the direction of blade torque. The positive branch
+// ends when mean tangential relative velocity would change sign.
+priv fn balance(e: Element) -> (Loading, f64) fails { Error } {
+    let inlet = (e.relative * e.relative + e.axial * e.axial).sqrt()
+    let reference = e.mass_flow * inlet
+    if !(reference > 0.0 && reference.is_finite()) { fail .Unstable }
+    let lo: f64 = 0.0
+    let hi = 2.0 * e.relative
+    let zero = loading(e, 0.0)?
+    if zero.tangent < 0.0 {
+        hi = 0.0
+        lo = 0.0 - inlet
+        for _ in 0..12u64 {
+            if loading(e, lo)?.tangent >= lo * e.mass_flow { break }
+            lo *= 2.0
+        }
+    }
+    for _ in 0..64u64 {
+        let change = 0.5 * (hi + lo)
+        let load = loading(e, change)?
+        let mismatch = load.tangent - change * e.mass_flow
+        let residual = mismatch.abs() / reference
+        if residual <= 1e-13 { return (load, residual) }
+        if mismatch > 0.0 { lo = change } else { hi = change }
+    }
+    fail .Unconverged
+}
+
+/// Predict rotor loading at prescribed flow by closing angular momentum on every strip.
+/// The optional cascade estimate modifies section lift and incidence. This model omits
+/// tip leakage, stall physics, duct losses and drive losses.
+/// Inspect incidence, Reynolds number and solidity on the strips before using the estimates.
+pub fn solve_rotor(s: RotorStudy) -> RotorResult fails { Error } {
+    let (bulk, scale) = profile(s)?
+    let omega = s.rpm * std.f64.PI / 30.0
+    let rho = s.fluid.density_kg_m3
+    let gap_flow = bulk * ring_area(s.tip_mm, s.casing_mm ?? s.tip_mm)
+    let strips: Vec<RotorStrip> = []
+    let thrust: f64 = 0.0
+    let torque: f64 = 0.0
+    let drag_power: f64 = 0.0
+    let axial_power = 0.5 * rho * gap_flow * bulk * bulk
+    let swirl_power: f64 = 0.0
+    let extrapolated: u64 = 0
+    let residual: f64 = 0.0
+    for i in 0..s.stations.len() {
+        let b = s.stations[i]
+        let (inner, outer) = limits(s, i)
+        let area = ring_area(inner, outer)
+        let axial = if s.axial_m_s.is_empty() { bulk } else { scale * s.axial_m_s[i] }
+        let inlet = if s.inlet_swirl_m_s.is_empty() { 0.0 } else { s.inlet_swirl_m_s[i] }
+        let relative = omega * b.radius_mm * 0.001 - inlet
+        if !(relative > 0.0 && relative.is_finite()) { fail .InvalidDrive }
+        let mass_flow = rho * axial * area
+        let blade_area = s.blades.to_f64() * b.chord_mm * (outer - inner) * 1e-6
+        let solidity = s.blades.to_f64() * b.chord_mm / (2.0 * std.f64.PI * b.radius_mm)
+        if !(mass_flow > 0.0 && mass_flow.is_finite() && blade_area > 0.0 && solidity.is_finite()) { fail .Unstable }
+        let (factor, blockage): (f64, f64) = if s.cascade { cascade(b, s.polar, solidity)? } else { (1.0, 0.0) }
+        let e = Element { fluid: s.fluid, blade: b, polar: s.polar, blade_area, mass_flow, axial, relative, lift_factor: factor, blockage }
+        let (load, err) = balance(e)?
+        let swirl = inlet + load.tangent / mass_flow
+        let moment = load.tangent * b.radius_mm
+        thrust += load.thrust
+        torque += moment
+        drag_power += load.drag_power
+        axial_power += 0.5 * mass_flow * axial * axial
+        swirl_power += 0.5 * mass_flow * swirl * swirl
+        residual = residual.max(err)
+        if load.polar.extrapolated { extrapolated += 1 }
+        strips.push(RotorStrip {
+            inner_mm: inner, outer_mm: outer, radius_mm: b.radius_mm, area_m2: area
+            thrust_n: load.thrust, torque_n_mm: moment, loss_w: load.drag_power
+            axial_m_s: axial, inlet_swirl_m_s: inlet, swirl_m_s: swirl, reynolds: load.reynolds
+            attack_deg: load.degrees, cl: load.polar.cl, cd: load.polar.cd, solidity, extrapolated: load.polar.extrapolated
+            blockage_deg: blockage * 180.0 / std.f64.PI, lift_factor: factor
+        })
+    }
+    let power = omega * (torque * 0.001)
+    let ideal = power / s.flow_m3_s
+    let loss = drag_power / s.flow_m3_s
+    let total = ideal - loss
+    let axial_head = axial_power / s.flow_m3_s
+    let swirl_head = swirl_power / s.flow_m3_s
+    let rise = total - axial_head - swirl_head
+    if !(rise.is_finite() && power.is_finite() && thrust.is_finite()) { fail .Unstable }
+    let efficiency: Option<f64> = .None
+    if power > 0.0 {
+        let ratio = rise / ideal
+        if !ratio.is_finite() { fail .Unstable }
+        efficiency = .Some(ratio)
+    }
+    RotorResult {
+        strips, thrust_n: thrust, torque_n_mm: torque, power_w: power, ideal_pa: ideal, loss_pa: loss,
+        total_pa: total, axial_pa: axial_head, swirl_pa: swirl_head, static_pa: rise, efficiency,
+        gap_flow_m3_s: gap_flow, extrapolated, residual
+    }
+}
