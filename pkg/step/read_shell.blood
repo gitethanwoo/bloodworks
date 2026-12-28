@@ -1,0 +1,226 @@
+/// Puts the faces of a STEP solid together: every edge gets one row of points that both its faces use, so nothing gapes.
+namespace bw.step
+
+/// A shell of a solid as the file has it: its edges with their curves, and its faces.
+struct Hull { entity: u64, corners: Vec<bw.solid.V3>, rims: Vec<Rim>, sides: Vec<Side> }
+
+/// Corners nearer to each other than this are one, in mm.
+const ONE: f64 = 1e-6
+
+/// Reads a solid. `tolerance` is how far facets may be off its surfaces, in mm.
+fn Listing.solid(l: Listing, id: u64, u: Units, tolerance: f64) -> bw.solid.Solid fails { ReadError } {
+    let name = l.name(id)
+    if name != "MANIFOLD_SOLID_BREP" && name != "BREP_WITH_VOIDS" { fail l.fault(id, "a $name, a kind of solid that is not supported") }
+    let out = bw.solid.Solid { verts: [], tris: [], face: [], faces: [] }
+    l.add_shell(l.ref_(id, 1)?, u, tolerance, false, mut out)?
+    if name == "BREP_WITH_VOIDS" { for v in l.refs(id, l.list(id, 2)?)? { l.add_shell(v, u, tolerance, true, mut out)? } }
+    out
+}
+
+fn Listing.add_shell(l: Listing, id: u64, u: Units, tolerance: f64, hollow: bool, mut out: bw.solid.Solid) fails { ReadError } {
+    let hull = l.hull(id, u, tolerance)?
+    let part = l.meshed(mut hull, tolerance)?
+    // A shell has its metal on one side. Which one, the flags of the file say, but it is the outside of a solid that counts.
+    let size = part.mesh().volume()
+    if !(size.abs() > 0.0) { fail l.fault(id, "this shell encloses nothing") }
+    let turn = (size < 0.0) != hollow
+    let (v0, f0) = (out.verts.len(), out.faces.len())
+    for p in part.verts { out.verts.push(p) }
+    for t in part.tris { out.tris.push(if turn { bw.solid.Tri { a: v0 + t.a, b: v0 + t.c, c: v0 + t.b } } else { bw.solid.Tri { a: v0 + t.a, b: v0 + t.b, c: v0 + t.c } }) }
+    for f in part.face { out.face.push(f0 + f) }
+    for f in part.faces {
+        out.faces.push(bw.solid.Surface { name: f.name.clone(), kind: f.kind, patch: f.patch.clone() })
+    }
+}
+
+/// The faces and edges of a shell, with every edge once.
+fn Listing.hull(l: Listing, id: u64, u: Units, tolerance: f64) -> Hull fails { ReadError } {
+    let shell = id
+    if l.is(shell, "ORIENTED_CLOSED_SHELL") { shell = l.ref_(shell, 2)? }
+    l.want(shell, "CLOSED_SHELL")?
+    let h = Hull { entity: shell, corners: [], rims: [], sides: [] }
+    let edges: Map<u64, u64> = Map.new()
+    let corners: Map<u64, u64> = Map.new()
+    for f in l.refs(shell, l.list(shell, 1)?)? {
+        let (face, along) = if l.is(f, "ORIENTED_FACE") { (l.ref_(f, 2)?, l.flag(f, 3)?) } else { (f, true) }
+        if !l.is(face, "ADVANCED_FACE") && !l.is(face, "FACE_SURFACE") { fail l.fault(face, "this is a ${l.name(face)} where a face should be") }
+        let on = l.ref_(face, 2)?
+        let (kind, patch, same) = l.surface(on, u, face)?
+        let s = Side { entity: face, name: l.label(face), kind, patch, outward: (same == l.flag(face, 3)?) == along, uses: [] }
+        if s.name == "" { s.name = "face #$face" }
+        for b in l.refs(face, l.list(face, 1)?)? {
+            if !l.is(b, "FACE_BOUND") && !l.is(b, "FACE_OUTER_BOUND") { fail l.fault(b, "this is a ${l.name(b)} where a bound of a face should be") }
+            let loop_ = l.ref_(b, 1)?
+            // A loop of one corner is where a ball or a cone has its pole, which needs no edge.
+            if l.is(loop_, "VERTEX_LOOP") { continue }
+            l.want(loop_, "EDGE_LOOP")?
+            for x in l.walked(loop_, l.flag(b, 2)? == along, u, tolerance, mut h, mut edges, mut corners)? { s.uses.push(x) }
+        }
+        h.sides.push(s)
+    }
+    if h.sides.is_empty() { fail l.fault(shell, "a shell without faces") }
+    h
+}
+
+/// The edges of a loop in turn. Those without length are left out.
+fn Listing.walked(
+    l: Listing, id: u64, ahead: bool, u: Units, tolerance: f64, mut h: Hull, mut edges: Map<u64, u64>, mut corners: Map<u64, u64>,
+) -> Vec<Use> fails { ReadError } {
+    let out: Vec<Use> = []
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for o in l.refs(id, l.list(id, 1)?)? {
+        l.want(o, "ORIENTED_EDGE")?
+        let edge = l.ref_(o, 3)?
+        let forward = l.flag(o, 4)?
+        l.want(edge, "EDGE_CURVE")?
+        let from = l.corner(l.ref_(edge, 1)?, u, mut h, mut corners)?
+        let to = l.corner(l.ref_(edge, 2)?, u, mut h, mut corners)?
+        let (a, b) = if forward { (from, to) } else { (to, from) }
+        if first is .None { first = .Some(a) }
+        if last is .Some(z) && z != a { fail l.fault(id, "edge #$edge does not start where the one before it ends") }
+        last = .Some(b)
+        if edges.lookup(edge) is .None {
+            let (track, same) = l.track(l.ref_(edge, 3)?, u)?
+            // From a corner back to the same one, but not round anything: an edge without length.
+            if from == to && track.turn() is .None { continue }
+            edges.insert(edge, h.rims.len())
+            h.rims.push(Rim { entity: edge, from, to, track, ahead: same == l.flag(edge, 4)?, tolerance, pieces: 1, walk: Walk { ts: [], pts: [] }, ids: [] })
+        }
+        if edges.lookup(edge) is .Some(k) { out.push(Use { edge: k, forward: forward == ahead }) }
+    }
+    if first != last { fail l.fault(id, "this loop does not come back to where it starts") }
+    out
+}
+
+/// The number of a corner. Corners in one place are one.
+fn Listing.corner(l: Listing, id: u64, u: Units, mut h: Hull, mut corners: Map<u64, u64>) -> u64 fails { ReadError } {
+    if corners.lookup(id) is .Some(k) { return k }
+    l.want(id, "VERTEX_POINT")?
+    let p = l.point(l.ref_(id, 1)?, u)?
+    let at = h.corners.len()
+    for k in 0..h.corners.len() { if h.corners[k].sub(p).length() < ONE { at = k } }
+    if at == h.corners.len() { h.corners.push(p) }
+    corners.insert(id, at)
+    at
+}
+
+/// Every edge has a face on each side.
+fn Listing.check_closed(l: Listing, h: Hull) fails { ReadError } {
+    let ways: Vec<(u64, u64)> = Vec.filled<(u64, u64)>(h.rims.len(), (0, 0))
+    for s in h.sides { for x in s.uses { if x.forward { ways[x.edge].0 += 1 } else { ways[x.edge].1 += 1 } } }
+    for k in 0..ways.len() {
+        let (a, b) = ways[k]
+        if a == 1 && b == 1 { continue }
+        let e = h.rims[k].entity
+        fail l.fault(e, if a + b == 1 { "this edge has a face on one side only, so the shell is open" } else if a + b == 2 { "the two faces at this edge do not agree which way is out" } else { "this edge has ${a + b} faces, not 2" })
+    }
+}
+
+/// How often the points along edges are set closer before giving up.
+const ROUNDS: u64 = 7
+
+/// The shell as triangles, facing the way its faces do.
+fn Listing.meshed(l: Listing, mut h: Hull, tolerance: f64) -> bw.solid.Solid fails { ReadError } {
+    l.check_closed(h)?
+    for round_ in 0..ROUNDS {
+        for k in 0..h.rims.len() {
+            let r = h.rims[k].clone()
+            let part = Stretch { from: h.corners[r.from], to: h.corners[r.to], ring: r.from == r.to }
+            h.rims[k].walk = r.track.walk(part, r.ahead, r.tolerance, r.pieces) catch {
+                Miss { by } => fail l.fault(r.entity, "its curve misses its corners by ${rounded(by)} mm")
+            }
+        }
+        let touching = h.numbered()
+        let done: Vec<Facing> = []
+        let trouble: Vec<u64> = []
+        for i in 0..h.sides.len() {
+            let made = h.sides[i].facing(h.rims, touching, i, tolerance, round_) catch {
+                Trouble.Coarse => {
+                    trouble.push(i)
+                    continue
+                }
+                Trouble.Wrong { message } => fail l.fault(h.sides[i].entity, message)
+            }
+            // Once an edge has to change, the rest only shows which others have to.
+            if trouble.is_empty() { done.push(made) }
+        }
+        if trouble.is_empty() { return h.sewn(done) }
+        if round_ + 1 == ROUNDS { fail l.fault(h.sides[trouble[0]].entity, "its edges cross each other, or lie too close to tell apart") }
+        let finer = Vec.filled<bool>(h.rims.len(), false)
+        for i in trouble { for x in h.sides[i].uses { finer[x.edge] = true } }
+        for k in 0..finer.len() {
+            if finer[k] {
+                h.rims[k].tolerance *= 0.25
+                h.rims[k].pieces *= 2
+            }
+        }
+    }
+    fail l.fault(h.entity, "this shell could not be put together")
+}
+
+/// Gives every point along an edge its number, and says which faces touch it.
+fn Hull.numbered(mut h: Hull) -> Vec<Vec<u64>> {
+    let touching: Vec<Vec<u64>> = [[] for _ in h.corners]
+    for k in 0..h.rims.len() {
+        let r = h.rims[k].clone()
+        let ids: Vec<u64> = [r.from]
+        for _ in 1..r.walk.pts.len() - 1 {
+            ids.push(touching.len())
+            touching.push([])
+        }
+        ids.push(r.to)
+        h.rims[k].ids = ids
+    }
+    for i in 0..h.sides.len() {
+        for x in h.sides[i].uses { for v in h.rims[x.edge].ids { if !touching[v].contains(i) { touching[v].push(i) } } }
+    }
+    touching
+}
+
+/// One solid from the triangles of all faces.
+fn Hull.sewn(h: Hull, done: Vec<Facing>) -> bw.solid.Solid {
+    let out = bw.solid.Solid { verts: h.corners.clone(), tris: [], face: [], faces: [] }
+    for r in h.rims { for k in 1..r.walk.pts.len() - 1 { out.verts.push(r.walk.pts[k]) } }
+    for i in 0..h.sides.len() {
+        let s = h.sides[i].clone()
+        out.faces.push(bw.solid.Surface { name: s.name, kind: s.kind, patch: s.patch })
+        let f = done[i].clone()
+        let number: Vec<Option<u64>> = f.ids.clone()
+        for t in 0..f.flat.inside.len() {
+            if !f.flat.inside[t] { continue }
+            let at: Vec<u64> = [f.twin[f.flat.sides[3 * t + k].from] for k in 0..3]
+            // At a pole a triangle may have no width.
+            if at[0] == at[1] || at[1] == at[2] || at[2] == at[0] { continue }
+            let ids: Vec<u64> = []
+            for v in at {
+                let id = number[v] ?? out.verts.len()
+                if number[v] is .None {
+                    out.verts.push(f.spots[v])
+                    number[v] = .Some(id)
+                }
+                ids.push(id)
+            }
+            out.tris.push(if s.outward { bw.solid.Tri { a: ids[0], b: ids[1], c: ids[2] } } else { bw.solid.Tri { a: ids[0], b: ids[2], c: ids[1] } })
+            out.face.push(i)
+        }
+    }
+    used_only(out)
+}
+
+/// Without the corners that no triangle has, which are those of edges without length.
+fn used_only(s: bw.solid.Solid) -> bw.solid.Solid {
+    let number: Vec<Option<u64>> = Vec.filled<Option<u64>>(s.verts.len(), .None)
+    let verts: Vec<bw.solid.V3> = []
+    let tris: Vec<bw.solid.Tri> = []
+    for t in s.tris {
+        for v in [t.a, t.b, t.c] {
+            if number[v] is .None {
+                number[v] = .Some(verts.len())
+                verts.push(s.verts[v])
+            }
+        }
+        tris.push(bw.solid.Tri { a: number[t.a] ?? 0, b: number[t.b] ?? 0, c: number[t.c] ?? 0 })
+    }
+    bw.solid.Solid { verts, tris, face: s.face.clone(), faces: s.faces.clone() }
+}
