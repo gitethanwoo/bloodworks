@@ -11,10 +11,10 @@ const LEAVING: f64 = 0.02
 /// What is wrong with a solid, or nothing.
 fn Brep.flaw(b: Brep, n: Net) -> Option<str> {
     let lines: Vec<Vec<bw.solid.V3>> = [b.points_along(e) for e in b.edges]
-    for k in 0..b.edges.len() {
-        if b.edges[k].strays(lines[k], n, b.moved) { return .Some("the edge near ${spot(lines[k][lines[k].len() / 2])} does not follow the facets") }
-    }
     let beside = b.faces_beside()
+    for k in 0..b.edges.len() {
+        if b.edges[k].strays(lines[k], n, b.moved, [b.faces[f].surface.clone() for f in beside[k]]) { return .Some("the edge near ${spot(lines[k][lines[k].len() / 2])} does not follow the facets") }
+    }
     for e in 0..beside.len() {
         let two = beside[e].clone()
         // Noise between two halves of one surface is no edge. A circle or a line may be drawn on it.
@@ -30,16 +30,32 @@ fn Brep.flaw(b: Brep, n: Net) -> Option<str> {
     b.wall_flaw(lines, n)
 }
 
-/// Faces whose facets have far more of an outline than their loops go along: part of it had no true place.
+/// Faces whose facets have far more of an outline than their loops go along: part of it had no true place. Where one flat came apart into
+/// two, a facet may reach over both, so they count together.
 fn Brep.outline_flaw(b: Brep, n: Net) -> Option<str> {
     let owner = Vec.filled<u64>(n.skin.len(), 0)
     for f in 0..b.faces.len() { for t in b.faces[f].facets { owner[t] = f } }
-    let long = Vec.filled<f64>(b.faces.len(), 0.0)
-    for h in 0..n.twin.len() { if owner[h / 3] != owner[n.twin[h] / 3] { long[owner[h / 3]] += n.solid.verts[n.tail(h)].sub(n.solid.verts[n.tail(after(h))]).length() } }
+    let (long, known) = (Vec.filled<f64>(b.faces.len(), 0.0), Vec.filled<f64>(b.faces.len(), 0.0))
+    let root: Vec<u64> = [k for k in 0..b.faces.len()]
+    for h in 0..n.twin.len() {
+        let (f, g) = (owner[h / 3], owner[n.twin[h] / 3])
+        if f == g { continue }
+        if n.is_border(h) {
+            long[f] += n.solid.verts[n.tail(h)].sub(n.solid.verts[n.tail(after(h))]).length()
+        } else {
+            let (x, y) = (root_of(root, f), root_of(root, g))
+            root[bw.solid.most(x, y)] = bw.solid.least(x, y)
+        }
+    }
     for f in 0..b.faces.len() {
-        let known: f64 = 0.0
-        for l in b.faces[f].loops { known += b.raw_length(l, n) }
-        if !b.faces[f].loops.is_empty() && known < 0.5 * long[f] { return .Some("part of \"${b.faces[f].surface.name}\" near ${spot(n.solid.verts[n.tail(3 * b.faces[f].facets[0])])} has no true outline") }
+        for l in b.faces[f].loops { known[f] += b.raw_length(l, n) }
+        let r = root_of(root, f)
+        if r == f { continue }
+        long[r] += long[f]
+        known[r] += known[f]
+    }
+    for f in 0..b.faces.len() {
+        if root_of(root, f) == f && known[f] > 0.0 && known[f] < 0.5 * long[f] { return .Some("part of \"${b.faces[f].surface.name}\" near ${spot(n.solid.verts[n.tail(3 * b.faces[f].facets[0])])} has no true outline") }
     }
     .None
 }
@@ -134,25 +150,41 @@ fn Brep.points_along(b: Brep, e: Edge) -> Vec<bw.solid.V3> {
     [e.spot(b.corners[e.from], b.corners[e.to], k.to_f64() / pieces.to_f64()).0 for k in 0..pieces + 1]
 }
 
-/// Whether an edge leaves the facets that stand for it, takes the long way round, or turns back.
-fn Edge.strays(e: Edge, line: Vec<bw.solid.V3>, n: Net, moved: f64) -> bool {
+/// Whether an edge leaves the facets that stand for it, takes the long way round, or turns back. Surfaces that all but touch meet far
+/// from where facets have it, so there an edge may be as far off as the surfaces `on` either side of it stay together.
+fn Edge.strays(e: Edge, line: Vec<bw.solid.V3>, n: Net, moved: f64, on: Vec<bw.solid.Surface>) -> bool {
     // Both go the same way, so the next point is most likely beside the side that the last one was at.
     let at: u64 = 0
     let count = e.sides.len()
+    let is_shallow = on.len() == 2 && is_known(on[0]) && is_known(on[1]) && for p in line { if lean_of(on, 0, 1, p).length() > 0.5 { break false } } else { true }
     for p in line {
         let near: Option<u64> = for k in 0..count { let h = (at + k) % count; if p.sub(n.nearest(e.sides[h], p)).length() <= 0.5 { break .Some(h) } } else { .None }
-        let .Some(h) = near else { return true }
-        at = h
+        if near is .Some(h) {
+            at = h
+            continue
+        }
+        if !is_shallow { return true }
+        let q = n.nearest(e.sides[0], p)
+        for h in e.sides { let x = n.nearest(h, p); if x.sub(p).length() < q.sub(p).length() { q = x } }
+        if !stays_close(on, [0, 1], q, p) { return true }
     }
     let (long, raw) = (0.0f64, 0.0f64)
     for k in 1..line.len() { long += line[k].sub(line[k - 1]).length() }
     for h in e.sides { raw += n.solid.verts[n.tail(h)].sub(n.solid.verts[n.tail(after(h))]).length() }
-    if long > 1.3 * raw + 2.0 * moved { return true }
-    if e.curve is .Spline { net, .. } {
-        for k in 2..(net.len() - 1) / 3 + 1 { if net[3 * k].sub(net[3 * k - 3]).dot(net[3 * k - 3].sub(net[3 * k - 6])) < 0.0 { return true } }
-    }
-    for k in 2..line.len() { if line[k].sub(line[k - 1]).dot(line[k - 1].sub(line[k - 2])) < 0.0 { return true } }
-    false
+    if long > 1.3 * raw + 2.0 * moved && !is_shallow { return true }
+    let backs = turns_back(line)
+    if e.curve is .Spline { net, .. } { backs = bw.solid.most(backs, turns_back([net[3 * k] for k in 0..(net.len() - 1) / 3 + 1])) }
+    if backs == 0 { return false }
+    // The sides of a lens thinner than facets can tell come round its ends in a bend this sharp, once at each, and smoothly.
+    let (from, to) = (line[0], line[line.len() - 1])
+    !is_shallow || backs > 2 || turns_back([e.spot(from, to, k.to_f64() / 4096.0).0 for k in 0..4097]) > 0
+}
+
+/// How often a row of places goes back on itself.
+fn turns_back(line: Vec<bw.solid.V3>) -> u64 {
+    let n: u64 = 0
+    for k in 2..line.len() { if line[k].sub(line[k - 1]).dot(line[k - 1].sub(line[k - 2])) < 0.0 { n += 1 } }
+    n
 }
 
 /// Loops that pass one corner twice, and faces that are turned inside out.

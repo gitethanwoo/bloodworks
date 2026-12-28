@@ -6,9 +6,6 @@
 /// do not reach each other after all, the edges are parted again.
 namespace bw.step
 
-/// Corners closer together than this have one true place, in mm.
-const ONE_PLACE: f64 = 5e-6
-
 fn Weave.untangle(mut w: Weave) fails { bw.solid.Error } {
     w.eased = true
     w.find_touches()
@@ -18,7 +15,8 @@ fn Weave.untangle(mut w: Weave) fails { bw.solid.Error } {
     for g in groups { w.gather(g) }
     // Facets may have the place just right.
     for k in 0..w.knots.len() { if w.knots[k].reach == 0.0 && w.knots[k].gap is .None && w.is_passed_twice(k) { w.pinch_all(k, w.knots[k].at, 1e-3) } }
-    while w.zip_one() {}
+    while w.zip_one() || w.fold_one() || w.close_one() || w.pinch_one() {}
+    w.drop_flakes()
     for k in 0..w.knots.len() { if w.knots[k].gap is .Some(_) { w.part(k)? } }
     w.let_go()
     for k in 0..w.knots.len() { if w.knots[k].reach > 0.0 { w.dissolve(k)? } }
@@ -34,33 +32,6 @@ fn Weave.is_passed_twice(w: Weave, k: u64) -> bool {
             if n > 1 { return true }
         }
     }
-    false
-}
-
-/// Corners that have one true place, and those where surfaces only come near each other.
-fn Weave.groups(w: Weave) -> Vec<Vec<u64>> {
-    let out: Vec<Vec<u64>> = []
-    let done = Vec.filled<bool>(w.knots.len(), false)
-    for k in 0..w.knots.len() {
-        let .Some(p) = w.knots[k].aim else { continue }
-        if done[k] { continue }
-        let g: Vec<u64> = [k]
-        for j in k + 1..w.knots.len() {
-            if done[j] { continue }
-            if w.knots[j].aim is .Some(q) && q.sub(p).length() < ONE_PLACE {
-                g.push(j)
-                done[j] = true
-            }
-        }
-        // A corner by itself may still be all there is of an edge that goes round nothing.
-        if g.len() > 1 || w.knots[k].gap is .Some(_) || w.has_loose_ring(k) { out.push(g) }
-    }
-    out
-}
-
-/// Whether another corner than k has this true place.
-fn Weave.is_shared(w: Weave, k: u64, p: bw.solid.V3) -> bool {
-    for j in 0..w.knots.len() { if j != k && (w.knots[j].aim ?? w.knots[j].at).sub(p).length() < ONE_PLACE { return true } }
     false
 }
 
@@ -101,7 +72,7 @@ fn Weave.comes_back(w: Weave, on: Vec<u64>, from: bw.solid.V3, p: bw.solid.V3, l
     let (q, off) = settle(w.net.all, on, from)
     if off > MEET || q.sub(p).length() < ONE_PLACE { return false }
     let way = seam_way(w.net.all, on[0], on[1], q).unit()
-    walk_to(w.net.all, on, q, way, p, long) is .Some(_) && walk_to(w.net.all, on, q, way.scale(-1.0), p, long) is .Some(_)
+    walk_to(w.net.all, on, q, way, p, 1.5 * long + 1.0) is .Some(_) && walk_to(w.net.all, on, q, way.scale(-1.0), p, 1.5 * long + 1.0) is .Some(_)
 }
 
 /// Makes one corner of several that have one true place.
@@ -156,6 +127,16 @@ fn Weave.let_go(mut w: Weave) {
         for x in t { let r = root_of(root, x.face); if !bodies.contains(r) { bodies.push(r) } }
         for m in 1..bodies.len() { w.own_corner(k, w.uses_at([x for x in t if root_of(root, x.face) == bodies[m]])) }
     }
+}
+
+/// Parts what became pinched at a corner when edges beside it were joined.
+fn Weave.pinch_one(mut w: Weave) -> bool {
+    for k in 0..w.knots.len() {
+        if w.knots[k].reach == 0.0 || w.knots[k].gap is .Some(_) || !w.is_passed_twice(k) { continue }
+        w.pinch_all(k, w.knots[k].at, w.knots[k].reach)
+        return true
+    }
+    false
 }
 
 /// Parts every face at a corner that its loops pass more than once.
@@ -373,6 +354,104 @@ fn Weave.zip_one(mut w: Weave) -> bool {
     let .Some((f, ring)) = best else { return false }
     w.zip(f, ring)
     true
+}
+
+/// Whether these surfaces touch all along a line at a place.
+fn Weave.is_on_line(w: Weave, on: Vec<u64>, p: bw.solid.V3) -> bool {
+    if on.len() != 2 || on[0] == on[1] || w.net.rough[on[0]] || w.net.rough[on[1]] { return false }
+    let .Some(c) = contact_near(w.net.all, on[0], on[1], p) else { return false }
+    c.row && c.gap.abs() <= TOUCH && c.at.sub(p).length() < ONE_PLACE
+}
+
+/// Where a loop goes back along a line of touch, parts the longer of the two edges at the end of the other. The loop then comes apart there, and
+/// what lies between the two is a pair of edges.
+fn Weave.fold_one(mut w: Weave) -> bool {
+    let pairs = w.pairs()
+    for f in 0..w.regions.len() {
+        if w.regions[f].gone { continue }
+        for l in w.regions[f].loops.clone() {
+            if l.len() < 3 { continue }
+            for m in 0..l.len() {
+                let (a, b) = (l[m], l[(m + 1) % l.len()])
+                let on = pairs[a.edge].clone()
+                if a.edge == b.edge || !same_two(on, pairs[b.edge]) || !w.is_on_line(on, w.knots[w.head(a)].at) { continue }
+                for (k, x) in [(w.tail(a), b), (w.head(b), a)] {
+                    if w.tail(x) == k || w.head(x) == k || !w.is_on_line(on, w.knots[k].at) { continue }
+                    let sides = w.passes(x.edge, w.knots[k].at, on)
+                    if sides.is_empty() { continue }
+                    let next = w.split(x.edge, sides[0], w.knots[k].at, on, .None)
+                    w.strands[x.edge].to = k
+                    w.strands[next].from = k
+                    w.pinch_all(k, w.knots[k].at, w.knots[k].reach.max(1e-3))
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Joins the two edges on either side of a strip without width that is part of a wider face at both its ends.
+fn Weave.close_one(mut w: Weave) -> bool {
+    let (pairs, seats) = (w.pairs(), w.seats())
+    for f in 0..w.regions.len() {
+        if w.regions[f].gone { continue }
+        for i in 0..w.regions[f].loops.len() {
+            for j in i + 1..w.regions[f].loops.len() {
+                for (x, a) in numbered(w.regions[f].loops[i]) {
+                    for (y, b) in numbered(w.regions[f].loops[j]) {
+                        if w.tail(a) != w.head(b) || w.head(a) != w.tail(b) || w.tail(a) == w.head(a) || !same_two(pairs[a.edge], pairs[b.edge]) { continue }
+                        if !w.is_on_line(pairs[a.edge], w.knots[w.tail(a)].at) || !w.is_on_line(pairs[a.edge], w.knots[w.head(a)].at) { continue }
+                        let (one, other) = (if a.forward { seats[a.edge].1 } else { seats[a.edge].0 }, if b.forward { seats[b.edge].1 } else { seats[b.edge].0 })
+                        let (.Some(p), .Some(q)) = (one, other) else { continue }
+                        // Were the strip on the other side, it would be a face by itself.
+                        if p.face == q.face { continue }
+                        let all = rest_of(w.regions[f].loops[i], x)
+                        for u in rest_of(w.regions[f].loops[j], y) { all.push(u) }
+                        w.swap_loops([(f, i), (f, j)], [all])
+                        w.replace_use(turned_back(b), a)
+                        w.strands[b.edge].gone = true
+                        w.erase(a.edge)
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn numbered(l: Vec<Use>) -> Vec<(u64, Use)> { [(k, l[k]) for k in 0..l.len()] }
+
+fn same_two(a: Vec<u64>, b: Vec<u64>) -> bool { a.contains(b[0]) && a.contains(b[1]) && b.contains(a[0]) }
+
+/// Takes away what facets have in common where surfaces only touch, once it hangs on to nothing else: two faces back to back around one ring.
+fn Weave.drop_flakes(mut w: Weave) {
+    for e in 0..w.strands.len() {
+        let s = w.strands[e].clone()
+        if s.gone || s.from != s.to { continue }
+        let (.Some(a), .Some(b)) = w.seats()[e] else { continue }
+        if w.regions[a.face].loops.len() != 1 || w.regions[b.face].loops.len() != 1 || w.regions[a.face].loops[0].len() != 1 || w.regions[b.face].loops[0].len() != 1 { continue }
+        let on: Vec<u64> = [w.regions[a.face].skin, w.regions[b.face].skin]
+        if on[0] == on[1] || w.net.rough[on[0]] || w.net.rough[on[1]] { continue }
+        let p = w.net.solid.verts[w.net.tail(s.sides[0])]
+        let .Some(c) = contact_near(w.net.all, on[0], on[1], p) else { continue }
+        if c.gap.abs() > TOUCH || !(c.lone || c.row) { continue }
+        let all = both_of(w.regions[a.face].facets, w.regions[b.face].facets)
+        if for h in s.sides { if !stays_close(w.net.all, on, w.net.solid.verts[w.net.tail(h)], c.at) { break true } } else { false } { continue }
+        // Its facets go to what is around it.
+        let home: Option<u64> = .None
+        for t in all {
+            for h in 3 * t..3 * t + 3 {
+                let f = w.label[w.net.twin[h] / 3]
+                if f != a.face && f != b.face && !w.regions[f].gone { home = .Some(f) }
+            }
+        }
+        let .Some(f) = home else { continue }
+        w.hand_over(a.face, f)
+        w.hand_over(b.face, f)
+        w.strands[e].gone = true
+    }
 }
 
 /// Whether a face lies along the one across an edge of it. A whole ball may have as short a loop as a strip has.
