@@ -14,8 +14,7 @@
 - **Angles:** radians (`rad`) in solvers; degrees (`deg`) explicitly suffixed in DFM options
 
 ## Core Domain Nouns
-- `Solid` — Watertight semantic planar/analytic B-rep solid with companion triangulation
-- `bw.solid.Solid` — Closed triangle mesh in which every triangle names its true `Surface`; replaces `bw.geom.Solid` in new parts
+- `Solid` — Closed triangle mesh in which every triangle names its true `Surface`
 - `Surface` — Named plane, cylinder, cone, ball, ring or free form that triangles lie on
 - `Patch` — Smooth surface of cubic pieces that a free form follows
 - `Brep` — A solid as its true faces, edges and corners, without facets; made by `bw.step.trace`
@@ -24,13 +23,16 @@
 - `Walls` — Every place where a solid is thinner than a limit
 - `Sketch` — Outline of lines and arcs to extrude, revolve or sweep
 - `Facets` — Whether the flats of a round lie inside it (`Under`) or outside (`Over`, for cutters)
-- `Face` — Oriented B-rep boundary face with a stable semantic `tag: str`
-- `Tri` — Oriented triangle indexing into `Solid.vertices`
-- `TriBvh` — Flat-array median-split BVH over a `Solid`'s triangles (`f64` exact distance queries)
+- `Face` — True face of a `Brep`, named by its `Surface`
+- `Tri` — Oriented triangle indexing into `Solid.verts`
 - `Material` — Engineering material properties (density, Young's modulus, Poisson's ratio, yield strength)
-- `ClearanceReport` — Signed minimum distance & penetration diagnostics between two solids
-- `PrintAudit` — 3D-print manifoldness, bed-seating, and overhang DFM report
-- `TopologyReport` — Euler-Poincaré (`χ = V - E + F`) and half-edge manifoldness verdict
+- `PrintAudit` — Whether a solid can be 3D-printed as it stands: closed, seated, held up and thick enough
+- `WallAudit` — Thinnest wall, and counts of thin places and sharp edges
+- `MassProps` — Volume, mass, centre and inertia of a solid in one material
+- `Inertia` — Tensor entries in g·mm², the mixed ones with the minus sign
+- `BeamSection` — Area, second moment and furthest fibre of a cut through a beam
+- `TetMesh` — A solid filled with tetrahedra: what the mesher makes and the stress solver takes
+- `TopologyReport` — Corners, edges and faces of a `Brep`, and whether they close up; belongs to `bw`
 - `CantileverFemResult` — Multi-element Euler-Bernoulli FEM result cross-checked against Roark's beam theory
 
 ## Closed Suffixes & Style Laws
