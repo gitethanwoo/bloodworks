@@ -1,3 +1,4 @@
+/// Can a solid be printed as it stands? It has to sit on the bed, hold itself up while it grows, and be thick enough.
 namespace bw.dfm
 
 /// Options controlling 3D-print DFM auditing (all lengths in mm, angles in degrees from vertical).
@@ -7,104 +8,108 @@ pub struct PrintAuditOptions {
     pub max_overhang_deg: f64 = 45.0
     /// Tolerance for considering a downward face seated on the build plate (`z = 0`).
     pub bed_z_tol_mm: f64 = 1e-3
-    /// Minimum allowed overall bounding thickness (mm).
+    /// Nothing may be thinner than this: no wall, and not the part as a whole (mm).
     pub min_feature_mm: f64 = 1.6
     /// Maximum allowed fraction of total surface area exceeding `max_overhang_deg`.
     pub max_overhang_fraction: f64 = 0.05
 }
 
-/// Pure-Blood 3D-print printability & manifoldness audit report.
+/// How thick the walls are.
 @derive(Copy, Show)
+pub struct WallAudit {
+    /// The thinnest wall anywhere, even if it is thick enough. Nothing when no two faces face each other.
+    pub thinnest_mm: Option<f64>
+    /// Places with walls below `min_feature_mm`.
+    pub thin_count: u64
+    /// Edges sharper than about 50 degrees. They thin out to nothing, so a printer rounds them off. That does not fail a part.
+    pub sharp_count: u64
+}
+
+/// What `audit_for_print` found.
+@derive(Show)
 pub struct PrintAudit {
+    /// Closed, facing outwards and not passing through itself.
     pub is_watertight_manifold: bool
     pub seated_on_bed: bool
+    /// Flat area at the height of the lowest point, facing down.
     pub bed_contact_area_mm2: f64
     pub overhang_area_mm2: f64
     pub overhang_area_fraction: f64
+    /// How many surfaces hang over too far, in whole or in part.
     pub overhang_face_count: u64
+    /// The smallest size of the box around the part.
     pub min_extent_mm: f64
+    /// Nothing when the solid is not watertight: then a wall has no thickness.
+    pub walls: Option<WallAudit>
     pub passed: bool
 }
 
-/// Translate a solid along Z so its lowest vertex sits on exact `z = 0.0`.
-pub fn seat_on_bed(s: bw.geom.Solid) -> bw.geom.Solid {
-    let mp = s.mass_properties()
-    s.translate(bw.math.Vec3.new(0.0, 0.0, -mp.bbox.min.z))
+/// Moves a solid along z so that its lowest corner is at exactly z = 0.
+pub fn seat_on_bed(s: bw.solid.Solid) -> bw.solid.Solid fails { bw.solid.Error } {
+    let (lo, _) = s.mesh().bounds()
+    s.moved(bw.solid.v3(0.0, 0.0, 0.0 - lo.z))?
 }
 
-/// Audit a solid for 3D printability: closed manifoldness, bed contact, overhang fraction, and minimum extent.
-pub fn audit_for_print(s: bw.geom.Solid, options: PrintAuditOptions) -> PrintAudit {
-    let topo = s.validate_topology()
-    let mp = s.mass_properties()
-    let sz = mp.bbox.size()
-    let min_extent = std.f64.min(sz.x, std.f64.min(sz.y, sz.z))
-    let seated = std.f64.abs(mp.bbox.min.z) <= options.bed_z_tol_mm
+/// Audits a solid as it stands, with z up. A solid that is open or crosses itself is audited and does not pass. One that is
+/// empty, or whose triangles name corners that do not exist, is refused.
+pub fn audit_for_print(s: bw.solid.Solid, options: PrintAuditOptions) -> PrintAudit needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let health = s.inspect()
+    if s.tris.is_empty() { fail bw.solid.Error.BadInput { message: "nothing to print: the solid is empty" } }
+    if health.count(.Broken) > 0 { fail bw.solid.Error.BadInput { message: "the solid has triangles with missing corners or faces, or senseless coordinates" } }
 
-    // Face tilted downward by > `max_overhang_deg` from vertical has `normal.z < -sin(max_overhang_deg)`.
-    let rad = options.max_overhang_deg * (std.f64.PI / 180.0)
-    let nz_threshold = -std.f64.sin(rad)
+    let size = health.hi.sub(health.lo)
+    let min_extent = size.x.min(size.y).min(size.z)
+    let seated = health.lo.z.abs() <= options.bed_z_tol_mm
+    // A face that leans out by more than `max_overhang_deg` from vertical has `normal.z < -sin(max_overhang_deg)`.
+    let steepest = 0.0 - (options.max_overhang_deg * (std.f64.PI / 180.0)).sin()
 
-    let bed_area = 0.0
-    let overhang_area = 0.0
-    let overhang_faces: u64 = 0
-
-    for fi in 0..s.faces.len() {
-        let face_verts = s.faces[fi].loop_verts.view_of()
-        let n = s.faces[fi].normal.normalize()
-        let f_area = face_triangle_area(s, fi)
-
-        // Check whether all vertices of this face sit on the build plate (z ~ 0)
-        let on_bed = for k in 0..face_verts.len() {
-            if std.f64.abs(s.vertices[face_verts[k]].z - mp.bbox.min.z) > options.bed_z_tol_mm {
-                break false
-            }
-        } else {
-            true
-        }
-
-        if on_bed && n.z < -0.5 {
-            bed_area += f_area
-        } else if n.z < nz_threshold - 1e-9 {
-            overhang_area += f_area
-            overhang_faces += 1
+    let area: f64 = 0.0
+    let bed_area: f64 = 0.0
+    let overhang_area: f64 = 0.0
+    let hanging: Set<u64> = Set.new()
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        let (a, b, c) = (s.verts[t.a], s.verts[t.b], s.verts[t.c])
+        let twice = b.sub(a).cross(c.sub(a))
+        let piece = 0.5 * twice.length()
+        let down = twice.unit().z
+        area += piece
+        let highest = a.z.max(b.z).max(c.z)
+        let on_bed = highest - health.lo.z <= options.bed_z_tol_mm
+        if on_bed && down < -0.5 && is_flat(s.faces[s.face[i]].kind) {
+            bed_area += piece
+        } else if down < steepest - 1e-9 {
+            overhang_area += piece
+            let _ = hanging.insert(s.face[i])
         }
     }
-
-    let frac = if mp.surface_area_mm2 > 1e-12 {
-        overhang_area / mp.surface_area_mm2
-    } else {
-        0.0
-    }
-
-    let passed = topo.is_closed_manifold &&
-        topo.outward_volume_positive &&
-        seated &&
-        bed_area > 0.0 &&
-        min_extent >= options.min_feature_mm &&
-        frac <= options.max_overhang_fraction
+    let fraction = if area > 1e-12 { overhang_area / area } else { 0.0 }
+    let walls: Option<WallAudit> = if health.sound { .Some(audit_walls(s, options.min_feature_mm)?) } else { .None }
+    let is_thick = if walls is .Some(w) { w.thin_count == 0 } else { false }
 
     PrintAudit {
-        is_watertight_manifold: topo.is_closed_manifold && topo.outward_volume_positive
+        is_watertight_manifold: health.sound
         seated_on_bed: seated
         bed_contact_area_mm2: bed_area
         overhang_area_mm2: overhang_area
-        overhang_area_fraction: frac
-        overhang_face_count: overhang_faces
+        overhang_area_fraction: fraction
+        overhang_face_count: hanging.len()
         min_extent_mm: min_extent
-        passed
+        walls
+        passed: health.sound && seated && bed_area > 0.0 && is_thick && min_extent >= options.min_feature_mm && fraction <= options.max_overhang_fraction
     }
 }
 
-priv fn face_triangle_area(s: bw.geom.Solid, face_idx: u64) -> f64 {
-    let area = 0.0
-    for i in 0..s.triangles.len() {
-        let t = s.triangles[i]
-        if t.face_index == face_idx {
-            let p0 = s.vertices[t.a]
-            let p1 = s.vertices[t.b]
-            let p2 = s.vertices[t.c]
-            area += 0.5 * p1.sub(p0).cross(p2.sub(p0)).norm()
-        }
+/// A round face touches the bed in a line or a point, whatever its facets say. Of a free form nothing is known but its facets.
+priv fn is_flat(kind: bw.solid.SurfaceKind) -> bool { kind is .Plane { .. } | .Free }
+
+priv fn audit_walls(s: bw.solid.Solid, limit: f64) -> WallAudit needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let found = s.walls(limit)?
+    let sharp: u64 = 0
+    for t in found.thin { if t.sharp { sharp += 1 } }
+    WallAudit {
+        thinnest_mm: if found.thinnest is .Some(t) { .Some(t.thickness) } else { .None }
+        thin_count: found.thin.len() - sharp
+        sharp_count: sharp
     }
-    area
 }

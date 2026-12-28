@@ -1,28 +1,112 @@
+/// Parts whose print faults are known by hand.
 namespace bw.dfm
 
-test "M1 L-bracket seated on bed passes print audit with zero unsupported overhangs" {
-    let spec = bw.geom.LBracketSpec.default()
-    let s = bw.geom.l_bracket_solid(spec)
-    let audit = audit_for_print(s, PrintAuditOptions {})
-
-    assert audit.passed
-    assert audit.is_watertight_manifold
-    assert audit.seated_on_bed
-    assert audit.overhang_face_count == 0
-    assert bw.math.approx_eq(audit.overhang_area_mm2, 0.0, 1e-9)
-    // Bottom flange contact area = width * flange_len = 50 * 80 = 4000 mm^2
-    assert bw.math.rel_approx_eq(audit.bed_contact_area_mm2, 4000.0, 1e-9, 1e-9)
+/// An L of 80 by 60 mm, 8 mm thick and 50 mm wide, lying on its long leg.
+priv fn bracket() -> bw.solid.Solid fails { bw.solid.Error } {
+    bw.solid.Sketch.start(0.0, 0.0).line(80.0, 0.0).line(80.0, 8.0).line(8.0, 8.0).line(8.0, 60.0).line(0.0, 60.0)
+        .extrude(height: 50.0, axis: bw.solid.V3.X)?
 }
 
-test "floating solid fails bed seating until seat_on_bed is applied" {
-    let floating = bw.geom.box_solid("b", 20.0, 20.0, 20.0).translate(bw.math.Vec3.new(0.0, 0.0, 5.0))
-    let a1 = audit_for_print(floating, PrintAuditOptions {})
-    assert !a1.seated_on_bed
-    assert !a1.passed
+priv fn cube() -> bw.solid.Solid fails { bw.solid.Error } { bw.solid.Solid.block(width: 20.0, depth: 20.0, height: 20.0)? }
 
-    let seated = seat_on_bed(floating)
-    let a2 = audit_for_print(seated, PrintAuditOptions {})
-    assert a2.seated_on_bed
-    assert a2.passed
-    assert bw.math.rel_approx_eq(a2.bed_contact_area_mm2, 400.0, 1e-9, 1e-9)
+test "a bracket on its long leg prints without support" {
+    provide { std.tasks.PoolTasks } {
+        let audit = audit_for_print(bracket()?, PrintAuditOptions {})?
+        assert audit.passed && audit.is_watertight_manifold && audit.seated_on_bed
+        assert audit.overhang_face_count == 0 && audit.overhang_area_mm2 == 0.0
+        assert bw.math.rel_approx_eq(audit.bed_contact_area_mm2, 4000.0, 1e-9, 1e-9)
+        assert bw.math.approx_eq(audit.min_extent_mm, 50.0, 1e-9)
+        let .Some(walls) = audit.walls else { fail bw.solid.Error.Empty }
+        assert walls.thin_count == 0 && walls.sharp_count == 0 && bw.math.approx_eq(walls.thinnest_mm ?? 0.0, 8.0, 1e-9)
+    }
+}
+
+test "the same bracket on its short end hangs over by the inside of its long leg" {
+    provide { std.tasks.PoolTasks } {
+        let audit = audit_for_print(seat_on_bed(bracket()?.rotated(degrees: 180.0, axis: bw.solid.V3.X)?)?, PrintAuditOptions {})?
+        assert !audit.passed && audit.seated_on_bed && audit.overhang_face_count == 1
+        assert bw.math.approx_eq(audit.bed_contact_area_mm2, 8.0 * 50.0, 1e-9)
+        assert bw.math.approx_eq(audit.overhang_area_mm2, 72.0 * 50.0, 1e-9)
+        assert bw.math.approx_eq(audit.overhang_area_fraction, 3600.0 / 16112.0, 1e-9)
+    }
+}
+
+test "a floating solid fails until it is seated" {
+    provide { std.tasks.PoolTasks } {
+        let floating = cube()?.moved(bw.solid.v3(0.0, 0.0, 5.3))?
+        let before = audit_for_print(floating, PrintAuditOptions {})?
+        assert !before.seated_on_bed && !before.passed
+        let seated = seat_on_bed(floating)?
+        assert seated.mesh().bounds().0.z == 0.0
+        let after = audit_for_print(seated, PrintAuditOptions {})?
+        assert after.seated_on_bed && after.passed
+        assert bw.math.rel_approx_eq(after.bed_contact_area_mm2, 400.0, 1e-9, 1e-9)
+    }
+}
+
+test "a funnel hangs over once it opens wider than the limit" {
+    provide { std.tasks.PoolTasks } {
+        for (degrees, hangs) in [(40.0f64, false), (50.0, true)] {
+            let grow = 10.0 * (degrees * std.f64.PI / 180.0).tan()
+            let funnel = bw.solid.Solid.cone(base_radius: 5.0 + grow, top_radius: 5.0, height: 10.0)?.rotated(degrees: 180.0, axis: bw.solid.V3.X)?
+            let audit = audit_for_print(seat_on_bed(funnel)?, PrintAuditOptions {})?
+            assert audit.passed == !hangs && (audit.overhang_face_count == 1) == hangs
+            let side = std.f64.PI * (10.0 + grow) * grow.hypot(10.0)
+            assert bw.math.rel_approx_eq(audit.overhang_area_mm2, if hangs { side } else { 0.0 }, 2e-3, 1e-9)
+        }
+    }
+}
+
+test "a rod on its side touches the bed in a line and hangs over by a quarter of its round" {
+    provide { std.tasks.PoolTasks } {
+        let rod = bw.solid.Solid.cylinder(radius: 10.0, height: 30.0, axis: bw.solid.V3.X)?
+        let count = bw.solid.Facets.count(10.0).to_f64()
+        // Once with a corner at the bottom and once with a flat, which is no contact either: the true rod is round.
+        for turn in [0.0f64, 180.0 / count] {
+            let audit = audit_for_print(seat_on_bed(rod.rotated(degrees: turn, axis: bw.solid.V3.X)?)?, PrintAuditOptions {})?
+            assert audit.is_watertight_manifold && audit.seated_on_bed && !audit.passed
+            assert audit.bed_contact_area_mm2 == 0.0 && audit.overhang_face_count == 1
+            // To within the one facet at either end of the quarter.
+            let round = std.f64.TAU * 10.0 * 30.0
+            assert (audit.overhang_area_mm2 - round * 0.25).abs() <= 2.0 * round / count
+        }
+    }
+}
+
+test "a thin wall inside a large part is found, and one that is thick enough is not" {
+    provide { std.tasks.PoolTasks } {
+        for (wall, passes) in [(1.0f64, false), (1.59, false), (1.61, true), (3.0, true)] {
+            // The pocket is open at the top and leaves `wall` at one side and 5 mm or more elsewhere.
+            let pocket = bw.solid.Solid.block(width: 5.0, depth: 10.0, height: 20.0, at: bw.solid.v3(10.0 - wall - 2.5, 0.0, 5.0))?
+            let audit = audit_for_print(cube()?.cut(pocket)?, PrintAuditOptions {})?
+            let .Some(walls) = audit.walls else { fail bw.solid.Error.Empty }
+            assert audit.min_extent_mm == 20.0 && audit.passed == passes && (walls.thin_count == 0) == passes
+            assert bw.math.approx_eq(walls.thinnest_mm ?? 0.0, wall, 1e-9)
+        }
+        let sheet = audit_for_print(bw.solid.Solid.block(width: 20.0, depth: 20.0, height: 1.0)?, PrintAuditOptions {})?
+        assert !sheet.passed && bw.math.approx_eq(sheet.min_extent_mm, 1.0, 1e-12)
+    }
+}
+
+test "a sharp edge is told of but does not fail a part" {
+    provide { std.tasks.PoolTasks } {
+        let ramp = bw.solid.Sketch.start(0.0, 0.0).line(40.0, 0.0).line(0.0, 20.0).extrude(height: 20.0, axis: bw.solid.V3.X)?
+        let audit = audit_for_print(ramp, PrintAuditOptions {})?
+        let .Some(walls) = audit.walls else { fail bw.solid.Error.Empty }
+        assert audit.passed && walls.thin_count == 0 && walls.sharp_count == 1
+    }
+}
+
+test "an open solid does not pass, and a broken or empty one is refused" {
+    provide { std.tasks.PoolTasks } {
+        let open = cube()?
+        let _ = open.tris.pop()?
+        let _ = open.face.pop()?
+        let audit = audit_for_print(open, PrintAuditOptions {})?
+        assert !audit.is_watertight_manifold && !audit.passed && audit.walls is .None
+        let broken = cube()?
+        broken.tris[0] = bw.solid.Tri { a: 0, b: 1, c: 99 }
+        assert (try audit_for_print(broken, PrintAuditOptions {})).is_err()
+        assert (try audit_for_print(bw.solid.Solid { verts: [], tris: [], face: [], faces: [] }, PrintAuditOptions {})).is_err()
+    }
 }
