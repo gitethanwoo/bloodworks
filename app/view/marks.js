@@ -1,4 +1,4 @@
-// Drawing on the model. Every mark is kept in millimetres on the part it was put on, so it stays there when the model turns or comes apart.
+// Drawing on the model. Every mark is kept in the original construction frame in millimetres on the part it was put on, so it stays there when the model turns or comes apart.
 const ink = $('ink'), brush = ink.getContext('2d'), note = $('note');
 const REACH = 9;
 let tool = 'turn', colour = '#ff4d4f', marks = [], past = [], future = [], live = null, space = false, restored = false;
@@ -15,7 +15,7 @@ const depth = (p, r) => -dot(sub(p, r.eye), r.back);
 function under([x, y], r) { const h = cast(x, y, r); return h.solid || h.first; }
 
 const shiftOf = name => parts.find(p => p.name === name)?.shift ?? [0, 0, 0];
-const seen = (m, r) => { const shift = shiftOf(m.on); return m.points.map(p => toScreen(add(p, shift), r)); };
+const seen = (m, r) => { const shift = shiftOf(m.on); return m.points.map(p => toScreen(add(constructionAxes(p), shift), r)); };
 
 /** Puts what was drawn on the model. A line that stays on one surface follows it. Anything else lies flat, facing the eye. */
 function settle(m) {
@@ -31,7 +31,7 @@ function settle(m) {
   const points = m.at.map((p, i) => follows ? hits[i].at : toModel(p, deep, r)), tip = m.kind === 'arrow' && hits.at(-1);
   const counts = {}; for (const h of tip ? [tip] : found.concat(inside)) counts[h.part] = (counts[h.part] || 0) + 1;
   const on = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0], shift = shiftOf(on);
-  return { kind: m.kind, colour: m.colour, text: m.text, on, points: points.map(p => sub(p, shift)), touches: tip ? [{ part: tip.part, face: tip.face }] : [...touched.values()], onSurface: follows };
+  return { kind: m.kind, colour: m.colour, text: m.text, on, points: points.map(p => constructionAxes(sub(p, shift))), touches: tip ? [{ part: tip.part, face: tip.face }] : [...touched.values()], onSurface: follows };
 }
 /** What lies inside a circle, looked at on a small grid. */
 function cover(ring, r) {
@@ -163,7 +163,7 @@ async function send() {
     const c = all.getContext('2d'); c.fillStyle = getComputedStyle(document.body).backgroundColor; c.fillRect(0, 0, all.width, all.height);
     c.drawImage(canvas, 0, 0); for (const f of beneath) f(c); c.drawImage(ink, 0, 0);
     const short = x => typeof x === 'number' ? Math.round(x * 100) / 100 : x;
-    const words = new TextEncoder().encode(JSON.stringify({ design: document.title, version, view: { ...cam, eye: rig().eye }, apart: spread, step: $('step').textContent, hidden: [...hidden], marks }, (k, v) => short(v)));
+    const words = new TextEncoder().encode(JSON.stringify({ design: document.title, version, y_up: Boolean(design.y_up), view: { ...cam, eye: rig().eye }, apart: spread, step: $('step').textContent, hidden: [...hidden], marks: marks.map(m => ({ ...m, points: m.points.map(constructionAxes) })) }, (k, v) => short(v)));
     const long = new Uint8Array(4); new DataView(long.buffer).setUint32(0, words.length, true);
     const picture = await new Promise((yes, no) => all.toBlob(b => b ? yes(b) : no(Error('no picture')), 'image/png'));
     const got = await fetch('/marks', { method: 'POST', body: new Blob([long, words, picture]) });

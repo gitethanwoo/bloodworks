@@ -11,8 +11,9 @@ function normalTo() {
   const p = picked && parts.find(p => p.name === picked.part), face = p?.faces[picked.index];
   if (face?.kind !== 'plane') return;
   let n = unit(face.nums.slice(0, 3)); if (dot(n, rig().back) < 0) n = times(n, -1);
-  cam.tilt = Math.max(-1.56, Math.min(1.56, Math.asin(n[2])));
-  if (Math.hypot(n[0], n[1]) > 1e-6) cam.turn = Math.atan2(-n[0], n[1]);
+  n = modelAxes(n);
+  cam.tilt = Math.max(-1.56, Math.min(1.56, Math.asin(n[1])));
+  if (Math.hypot(n[0], n[2]) > 1e-6) cam.turn = Math.atan2(n[0], n[2]);
   fit(); draw();
 }
 const menu = document.getElementById('ways'), way = document.getElementById('way');

@@ -34,7 +34,7 @@ async function keepUp() {
 async function take(quick, still) {
   const asked = async () => (await fetch('/rendered')).json(), id = Date.now(), k = Math.min(1, MOST / Math.max(canvas.width, canvas.height)) * (quick ? .5 : 1);
   told.textContent = quick && have ? 'Live' : 'Rendering';
-  const got = await post({ id, quick, cam, wide: Math.round(canvas.width * k), high: Math.round(canvas.height * k), shifts: Object.fromEntries(parts.map(p => [p.name, p.shift])), hidden: [...hidden] });
+  const got = await post({ id, quick, cam: { ...cam, focus: constructionAxes(cam.focus) }, wide: Math.round(canvas.width * k), high: Math.round(canvas.height * k), shifts: Object.fromEntries(parts.map(p => [p.name, constructionAxes(p.shift)])), hidden: [...hidden] });
   if (!got.ok) throw Error(got.status);
   for (let stage = ''; on && (quick || still()); await wait(LOOK)) {
     const r = await asked();

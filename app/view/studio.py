@@ -280,36 +280,36 @@ def furnished():
     flat('Floor', [(-6, 0, FLOOR), (-6, 9, FLOOR), (6, 9, FLOOR), (6, 0, FLOOR)], [(0, 0), (0, 9), (12, 9), (12, 0)], photo('wood_floor_worn', None, (.62, .5, .4)))
     slab('Skirting', (0, .012, FLOOR + .085), (12, .024, .17), paint('Skirting', (.034, .04, .018), .4, True), .004)
     console, = fetch('ClassicConsole_01'); put(console, (0, .36, FLOOR), 180)
-    chair, = fetch('painted_wooden_chair_02'); put(chair, (1.2, .52, FLOOR), 205)
-    cloth('red cloth', photo('quatrefoil_jacquard_fabric', None, (.3, .22, .26)), (.56, .98), (.36, .59, TOP + .005), 5, [console], .3)
-    cloth('checked cloth', photo('gingham_check'), (.62, .72), (1.2, .56, FLOOR + .62), -20, [chair])
-    # On the console, from the left as one stands before it (+x) to the right.
-    vase, = fetch('antique_ceramic_vase_01'); here = Vector((-.52, .27, TOP)); put(vase, here, 40)
+    chair, = fetch('painted_wooden_chair_02'); put(chair, (-1.2, .52, FLOOR), 155)
+    cloth('red cloth', photo('quatrefoil_jacquard_fabric', None, (.3, .22, .26)), (.56, .98), (-.36, .59, TOP + .005), -5, [console], .3)
+    cloth('checked cloth', photo('gingham_check'), (.62, .72), (-1.2, .56, FLOOR + .62), 20, [chair])
+    # On the console, from the right as one stands before it (-x) to the left.
+    vase, = fetch('antique_ceramic_vase_01'); here = Vector((.52, .27, TOP)); put(vase, here, 40)
     shrubs = {o.name.split('_')[2]: o for o in fetch('searsia_lucida')}
     for k in range(14):
         way = k * 137.5 + r.uniform(-15, 15); out = 10 + 4.6 * k if k else 4
         tip = (-out * sin(radians(way)) * .8 - 8, out * cos(radians(way)))
-        if tip[1] > 22: tip = (tip[0] - 14, -tip[1] * .6)  # not before the lamp
+        if tip[1] < -22: tip = (tip[0] - 14, -tip[1] * .6)  # not before the lamp
         o = shrubs['fg'[k % 2]]; put(o, here + Vector((0, 0, .33)), way, tip, r.uniform(.85, 1.2), foot_of(o), True)
     for o in shrubs.values(): bpy.data.objects.remove(o)
-    for k, o in enumerate(fetch('periwinkle_plant')[:4]): put(o, here + Vector((0, 0, .36)), k * 95, (-34 + 7 * k, -40 + 27 * k), 1.05, foot_of(o))
+    for k, o in enumerate(fetch('periwinkle_plant')[:4]): put(o, here + Vector((0, 0, .36)), k * 95, (-34 + 7 * k, 40 - 27 * k), 1.05, foot_of(o))
     candles = fetch('brass_candleholders'); one, three, five = candles; bpy.data.objects.remove(five)
-    put(three, (.38, .2, TOP + .008), 14, foot=foot_of(three)); put(one, (.17, .3, TOP + .008), 0, foot=foot_of(one))
+    put(three, (-.38, .2, TOP + .008), -14, foot=foot_of(three)); put(one, (-.17, .3, TOP + .008), 0, foot=foot_of(one))
     books = fetch('book_encyclopedia_set_01'); up = TOP
-    for k, turn in ((0, 84), (12, 97), (15, 79)):
+    for k, turn in ((0, 96), (12, 83), (15, 101)):
         o = books[k]; f = foot_of(o); thick = o.dimensions.x; flatly = Matrix.Rotation(pi / 2, 4, 'Y')
-        put(o, (0, 0, 0), foot=f + Vector((0, 0, .118))); o.matrix_world = Matrix.Translation((-.14, .33, up + thick / 2 + .001)) @ Matrix.Rotation(radians(turn), 4, 'Z') @ flatly @ o.matrix_world; up += thick + .001; books[k] = None
+        put(o, (0, 0, 0), foot=f + Vector((0, 0, .118))); o.matrix_world = Matrix.Translation((.14, .33, up + thick / 2 + .001)) @ Matrix.Rotation(radians(turn), 4, 'Z') @ flatly @ o.matrix_world; up += thick + .001; books[k] = None
     for o in books:
         if o: bpy.data.objects.remove(o)
-    shell, = fetch('lambis_shell'); put(shell, (-.14, .33, up), 30, size=1.15)
-    fruit, = fetch('food_pomegranate_01'); put(fruit, (.2, .46, TOP + .008), 20, foot=foot_of(fruit), size=.9)
-    for o in fetch('food_pears_asian_01'): put(o, (.4, .43, TOP + .042), 50)
-    ewer, = fetch('brass_vase_02'); put(ewer, (.585, .2, TOP + .008), 60, size=.8)
-    branches = fetch('dry_branches_medium_01'); f = foot_of(branches[0]); put(branches[0], (.93, .17, FLOOR + .64), 0, (84, 0), foot=f + Vector((0, 0, .17)))
+    shell, = fetch('lambis_shell'); put(shell, (.14, .33, up), 30, size=1.15)
+    fruit, = fetch('food_pomegranate_01'); put(fruit, (-.2, .46, TOP + .008), 20, foot=foot_of(fruit), size=.9)
+    for o in fetch('food_pears_asian_01'): put(o, (-.4, .43, TOP + .042), 50)
+    ewer, = fetch('brass_vase_02'); put(ewer, (-.585, .2, TOP + .008), 120, size=.8)
+    branches = fetch('dry_branches_medium_01'); f = foot_of(branches[0]); put(branches[0], (-.93, .17, FLOOR + .64), 0, (84, 0), foot=f + Vector((0, 0, .17)))
     for o in branches[1:]: bpy.data.objects.remove(o)
     frame, canvas = fetch('fancy_picture_frame_02'); fewer(frame, .35)
-    for o in (frame, canvas): put(o, (.62, .002, .42), 180)
-    mirror, = fetch('ornate_mirror_01'); put(mirror, (-.62, .002, .52), 180); mirror.name = 'Mirror'
+    for o in (frame, canvas): put(o, (-.62, .002, .42), 180)
+    mirror, = fetch('ornate_mirror_01'); put(mirror, (.62, .002, .52), 180); mirror.name = 'Mirror'
     bpy.context.view_layer.update()
     for o in (one, three):
         # The wicks: the highest points of each candle's flame.
@@ -330,11 +330,11 @@ def room():
         for side in (-1, 1):
             slab('Stile', (side * .365, .006, .3), (.056, .012, 1.42), trim, .001); moulding('Panel', side * .76, .3, .68, 1.3, trim)
         slab('Rail', (0, .01, -.42), (60, .021, .07), trim, .002); slab('Cap', (0, .021, -.385), (60, .042, .013), ridge, .002)
-    sun = Vector((1, .7, .36))
+    sun = Vector((-1, .7, .36))
     light('SUN', sun, (0, 0, 0), 6, (1, .68, .37))
     leaves(sun, trim)
     # Two tall windows of six panes, seen in what shines.
-    for side, energy, colour in ((1, 26, (.6, .8, 1)), (-1, 34, (.73, .87, 1))):
+    for side, energy, colour in ((-1, 26, (.6, .8, 1)), (1, 34, (.73, .87, 1))):
         at = Vector((side * 1.7, 1.1, .3)); way = (Vector((0, .2, .2)) - at).normalized(); right = way.cross(Vector((0, 0, 1))).normalized(); up = right.cross(way)
         for i in (-.375, .375):
             for k in (-.66, 0, .66): pane = at + right * i + up * k; light('AREA', pane, pane + way, energy / 6, colour, (.71, .62))
@@ -364,7 +364,7 @@ def read():
     global read_at
     file = FOLDER / f'{DESIGN}.model'; stamp = file.stat().st_mtime_ns
     if stamp == read_at: return
-    data = file.read_bytes(); long, = struct.unpack_from('<I', data); parts = json.loads(data[4:4 + long])['parts']
+    data = file.read_bytes(); long, = struct.unpack_from('<I', data); heading = json.loads(data[4:4 + long]); parts = heading['parts']
     at, where = 4 + long, {}
     for key, size in (('corners', 16), ('tris', 12), ('lines', 24)):
         for p in parts: where[p['name'], key] = at; at += p[key] * size
@@ -374,6 +374,7 @@ def read():
         name = p['name']
         if name in shown and shown[name][0] == p['mark']: continue
         corners = np.frombuffer(data, '<f4', p['corners'] * 4, where[name, 'corners']).reshape(-1, 4)[:, :3] * MM
+        if heading.get('y_up'): corners = corners[:, (0, 2, 1)] * (-1, 1, 1)
         tris = np.frombuffer(data, '<u4', p['tris'] * 3, where[name, 'tris']).astype('i4')
         m = bpy.data.meshes.new(name); m.vertices.add(p['corners']); m.vertices.foreach_set('co', corners.astype('f4').ravel())
         m.loops.add(len(tris)); m.loops.foreach_set('vertex_index', tris); m.polygons.add(p['tris'])

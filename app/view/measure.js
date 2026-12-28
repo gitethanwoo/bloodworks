@@ -79,7 +79,7 @@ function both(one, two) {
     const [f, o] = a.flat ? [a, b] : [b, a], far = Math.abs(dot(f.d, sub(o.p, f.p)));
     if (o.flat ? level : o.c || level) rows.unshift([o.flat ? 'Distance' : o.name === 'edge' ? 'Edge to face' : o.name === 'axis' ? 'Axis to face' : 'Centre to face', mm(far)]);
   } else if (a.c && b.c) {
-    const d = sub(b.c, a.c); rows.unshift(['Centre to centre', mm(Math.hypot(...d))], ['In x, y, z', d.map(x => figure(Math.abs(x))).join(', ')]);
+    const d = sub(b.c, a.c); rows.unshift(['Centre to centre', mm(Math.hypot(...d))], ['In x, y, z', modelAxes(d).map(x => figure(Math.abs(x))).join(', ')]);
   } else if (a.c || b.c) {
     const [c, o] = a.c ? [a, b] : [b, a]; rows.unshift([`Centre to ${o.name}`, mm(off(c.c, o))]);
   } else if (a.line && b.line) rows.unshift(level ? ['Distance', mm(off(b.p, a))] : ['Shortest distance', mm(between(a, b))]);
@@ -190,7 +190,7 @@ function renew() {
   if (!known) return;
   const box = $('sizes'), up = box.scrollTop, row = (name, value) => { const d = document.createElement('div'), s = document.createElement('span'), b = document.createElement('b'); s.textContent = name; b.textContent = value; d.append(s, b); box.append(d); };
   const head = (text, more) => { const h = document.createElement('h2'); h.textContent = text; if (more) { const s = document.createElement('small'); s.textContent = ` ${more}`; h.append(s); } box.append(h); };
-  box.innerHTML = '<header>Design Dimensions</header>'; head('Overall', 'put together'); ['Width', 'Depth', 'Height'].forEach((name, k) => row(name, mm(known.whole[k], known.sharp[k])));
+  box.innerHTML = '<header>Design Dimensions</header>'; head('Overall', 'put together'); const axes = known.y_up ? [0, 2, 1] : [0, 1, 2]; ['Width', 'Depth', 'Height'].forEach((name, k) => row(name, mm(known.whole[axes[k]], known.sharp[axes[k]])));
   let last = '';
   for (const s of known.sizes) { if (s.group !== last) head(last = s.group); row(s.name, `${figure(s.value, 4)} ${s.unit}`); }
   box.scrollTop = up;
