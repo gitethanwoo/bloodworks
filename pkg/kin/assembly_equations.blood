@@ -23,6 +23,7 @@ priv fn linkage_of_parts(a: Assembly) -> AssemblyLinkage {
     for m in a.mates {
         for b in m.bonds {
             if b is .Above { far } | .OffAxis { far } | .Apart { far } { size = size.max(far.abs()) }
+            if b is .Threaded { pitch, .. } { size = size.max(pitch.abs()) }
         }
     }
     let s = AssemblyLinkage { slots: [], turns: [], middles: [], mates: [], start: [], size }
@@ -38,14 +39,15 @@ priv fn linkage_of_parts(a: Assembly) -> AssemblyLinkage {
     for m in a.mates {
         let bonds: Vec<Bond> = []
         for b in m.bonds {
-            bonds.push(match b {
+            bonds.push(match followed(a, m, b) {
                 .Above { far } => .Above { far: far / size }
                 .OffAxis { far } => .OffAxis { far: far / size }
                 .Apart { far } => .Apart { far: far / size }
-                _ => b
+                .Threaded { pitch, from, rest } => .Threaded { pitch: pitch / size, from, rest: rest / size }
+                other => other
             })
         }
-        s.mates.push(Mate { a: m.a, b: m.b, one: seen_from(m.one, a.parts[m.a].middle, size), two: seen_from(m.two, a.parts[m.b].middle, size), about: m.about, bonds })
+        s.mates.push(Mate { a: m.a, b: m.b, one: seen_from(m.one, a.parts[m.a].middle, size), two: seen_from(m.two, a.parts[m.b].middle, size), about: m.about, bonds, marks: m.marks })
     }
     s
 }
@@ -109,6 +111,27 @@ priv fn across(u: bw.solid.V3) -> bw.solid.V3 { u.cross(if u.x.abs() < 0.6 { bw.
 priv fn part_of(v: bw.solid.V3, i: u64) -> f64 { if i == 0 { v.x } else if i == 1 { v.y } else { v.z } }
 
 priv const WAYS: [bw.solid.V3; 3] = [bw.solid.V3.X, bw.solid.V3.Y, bw.solid.V3.Z]
+
+/// The angle from `u` to `v` about `k`, counter-clockwise, both seen along `k`. Then how fast it changes with u, v and k.
+priv fn turn_between(u: bw.solid.V3, v: bw.solid.V3, k: bw.solid.V3) -> (f64, bw.solid.V3, bw.solid.V3, bw.solid.V3) {
+    let (ku, kv) = (k.dot(u), k.dot(v))
+    let sine = k.dot(u.cross(v))
+    let cosine = u.dot(v) - ku * kv
+    let whole = (sine * sine + cosine * cosine).max(1e-24)
+    let (by_sine, by_cosine) = (cosine / whole, 0.0 - sine / whole)
+    (
+        sine.atan2(cosine),
+        v.cross(k).scale(by_sine).add(v.sub(k.scale(kv)).scale(by_cosine)),
+        k.cross(u).scale(by_sine).add(u.sub(k.scale(ku)).scale(by_cosine)),
+        u.cross(v).scale(by_sine).sub(v.scale(ku).add(u.scale(kv)).scale(by_cosine)),
+    )
+}
+
+/// The marks of a mate where its parts stand.
+priv fn marks_of(s: AssemblyLinkage, x: [f64], m: Mate) -> (bw.solid.V3, bw.solid.V3) {
+    let .Some((one, two)) = m.marks else { return (bw.solid.V3.X, bw.solid.V3.X) }
+    (stand_of(s, x, m.a).turn.apply(one), stand_of(s, x, m.b).turn.apply(two))
+}
 
 /// Adds the rows of one bond. Where two directions or places must agree, there are three rows although only two are independent:
 /// they stay smooth for every turn, and the count of freedoms is by rank.
@@ -179,15 +202,37 @@ priv fn open_bond(mut e: Equations, s: AssemblyLinkage, x: [f64], owner: Option<
         .Turn { turn } => {
             let .Some((part, way)) = m.about else { return }
             let k = stand_of(s, x, part).turn.apply(way)
-            let (ku, kv) = (k.dot(u), k.dot(v))
-            let sine = k.dot(u.cross(v))
-            let cosine = u.dot(v) - ku * kv
-            let whole = (sine * sine + cosine * cosine).max(1e-12)
-            open_row(mut e, owner, wrapped(sine.atan2(cosine) - turn, std.f64.TAU))
-            let (by_sine, by_cosine) = (cosine / whole, 0.0 - sine / whole)
-            add_way(mut e, s, x, m.a, u, v.cross(k).scale(by_sine).add(v.sub(k.scale(kv)).scale(by_cosine)))
-            add_way(mut e, s, x, m.b, v, k.cross(u).scale(by_sine).add(u.sub(k.scale(ku)).scale(by_cosine)))
-            add_way(mut e, s, x, part, k, u.cross(v).scale(by_sine).sub(v.scale(ku).add(u.scale(kv)).scale(by_cosine)))
+            let (angle, by_u, by_v, by_k) = turn_between(u, v, k)
+            open_row(mut e, owner, wrapped(angle - turn, std.f64.TAU))
+            add_way(mut e, s, x, m.a, u, by_u)
+            add_way(mut e, s, x, m.b, v, by_v)
+            add_way(mut e, s, x, part, k, by_k)
+        }
+        .Geared { first, second, one, two, rest } => {
+            let (r, t) = marks_of(s, x, m)
+            let (alpha, w_one, by_r, u_one) = turn_between(w, r, u)
+            let (beta, w_two, by_t, u_two) = turn_between(w, t, u)
+            // In radians of the gear with more teeth.
+            let scale = 1.0 / first.abs().max(second.abs())
+            let (f, g) = (first * scale, second * scale)
+            open_row(mut e, owner, f * wrapped(alpha - one, std.f64.TAU) + g * wrapped(beta - two, std.f64.TAU) - rest * scale)
+            let by_w = w_one.scale(f).add(w_two.scale(g))
+            add_spot(mut e, s, x, m.b, q, by_w)
+            add_spot(mut e, s, x, m.a, p, by_w.scale(-1.0))
+            add_way(mut e, s, x, m.a, r, by_r.scale(f))
+            add_way(mut e, s, x, m.b, t, by_t.scale(g))
+            add_way(mut e, s, x, m.a, u, u_one.scale(f).add(u_two.scale(g)))
+        }
+        .Threaded { pitch, from, rest } => {
+            let (r, t) = marks_of(s, x, m)
+            let (angle, by_r, by_t, by_u) = turn_between(r, t, u)
+            let lead = pitch / std.f64.TAU
+            open_row(mut e, owner, u.dot(w) - lead * wrapped(angle - from, std.f64.TAU) - rest)
+            add_spot(mut e, s, x, m.b, q, u)
+            add_spot(mut e, s, x, m.a, p, u.scale(-1.0))
+            add_way(mut e, s, x, m.a, u, w.sub(by_u.scale(lead)))
+            add_way(mut e, s, x, m.a, r, by_r.scale(0.0 - lead))
+            add_way(mut e, s, x, m.b, t, by_t.scale(0.0 - lead))
         }
     }
 }

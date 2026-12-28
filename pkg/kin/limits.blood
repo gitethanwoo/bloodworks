@@ -1,0 +1,144 @@
+/// What a joint reads, and how far it may go.
+///
+/// A distance or angle mate drives a joint. A gauge only reads one: it holds nothing, and says for example how far the rocker of a linkage
+/// has swung. Both can have limits.
+namespace bw.kin
+
+/// The least and greatest size of a mate or gauge, in mm or degrees.
+priv struct Limit { name: str, least: f64, most: f64 }
+
+/// Reads the angle between two surfaces after `solve`, as `angle` would set it. With `about`, from -180 to 180 degrees, or near the
+/// middle of its limits.
+pub fn Assembly.gauge_angle(mut a: Assembly, one: str, two: str, o: Assembly.Angle = Assembly.Angle {}) {
+    let count = a.mates.len()
+    a.angle(one, two, 90.0, about: o.about.clone(), name: mate_title("angle $one, $two", o.name))
+    keep_gauge(mut a, count)
+}
+
+/// Reads the distance between two surfaces after `solve`, as `distance` would set it. Between planes it is measured square to the first.
+pub fn Assembly.gauge_distance(mut a: Assembly, one: str, two: str, o: Assembly.Planes = Assembly.Planes {}) {
+    let count = a.mates.len()
+    a.distance(one, two, 1.0, facing: o.facing, name: mate_title("distance $one, $two", o.name))
+    keep_gauge(mut a, count)
+}
+
+/// Turns the mate just added into a gauge, if it was added.
+priv fn keep_gauge(mut a: Assembly, count: u64) {
+    if a.mates.len() == count { return }
+    let (m, name) = (a.mates[count].clone(), a.names[count].clone())
+    a.mates.truncate(count)
+    a.names.truncate(count)
+    if a.gauge_names.contains(name) { return add_blame(mut a, "there are two gauges called \"$name\"") }
+    a.gauges.push(m)
+    a.gauge_names.push(name)
+}
+
+/// How far a joint may go: the least and greatest size of a mate with a size, or what a gauge may read. Beyond them `set`, `solve` and
+/// `sweep` refuse or report, by the name of the joint.
+pub fn Assembly.limit(mut a: Assembly, joint: str, least: f64, most: f64) {
+    if !a.fault.is_empty() { return }
+    if !(least <= most) || !is_length(least) || !is_length(most) { return add_blame(mut a, "limit: \"$joint\" cannot go from ${plain(least)} to ${plain(most)}") }
+    if a.limits.any({ l => l.name == joint }) { return add_blame(mut a, "limit: \"$joint\" has limits already") }
+    let mate = a.names.find_index({ n => n == joint })
+    if mate is .None && !a.gauge_names.contains(joint) {
+        let known = a.names.clone()
+        for n in a.gauge_names { known.push(n.clone()) }
+        return add_blame(mut a, "limit: there is no mate or gauge \"$joint\"; there are ${quoted(known)}")
+    }
+    a.limits.push(Limit { name: joint.clone(), least, most })
+    if mate is .Some(i) {
+        let .Some(size) = asked_size(a.mates[i]) else { return add_blame(mut a, "limit: \"$joint\" has no size") }
+        if outside_limit(a, joint, size) is .Some(e) { refuse(mut a, e) }
+    }
+}
+
+priv fn refuse(mut a: Assembly, e: Error) {
+    if !a.fault.is_empty() { return }
+    a.fault = "$e"
+    a.refusal = .Some(e.clone())
+}
+
+/// The error when `size` is beyond the limits of a joint, but for rounding.
+priv fn outside_limit(a: Assembly, joint: str, size: f64) -> Option<Error> {
+    for l in a.limits {
+        if l.name == joint && !(size >= l.least - 1e-7 && size <= l.most + 1e-7) {
+            return .Some(Error.OutOfRange { name: joint.clone(), size, least: l.least, most: l.most })
+        }
+    }
+    .None
+}
+
+/// The size that a mate asks for, in mm or degrees.
+priv fn asked_size(m: Mate) -> Option<f64> {
+    for b in m.bonds {
+        match b {
+            .Above { far } | .OffAxis { far } | .Apart { far } => { return .Some(far) }
+            .Angle { turn } | .Turn { turn } => { return .Some(turn * (180.0 / std.f64.PI)) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// A mate that asks for another size. The bond has a size already.
+priv fn resized(m: Mate, size: f64) -> Mate {
+    let turn = size * (std.f64.PI / 180.0)
+    let out = m.clone()
+    for b in mut out.bonds {
+        match b {
+            .Above { .. } => { b = .Above { far: size } }
+            .OffAxis { .. } => { b = .OffAxis { far: size } }
+            .Apart { .. } => { b = .Apart { far: size } }
+            .Angle { .. } => { b = .Angle { turn } }
+            .Turn { .. } => { b = .Turn { turn } }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The size that a mate or gauge really has where the parts stand, in mm or degrees. A whole turn more or less is taken as near to
+/// `near` as it goes.
+priv fn real_size(a: Assembly, m: Mate, near: f64) -> Option<f64> {
+    let lone = a.clone()
+    lone.mates = [resized(m, near)]
+    let s = linkage_of_parts(lone)
+    for bond in s.mates[0].bonds {
+        let sized = (bond is .Above { .. }) || (bond is .OffAxis { .. }) || (bond is .Apart { .. })
+        let turned = (bond is .Angle { .. }) || (bond is .Turn { .. })
+        if !sized && !turned { continue }
+        let e = no_equations(s.start.len())
+        open_bond(mut e, s, s.start, .None, s.mates[0], bond)
+        return .Some(near + e.gaps[0] * (if sized { s.size } else { 180.0 / std.f64.PI }))
+    }
+    .None
+}
+
+/// What a mate with a size or a gauge reads where the parts stand, in mm or degrees.
+priv fn reading(a: Assembly, joint: str) -> Option<f64> {
+    if a.names.find_index({ n => n == joint }) is .Some(i) { return real_size(a, a.mates[i], asked_size(a.mates[i]) ?? 0.0) }
+    let .Some(i) = a.gauge_names.find_index({ n => n == joint }) else { return .None }
+    let near: f64 = 0.0
+    for l in a.limits { if l.name == joint { near = 0.5 * (l.least + l.most) } }
+    real_size(a, a.gauges[i], near)
+}
+
+/// The first gauge beyond its limits.
+priv fn broken_limit(a: Assembly) -> Option<Error> {
+    for name in a.gauge_names {
+        if reading(a, name) is .Some(size) {
+            if outside_limit(a, name, size) is .Some(e) { return .Some(e) }
+        }
+    }
+    .None
+}
+
+/// What a joint reads: the size of a distance or angle mate, or of a gauge, in mm or degrees.
+pub fn AssemblyResult.size(r: AssemblyResult, joint: str) -> f64 fails { Error } {
+    let .Some(size) = reading(r.assembly, joint) else {
+        let known = r.assembly.names.clone()
+        for n in r.assembly.gauge_names { known.push(n.clone()) }
+        fail .BadInput { message: "there is no mate with a size or gauge \"$joint\"; there are ${quoted(known)}" }
+    }
+    size
+}

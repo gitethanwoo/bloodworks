@@ -13,12 +13,20 @@ pub struct AssemblyResult {
 pub struct Motion { pub turns: u64, pub slides: u64 }
 
 /// Moves the parts so that all mates hold, each as little as possible.
+///
+/// Gears and threads that start in mesh stay with their teeth. A drive that turns by less than 180 degrees is followed the short way
+/// round, however far the gears after it turn. Parts that do not start in their places are put there first, and then into the
+/// nearest mesh.
 pub fn Assembly.solve(a: Assembly) -> AssemblyResult fails { Error } {
+    if a.refusal.clone() is .Some(e) { fail e }
     if !a.fault.is_empty() { fail .BadInput { message: a.fault.clone() } }
     if a.parts.is_empty() { fail .BadInput { message: "solve: there are no parts yet; start with part" } }
-    let s = linkage_of_parts(a)
+    let from = if a.mates.any({ m => is_coupled(m) }) { in_mesh(a)? } else { a.clone() }
+    let s = linkage_of_parts(from)
     let got = settle(s, a.names, s.start.clone())?
-    let out = a.clone()
+    let out = placed_at(from, s, got.x)
+    out.mates = a.mates.clone()
+    if broken_limit(out) is .Some(e) { fail e }
     let loose: Vec<str> = []
     let motions: Vec<Motion> = []
     for i in 0..a.parts.len() {
@@ -26,14 +34,103 @@ pub fn Assembly.solve(a: Assembly) -> AssemblyResult fails { Error } {
             motions.push(Motion { turns: 0, slides: 0 })
             continue
         }
-        let on = stand_of(s, got.x, i)
-        let turn = quat_unit(on.turn)
-        out.parts[i].pose = Pose { turn, shift: on.middle.scale(s.size).sub(turn.apply(a.parts[i].middle)) }
-        let motion = motion_of(got.ways, k, on.turn)
+        let motion = motion_of(got.ways, k, stand_of(s, got.x, i).turn)
         if motion.turns + motion.slides > 0 { loose.push(a.parts[i].name.clone()) }
         motions.push(motion)
     }
     AssemblyResult { report: report_of(got, a.names, loose), assembly: out, motions }
+}
+
+/// The assembly with its parts where the unknowns put them.
+priv fn placed_at(a: Assembly, s: AssemblyLinkage, x: [f64]) -> Assembly {
+    let out = a.clone()
+    for i in 0..a.parts.len() {
+        if s.slots[i].is_none() { continue }
+        let on = stand_of(s, x, i)
+        let turn = quat_unit(on.turn)
+        out.parts[i].pose = Pose { turn, shift: on.middle.scale(s.size).sub(turn.apply(a.parts[i].middle)) }
+    }
+    out
+}
+
+/// The parts of an assembly with gears or threads, moved so close to where its mates hold that no turn can be counted wrongly.
+priv fn in_mesh(a: Assembly) -> Assembly fails { Error } {
+    if in_place(a) {
+        // Everything but the drives holds already, so follow them, in as many steps as it takes.
+        for steps in [1u64, 4u64, 16u64, 64u64, 256u64, 1024u64] {
+            if driven(a, steps) is .Some(there) { return there }
+        }
+        let s = linkage_of_parts(a)
+        // The reason, if there is one. Otherwise there is a way to stand, but not one that the teeth can turn to.
+        let _ = settle(s, a.names, s.start.clone())?
+        for i in 0..a.mates.len() {
+            let .Some(size) = asked_size(a.mates[i]) else { continue }
+            let at = real_size(a, a.mates[i], size) ?? size
+            if (at - size).abs() > 1e-6 { fail .DeadCentre { name: a.names[i].clone(), at } }
+        }
+        return a.clone()
+    }
+    let apart = a.clone()
+    apart.mates = []
+    apart.names = []
+    apart.gauges = []
+    apart.gauge_names = []
+    for i in 0..a.mates.len() {
+        if is_coupled(a.mates[i]) { continue }
+        apart.mates.push(a.mates[i].clone())
+        apart.names.push(a.names[i].clone())
+    }
+    apart.parts = apart.solve()?.assembly.parts.clone()
+    // One gear after the other, so that each finds the tooth that suits those before it. Three planets fit only like that.
+    for i in 0..a.mates.len() {
+        if !is_coupled(a.mates[i]) { continue }
+        apart.mates.push(a.mates[i].clone())
+        let s = linkage_of_parts(apart)
+        let end = descend(s, Vec.filled<bool>(apart.mates.len(), true), s.start)
+        // If that fails the full solve says why.
+        if end.ending == .Met { apart.parts = placed_at(apart, s, end.x).parts.clone() }
+    }
+    let out = a.clone()
+    out.parts = apart.parts.clone()
+    out
+}
+
+/// Whether all mates hold but for the sizes of the drives.
+priv fn in_place(a: Assembly) -> bool {
+    let s = linkage_of_parts(a)
+    for m in s.mates {
+        for bond in m.bonds {
+            if (bond is .Above { .. }) || (bond is .OffAxis { .. }) || (bond is .Apart { .. }) || (bond is .Angle { .. }) || (bond is .Turn { .. }) { continue }
+            let e = no_equations(s.start.len())
+            open_bond(mut e, s, s.start, .None, m, bond)
+            if largest(e.gaps) > 1e-6 { return false }
+        }
+    }
+    true
+}
+
+/// Takes the drives to their sizes in even steps. None when a step fails or turns a part by more than 60 degrees.
+priv fn driven(a: Assembly, steps: u64) -> Option<Assembly> {
+    let at = a.clone()
+    let keep = Vec.filled<bool>(a.mates.len(), true)
+    let from: Vec<Option<f64>> = []
+    for m in a.mates { from.push(if asked_size(m) is .Some(size) { real_size(a, m, size) } else { .None }) }
+    for k in 1..=steps {
+        let part = k.to_f64() / steps.to_f64()
+        for i in 0..a.mates.len() {
+            let (Some(start), Some(end)) = (from[i], asked_size(a.mates[i])) else { continue }
+            at.mates[i] = resized(a.mates[i], start + (end - start) * part)
+        }
+        let s = linkage_of_parts(at)
+        let end = descend(s, keep, s.start)
+        if end.ending != .Met { return .None }
+        let next = placed_at(at, s, end.x)
+        for i in 0..at.parts.len() {
+            if at.parts[i].pose.inverse().then(next.parts[i].pose).degrees() > 60.0 { return .None }
+        }
+        at = next
+    }
+    .Some(at)
 }
 
 /// Sorts the free directions of one part into turns and pure slides.
