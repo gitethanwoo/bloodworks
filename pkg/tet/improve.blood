@@ -1,0 +1,329 @@
+/// Making bad tetrahedra better: edges are taken out and put in elsewhere, and points moved, whenever that makes the worst
+/// of the tetrahedra concerned better (after Freitag and Ollivier-Gooch). Nothing else is ever done, so it cannot do harm.
+namespace bw.tet
+
+/// The least sine of the six angles between a tetrahedron's sides or, when that is less, its volume for its edges, which
+/// also tells needles: 0 when it is flat, 0.94 for the best. Below 0 when it is inside out.
+fn goodness(a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3, d: bw.solid.V3) -> f64 {
+    let (ab, ac, ad, bc, bd, cd) = (b.sub(a), c.sub(a), d.sub(a), c.sub(b), d.sub(b), d.sub(c))
+    let six = ab.cross(ac).dot(ad)
+    let (na, nb, nc, nd) = (bc.cross(bd).length(), ac.cross(ad).length(), ab.cross(ad).length(), ab.cross(ac).length())
+    let most = na * nb * nc * nd
+    if most == 0.0 { return 0.0 }
+    // The sine at an edge is six * its length / (the areas of the two sides that meet there).
+    let least = (ab.length() * na * nb).min(ac.length() * na * nc).min(ad.length() * na * nd)
+        .min(bc.length() * nb * nc).min(bd.length() * nb * nd).min(cd.length() * nc * nd)
+    let mean = (ab.dot(ab) + ac.dot(ac) + ad.dot(ad) + bc.dot(bc) + bd.dot(bd) + cd.dot(cd)) / 6.0
+    (six * least / most).min(six * 1.4142135623730951 / (mean * mean.sqrt()))
+}
+
+fn Space.goodness(s: Space, v: [u32; 4]) -> f64 { goodness(s.at(v[0]), s.at(v[1]), s.at(v[2]), s.at(v[3])) }
+
+/// Puts `new` cells in the place of `old` ones, which fill the same room. `skins` are the skin triangles among their sides
+/// that the old ones did not have.
+fn Space.replace(mut s: Space, old: Vec<u32>, new: Vec<[u32; 4]>, skins: Vec<([u32; 3], u32)>) {
+    let outer: Vec<([u32; 3], Side)> = []
+    for i in old {
+        let c = s.cells[i.to_u64()]
+        for k in 0u64..4 {
+            if c.side[k] is .Cell(j) && old.contains(j) { continue }
+            outer.push((corners_of(c, k), c.side[k]))
+        }
+    }
+    for i in old { s.drop_cell(i) }
+    let open: Vec<([u32; 3], u32, u64)> = []
+    for v in new {
+        let id = s.new_cell()
+        let me = id.to_u32()
+        s.inside[id] = true
+        s.cells[id] = Cell { v, side: [.Skin(0), .Skin(0), .Skin(0), .Skin(0)] }
+        for p in v { s.home[p.to_u64()] = me }
+        for k in 0u64..4 {
+            let mine = corners_of(s.cells[id], k)
+            if outer.find_index({ o => same_three(o.0, mine) }) is .Some(o) {
+                let side = outer[o].1
+                s.cells[id].side[k] = side
+                if side is .Cell(j) { s.lead(j, mine, me) }
+                continue
+            }
+            if skins.find_index({ o => same_three(o.0, mine) }) is .Some(o) {
+                s.cells[id].side[k] = .Skin(skins[o].1)
+                continue
+            }
+            if open.find_index({ o => same_three(o.0, mine) }) is .Some(o) {
+                let (_, j, m) = open[o]
+                s.cells[id].side[k] = .Cell(j)
+                s.cells[j.to_u64()].side[m] = .Cell(me)
+            } else { open.push((mine, me, k)) }
+        }
+    }
+}
+
+/// The cells round an edge, and the points across from it in turn, so that (a, b, ring[i], ring[i + 1]) is a cell. If the edge
+/// lies on the skin, the surfaces at the first point and the last.
+struct Ring { cells: Vec<u32>, points: Vec<u32>, ends: Option<(u32, u32)> }
+
+fn Space.ring(s: Space, cell: u32, a: u32, b: u32) -> Option<Ring> {
+    let first = s.cells[cell.to_u64()]
+    let rest: Vec<u32> = []
+    for v in first.v { if v != a && v != b { rest.push(v) } }
+    let is_turned = above(s.at(a), s.at(b), s.at(rest[0]), s.at(rest[1])) < 0.0
+    let (p, q) = if is_turned { (rest[1], rest[0]) } else { (rest[0], rest[1]) }
+    let out = Ring { cells: [cell], points: [p, q], ends: .None }
+    let (at, away, front) = (cell, p, q)
+    while true {
+        match s.cells[at.to_u64()].side[slot(s.cells[at.to_u64()], away)] {
+            .Cell(n) => {
+                if n == cell {
+                    out.points.truncate(out.points.len() - 1)
+                    return .Some(out)
+                }
+                let next = across(s.cells[n.to_u64()], a, b, front)
+                out.cells.push(n)
+                out.points.push(next)
+                at = n
+                away = front
+                front = next
+            }
+            .Skin(face) => {
+                let (ahead, behind): (Vec<u32>, Vec<u32>) = ([], [])
+                at = cell
+                away = q
+                front = p
+                let start: u32 = loop {
+                    match s.cells[at.to_u64()].side[slot(s.cells[at.to_u64()], away)] {
+                        .Cell(n) => {
+                            let next = across(s.cells[n.to_u64()], a, b, front)
+                            behind.push(n)
+                            ahead.push(next)
+                            at = n
+                            away = front
+                            front = next
+                        }
+                        .Skin(other) => break other
+                        .Wall { .. } => return .None
+                    }
+                }
+                ahead.reverse()
+                behind.reverse()
+                ahead.append_copy(out.points)
+                behind.append_copy(out.cells)
+                return .Some(Ring { cells: behind, points: ahead, ends: .Some((start, face)) })
+            }
+            .Wall { .. } => return .None
+        }
+        if out.cells.len() > 12 { return .None }
+    }
+    .None
+}
+
+fn slot(c: Cell, v: u32) -> u64 { if c.v[0] == v { 0 } else if c.v[1] == v { 1 } else if c.v[2] == v { 2 } else { 3 } }
+
+/// The corner of a cell that is none of the three.
+fn across(c: Cell, x: u32, y: u32, z: u32) -> u32 {
+    for v in c.v { if v != x && v != y && v != z { return v } }
+    x
+}
+
+/// Longer rings take long to try and hardly ever help.
+const LONGEST_RING: u64 = 8
+
+/// Takes the edge a b out of the cells round it and joins the points round it instead, in the best way there is.
+fn Filling.take_edge(mut f: Filling, cell: u32, a: u32, b: u32) -> bool {
+    let .Some(ring) = f.space.ring(cell, a, b) else { return false }
+    let n = ring.points.len()
+    if n > LONGEST_RING || n < 2 { return false }
+    let before = 1.0f64
+    for i in ring.cells { before = before.min(f.space.goodness(f.space.cells[i.to_u64()].v)) }
+    let skins: Vec<([u32; 3], u32)> = []
+    let (v0, vn) = (ring.points[0], ring.points[n - 1])
+    if ring.ends is .Some((one, two)) {
+        if one != two || !f.can_reskin(one, a, b, v0, vn) { return false }
+        skins = [([a, v0, vn], one), ([b, v0, vn], one)]
+        if n == 2 { return f.peel(cell, a, b, one) }
+    } else { if n < 3 { return false } }
+    // best[i][j]: the best worst cell when points i to j are cut into triangles, and the point that the edge i j is given.
+    let best: [[(f64, u64); 8]; 8] = [[(1.0, 0); 8]; 8]
+    for wide in 2..n {
+        for i in 0..n - wide {
+            let j = i + wide
+            let (top, at) = (-1.0f64, i + 1)
+            for k in i + 1..j {
+                let rest = best[i][k].0.min(best[k][j].0)
+                if rest <= before || rest <= top { continue }
+                let (p, q, r) = (ring.points[i], ring.points[k], ring.points[j])
+                let good = rest.min(f.space.goodness([p, q, r, b])).min(f.space.goodness([p, r, q, a]))
+                if good > top {
+                    top = good
+                    at = k
+                }
+            }
+            best[i][j] = (top, at)
+        }
+    }
+    if best[0][n - 1].0 <= before + 1e-4 { return false }
+    let new: Vec<[u32; 4]> = []
+    let todo: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try todo.pop()).ok() is .Some((i, j)) {
+        if j - i < 2 { continue }
+        let k = best[i][j].1
+        let (p, q, r) = (ring.points[i], ring.points[k], ring.points[j])
+        for v in [[p, q, r, b], [p, r, q, a]] {
+            if above(f.space.at(v[0]), f.space.at(v[1]), f.space.at(v[2]), f.space.at(v[3])) <= 0.0 { return false }
+            new.push(v)
+        }
+        todo.push((i, k))
+        todo.push((k, j))
+    }
+    f.space.replace(ring.cells, new, skins)
+    true
+}
+
+/// Whether the skin triangles a b p and a b q may become a p q and b p q.
+fn Filling.can_reskin(f: Filling, face: u32, a: u32, b: u32, p: u32, q: u32) -> bool {
+    let (u, v, w, z) = (f.space.at(a), f.space.at(b), f.space.at(p), f.space.at(q))
+    // Seen from outside, the four run a, p, b, q: the cells lie from p round to q.
+    let (one, two) = (v.sub(u).cross(z.sub(u)), w.sub(u).cross(v.sub(u)))
+    let was = one.add(two).unit()
+    let kind = f.shape.kinds[face.to_u64()]
+    if kind is .Free && one.unit().dot(two.unit()) < BEND { return false }
+    if !f.shape.is_facing(face, u, w, z, was) || !f.shape.is_facing(face, v, z, w, was) { return false }
+    if kind is .Plane { .. } | .Free { return true }
+    let deep = offset_from(kind, w.add(z).scale(0.5)).by.abs()
+    deep <= offset_from(kind, u.add(v).scale(0.5)).by.abs().max(f.shape.turn * w.sub(z).length() * 0.25)
+}
+
+/// Takes off a lone cell that lies flat on the skin with two sides out. The skin then runs under it.
+fn Filling.peel(mut f: Filling, cell: u32, a: u32, b: u32, face: u32) -> bool {
+    if f.shape.kinds[face.to_u64()] is .Plane { .. } { return false }
+    let c = f.space.cells[cell.to_u64()]
+    if f.space.goodness(c.v) > 0.3 { return false }
+    let (i, j) = (slot(c, a), slot(c, b))
+    let (.Cell(x), .Cell(y)) = (c.side[i], c.side[j]) else { return false }
+    for (other, k) in [(x, i), (y, j)] {
+        let mine = corners_of(c, k)
+        let there = f.space.cells[other.to_u64()]
+        for m in 0u64..4 { if same_three(mine, corners_of(there, m)) { f.space.cells[other.to_u64()].side[m] = .Skin(face) } }
+        for v in there.v { f.space.home[v.to_u64()] = other }
+    }
+    f.space.drop_cell(cell)
+    true
+}
+
+/// Joins the two points on either side of a cell's side k: two cells become three.
+fn Filling.join_across(mut f: Filling, cell: u32, k: u64) -> bool {
+    let c = f.space.cells[cell.to_u64()]
+    let .Cell(other) = c.side[k] else { return false }
+    let v = corners_of(c, k)
+    let (p, q) = (c.v[k], across(f.space.cells[other.to_u64()], v[0], v[1], v[2]))
+    let before = f.space.goodness(c.v).min(f.space.goodness(f.space.cells[other.to_u64()].v))
+    let new: Vec<[u32; 4]> = [[p, q, v[0], v[1]], [p, q, v[1], v[2]], [p, q, v[2], v[0]]]
+    for n in new {
+        if f.space.goodness(n) <= before + 1e-4 || above(f.space.at(n[0]), f.space.at(n[1]), f.space.at(n[2]), f.space.at(n[3])) <= 0.0 { return false }
+    }
+    f.space.replace([cell, other], new, [])
+    true
+}
+
+/// The worst cell at a point, were it at p. `cells` are those cells' corners.
+fn Space.worst_with(s: Space, cells: Vec<[u32; 4]>, v: u32, p: bw.solid.V3, enough: f64) -> f64 {
+    let least = 1.0f64
+    for c in cells {
+        let at: [bw.solid.V3; 4] = [s.at(c[0]), s.at(c[1]), s.at(c[2]), s.at(c[3])]
+        for k in 0u64..4 { if c[k] == v { at[k] = p } }
+        least = least.min(goodness(at[0], at[1], at[2], at[3]))
+        if least <= enough { return least }
+    }
+    least
+}
+
+/// Moves a point to where the worst cell round it is best, feeling its way in ever smaller steps. A point on the skin stays on
+/// its surface or crease.
+fn Filling.settle(mut f: Filling, v: u32, mut star: Vec<u32>) -> bool {
+    let own = f.owner[v.to_u64()]
+    let hold: Option<(Hold, u32)> = if own is .Some(o) { .Some((f.sheet.holds[o.to_u64()], f.sheet.face[f.sheet.home[o.to_u64()].to_u64()])) } else { .None }
+    if hold is .Some((.Fixed, _)) { return false }
+    f.space.star(v, mut star)
+    let cells: Vec<[u32; 4]> = []
+    let skins: Vec<([u32; 3], u32)> = []
+    for i in star {
+        let c = f.space.cells[i.to_u64()]
+        cells.push(c.v)
+        for k in 0u64..4 { if c.side[k] is .Skin(face) && c.v[k] != v { skins.push((corners_of(c, k), face)) } }
+    }
+    let first = f.space.at(v)
+    let at = first
+    let best = f.space.worst_with(cells, v, at, -1.0)
+    let start = best
+    let step = f.sizes[v.to_u64()] * 0.2
+    let least = step * 0.05
+    for _ in 0..40 {
+        if step < least { break }
+        let found = false
+        for way in [bw.solid.V3.X, bw.solid.V3.Y, bw.solid.V3.Z] {
+            for hand in [step, 0.0 - step] {
+                let p = at.add(way.scale(hand))
+                if hold is .Some((kind, face)) {
+                    p = match kind {
+                        .Crease(c) => f.shape.onto_crease(c, p)
+                        _ => f.shape.onto(face, p)
+                    }
+                }
+                let good = f.space.worst_with(cells, v, p, best + 1e-4)
+                if good <= best + 1e-4 || !f.keeps_skin(skins, v, p) { continue }
+                best = good
+                at = p
+                found = true
+                break
+            }
+        }
+        if !found { step *= 0.5 }
+    }
+    if best <= start { return false }
+    f.space.points[v.to_u64()].p = at
+    for c in cells {
+        if above(f.space.at(c[0]), f.space.at(c[1]), f.space.at(c[2]), f.space.at(c[3])) <= 0.0 {
+            f.space.points[v.to_u64()].p = first
+            return false
+        }
+    }
+    true
+}
+
+fn Filling.keeps_skin(f: Filling, skins: Vec<([u32; 3], u32)>, v: u32, p: bw.solid.V3) -> bool {
+    for (t, face) in skins {
+        let old: [bw.solid.V3; 3] = [f.space.at(t[0]), f.space.at(t[1]), f.space.at(t[2])]
+        let new = old
+        for k in 0u64..3 { if t[k] == v { new[k] = p } }
+        if !f.shape.is_facing(face, new[0], new[1], new[2], old[1].sub(old[0]).cross(old[2].sub(old[0])).unit()) { return false }
+    }
+    true
+}
+
+/// Works on every cell worse than `goal` (see `goodness`), the worst first, up to `rounds` times.
+fn Filling.improve(mut f: Filling, goal: f64, rounds: u64) {
+    let star: Vec<u32> = []
+    for _ in 0..rounds {
+        let order: Vec<(f64, u32)> = []
+        for i in 0..f.space.cells.len() {
+            if !f.space.live[i] { continue }
+            let q = f.space.goodness(f.space.cells[i].v)
+            if q < goal { order.push((q, i.to_u32())) }
+        }
+        order.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } }
+        let changed: u64 = 0
+        for (_, i) in order { if f.space.live[i.to_u64()] && f.mend(i, goal, mut star) { changed += 1 } }
+        if changed == 0 { return }
+    }
+}
+
+/// Tries everything on one cell until something helps.
+fn Filling.mend(mut f: Filling, i: u32, goal: f64, mut star: Vec<u32>) -> bool {
+    let c = f.space.cells[i.to_u64()]
+    if f.space.goodness(c.v) >= goal { return false }
+    for (x, y) in [(0u64, 1u64), (0u64, 2u64), (0u64, 3u64), (1u64, 2u64), (1u64, 3u64), (2u64, 3u64)] { if f.take_edge(i, c.v[x], c.v[y]) { return true } }
+    for k in 0u64..4 { if f.join_across(i, k) { return true } }
+    let moved = false
+    for v in c.v { if f.settle(v, mut star) { moved = true } }
+    moved
+}
