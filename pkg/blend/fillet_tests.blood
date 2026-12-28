@@ -1,0 +1,284 @@
+/// Roundings against what they must be: volumes worked out by hand or by a separate integral, true surfaces, smooth joints with
+/// both faces, and a closed set of true edges.
+namespace bw.blend
+
+fn v(x: f64, y: f64, z: f64) -> bw.solid.V3 { bw.solid.v3(x, y, z) }
+
+/// What a square of side r holds beside a quarter of a circle.
+const NOOK: f64 = 1.0 - std.f64.PI / 4.0
+
+/// Volume under a turned square of side r less the quarter circle in it, beside a round of radius `a`. The square lies outside the
+/// round, or inside it when `inward`. By Pappus.
+fn ring_nook(a: f64, r: f64, inward: bool) -> f64 {
+    let k: f64 = if inward { -1.0 } else { 1.0 }
+    let p = std.f64.PI
+    2.0 * p * (r * r * (a + k * r / 2.0) - p * r * r / 4.0 * (a + k * (r - 4.0 * r / (3.0 * p))))
+}
+
+/// Checks everything that holds for every rounding, and hands back its volume.
+fn proven(s: bw.solid.Solid, kinds: str) -> f64 needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let h = s.inspect()
+    assert(h.sound)
+    let seen = ""
+    for f in s.faces {
+        if !f.name.starts_with("fillet") { continue }
+        seen.push(match f.kind { .Plane { .. } => "P", .Cylinder { .. } => "C", .Torus { .. } => "T", .Sphere { .. } => "S", .Cone { .. } => "K", .Free => "F" })
+    }
+    assert(seen == kinds)
+    let b = bw.step.trace(s)?
+    // Every true edge has a face on either side, and the parts add up as they must for a closed skin without handles.
+    let left = Vec.filled<u64>(b.edges.len(), 0)
+    let right = left.clone()
+    let sides = Vec.filled<u64>(2 * b.edges.len(), 0)
+    let rings: u64 = 0
+    for k in 0..b.faces.len() {
+        rings += b.faces[k].loops.len()
+        for ring in b.faces[k].loops {
+            for u in ring {
+                if u.forward { left[u.edge] = k } else { right[u.edge] = k }
+                sides[2 * u.edge + (if u.forward { 0u64 } else { 1u64 })] += 1
+            }
+        }
+    }
+    for n in sides { assert(n == 1) }
+    let round_: i64 = b.corners.len().to_i64() - b.edges.len().to_i64() + 2 * b.faces.len().to_i64() - rings.to_i64()
+    assert(round_ == 2 || round_ == 0)
+    // Where a rounding touches the faces it is named after, both look the same way.
+    let touches: u64 = 0
+    let worst: f64 = 0.0
+    for k in 0..b.edges.len() {
+        let (one, other) = (b.faces[left[k]].surface.clone(), b.faces[right[k]].surface.clone())
+        for (f, g) in [(one.clone(), other.clone()), (other.clone(), one.clone())] {
+            if !f.name.starts_with("fillet between") || !(f.name.starts_with("fillet between \"${g.name}\" and ") || f.name.ends_with(" and \"${g.name}\"")) { continue }
+            touches += 1
+            for x in [0.0f64, 0.13, 0.5, 0.77, 1.0] {
+                let (p, _) = b.edges[k].spot(b.corners[b.edges[k].from], b.corners[b.edges[k].to], x)
+                for on in [f.clone(), g.clone()] { assert(bw.step.reading(on, p).off.abs() < bw.step.FIT) }
+            }
+            // The edge curve may lie a hair beside the line of contact, so the two ways are compared at the facets' corners on it.
+            for h in b.edges[k].sides {
+                let t = s.tris[h / 3]
+                let p = s.verts[[t.a, t.b, t.c][h % 3]]
+                let (m, n) = (bw.step.reading(f, p), bw.step.reading(g, p))
+                assert(m.off.abs() < 1e-6 && n.off.abs() < 1e-6)
+                worst = worst.max(m.way.cross(n.way).length())
+            }
+        }
+    }
+    near(worst, 0.0, 1e-4)
+    let between: u64 = 0
+    for f in s.faces { if f.name.starts_with("fillet between") { between += 1 } }
+    assert(touches >= 2 * between)
+    h.volume
+}
+
+fn near(got: f64, want: f64, slack: f64) {
+    if (got - want).abs() > slack { let _ = dbg("got $got want $want slack $slack") }
+    assert((got - want).abs() <= slack)
+}
+
+fn plate() -> bw.solid.Solid fails { bw.solid.Error } { bw.solid.Solid.block(width: 20.0, depth: 30.0, height: 10.0)? }
+
+fn top_rim() -> Vec<(str, str)> { [("block top", "block +x side"), ("block top", "block +y side"), ("block top", "block -x side"), ("block top", "block -y side")] }
+
+test "rounding one edge of a box takes away a square less a quarter circle" {
+    provide { std.tasks.PoolTasks } {
+        let r: f64 = 3.0
+        let got = proven(fillet(plate()?, edges: [("block top", "block +x side")], radius: r)?, "C")?
+        // Ten flats stand for the arc at this tolerance. Its ends get a point more where a facet of the end face is cut, so the
+        // volume lies between that of ten flats and the true one, close to the first.
+        let flats = 6000.0 - 30.0 * r * r * (1.0 - 5.0 * (std.f64.PI / 20.0).sin())
+        assert(got >= flats - 1e-8 && got < 6000.0 - 30.0 * r * r * NOOK)
+        near(got, flats, 0.02)
+        let fine = proven(fillet(plate()?, edges: [("block +x side", "block top")], radius: r, tolerance: 0.0005)?, "C")?
+        near(fine, 6000.0 - 30.0 * r * r * NOOK, 0.0005 * 30.0 * r * std.f64.PI / 2.0)
+    }
+}
+
+test "roundings that meet in a mitre share what both take away" {
+    provide { std.tasks.PoolTasks } {
+        let r: f64 = 3.0
+        // Both cut to the same depth at every height: the bit they share is a pile of squares.
+        let both = r * r * r * (5.0 / 3.0 - std.f64.PI / 2.0)
+        let round_ = r * std.f64.PI / 2.0
+        let two = proven(fillet(plate()?, edges: [("block top", "block +x side"), ("block top", "block +y side")], radius: r, tolerance: 0.002)?, "CC")?
+        near(two, 6000.0 - 50.0 * r * r * NOOK + both, 0.002 * 50.0 * round_)
+        let rim = proven(fillet(plate()?, edges: top_rim(), radius: r, tolerance: 0.002)?, "CCCC")?
+        near(rim, 6000.0 - 100.0 * r * r * NOOK + 4.0 * both, 0.002 * 100.0 * round_)
+    }
+}
+
+test "a box rounded all over is a smaller box with a ball rolled round it" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b, c, r): (f64, f64, f64, f64) = (14.0, 24.0, 4.0, 3.0)
+        let p = std.f64.PI
+        let got = proven(fillet(plate()?, all: true, radius: r)?, "CCCCCCCCCCCCSSSSSSSS")?
+        let want = a * b * c + 2.0 * r * (a * b + b * c + a * c) + p * r * r * (a + b + c) + 4.0 / 3.0 * p * r * r * r
+        near(got, want, 0.01 * (2.0 * p * r * (a + b + c) + 4.0 * p * r * r))
+    }
+}
+
+test "a rounding runs on round soft corners as cylinders and rings" {
+    provide { std.tasks.PoolTasks } {
+        let soft = bw.solid.Solid.block(width: 20.0, depth: 30.0, height: 10.0, corner: 5.0)?
+        let r: f64 = 3.0
+        let got = proven(fillet(soft, edges: [("block top", "block +x side")], radius: r)?, "CTTCCTTC")?
+        let p = std.f64.PI
+        let want = (600.0 - 100.0 * NOOK) * 10.0 - 60.0 * r * r * NOOK - ring_nook(5.0, r, true)
+        near(got, want, 0.01 * (2.0 * p * 5.0 * 10.0 + 60.0 * r * p / 2.0 + p * p * 5.0 * r))
+    }
+}
+
+test "both bends of a bracket" {
+    provide { std.tasks.PoolTasks } {
+        let l = bw.solid.Sketch.start(0.0, 0.0).line(30.0, 0.0, name: "sole").line(30.0, 5.0).line(5.0, 5.0, name: "foot").line(5.0, 30.0, name: "wall").line(0.0, 30.0).line(0.0, 0.0, name: "back").extrude(height: 20.0, name: "L")?
+        let inner = fillet(l, edges: [("L foot", "L wall")], radius: 4.0, tolerance: 0.001)?
+        let slack = 0.001 * 20.0 * std.f64.PI / 2.0
+        near(proven(inner, "C")?, 5500.0 + 16.0 * NOOK * 20.0, slack * 4.0)
+        let bent = fillet(inner, edges: [("L sole", "L back")], radius: 9.0, tolerance: 0.001)?
+        near(proven(bent, "CC")?, 5500.0 + 16.0 * NOOK * 20.0 - 81.0 * NOOK * 20.0, slack * 13.0)
+    }
+}
+
+test "the rim of a rod, a boss and a hole become rings" {
+    provide { std.tasks.PoolTasks } {
+        let p = std.f64.PI
+        let t: f64 = 0.003
+        let rod = bw.solid.Solid.cylinder(radius: 10.0, height: 20.0, tolerance: t)?
+        let end = fillet(rod, edges: [("cylinder top", "cylinder side")], radius: 3.0, tolerance: t)?
+        near(proven(end, "T")?, 2000.0 * p - ring_nook(10.0, 3.0, true), t * (400.0 * p + 95.0 * p))
+        let plate_ = bw.solid.Solid.block(width: 40.0, depth: 40.0, height: 5.0, name: "plate")?
+        let boss = plate_.join(bw.solid.Solid.cylinder(radius: 8.0, height: 20.0, name: "boss", tolerance: t)?)?
+        let foot = fillet(boss, edges: [("plate top", "boss side")], radius: 3.0, tolerance: t)?
+        near(proven(foot, "T")?, 8000.0 + 960.0 * p + ring_nook(8.0, 3.0, false), t * (240.0 * p + 104.0 * p))
+        let hole = plate_.cut(bw.solid.Solid.cylinder(radius: 6.0, height: 20.0, centred: true, name: "hole", facets: .Over, tolerance: t)?)?
+        let rim = fillet(hole, edges: [("plate top", "hole side")], radius: 2.0, tolerance: t)?
+        near(proven(rim, "T")?, 8000.0 - 180.0 * p - ring_nook(6.0, 2.0, false), t * (60.0 * p + 50.0 * p))
+    }
+}
+
+/// The volume of the rounding where a round of radius `a` crosses a wider one of radius `wide` squarely, on both ends, straight
+/// from the shape: at each place the ball that comes lowest there. `k` is 1 for metal added round a rod and -1 for metal taken
+/// from the rim of a hole.
+fn crossing_nook(wide: f64, a: f64, r: f64, k: f64) -> f64 {
+    // The error goes with the square of the step, so two grids cancel it.
+    (4.0 * nook_on(24, wide, a, r, k) - nook_on(12, wide, a, r, k)) / 3.0
+}
+
+fn nook_on(grid: u64, wide: f64, a: f64, r: f64, k: f64) -> f64 {
+    let quarter = std.f64.PI / 2.0
+    let sum: f64 = 0.0
+    for i in 0..grid {
+        let angle = (i.to_f64() + 0.5) / grid.to_f64() * quarter
+        let (s, c) = angle.sin_cos()
+        let flat = s * (wide + k * r) / wide
+        let far = (a + r) / (c * c + flat * flat).sqrt()
+        for j in 0..grid {
+            let out = (j.to_f64() + 0.5) / grid.to_f64() * quarter
+            let q = a + (far - a) * (1.0 - out.cos())
+            let (x, y) = (q * c, q * s)
+            // The lowest ball, by thirds.
+            let (lo, hi) = (angle - 0.6, angle + 0.6)
+            for _ in 0..28 {
+                let (m, n) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0)
+                if ball_skin(wide, a, r, k, x, y, m) < ball_skin(wide, a, r, k, x, y, n) { hi = n } else { lo = m }
+            }
+            let gap = ball_skin(wide, a, r, k, x, y, lo) - k * (wide * wide - y * y).sqrt()
+            sum += gap * q * (far - a) * out.sin() * (quarter / grid.to_f64()) * (quarter / grid.to_f64())
+        }
+    }
+    8.0 * sum
+}
+
+/// Height of the near side of the ball whose middle is at `turn` round the small round.
+fn ball_skin(wide: f64, a: f64, r: f64, k: f64, x: f64, y: f64, turn: f64) -> f64 {
+    let (s, c) = turn.sin_cos()
+    let (cx, cy) = ((a + r) * c, (a + r) * s)
+    let left = r * r - (x - cx) * (x - cx) - (y - cy) * (y - cy)
+    if left < 0.0 { return 1e3 - left }
+    k * ((wide + k * r) * (wide + k * r) - cy * cy).sqrt() - left.sqrt()
+}
+
+/// How much rounding changes the volume where a small round crosses a big one: metal added round a rod, or taken from the rim of
+/// a hole. Compared with the same solid before.
+priv fn crossed_at(t: f64, hole: bool, prove: bool) -> f64 needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let big = bw.solid.Solid.cylinder(radius: 6.0, height: 14.0, axis: bw.solid.V3.X, centred: true, name: "big", tolerance: t)?
+    let small = bw.solid.Solid.cylinder(radius: 3.0, height: 18.0, axis: bw.solid.V3.Z, centred: true, name: "small", tolerance: t)?
+    let before = if hole { big.cut(small)? } else { big.join(small)? }
+    let after = fillet(before, edges: [("big side", "small side")], radius: if hole { 1.0 } else { 1.5 }, tolerance: t)?
+    let got = if prove { proven(after, "FF")? } else { after.mesh().volume() }
+    (got - before.mesh().volume()).abs()
+}
+
+// What the facets get wrong shrinks in step with the tolerance, so two of them tell the volume without facets.
+
+test "crossing rods get a swept patch of the right volume" {
+    provide { std.tasks.PoolTasks } {
+        near(2.0 * crossed_at(0.0025, false, false)? - crossed_at(0.005, false, true)?, crossing_nook(6.0, 3.0, 1.5, 1.0), 0.05)
+    }
+}
+
+test "the rim of a cross hole gets a swept patch of the right volume" {
+    provide { std.tasks.PoolTasks } {
+        near(2.0 * crossed_at(0.0025, true, false)? - crossed_at(0.005, true, true)?, crossing_nook(6.0, 3.0, 1.0, -1.0), 0.05)
+    }
+}
+
+test "the inside of a pocket gets inner mitres, or inner balls when its upright edges are rounded too" {
+    provide { std.tasks.PoolTasks } {
+        let r: f64 = 2.5
+        let p = std.f64.PI
+        let tray = bw.solid.Solid.block(width: 40.0, depth: 30.0, height: 12.0, name: "tray")?
+            .cut(bw.solid.Solid.block(width: 30.0, depth: 20.0, height: 12.0, name: "pocket", at: v(0.0, 0.0, 4.0))?)?
+        let edges: Vec<(str, str)> = [("pocket base", "pocket +x side"), ("pocket base", "pocket -x side"), ("pocket base", "pocket +y side"), ("pocket base", "pocket -y side")]
+        let floor = proven(fillet(tray, edges: edges.clone(), radius: r, tolerance: 0.002)?, "CCCC")?
+        near(floor, 9600.0 + 100.0 * r * r * NOOK - 4.0 * r * r * r * (5.0 / 3.0 - p / 2.0), 0.002 * 100.0 * r * p / 2.0)
+        edges.push(("pocket +x side", "pocket +y side"))
+        edges.push(("pocket +x side", "pocket -y side"))
+        edges.push(("pocket -x side", "pocket +y side"))
+        edges.push(("pocket -x side", "pocket -y side"))
+        // The hollow is the lower half of a box of twice the depth, rounded all over.
+        let (a, b, c): (f64, f64, f64) = (25.0, 15.0, 11.0)
+        let hollow = 0.5 * (a * b * c + 2.0 * r * (a * b + b * c + a * c) + p * r * r * (a + b + c) + 4.0 / 3.0 * p * r * r * r)
+        let soft = proven(fillet(tray, edges: edges, radius: r, tolerance: 0.002)?, "CCCCCCCCSSSS")?
+        near(soft, 14400.0 - hollow, 0.002 * (p * r * (a + b + c) + 2.0 * p * r * r))
+    }
+}
+
+test "a wedge rounded all over, a rounding that runs out through a round face, and one laid over another" {
+    provide { std.tasks.PoolTasks } {
+        let wedge = bw.solid.Sketch.start(0.0, 0.0).line(30.0, 0.0).line(8.0, 20.0).line(0.0, 0.0).extrude(height: 12.0, name: "wedge")?
+        let _ = proven(fillet(wedge, all: true, radius: 2.0)?, "CCCCCCCCCSSSSSS")?
+        let rod = bw.solid.Solid.cylinder(radius: 15.0, height: 40.0, name: "rod")?
+        let ribbed = rod.join(bw.solid.Solid.block(width: 8.0, depth: 40.0, height: 20.0, name: "rib", at: v(0.0, 20.0, 8.0))?)?
+        let edges: Vec<(str, str)> = [("rib top", "rib +x side"), ("rib top", "rib -x side"), ("rib base", "rib +x side"), ("rib base", "rib -x side")]
+        let soft = fillet(ribbed, edges: edges, radius: 2.0)?
+        let _ = proven(soft, "CCCC")?
+        // The root of the rib: rings above and below, rounds along its sides, and patches where its soft edges come in.
+        let _ = proven(fillet(soft, edges: [("rib top", "rod side")], radius: 1.5)?, "CCCCTFFCCFFT")?
+    }
+}
+
+fn why(got: Result<bw.solid.Solid, bw.solid.Error>, part: str) {
+    let said = match got { .Ok(_) => "it was made", .Err(e) => "$e" }
+    if !said.contains(part) { let _ = dbg(said.clone()) }
+    assert(said.contains(part))
+}
+
+test "what does not fit is refused with the reason" {
+    provide { std.tasks.PoolTasks } {
+        let box = plate()?
+        why(try fillet(box, edges: [("block top", "nothing")], radius: 1.0), "no edge between")
+        why(try fillet(box, radius: 1.0), "no edges chosen")
+        why(try fillet(box, all: true, radius: 0.0), "radius must be")
+        why(try fillet(box, edges: top_rim(), radius: 10.5), "rolls off the end")
+        why(try fillet(box, all: true, radius: 5.2), "run into each other")
+        let rod = bw.solid.Solid.cylinder(radius: 10.0, height: 20.0)?
+        why(try fillet(rod, edges: [("cylinder top", "cylinder side")], radius: 11.0), "no ball of 11.0 mm")
+        let pinned = box.cut(bw.solid.Solid.cylinder(radius: 1.0, height: 40.0, centred: true, name: "pin", at: v(8.0, 0.0, 0.0))?)?
+        why(try fillet(pinned, edges: [("block top", "block +x side")], radius: 3.5), "is in the way")
+        why(try fillet(pinned, edges: [("block top", "block +x side")], radius: 2.0), "too narrow")
+        let tray = box.cut(bw.solid.Solid.block(width: 10.0, depth: 10.0, height: 12.0, name: "pocket", at: v(0.0, 0.0, 4.0))?)?
+        why(try fillet(tray, all: true, radius: 1.0), "outer and inner edges meet")
+    }
+}
