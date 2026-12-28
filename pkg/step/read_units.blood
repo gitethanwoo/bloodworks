@@ -1,0 +1,181 @@
+/// Units, places and colours in a STEP file.
+namespace bw.step
+
+// --------------------------------------------------------------------------------------------------------------- units
+
+/// The units that hold for a representation, from its context.
+fn Listing.units(l: Listing, rep: u64) -> Units fails { ReadError } {
+    let (r, first) = l.rep_record(rep) ?? { fail l.fault(rep, "a ${l.name(rep)} where a representation should be") }
+    let context = l.ref_(rep, first + 2, r)?
+    let .Some(k) = l.record(context, "GLOBAL_UNIT_ASSIGNED_CONTEXT") else { fail l.fault(context, "this context does not say which units it has") }
+    // Alone, the entry starts with the two values of every context.
+    let units = l.refs(context, l.list(context, if l.record(context, "REPRESENTATION_CONTEXT") is .Some(_) { 0 } else { 2 }, k)?)?
+    let mm: Option<f64> = .None
+    let rad: Option<f64> = .None
+    for u in units {
+        if l.is(u, "LENGTH_UNIT") { mm = .Some(l.unit_size(u, "METRE", 0)? * 1000.0) }
+        if l.is(u, "PLANE_ANGLE_UNIT") { rad = .Some(l.unit_size(u, "RADIAN", 0)?) }
+    }
+    let .Some(mm) = mm else { fail l.fault(context, "this context has no unit of length") }
+    Units { mm, rad: rad ?? 1.0 }
+}
+
+/// Where a representation keeps its values: the record, and the place of its name. Its items and its context follow.
+fn Listing.rep_record(l: Listing, id: u64) -> Option<(u64, u64)> {
+    if l.record(id, "REPRESENTATION") is .Some(r) { return .Some((r, 0)) }
+    let .Some(k) = l.place.lookup(id) else { return .None }
+    let r = l.entries[k].records[0].clone()
+    if r.name.ends_with("REPRESENTATION") && r.args.len() >= 3 && r.args[1] is .List(_) && r.args[2] is .Ref(_) { .Some((0, 0)) } else { .None }
+}
+
+/// How many metres or radians a unit is.
+fn Listing.unit_size(l: Listing, id: u64, base: str, deep: u64) -> f64 fails { ReadError } {
+    if deep > 8 { fail l.fault(id, "this unit is made of itself") }
+    if l.record(id, "SI_UNIT") is .Some(r) {
+        let args = l.entries[l.seek(id, id)?].records[r].args.clone()
+        if args.len() < 2 { fail l.fault(id, "an SI_UNIT with too few values") }
+        let .Word(name) = args[args.len() - 1] else { fail l.fault(id, "an SI_UNIT without a name") }
+        if name != base { fail l.fault(id, "a unit of ${name.lower()} where one of ${base.lower()} should be") }
+        let .Word(prefix) = args[args.len() - 2] else { return 1.0 }
+        for (word, size) in PREFIXES { if word == prefix { return size } }
+        fail l.fault(id, "an SI_UNIT with the unknown prefix $prefix")
+    }
+    if l.record(id, "CONVERSION_BASED_UNIT") is .Some(r) {
+        let args = l.entries[l.seek(id, id)?].records[r].args.len()
+        if args < 2 { fail l.fault(id, "a CONVERSION_BASED_UNIT with too few values") }
+        let measure = l.ref_(id, args - 1, r)?
+        let k = l.record(measure, "MEASURE_WITH_UNIT") ?? 0
+        let size = l.number(measure, 0, k)? * l.unit_size(l.ref_(measure, 1, k)?, base, deep + 1)?
+        if !(size > 0.0 && size < 1e9) { fail l.fault(id, "a unit without size") }
+        return size
+    }
+    fail l.fault(id, "a unit that is neither SI nor made from one")
+}
+
+const PREFIXES: [(str, f64); 10] = [
+    ("KILO", 1e3), ("HECTO", 1e2), ("DECA", 1e1), ("DECI", 1e-1), ("CENTI", 1e-2), ("MILLI", 1e-3), ("MICRO", 1e-6), ("NANO", 1e-9), ("MEGA", 1e6), ("PICO", 1e-12),
+]
+
+// -------------------------------------------------------------------------------------------------------------- places
+
+/// Where something is: x, y and z go to these, and the origin to `at`.
+struct Place { x: bw.solid.V3, y: bw.solid.V3, z: bw.solid.V3, at: bw.solid.V3 }
+
+fn Place.here() -> Place { Place { x: bw.solid.V3.X, y: bw.solid.V3.Y, z: bw.solid.V3.Z, at: bw.solid.ORIGIN } }
+
+fn Place.turn(p: Place, d: bw.solid.V3) -> bw.solid.V3 { p.x.scale(d.x).add(p.y.scale(d.y)).add(p.z.scale(d.z)) }
+fn Place.put(p: Place, q: bw.solid.V3) -> bw.solid.V3 { p.turn(q).add(p.at) }
+
+/// First `inner`, then `outer`.
+fn Place.of(outer: Place, inner: Place) -> Place { Place { x: outer.turn(inner.x), y: outer.turn(inner.y), z: outer.turn(inner.z), at: outer.put(inner.at) } }
+
+/// How much larger things get.
+fn Place.size(p: Place) -> f64 { p.x.length() }
+
+/// The way back. The three directions are square to each other and all as long.
+fn Place.back(p: Place) -> Place {
+    let s = 1.0 / p.x.dot(p.x)
+    let out = Place { x: bw.solid.v3(p.x.x, p.y.x, p.z.x).scale(s), y: bw.solid.v3(p.x.y, p.y.y, p.z.y).scale(s), z: bw.solid.v3(p.x.z, p.y.z, p.z.z).scale(s), at: bw.solid.ORIGIN }
+    out.at = out.turn(p.at).scale(-1.0)
+    out
+}
+
+/// A placement, or a move with a scale.
+fn Listing.placement(l: Listing, id: u64, u: Units) -> Place fails { ReadError } {
+    if l.name(id) != "CARTESIAN_TRANSFORMATION_OPERATOR_3D" {
+        let (at, a) = l.axes(id, u)?
+        return Place { x: a.x, y: a.y(), z: a.z, at }
+    }
+    // Two directions, a point, a scale and the third direction come last.
+    let n = l.entries[l.seek(id, id)?].records[0].args.len()
+    if n < 5 { fail l.fault(id, "${l.name(id)} has too few values") }
+    let at = l.point(l.ref_(id, n - 3)?, u)?
+    let scale = if l.value(id, n - 2)? is .Blank { 1.0 } else { l.number(id, n - 2)? }
+    if !(scale > 1e-6 && scale < 1e6) { fail l.fault(id, "a move with an impossible scale") }
+    let z = if l.optional(id, n - 1)? is .Some(d) { l.direction(d)? } else { bw.solid.V3.Z }
+    let x = if l.optional(id, n - 5)? is .Some(d) { l.direction(d)? } else { sideways(z) }
+    x = x.sub(z.scale(x.dot(z)))
+    x = if x.length() < 1e-9 { sideways(z) } else { x.unit() }
+    let y = z.cross(x)
+    // The second direction may be on the other side: then it mirrors.
+    if l.optional(id, n - 4)? is .Some(d) && l.direction(d)?.dot(y) < 0.0 { y = y.scale(-1.0) }
+    Place { x: x.scale(scale), y: y.scale(scale), z: z.scale(scale), at }
+}
+
+/// A copy of a solid somewhere else, maybe mirrored, with its surfaces.
+fn Place.carry(p: Place, s: bw.solid.Solid) -> bw.solid.Solid {
+    let size = p.size()
+    let mirrored = p.x.cross(p.y).dot(p.z) < 0.0
+    let faces: Vec<bw.solid.Surface> = []
+    for f in s.faces {
+        let kind: bw.solid.SurfaceKind = match f.kind {
+            .Plane { normal, offset } => {
+                let n = p.turn(normal).scale(1.0 / size)
+                .Plane { normal: n, offset: n.dot(p.put(normal.scale(offset))) }
+            }
+            .Cylinder { origin, axis, radius } => .Cylinder { origin: p.put(origin), axis: p.turn(axis).unit(), radius: radius * size }
+            .Cone { apex, axis, slope } => .Cone { apex: p.put(apex), axis: p.turn(axis).unit(), slope }
+            .Sphere { centre, radius } => .Sphere { centre: p.put(centre), radius: radius * size }
+            .Torus { centre, spin, radius } => .Torus { centre: p.put(centre), spin: p.turn(spin), radius: radius * size }
+            .Free => .Free
+        }
+        let patch: Option<bw.solid.Patch> = if f.patch is .Some(q) { .Some(bw.solid.Patch { us: q.us.clone(), vs: q.vs.clone(), net: [p.put(x) for x in q.net] }) } else { .None }
+        faces.push(bw.solid.Surface { name: f.name.clone(), kind, patch })
+    }
+    let tris: Vec<bw.solid.Tri> = [if mirrored { bw.solid.Tri { a: t.a, b: t.c, c: t.b } } else { t } for t in s.tris]
+    bw.solid.Solid { verts: [p.put(v) for v in s.verts], tris, face: s.face.clone(), faces }
+}
+
+// ------------------------------------------------------------------------------------------------------------- colours
+
+/// What gives something its look, down to the colour.
+const STYLES: [str; 11] = [
+    "PRESENTATION_STYLE_ASSIGNMENT", "PRESENTATION_STYLE_BY_CONTEXT", "SURFACE_STYLE_USAGE", "SURFACE_SIDE_STYLE", "SURFACE_STYLE_FILL_AREA",
+    "FILL_AREA_STYLE", "FILL_AREA_STYLE_COLOUR", "SURFACE_STYLE_RENDERING", "SURFACE_STYLE_RENDERING_WITH_PROPERTIES", "COLOUR_RGB", "DRAUGHTING_PRE_DEFINED_COLOUR",
+]
+
+const PLAIN_COLOURS: [(str, (f64, f64, f64)); 8] = [
+    ("red", (1.0, 0.0, 0.0)), ("green", (0.0, 1.0, 0.0)), ("blue", (0.0, 0.0, 1.0)), ("yellow", (1.0, 1.0, 0.0)), ("magenta", (1.0, 0.0, 1.0)), ("cyan", (0.0, 1.0, 1.0)),
+    ("black", (0.0, 0.0, 0.0)), ("white", (1.0, 1.0, 1.0)),
+]
+
+/// The colour that a style ends in. Styles of lines and points do not count.
+fn Listing.colour_in(l: Listing, id: u64, deep: u64) -> Option<(f64, f64, f64)> fails { ReadError } {
+    let name = l.name(id)
+    if deep > 10 || !one_of(STYLES, name) { return .None }
+    if name == "COLOUR_RGB" { return .Some((l.number(id, 1)?.clamp(0.0, 1.0), l.number(id, 2)?.clamp(0.0, 1.0), l.number(id, 3)?.clamp(0.0, 1.0))) }
+    if name == "DRAUGHTING_PRE_DEFINED_COLOUR" {
+        if l.value(id, 0)? is .Text(word) { for (known, rgb) in PLAIN_COLOURS { if word.lower() == known { return .Some(rgb) } } }
+        return .None
+    }
+    let at = l.seek(id, id)?
+    for v in l.entries[at].records[0].args {
+        let next: Vec<u64> = match v {
+            .Ref(to) => [to]
+            .List(some) => l.refs_in(some)
+            _ => []
+        }
+        for to in next { if l.colour_in(to, deep + 1)? is .Some(c) { return .Some(c) } }
+    }
+    .None
+}
+
+fn Listing.refs_in(l: Listing, values: Vec<Value>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in values { if v is .Ref(to) && l.place.lookup(to) is .Some(_) { out.push(to) } }
+    out
+}
+
+/// The colours of all things that have one. What is said last, or said to override, counts.
+fn Listing.colours(l: Listing) -> Map<u64, (f64, f64, f64)> fails { ReadError } {
+    let out: Map<u64, (f64, f64, f64)> = Map.new()
+    for wanted in ["STYLED_ITEM", "OVER_RIDING_STYLED_ITEM"] {
+        for e in l.entries {
+            if e.records[0].name != wanted { continue }
+            for style in l.refs(e.id, l.list(e.id, 1)?)? {
+                if l.colour_in(style, 0)? is .Some(c) { out.insert(l.ref_(e.id, 2)?, c) }
+            }
+        }
+    }
+    out
+}
