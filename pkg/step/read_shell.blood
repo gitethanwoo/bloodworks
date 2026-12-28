@@ -7,6 +7,9 @@ struct Hull { entity: u64, corners: Vec<bw.solid.V3>, rims: Vec<Rim>, sides: Vec
 /// Corners nearer to each other than this are one, in mm.
 const ONE: f64 = 1e-6
 
+/// A corner nearer to a surface than this is on it, in mm.
+const ON: f64 = 1e-5
+
 /// Reads a solid, and adds what had to be put right to `notes`. `tolerance` is how far facets may be off its surfaces, in mm.
 fn Listing.solid(l: Listing, id: u64, u: Units, tolerance: f64, mut notes: Vec<str>) -> bw.solid.Solid fails { ReadError } {
     let name = l.name(id)
@@ -59,7 +62,7 @@ fn Listing.hull(l: Listing, id: u64, u: Units, tolerance: f64) -> Hull fails { R
         let seen: Vec<bw.solid.V3> = []
         if is_swept(l.name(on)) { for x in uses { for p in h.points_on(h.rims[x.edge], tolerance) { seen.push(p) } } }
         let (kind, patch, same) = l.surface(on, u, face, seen)?
-        let s = Side { entity: face, name: l.label(face), kind, patch, outward: (same == l.flag(face, 3)?) == along, uses, unsure: false }
+        let s = Side { entity: face, name: l.label(face), kind, patch, outward: (same == l.flag(face, 3)?) == along, uses, unsure: false, touched: [] }
         if s.name == "" { s.name = "face #$face" }
         h.sides.push(s)
     }
@@ -124,6 +127,8 @@ const ROUNDS: u64 = 7
 
 /// The shell as triangles, facing the way its faces do.
 fn Listing.meshed(l: Listing, mut h: Hull, tolerance: f64) -> bw.solid.Solid fails { ReadError } {
+    h.find_touched()
+    let crowded = Vec.filled<bool>(h.sides.len(), false)
     for round_ in 0..ROUNDS {
         for k in 0..h.rims.len() {
             let r = h.rims[k].clone()
@@ -132,6 +137,7 @@ fn Listing.meshed(l: Listing, mut h: Hull, tolerance: f64) -> bw.solid.Solid fai
                 Miss { by } => fail l.fault(r.entity, "its curve misses its corners by ${rounded(by)} mm")
             }
         }
+        for i in 0..crowded.len() { if crowded[i] { h.keep_step(i) } }
         let touching = h.numbered()
         let done: Vec<Facing> = []
         let trouble: Vec<u64> = []
@@ -152,7 +158,10 @@ fn Listing.meshed(l: Listing, mut h: Hull, tolerance: f64) -> bw.solid.Solid fai
         if trouble.is_empty() { return h.sewn(done) }
         if round_ + 1 == ROUNDS { fail l.fault(h.sides[trouble[0]].entity, "its edges cross each other, or lie too close to tell apart") }
         let finer = Vec.filled<bool>(h.rims.len(), false)
-        for i in trouble { for x in h.sides[i].uses { finer[x.edge] = true } }
+        for i in trouble {
+            crowded[i] = true
+            for x in h.sides[i].uses { finer[x.edge] = true }
+        }
         for k in 0..finer.len() {
             if finer[k] {
                 h.rims[k].tolerance *= 0.25
@@ -161,6 +170,74 @@ fn Listing.meshed(l: Listing, mut h: Hull, tolerance: f64) -> bw.solid.Solid fai
         }
     }
     fail l.fault(h.entity, "this shell could not be put together")
+}
+
+/// Where two edges of a face leave a corner almost the same way, gives them points equally far from it. Otherwise a long piece of the one
+/// cuts off a bend of the other, and does so again however short all pieces are.
+fn Hull.keep_step(mut h: Hull, i: u64) {
+    let ends: Vec<(u64, bool)> = []
+    for u in h.sides[i].uses { for last in [false, true] { if !ends.contains((u.edge, last)) { ends.push((u.edge, last)) } } }
+    for a in ends {
+        for b in ends {
+            let (x, y) = (h.rims[a.0].clone(), h.rims[b.0].clone())
+            let c = if a.1 { x.to } else { x.from }
+            if a == b || c != (if b.1 { y.to } else { y.from }) { continue }
+            let o = h.corners[c]
+            for m in 1..x.walk.pts.len() - 1 {
+                let p = x.walk.pts[if a.1 { x.walk.pts.len() - 1 - m } else { m }]
+                let far = p.sub(o).length()
+                let .Some(q) = y.track.at_distance(mut y.walk, o, b.1, far) else { break }
+                if q.sub(p).length() > 0.25 * far { break }
+            }
+            h.rims[b.0].walk = y.walk.clone()
+        }
+    }
+}
+
+/// The point on an edge that is this far from the corner at its start, or at its end with `last`. It is added to the walk unless there is
+/// one close by.
+fn Track.at_distance(c: Track, mut w: Walk, o: bw.solid.V3, last: bool, far: f64) -> Option<bw.solid.V3> {
+    let n = w.pts.len()
+    for m in 1..n {
+        let (near, next) = if last { (n - m, n - m - 1) } else { (m - 1, m) }
+        if w.pts[next].sub(o).length() < far { continue }
+        let (low, high) = (w.ts[near], w.ts[next])
+        for _ in 0..50 {
+            let mid = (low + high) * 0.5
+            if c.point(mid).sub(o).length() < far { low = mid } else { high = mid }
+        }
+        let p = c.point(high)
+        for k in [near, next] { if w.pts[k].sub(p).length() < 0.01 * far { return .Some(w.pts[k]) } }
+        let at = bw.solid.most(near, next)
+        let (ts, pts) = (std.mem.take(mut w.ts), std.mem.take(mut w.pts))
+        for k in 0..n {
+            if k == at {
+                w.ts.push(high)
+                w.pts.push(p)
+            }
+            w.ts.push(ts[k])
+            w.pts.push(pts[k])
+        }
+        return .Some(p)
+    }
+    .None
+}
+
+/// Finds the corners that lie on a face they are no part of. Its facets cut across below the surface, and such a corner would stick out.
+fn Hull.find_touched(mut h: Hull) {
+    let own: Vec<Set<u64>> = []
+    for s in h.sides {
+        let mine: Set<u64> = Set.new()
+        for u in s.uses { for c in [h.rims[u.edge].from, h.rims[u.edge].to] { let _ = mine.insert(c) } }
+        own.push(mine)
+    }
+    let used: Set<u64> = Set.new()
+    for mine in own { for c in mine.items_view() { let _ = used.insert(c) } }
+    for i in 0..h.sides.len() {
+        if h.sides[i].kind is .Plane { .. } { continue }
+        let on = bw.solid.Surface { name: "", kind: h.sides[i].kind, patch: h.sides[i].patch.clone() }
+        for c in 0..h.corners.len() { if used.contains(c) && !own[i].contains(c) && reading(on, h.corners[c]).off.abs() < ON { h.sides[i].touched.push(h.corners[c]) } }
+    }
 }
 
 /// Gives every point along an edge its number, and says which faces touch it.

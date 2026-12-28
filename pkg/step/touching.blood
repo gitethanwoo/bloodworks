@@ -1,0 +1,374 @@
+/// Finds where edges that the facets keep apart have a point in common.
+namespace bw.step
+
+/// Edges of one face that come closer than this in the facets may touch, in mm. Each is off by up to `THIN`.
+const NEAR: f64 = 0.1
+
+/// Corners closer together than this have one true place, in mm.
+const ONE_PLACE: f64 = 5e-6
+
+fn Weave.find_touches(mut w: Weave) {
+    w.find_nodes()
+    let pairs = w.pairs()
+    let count = w.strands.len()
+    let boxes: Vec<(bw.solid.V3, bw.solid.V3)> = [w.box_of(s) for s in w.strands]
+    // An edge that is parted goes on under other numbers.
+    let parts: Vec<Vec<u64>> = [[e] for e in 0..count]
+    for f in 0..w.regions.len() {
+        let edges: Vec<u64> = []
+        for l in w.regions[f].loops { for u in l { let e = u.edge; if e < count && !edges.contains(e) { edges.push(e) } } }
+        for i in 0..edges.len() {
+            for j in i + 1..edges.len() {
+                let (one, other) = (edges[i], edges[j])
+                if !are_near(boxes[one], boxes[other]) || pairs[one][0] == pairs[one][1] || pairs[other][0] == pairs[other][1] { continue }
+                let own = w.regions[f].skin
+                let across: Vec<u64> = [if pairs[e][0] == own { pairs[e][1] } else { pairs[e][0] } for e in [one, other]]
+                if across[0] == across[1] { continue }
+                w.find_between(own, across, mut parts, one, other)
+            }
+        }
+    }
+}
+
+fn Weave.box_of(w: Weave, s: Strand) -> (bw.solid.V3, bw.solid.V3) {
+    let (lo, hi) = (bw.solid.v3(1e300, 1e300, 1e300), bw.solid.v3(-1e300, -1e300, -1e300))
+    for h in s.sides {
+        for v in [w.net.tail(h), w.net.tail(after(h))] {
+            let p = w.net.solid.verts[v]
+            lo = bw.solid.v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z))
+            hi = bw.solid.v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z))
+        }
+    }
+    (lo, hi)
+}
+
+fn are_near(a: (bw.solid.V3, bw.solid.V3), b: (bw.solid.V3, bw.solid.V3)) -> bool {
+    let (l, h, m, g) = (a.0, a.1, b.0, b.1)
+    l.x <= g.x + NEAR && m.x <= h.x + NEAR && l.y <= g.y + NEAR && m.y <= h.y + NEAR && l.z <= g.z + NEAR && m.z <= h.z + NEAR
+}
+
+/// Parts edges where their own two surfaces touch: the curve in which they meet crosses itself there.
+fn Weave.find_nodes(mut w: Weave) {
+    let known: Vec<bw.solid.V3> = []
+    let e: u64 = 0
+    while e < w.strands.len() {
+        let on = w.pairs()[e].clone()
+        let s = w.strands[e].clone()
+        e += 1
+        if s.gone || on[0] == on[1] || w.net.rough[on[0]] || w.net.rough[on[1]] { continue }
+        let leans: Vec<f64> = [lean_of(w.net.all, on[0], on[1], w.net.solid.verts[w.net.tail(h)]).length() for h in s.sides]
+        leans.push(lean_of(w.net.all, on[0], on[1], w.net.solid.verts[w.net.tail(after(s.sides[s.sides.len() - 1]))]).length())
+        for k in 0..leans.len() {
+            if leans[k] > 0.6 || (k > 0 && leans[k - 1] < leans[k]) || (k + 1 < leans.len() && leans[k + 1] < leans[k]) { continue }
+            let from = w.net.solid.verts[w.net.tail(if k < s.sides.len() { s.sides[k] } else { after(s.sides[k - 1]) })]
+            let .Some(c) = contact_near(w.net.all, on[0], on[1], from) else { continue }
+            if c.row || c.gap.abs() > THIN || !stays_close(w.net.all, on, from, c.at) { continue }
+            if (for p in known { if p.sub(c.at).length() < 1e-3 { break true } } else { false }) { continue }
+            known.push(c.at)
+            // Every edge of these surfaces that passes there.
+            let gates: Vec<(u64, u64)> = []
+            let pairs = w.pairs()
+            for x in 0..w.strands.len() {
+                if w.strands[x].gone || !(pairs[x].contains(on[0]) && pairs[x].contains(on[1])) { continue }
+                for side in w.passes(x, c.at, on) { gates.push((x, side)) }
+            }
+            if c.gap.abs() > TOUCH && gates.len() < 2 { continue }
+            // From the back, so that the numbers of the sides stay right.
+            for m in 0..gates.len() {
+                let (x, side) = gates[gates.len() - 1 - m]
+                let _ = w.split(x, side, c.at, on, if c.gap.abs() > TOUCH { .Some(c.gap) } else { .None })
+            }
+        }
+    }
+}
+
+/// The sides at which an edge comes nearest to a point, where the surfaces `on` all but touch on the way there. The ends do not count.
+fn Weave.passes(w: Weave, e: u64, p: bw.solid.V3, on: Vec<u64>) -> Vec<u64> {
+    let s = w.strands[e].clone()
+    let gaps: Vec<f64> = [w.side_gap(h, p) for h in s.sides]
+    let out: Vec<u64> = []
+    let n = gaps.len()
+    for k in 0..n {
+        if (k > 0 && gaps[k - 1] <= gaps[k]) || (k + 1 < n && gaps[k + 1] < gaps[k]) { continue }
+        let q = w.net.nearest(s.sides[k], p)
+        if q.sub(p).length() > NEAR && !stays_close(w.net.all, on, q, p) { continue }
+        if stray(w.net.all, on, q) > 1.2 * THIN || w.is_at_end(s, k, q, p) { continue }
+        out.push(k)
+    }
+    out
+}
+
+/// Whether the place on an edge that is nearest to `p` is one of its ends, and `p` not further in.
+fn Weave.is_at_end(w: Weave, s: Strand, k: u64, q: bw.solid.V3, p: bw.solid.V3) -> bool {
+    let n = s.sides.len()
+    for knot in [s.from, s.to] {
+        let c = w.knots[knot].clone()
+        if (c.aim ?? c.at).sub(p).length() < ONE_PLACE && c.raw.sub(q).length() < 1e-6 { return true }
+    }
+    for (at_end, knot, side) in [(k == 0, s.from, s.sides[0]), (k + 1 == n, s.to, s.sides[n - 1])] {
+        if !at_end { continue }
+        let c = w.knots[knot].clone()
+        if (c.aim ?? c.at).sub(p).length() < ONE_PLACE || c.at.sub(p).length() < ONE_PLACE { return true }
+        let (a, b) = (w.net.solid.verts[w.net.tail(side)], w.net.solid.verts[w.net.tail(after(side))])
+        let end = if knot == s.from && k == 0 { a } else { b }
+        let inward = (if knot == s.from && k == 0 { b.sub(a) } else { a.sub(b) }).unit()
+        if q.sub(end).length() < 1e-9 && p.sub(c.at).dot(inward) <= 0.0 { return true }
+        if q.sub(end).length() < NEAR && p.sub(c.at).dot(inward) < 0.0 { return true }
+    }
+    false
+}
+
+/// Puts a corner into an edge within one of its sides, which then belongs to both parts. Returns the part after it.
+fn Weave.split(mut w: Weave, e: u64, side: u64, p: bw.solid.V3, on: Vec<u64>, gap: Option<f64>) -> u64 {
+    let s = w.strands[e].clone()
+    let k = w.knots.len()
+    let raw = w.net.nearest(s.sides[side], p)
+    w.knots.push(Knot { at: p, raw, on: on.clone(), aim: .Some(p), gap })
+    let next = w.strands.len()
+    w.strands.push(Strand { from: k, to: s.to, sides: [s.sides[x] for x in side..s.sides.len()] })
+    w.strands[e].to = k
+    w.strands[e].sides = [s.sides[x] for x in 0..side + 1]
+    for r in mut w.regions {
+        for l in mut r.loops {
+            let out: Vec<Use> = []
+            for u in l {
+                if u.edge != e {
+                    out.push(u)
+                } else if u.forward {
+                    out.push(u)
+                    out.push(Use { edge: next, forward: true })
+                } else {
+                    out.push(Use { edge: next, forward: false })
+                    out.push(u)
+                }
+            }
+            l = out
+        }
+    }
+    next
+}
+
+/// Finds the points that two edges of face surface `own` share, and puts a corner there into both. `across` are the surfaces
+/// beyond them.
+fn Weave.find_between(mut w: Weave, own: u64, across: Vec<u64>, mut parts: Vec<Vec<u64>>, one: u64, other: u64) {
+    let on: Vec<u64> = [own, across[0], across[1]]
+    if w.net.rough[own] || w.net.rough[across[0]] || w.net.rough[across[1]] { return }
+    let seeds: Vec<bw.solid.V3> = []
+    for x in parts[one] { for y in parts[other] { w.seeds(x, y, mut seeds) } }
+    let found: Vec<Meeting> = []
+    for p in seeds {
+        let (a, b, c) = clearest(w.net.all, on, p)
+        for m in meetings(w.net.all, a, b, c, p) {
+            if m.gap is .Some(g) && g.abs() > TOUCH { continue }
+            let known = for q in found { if q.at.sub(m.at).length() < ONE_PLACE { break true } } else { false }
+            if !known { found.push(m) }
+        }
+    }
+    let shared: Vec<bw.solid.V3> = []
+    for m in found {
+        let (x, y) = (w.place_on(parts[one], m.at, on), w.place_on(parts[other], m.at, on))
+        if x is .Away || y is .Away { continue }
+        if x is .Within { edge, side } { parts[one].push(w.split(edge, side, m.at, on, .None)) }
+        if y is .Within { edge, side } { parts[other].push(w.split(edge, side, m.at, on, .None)) }
+        // What a corner knows from all its surfaces is as exact as what two edges say.
+        for k in [x, y] { if k is .End(knot) && !(w.knots[knot].aim is .Some(q) && w.is_one_place(on, q, m.at)) { w.knots[knot].aim = .Some(m.at) } }
+        if m.gap is .None && x is .Within { .. } && y is .Within { .. } { shared.push(m.at) }
+    }
+    // Between two places where they cross, each lies beyond the other, and in truth the two surfaces across meet there.
+    for x in parts[one] {
+        for y in parts[other] {
+            if w.runs_between(x, shared) && w.runs_between(y, shared) && ((w.knots[w.strands[x].from].at.sub(w.knots[w.strands[y].from].at).length() < ONE_PLACE) || (w.knots[w.strands[x].from].at.sub(w.knots[w.strands[y].to].at).length() < ONE_PLACE)) {
+                w.forced.push((x, y))
+            }
+        }
+    }
+}
+
+/// Whether both ends of an edge are among these points.
+fn Weave.runs_between(w: Weave, e: u64, pts: Vec<bw.solid.V3>) -> bool {
+    let s = w.strands[e].clone()
+    for k in [s.from, s.to] {
+        let known = for p in pts { if p.sub(w.knots[k].at).length() < ONE_PLACE { break true } } else { false }
+        if !known { return false }
+    }
+    s.from != s.to
+}
+
+/// Where a point is on a parted edge.
+@derive(Copy)
+enum Stand { Away, End(u64), Within { edge: u64, side: u64 } }
+
+fn Weave.place_on(w: Weave, parts: Vec<u64>, p: bw.solid.V3, on: Vec<u64>) -> Stand {
+    for e in parts { for k in [w.strands[e].from, w.strands[e].to] { if w.is_one_place(on, w.knots[k].aim ?? w.knots[k].at, p) || w.is_one_place(on, w.knots[k].at, p) { return .End(k) } } }
+    for e in parts {
+        let at = w.passes(e, p, on)
+        if at.len() > 0 { return .Within { edge: e, side: at[0] } }
+    }
+    .Away
+}
+
+/// Whether two places where these surfaces meet are one. At a flat angle rounding moves them further, and then all between them is as good.
+fn Weave.is_one_place(w: Weave, on: Vec<u64>, p: bw.solid.V3, q: bw.solid.V3) -> bool {
+    let gap = p.sub(q).length()
+    gap < ONE_PLACE || (gap < 1e-3 && on.len() > 2 && stray(w.net.all, on, p) <= MEET && stray(w.net.all, on, p.add(q).scale(0.5)) <= MEET && stray(w.net.all, on, q) <= MEET)
+}
+
+/// The two of three surfaces that cross at the clearest angle, and the third.
+fn clearest(all: Vec<bw.solid.Surface>, on: Vec<u64>, p: bw.solid.V3) -> (u64, u64, u64) {
+    let best = (on[0], on[1], on[2])
+    let most: f64 = -1.0
+    for (i, j, k) in [(0u64, 1u64, 2u64), (0u64, 2u64, 1u64), (1u64, 2u64, 0u64)] {
+        let clear = seam_way(all, on[i], on[j], p).length()
+        if clear > most + 1e-9 {
+            most = clear
+            best = (on[i], on[j], on[k])
+        }
+    }
+    best
+}
+
+/// Places where two edges come closest to each other in the facets.
+fn Weave.seeds(w: Weave, one: u64, other: u64, mut out: Vec<bw.solid.V3>) {
+    let (a, b) = (w.strands[one].sides.clone(), w.strands[other].sides.clone())
+    let gaps: Vec<f64> = []
+    let spots: Vec<bw.solid.V3> = []
+    for h in a {
+        let (p, q) = (w.net.solid.verts[w.net.tail(h)], w.net.solid.verts[w.net.tail(after(h))])
+        let near = std.f64.INFINITY
+        let spot_ = p
+        for g in b {
+            let (r, s) = (w.net.solid.verts[w.net.tail(g)], w.net.solid.verts[w.net.tail(after(g))])
+            let (x, y) = closest(p, q, r, s)
+            let gap = x.sub(y).length()
+            if gap < near {
+                near = gap
+                spot_ = x.add(y).scale(0.5)
+            }
+        }
+        gaps.push(near)
+        spots.push(spot_)
+    }
+    for k in 0..gaps.len() {
+        if gaps[k] > NEAR || (k > 0 && gaps[k - 1] < gaps[k]) || (k + 1 < gaps.len() && gaps[k + 1] < gaps[k]) { continue }
+        out.push(spots[k])
+    }
+}
+
+/// The nearest points of two stretches.
+fn closest(p: bw.solid.V3, q: bw.solid.V3, r: bw.solid.V3, s: bw.solid.V3) -> (bw.solid.V3, bw.solid.V3) {
+    let (d, e, g) = (q.sub(p), s.sub(r), p.sub(r))
+    let (a, b, c) = (d.dot(d).max(1e-300), d.dot(e), e.dot(e).max(1e-300))
+    let (x, y) = (d.dot(g), e.dot(g))
+    let det = a * c - b * b
+    let t = if det > 1e-12 * a * c { ((b * y - c * x) / det).clamp(0.0, 1.0) } else { 0.0 }
+    let u = ((b * t + y) / c).clamp(0.0, 1.0)
+    t = ((b * u - x) / a).clamp(0.0, 1.0)
+    (p.add(d.scale(t)), r.add(e.scale(u)))
+}
+
+/// Corners that have one true place, and those where surfaces only come near each other.
+fn Weave.groups(w: Weave) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let done = Vec.filled<bool>(w.knots.len(), false)
+    for k in 0..w.knots.len() {
+        let .Some(p) = w.knots[k].aim else { continue }
+        if done[k] { continue }
+        let g: Vec<u64> = [k]
+        let all: Vec<u64> = [x for x in w.knots[k].on if !w.net.rough[x]]
+        for j in k + 1..w.knots.len() {
+            if done[j] { continue }
+            if w.knots[j].aim is .Some(q) && w.is_one_place(both_of(all, [x for x in w.knots[j].on if !w.net.rough[x]]), p, q) {
+                g.push(j)
+                done[j] = true
+            }
+        }
+        // A corner by itself may still be all there is of an edge that goes round nothing.
+        if g.len() > 1 || w.knots[k].gap is .Some(_) || w.has_loose_ring(k) { out.push(g) }
+    }
+    out
+}
+
+fn both_of(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out = a.clone()
+    for x in b { if !out.contains(x) { out.push(x) } }
+    out
+}
+
+/// Whether another corner than k has this true place.
+fn Weave.is_shared(w: Weave, k: u64, p: bw.solid.V3) -> bool {
+    for j in 0..w.knots.len() { if j != k && (w.knots[j].aim ?? w.knots[j].at).sub(p).length() < ONE_PLACE { return true } }
+    false
+}
+
+// ------------------------------------------------------------------------------------------------------------- slivers
+//
+// Faces that only the facets have. Where a hole and its countersink share a circle but are cut into facets at different angles, thin
+// slivers of the flat between them show. The true circles are one, so there is no such face.
+
+/// No facet is further off its true surface than this, so no such sliver is wider, in mm.
+const THIN: f64 = 0.05
+
+/// What is known of one connected piece of a surface: its triangles, and how long its border with each other surface is.
+struct Piece { tris: Vec<u64>, beside: Map<u64, f64> }
+
+/// Gives every sliver without a true width to the surface beside it.
+fn Net.absorb(mut n: Net) {
+    let (part, parts) = n.patches()
+    let pieces: Vec<Piece> = [Piece { tris: [], beside: Map.new() } for _ in 0..parts]
+    for t in 0..part.len() { pieces[part[t]].tris.push(t) }
+    for h in 0..n.twin.len() {
+        if !n.is_border(h) { continue }
+        let other = n.skin[n.twin[h] / 3]
+        let long = n.solid.verts[n.tail(after(h))].sub(n.solid.verts[n.tail(h)]).length()
+        let so_far = pieces[part[h / 3]].beside.lookup(other) ?? 0.0
+        pieces[part[h / 3]].beside.insert(other, so_far + long)
+    }
+    for p in pieces {
+        if n.home_of(p) is .Some(k) { for t in p.tris { n.skin[t] = k } }
+    }
+}
+
+/// The surface that a sliver belongs to, or nothing when the piece is a face of its own.
+fn Net.home_of(n: Net, p: Piece) -> Option<u64> {
+    let own = n.skin[p.tris[0]]
+    if n.rough[own] { return .None }
+    // A border shorter than a sliver is wide is only its end.
+    let sides: Vec<(u64, f64)> = [(k, long) for (k, long) in p.beside.entries() if long > 2.0 * THIN && !n.rough[k]]
+    let home: Option<u64> = .None
+    let longest: f64 = 0.0
+    for (k, long) in sides {
+        if long > longest && n.hugs(p, own, k) {
+            home = .Some(k)
+            longest = long
+        }
+    }
+    let .Some(k) = home else { return .None }
+    // The sides of a sliver are one true curve: every corner comes to the same place on it from either.
+    let seen: Set<u64> = Set.new()
+    for t in p.tris {
+        let c = n.solid.tris[t]
+        for v in [c.a, c.b, c.c] {
+            if !seen.insert(v) { continue }
+            let (one, off) = settle(n.all, [own, k], n.solid.verts[v])
+            if off > FIT { return .None }
+            for (m, _) in sides {
+                if m == k { continue }
+                let (other, gap) = settle(n.all, [own, m], n.solid.verts[v])
+                if gap > FIT || other.sub(one).length() > FIT { return .None }
+            }
+        }
+    }
+    home
+}
+
+/// Whether a piece lies all along surface `k` and crosses it at a clear angle, so that they share a curve and no area.
+fn Net.hugs(n: Net, p: Piece, own: u64, k: u64) -> bool {
+    for t in p.tris {
+        let c = n.solid.tris[t]
+        let (a, b, d) = (n.solid.verts[c.a], n.solid.verts[c.b], n.solid.verts[c.c])
+        let middle = a.add(b).add(d).scale(1.0 / 3.0)
+        for q in [a, b, d, middle] { if reading(n.all[k], q).off.abs() > THIN { return false } }
+        if reading(n.all[k], middle).way.dot(reading(n.all[own], middle).way).abs() > 0.9 { return false }
+    }
+    true
+}

@@ -1,0 +1,195 @@
+/// Where true surfaces touch: the facets cross there, overlap or miss each other by what they are off, so only the surfaces
+/// themselves say how they meet.
+namespace bw.step
+
+/// Surfaces that miss each other by less than this touch, in mm. Sizes that were rounded to a millionth are meant to be exact.
+const TOUCH: f64 = 2e-6
+
+/// A place where two surfaces face the same way or straight at each other. `gap` is how far it is off the second one.
+/// `row` when they go on touching along a line. `bend` says to which side of the second one the first bends away the most, and `lone`
+/// that it does so in all directions: then a touch is only a point.
+@derive(Copy)
+struct Contact { at: bw.solid.V3, gap: f64, row: bool, lone: bool, bend: f64 }
+
+/// A place on the curve in which two surfaces meet where a third one comes to it. Where it only touches, `gap` is what is left
+/// between them, and nothing where it goes right through.
+@derive(Copy)
+struct Meeting { at: bw.solid.V3, gap: Option<f64> }
+
+/// Whether surfaces a and b touch near a point, and where. It moves along them only as far as it has to.
+/// With `hasty` it gives up when it does not get nearer soon.
+fn contact_near(all: Vec<bw.solid.Surface>, a: u64, b: u64, from: bw.solid.V3, hasty: bool = false) -> Option<Contact> {
+    let p = from
+    let (row, lone, most) = (false, false, 0.0f64)
+    let last = std.f64.INFINITY
+    let slow: u64 = 0
+    let on: [Option<(f64, f64)>; 2] = [.None, .None]
+    for _ in 0..40 {
+        // A surface faces the same way at the nearest place on it.
+        let own = if hasty { glance(all[a], p, mut on[0]) } else { reading(all[a], p) }
+        let way = own.way
+        p = p.sub(way.scale(own.off))
+        let first = sideways(way)
+        let second = way.cross(first)
+        let other = if hasty { glance(all[b], p, mut on[1]) } else { reading(all[b], p) }
+        let lean = leaning(way, other.way)
+        if lean.length() > 0.7 { return .None }
+        // How the lean changes along both directions: the difference of the two bends.
+        let h = 1e-3
+        let (x, y) = (lean_beside(all, a, b, p.add(first.scale(h)), hasty, mut on).sub(lean).scale(1.0 / h), lean_beside(all, a, b, p.add(second.scale(h)), hasty, mut on).sub(lean).scale(1.0 / h))
+        let (xx, yy, xy) = (x.dot(first), y.dot(second), (x.dot(second) + y.dot(first)) * 0.5)
+        let turn = (2.0 * xy).atan2(xx - yy) * 0.5
+        let (s, c) = turn.sin_cos()
+        let step = bw.solid.ORIGIN
+        row = false
+        let bends: [f64; 2] = [xx * c * c + 2.0 * xy * s * c + yy * s * s, xx * s * s - 2.0 * xy * s * c + yy * c * c]
+        most = if bends[0].abs() > bends[1].abs() { bends[0] } else { bends[1] }
+        lone = bends[0] * bends[1] > 0.0
+        for (way_, bend) in [(first.scale(c).add(second.scale(s)), bends[0]), (second.scale(c).sub(first.scale(s)), bends[1])] {
+            if bend.abs() < 1e-4 {
+                row = true
+                continue
+            }
+            step = step.sub(way_.scale(way_.dot(lean) / bend))
+        }
+        let long = step.length()
+        let whole = step
+        if long > 0.5 { step = step.scale(0.5 / long) }
+        p = p.add(step)
+        if long < (if hasty { 1e-8 } else { 1e-10 }) { break }
+        // Where there is a plain touch, each step is much shorter than the last, but for the first few.
+        if long > 0.7 * last { slow += if long > last { 2 } else { 1 } }
+        if hasty && slow > 3 && long > 1e-6 { return .None }
+        last = long
+        // Going on as they bend here, they would still be this far apart where they face the same way.
+        if hasty && (other.off + 0.5 * lean.dot(whole)).abs() > 2.0 * THIN { return .None }
+    }
+    p = onto(all[a], p)
+    if lean_of(all, a, b, p).length() > 1e-6 { return .None }
+    .Some(Contact { at: p, gap: reading(all[b], p).off, row, lone: lone && !row, bend: most })
+}
+
+/// The part of b's direction that lies in a.
+fn lean_of(all: Vec<bw.solid.Surface>, a: u64, b: u64, p: bw.solid.V3) -> bw.solid.V3 { leaning(reading(all[a], p).way, reading(all[b], p).way) }
+
+fn leaning(one: bw.solid.V3, other: bw.solid.V3) -> bw.solid.V3 { other.sub(one.scale(other.dot(one))) }
+
+/// The same for the place on a that is nearest to p.
+fn lean_beside(all: Vec<bw.solid.Surface>, a: u64, b: u64, p: bw.solid.V3, hasty: bool, mut on: [Option<(f64, f64)>; 2]) -> bw.solid.V3 {
+    let own = if hasty { glance(all[a], p, mut on[0]) } else { reading(all[a], p) }
+    let q = p.sub(own.way.scale(own.off))
+    leaning(own.way, (if hasty { glance(all[b], q, mut on[1]) } else { reading(all[b], q) }).way)
+}
+
+/// The nearest place on one surface.
+fn onto(s: bw.solid.Surface, p: bw.solid.V3) -> bw.solid.V3 {
+    let r = reading(s, p)
+    p.sub(r.way.scale(r.off))
+}
+
+/// The direction in which two surfaces meet.
+fn seam_way(all: Vec<bw.solid.Surface>, a: u64, b: u64, p: bw.solid.V3) -> bw.solid.V3 { reading(all[a], p).way.cross(reading(all[b], p).way) }
+
+/// All places near `from` where surface c comes to the curve in which a and b meet, as far along it as c stays within `THIN` of it.
+/// None when it does not run beside it at all.
+fn meetings(all: Vec<bw.solid.Surface>, a: u64, b: u64, c: u64, from: bw.solid.V3) -> Vec<Meeting> {
+    let out: Vec<Meeting> = []
+    let walk: Vec<bw.solid.V3> = []
+    for back in [true, false] {
+        let (start, off) = settle(all, [a, b], from)
+        if off > MEET { return [] }
+        let part: Vec<bw.solid.V3> = []
+        let p = start
+        let ahead = seam_way(all, a, b, p).unit().scale(if back { -1.0 } else { 1.0 })
+        let gone: f64 = 0.0
+        while part.len() < 60 {
+            if reading(all[c], p).off.abs() > 1.2 * THIN { break }
+            let h = (gone * 0.25).max(0.01)
+            let (q, rest) = settle(all, [a, b], p.add(ahead.scale(h)))
+            if rest > MEET || q.sub(p).length() > 3.0 * h { break }
+            let way = seam_way(all, a, b, q).unit()
+            ahead = if way.dot(ahead) < 0.0 { way.scale(-1.0) } else { way }
+            p = q
+            gone += h
+            part.push(p)
+        }
+        if back { part.reverse() }
+        for q in part { walk.push(q) }
+        if back { walk.push(start) }
+    }
+    if walk.len() < 2 { return out }
+    // Between two places of the walk c may turn back once, and cross the curve on either side of that.
+    let ends: Vec<bw.solid.V3> = [walk[0]]
+    let turns: Vec<bool> = [false]
+    for k in 1..walk.len() {
+        let before = turning_of(all, a, b, c, walk[k - 1])
+        // It may turn back just where the walk has a place.
+        if before != 0.0 && before * turning_of(all, a, b, c, walk[k]) <= 0.0 {
+            ends.push(place_of_zero(all, a, b, walk[k - 1], walk[k], { q => turning_of(all, a, b, c, q) }))
+            turns.push(true)
+        }
+        ends.push(walk[k])
+        turns.push(false)
+    }
+    for k in 0..ends.len() {
+        let off = reading(all[c], ends[k]).off
+        if turns[k] && (off.abs() <= TOUCH || !crosses(all, c, ends, k)) { out.push(Meeting { at: ends[k], gap: .Some(off) }) }
+        if k == 0 || off * reading(all[c], ends[k - 1]).off >= 0.0 { continue }
+        // Beside a place where it touches, a crossing is only rounding.
+        if (turns[k] && off.abs() <= TOUCH) || (turns[k - 1] && reading(all[c], ends[k - 1]).off.abs() <= TOUCH) { continue }
+        out.push(Meeting { at: place_of_zero(all, a, b, ends[k - 1], ends[k], { q => reading(all[c], q).off }), gap: .None })
+    }
+    out
+}
+
+/// What `meetings` finds nearest to a place where all three surfaces meet, when that is clear from how c runs against the curve right there.
+fn meeting_at(all: Vec<bw.solid.Surface>, a: u64, b: u64, c: u64, from: bw.solid.V3) -> Option<Meeting> {
+    let p = from
+    for step in 0..6 {
+        let turning = turning_of(all, a, b, c, p)
+        let way = seam_way(all, a, b, p).unit()
+        let (q, _) = settle(all, [a, b], p.add(way.scale(1e-3)))
+        let bend = (turning_of(all, a, b, c, q) - turning) / q.sub(p).dot(way).max(1e-6)
+        // It goes right through when it has long left the curve by the place where it could turn back.
+        if step == 0 && turning * turning > 8.0 * THIN * bend.abs() && turning.abs() > 1e-3 { return .Some(Meeting { at: from, gap: .None }) }
+        let far = 0.0 - turning / bend
+        if !(far.abs() < NEAR) { return .None }
+        p = settle(all, [a, b], p.add(way.scale(far))).0
+        if far.abs() > 1e-7 { continue }
+        let gap = reading(all[c], p).off
+        return if gap.abs() <= TOUCH && p.sub(from).length() < NEAR { .Some(Meeting { at: p, gap: .Some(gap) }) } else { .None }
+    }
+    .None
+}
+
+/// Whether c passes the curve on either side of a turn.
+fn crosses(all: Vec<bw.solid.Surface>, c: u64, ends: Vec<bw.solid.V3>, k: u64) -> bool {
+    let off = reading(all[c], ends[k]).off
+    (k > 0 && off * reading(all[c], ends[k - 1]).off < 0.0) || (k + 1 < ends.len() && off * reading(all[c], ends[k + 1]).off < 0.0)
+}
+
+/// How c runs against the curve of a and b: 0 where it runs along with it.
+fn turning_of(all: Vec<bw.solid.Surface>, a: u64, b: u64, c: u64, p: bw.solid.V3) -> f64 { seam_way(all, a, b, p).unit().dot(reading(all[c], p).way) }
+
+/// The place between two on a curve where `f` changes sign.
+fn place_of_zero(all: Vec<bw.solid.Surface>, a: u64, b: u64, from: bw.solid.V3, to: bw.solid.V3, f: bw.solid.V3 -> f64) -> bw.solid.V3 {
+    let (p, q) = (from, to)
+    let (low, high) = (f(p), f(q))
+    let flip = low.abs()
+    for step in 0..80 {
+        if q.sub(p).length() < 1e-12 { break }
+        // By the slope and by halves in turn, so that it neither creeps nor fails.
+        let share = if step % 2 == 0 { (low / (low - high)).clamp(0.02, 0.98) } else { 0.5 }
+        let (m, _) = settle(all, [a, b], p.add(q.sub(p).scale(share)))
+        let now = f(m)
+        if now == 0.0 { return m }
+        if now * low < 0.0 {
+            q = m
+            high = now
+        } else {
+            p = m
+            low = now
+        }
+    }
+    if flip == 0.0 { from } else if low.abs() < high.abs() { p } else { q }
+}
