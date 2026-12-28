@@ -64,7 +64,7 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Oracle:** Open CASCADE 8 read 55 samples as valid solids. Measured there, the wall of the closed ones is right to 0.00001 mm.
 
 ### Standard parts and gears (`pkg/parts`, `bw.parts`)
-- **Scope (implemented):** metric screws, nuts and washers M2 to M12 and the holes for them; heat-set inserts and their bosses; 52 ball bearings with press and slip seats; ISO 286 limits; involute gears, outer, ring and helical, and whether two of them mesh; a cycloidal disc.
+- **Scope (implemented):** metric screws, nuts and washers M2 to M12 and the holes for them; heat-set inserts and their bosses; 52 ball bearings with press and slip seats; ISO 286 limits; involute gears, outer, ring and helical, and whether two of them mesh; a cycloidal disc; twisted blades for fan wheels and still vanes (`Blades`).
 - **Limits:** shanks are plain, without a thread. Insert sizes are examples, not a maker's. The tables were written from memory. Rules confirm part of them; hold the rest against a catalogue before anything is made, first of all the counterbores of M2 and M2.5.
 - **Oracle:** volumes by formula. Open CASCADE 8 read all 181 sample parts as valid solids, and measured the play of three gear pairs on their true surfaces: 0.04698 mm where 0.04698 was asked (outer and ring), 0.04412 for 0.04415 (helical).
 
