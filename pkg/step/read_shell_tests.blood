@@ -1,0 +1,245 @@
+/// Solids that the engine writes come back as they were.
+namespace bw.step
+
+/// The solids in a text, as one.
+fn read_back(text: str, tolerance: f64) -> bw.solid.Solid fails { ReadError } {
+    let l = listing(text)?
+    let out: Option<bw.solid.Solid> = .None
+    for e in l.entries {
+        let name = e.records[0].name.clone()
+        if name != "MANIFOLD_SOLID_BREP" && name != "BREP_WITH_VOIDS" { continue }
+        let s = l.solid(e.id, MM, tolerance)?
+        let .Some(all) = out else {
+            out = .Some(s)
+            continue
+        }
+        let (v0, f0) = (all.verts.len(), all.faces.len())
+        for p in s.verts { all.verts.push(p) }
+        for t in s.tris { all.tris.push(bw.solid.Tri { a: t.a + v0, b: t.b + v0, c: t.c + v0 }) }
+        for f in s.face { all.face.push(f + f0) }
+        for f in s.faces { all.faces.push(f.clone()) }
+        out = .Some(all)
+    }
+    out ?? { fail ReadError { message: "no solid", line: 0 } }
+}
+
+fn area_of(s: bw.solid.Solid) -> f64 {
+    let sum: f64 = 0.0
+    for t in s.tris { sum += s.verts[t.b].sub(s.verts[t.a]).cross(s.verts[t.c].sub(s.verts[t.a])).length() * 0.5 }
+    sum
+}
+
+/// How many entries of each name a file has.
+fn census(text: str) -> Map<str, u64> fails { ReadError } {
+    let out: Map<str, u64> = Map.new()
+    for e in listing(text)?.entries { for r in e.records { out.insert(r.name.clone(), (out.lookup(r.name) ?? 0) + 1) } }
+    out
+}
+
+/// How long the edges between each two faces are, by the names of the faces and the kind of curve.
+fn seams(b: Brep) -> Map<str, f64> {
+    let sides: Vec<Vec<str>> = [[] for _ in b.edges]
+    for f in b.faces { for ring in f.loops { for x in ring { sides[x.edge].push(f.surface.name.clone()) } } }
+    let out: Map<str, f64> = Map.new()
+    for k in 0..b.edges.len() {
+        let e = b.edges[k].clone()
+        let long: f64 = 0.0
+        let last = b.corners[e.from]
+        for m in 1..65 {
+            let next = e.spot(b.corners[e.from], b.corners[e.to], m.to_f64() / 64.0).0
+            long += next.sub(last).length()
+            last = next
+        }
+        let (one, two) = (sides[k][0].clone(), sides[k][1].clone())
+        let kind = match e.curve { .Line => "line", .Circle { .. } => "circle", .Ellipse { .. } => "ellipse", .Spline { .. } => "spline" }
+        let key = if one < two { "$kind between $one and $two" } else { "$kind between $two and $one" }
+        let sum = out.lookup(key) ?? 0.0
+        out.insert(key, sum + long)
+    }
+    out
+}
+
+/// Whether it has a corner in the middle of an edge, between the same two faces before and after. `trace` cuts a ring
+/// in two when two corners of its facets are equally good to start from. That depends on the facets, so it may differ.
+fn has_loose_corner(b: Brep) -> bool {
+    let ends: Vec<u64> = Vec.filled<u64>(b.corners.len(), 0)
+    for e in b.edges {
+        ends[e.from] += 1
+        ends[e.to] += 1
+    }
+    for e in b.edges { if e.from != e.to && (ends[e.from] == 2 || ends[e.to] == 2) { return true } }
+    false
+}
+
+/// What is wrong with a mesh: a side that has not exactly one neighbour running the other way, or a side that goes through a
+/// triangle. `Solid.inspect` says more, but needs threads, which the tests of this package may not have.
+fn flaw_in(s: bw.solid.Solid) -> Option<str> {
+    let sides: Map<(u64, u64), u64> = Map.new()
+    for t in s.tris { for (a, b) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] { sides.insert((a, b), (sides.lookup((a, b)) ?? 0) + 1) } }
+    for ((a, b), count) in sides.entries() {
+        if count != 1 || sides.lookup((b, a)) != .Some(1) { return .Some("the side at ${spot(s.verts[a])} has not one neighbour") }
+    }
+    // Along x, so that only triangles near each other are compared.
+    let order: Vec<(f64, f64, u64)> = []
+    for k in 0..s.tris.len() {
+        let (a, b, c) = (s.verts[s.tris[k].a].x, s.verts[s.tris[k].b].x, s.verts[s.tris[k].c].x)
+        order.push((a.min(b).min(c), a.max(b).max(c), k))
+    }
+    order.sort_by { x, y => if x.0 < y.0 { std.Ordering.Less } else if x.0 > y.0 { std.Ordering.Greater } else { std.Ordering.Equal } }
+    for i in 0..order.len() {
+        for j in i + 1..order.len() {
+            if order[j].0 > order[i].1 { break }
+            let (t, w) = (s.tris[order[i].2], s.tris[order[j].2])
+            if pierces(s, t, w) || pierces(s, w, t) { return .Some("triangles go through each other at ${spot(s.verts[t.a])}") }
+        }
+    }
+    .None
+}
+
+/// Whether a side of `t` goes through the inside of `w`.
+fn pierces(s: bw.solid.Solid, t: bw.solid.Tri, w: bw.solid.Tri) -> bool {
+    let (a, b, c) = (s.verts[w.a], s.verts[w.b], s.verts[w.c])
+    let n = b.sub(a).cross(c.sub(a))
+    for (x, y) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+        if x == w.a || x == w.b || x == w.c || y == w.a || y == w.b || y == w.c { continue }
+        let (p, q) = (s.verts[x], s.verts[y])
+        let (h, k) = (n.dot(p.sub(a)), n.dot(q.sub(a)))
+        let little = 1e-9 * n.length()
+        if !(h > little && k < 0.0 - little || h < 0.0 - little && k > little) { continue }
+        let at = p.add(q.sub(p).scale(h / (h - k)))
+        let least = n.dot(b.sub(a).cross(at.sub(a))).min(n.dot(c.sub(b).cross(at.sub(b)))).min(n.dot(a.sub(c).cross(at.sub(c))))
+        if least > 1e-9 * n.dot(n) { return true }
+    }
+    false
+}
+
+/// Writes a solid, reads it, and compares everything that can be compared.
+fn check_back(name: str, s: bw.solid.Solid, tolerance: f64 = 0.04) needs { std.test.Asserts } fails { ReadError, bw.solid.Error } {
+    let first = trace(s)?
+    let text = first.step(name)
+    let got = try read_back(text, tolerance)
+    if got is .Err(e) { std.test.fail_msg("$name: $e") }
+    let r = got?
+    if flaw_in(r) is .Some(why) { std.test.fail_msg("$name: $why") }
+    let (volume, area) = (s.mesh().volume(), area_of(s))
+    // Facets lie within the tolerance of the true surface, these on one side of it and those perhaps on the other.
+    if (r.mesh().volume() - volume).abs() > 2.0 * area * tolerance { std.test.fail_msg("$name: volume ${r.mesh().volume()} instead of $volume") }
+    // On a round of radius r they lack up to a third of tolerance over r of its area. None here has a radius under 2, and the
+    // solid itself may lack as much.
+    if (area_of(r) - area).abs() > area * tolerance / 3.0 { std.test.fail_msg("$name: area ${area_of(r)} instead of $area") }
+    let (lo, hi) = s.mesh().bounds()
+    let (low, high) = r.mesh().bounds()
+    let off = low.sub(lo).length().max(high.sub(hi).length())
+    if off > 3.0 * tolerance { std.test.fail_msg("$name: the bounds are $off mm off") }
+    // Every corner lies on the surfaces of the faces that have it.
+    for k in 0..r.tris.len() {
+        for x in [r.tris[k].a, r.tris[k].b, r.tris[k].c] {
+            let far = reading(r.faces[r.face[k]], r.verts[x]).off.abs()
+            if far > 2e-4 { std.test.fail_msg("$name: a corner is $far mm off ${r.faces[r.face[k]].name}") }
+        }
+    }
+    // Written again: the same faces with the same names on the same surfaces, and the same edges.
+    let second = trace(r)?
+    if first.faces.len() != second.faces.len() { std.test.fail_msg("$name: ${second.faces.len()} faces instead of ${first.faces.len()}") }
+    for x in first.faces {
+        let a = x.surface.clone()
+        let found = false
+        for y in second.faces {
+            let b = y.surface.clone()
+            if a.name == b.name && x.flipped == y.flipped && (if a.kind is .Free { b.kind is .Free } else { is_same(a.kind, b.kind) }) { found = true }
+        }
+        if !found { std.test.fail_msg("$name: no face ${a.name} on the same surface came back") }
+    }
+    let (one, two) = (census(text)?, census(second.step(name))?)
+    // A curve that is none of the plain ones is drawn anew through the facets, with as many control points as that takes.
+    let drawn = one.lookup("B_SPLINE_CURVE_WITH_KNOTS") is .Some(_)
+    let loose = has_loose_corner(first)
+    for entity in one.keys() {
+        if loose || drawn && entity == "CARTESIAN_POINT" { continue }
+        if two.lookup(entity) != one.lookup(entity) { std.test.fail_msg("$name: ${one.lookup(entity) ?? 0} $entity became ${two.lookup(entity) ?? 0}") }
+    }
+    let (was, is) = (seams(first), seams(second))
+    if was.len() != is.len() { std.test.fail_msg("$name: other faces meet than before") }
+    for (seam, long) in was.entries() {
+        let now = is.lookup(seam) ?? 0.0
+        if (long - now).abs() > 1e-3 * long { std.test.fail_msg("$name: $long mm of $seam became $now") }
+    }
+}
+
+test "blocks, rods, bores and hollows come back" {
+    check_back("block", box(20.0, 10.0, 6.0)?)?
+    check_back("rounded block", bw.solid.Solid.block(width: 10.0, depth: 20.0, height: 30.0, corner: 3.0)?)?
+    check_back("rod", rod(5.0, 12.0, v(1.0, 2.0, 3.0), v(1.0, 2.0, -0.5), .Under)?)?
+    let bore = rod(2.0, 20.0, v(3.0, 1.0, 0.0), bw.solid.V3.Z, .Over)?
+    check_back("drilled", box(20.0, 10.0, 6.0)?.cut(bore)?)?
+    check_back("hollow", box(30.0, 30.0, 30.0)?.cut(ball(8.0)?.moved(v(0.0, 0.0, 15.0))?)?)?
+    let two = rod(3.0, 30.0, bw.solid.ORIGIN, bw.solid.V3.X, .Under)?.cut(bw.solid.Solid.block(width: 20.0, depth: 20.0, height: 10.0, at: v(-5.0, 0.0, 0.0), axis: bw.solid.V3.X)?)?
+    check_back("two lumps", two)?
+}
+
+test "slanted cuts and crossing rounds come back" {
+    let upright = rod(4.0, 60.0, bw.solid.ORIGIN, bw.solid.V3.Z, .Under)?
+    check_back("slanted rod", upright.cut(beyond(v(0.0, 0.0, 10.0), v(0.4, 0.2, 1.0))?)?)?
+    let lying = rod(4.0, 30.0, bw.solid.ORIGIN, bw.solid.V3.X, .Under)?
+    check_back("rods of one size", lying.common(rod(4.0, 30.0, bw.solid.ORIGIN, bw.solid.V3.Y, .Under)?)?)?
+    check_back("drilled rod", rod(6.0, 30.0, bw.solid.ORIGIN, bw.solid.V3.X, .Under)?.cut(rod(2.5, 30.0, v(1.0, 0.5, 0.0), bw.solid.V3.Z, .Over)?)?)?
+}
+
+test "balls come back, whole and cut" {
+    check_back("ball", ball(8.0)?)?
+    check_back("half a ball", ball(8.0)?.common(box(40.0, 40.0, 20.0)?)?)?
+    check_back("cut ball", ball(8.0)?.common(beyond(v(0.0, 0.0, 3.0), v(1.0, 0.3, 1.0))?)?)?
+    check_back("most of a ball", ball(8.0)?.cut(beyond(v(0.0, 0.0, 6.5), bw.solid.V3.Z)?)?)?
+    check_back("drilled ball", ball(8.0)?.cut(rod(2.0, 40.0, v(3.0, 0.0, 0.0), bw.solid.V3.Z, .Over)?)?)?
+}
+
+test "cones and rings come back, whole and cut" {
+    let cone = bw.solid.Solid.cone(base_radius: 6.0, height: 9.0)?
+    check_back("cone", cone)?
+    check_back("blunt cone", bw.solid.Solid.cone(base_radius: 6.0, top_radius: 2.0, height: 9.0)?)?
+    check_back("cone split through its tip", cone.common(beyond(bw.solid.ORIGIN, bw.solid.V3.X)?)?)?
+    let ring = bw.solid.Sketch.circle(radius: 3.0, at: (10.0, 0.0)).revolve(name: "ring")?
+    check_back("ring", ring)?
+    check_back("half a ring", ring.common(beyond(bw.solid.ORIGIN, bw.solid.V3.X)?)?)?
+    check_back("a ring cut flat", ring.cut(beyond(v(0.0, 0.0, 0.5), bw.solid.V3.Z)?)?)?
+}
+
+test "bends and chamfers come back" {
+    let path: Vec<bw.solid.V3> = [bw.solid.ORIGIN, v(0.0, 0.0, 30.0), v(40.0, 0.0, 30.0)]
+    check_back("bent pipe", bw.solid.Solid.pipe(path: path, radius: 3.0, inner_radius: 2.0, bend: 10.0)?)?
+    check_back("chamfers", bw.solid.Sketch.rect(width: 20.0, depth: 30.0, corner: 5.0).extrude(height: 10.0, base_chamfer: 1.0, top_chamfer: 2.0)?)?
+    let hole = rod(2.0, 6.0, bw.solid.ORIGIN, bw.solid.V3.Z, .Over)?
+    let sink = bw.solid.Solid.cone(base_radius: 2.0, top_radius: 3.0, height: 5.0, at: v(0.0, 0.0, 3.0), facets: .Over)?
+    check_back("countersink", box(20.0, 20.0, 8.0)?.cut(hole)?.cut(sink)?)?
+}
+
+test "a bar along a drawn curve comes back" {
+    let smooth: Vec<bw.solid.V3> = [bw.solid.ORIGIN, v(0.0, 0.0, 20.0), v(10.0, 5.0, 40.0)]
+    check_back("smooth bar", bw.solid.Solid.pipe(path: smooth, radius: 3.0)?)?
+}
+
+test "patches that end in one point come back" {
+    let square = bw.solid.Solid.Section { height: 0.0, width: 30.0, depth: 30.0 }
+    let round_ = bw.solid.Solid.Section { height: 12.0, width: 16.0, depth: 16.0, corner: 8.0, shift: (4.0, 0.0) }
+    check_back("square to round", bw.solid.Solid.stack(sections: [square, round_])?)?
+}
+
+test "a turned drum comes back, moved about and mirrored" {
+    let drum = bw.solid.Sketch.start(3.0, 0.0).line(8.0, 0.0).line(8.0, 4.0).curve([(10.0, 9.0), (9.0, 16.0), (4.0, 24.0)]).line(3.0, 24.0).line(3.0, 0.0)
+        .revolve(name: "drum")?
+    check_back("drum moved about", drum.rotated(axis: v(0.3, 1.0, 0.2), degrees: 37.0)?.mirrored(normal: v(1.0, 1.0, 0.0))?.scaled(1.7)?)?
+}
+
+test "a solid that came back can be cut and written like the one it came from" {
+    let bar = rod(6.0, 30.0, bw.solid.ORIGIN, bw.solid.V3.X, .Under)?
+    let sums: Vec<(f64, u64, u64)> = []
+    for s in [bar.clone(), read_back(trace(bar)?.step("bar"), 0.01)?] {
+        let cut = s.cut(beyond(v(5.0, 0.0, 0.0), bw.solid.V3.X)?)?.cut(rod(2.0, 60.0, bw.solid.ORIGIN, bw.solid.V3.X, .Over)?)?
+        assert flaw_in(cut) is .None
+        let b = trace(cut)?
+        sums.push((cut.mesh().volume(), b.faces.len(), b.edges.len()))
+    }
+    // A tube 20 mm long: the outside, the bore and two ends.
+    assert sums[1].1 == 4 && sums[0].1 == 4 && sums[0].2 == sums[1].2
+    assert (sums[0].0 - sums[1].0).abs() < 1e-6 && (sums[1].0 - std.f64.PI * 32.0 * 20.0).abs() < 0.01 * std.f64.PI * 16.0 * 20.0
+}

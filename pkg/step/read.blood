@@ -1,0 +1,366 @@
+/// Reads a STEP file (ISO 10303-21) into solids: parts with their names and colours, each where it belongs in the whole.
+///
+/// Every face keeps its true surface, so the solids can be cut, checked and written again. What cannot be read rightly is
+/// refused, with the line and the number of the entry that is the reason.
+namespace bw.step
+
+/// One part of a file. A part that is used several times comes once for each place. `path` names the assemblies around it, from
+/// the outermost. `colour` is red, green and blue from 0 to 1.
+pub struct Part { pub name: str, pub path: Vec<str>, pub solid: bw.solid.Solid, pub colour: Option<(f64, f64, f64)> }
+
+/// `schema` is the kind of STEP file, as it says itself. `notes` say what the file has that was left out.
+pub struct Import { pub schema: str, pub parts: Vec<Part>, pub notes: Vec<str> }
+
+/// A solid of the file as triangles, in its own place, and how closely they follow it.
+struct Made { entity: u64, units: Units, tolerance: f64, solid: bw.solid.Solid }
+
+/// A solid somewhere in the whole. `owner` tells the uses of parts apart.
+struct Placed { made: u64, place: Place, owner: u64, colour: Option<(f64, f64, f64)> }
+
+/// A use of a part.
+struct Owner { name: str, path: Vec<str> }
+
+struct Reader {
+    list: Listing
+    tolerance: f64
+    colours: Map<u64, (f64, f64, f64)>
+    made: Vec<Made>
+    pieces: Vec<Placed>
+    owners: Vec<Owner>
+    /// The representations and solids that some part has used.
+    used: Set<u64>
+    /// For a representation, those that show the same thing.
+    same: Map<u64, Vec<u64>>
+    /// For a representation, others placed in it without a part of their own: the relation.
+    inner: Map<u64, Vec<u64>>
+    notes: Vec<str>
+}
+
+/// More parts than this is a slip.
+const PARTS: u64 = 100000
+
+/// Reads all parts of a file. No facet is further than `tolerance` off its true surface, in mm.
+pub fn read(text: str, tolerance: f64 = 0.01) -> Import needs { std.tasks.Tasks } fails { ReadError } {
+    let r = gather(text, tolerance)?
+    let parts = r.parts()?
+    Import { schema: r.list.schema.clone(), parts, notes: r.notes.clone() }
+}
+
+/// Everything up to the solids and their places. Whether they are sound is not known yet.
+fn gather(text: str, tolerance: f64) -> Reader fails { ReadError } {
+    if !(tolerance >= 1e-4 && tolerance <= 10.0) { fail ReadError { message: "a tolerance of $tolerance mm is not from 0.0001 to 10", line: 0 } }
+    let list = listing(text)?
+    let colours = list.colours()?
+    let r = Reader { list, tolerance, colours, made: [], pieces: [], owners: [], used: Set.new(), same: Map.new(), inner: Map.new(), notes: [] }
+    r.relate()?
+    r.walk_products()?
+    r.walk_rest()?
+    if r.pieces.is_empty() {
+        // Say what there is instead.
+        for e in r.list.entries.clone() {
+            let seen: Set<u64> = Set.new()
+            if r.list.rep_record(e.id) is .Some(_) { r.walk_rep(e.id, Place.here(), 0, .None, 0, mut seen)? }
+        }
+        fail ReadError { message: if r.notes.is_empty() { "there is no solid in this file" } else { "there is no solid in this file: ${r.notes[0]}" }, line: 0 }
+    }
+    r
+}
+
+fn Reader.note(mut r: Reader, move text: str) { if r.notes.len() < 100 && !r.notes.contains(text) { r.notes.push(text) } }
+
+/// Every representation that a part's shape is, or is placed by.
+fn Reader.relate(mut r: Reader) fails { ReadError } {
+    let placing: Set<u64> = Set.new()
+    for e in r.list.entries { if e.records[0].name == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" { let _ = placing.insert(r.list.ref_(e.id, 0)?) } }
+    for e in r.list.entries {
+        let id = e.id
+        let known = r.list.record(id, "REPRESENTATION_RELATIONSHIP")
+        if known is .None && e.records[0].name != "SHAPE_REPRESENTATION_RELATIONSHIP" { continue }
+        if placing.contains(id) { continue }
+        let k = known ?? 0
+        let (one, two) = (r.list.ref_(id, 2, k)?, r.list.ref_(id, 3, k)?)
+        if r.list.is(id, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") {
+            add_to(mut r.inner, two, id)
+        } else {
+            add_to(mut r.same, one, two)
+            add_to(mut r.same, two, one)
+        }
+    }
+}
+
+fn add_to(mut m: Map<u64, Vec<u64>>, key: u64, x: u64) {
+    let all = m.lookup(key) ?? []
+    all.push(x)
+    m.insert(key, all)
+}
+
+// ------------------------------------------------------------------------------------------------------------ products
+
+/// A part used in another, and the relation that says where.
+struct Child { part: u64, name: str, link: Option<u64>, entity: u64 }
+
+fn Reader.walk_products(mut r: Reader) fails { ReadError } {
+    let shapes: Map<u64, Vec<u64>> = Map.new()
+    let links: Map<u64, u64> = Map.new()
+    for e in r.list.entries {
+        let name = e.records[0].name.clone()
+        if name == "SHAPE_DEFINITION_REPRESENTATION" {
+            let shown = r.list.ref_(e.id, 0)?
+            // It may be the shape of a mere detail of a part.
+            if !r.list.is(shown, "PRODUCT_DEFINITION_SHAPE") { continue }
+            add_to(mut shapes, r.list.ref_(shown, 2)?, r.list.ref_(e.id, 1)?)
+        } else if name == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" {
+            links.insert(r.list.ref_(r.list.ref_(e.id, 1)?, 2)?, r.list.ref_(e.id, 0)?)
+        }
+    }
+    let inside: Map<u64, Vec<Child>> = Map.new()
+    let children: Set<u64> = Set.new()
+    let products: Vec<u64> = []
+    for e in r.list.entries {
+        let name = e.records[0].name.clone()
+        if name == "PRODUCT_DEFINITION" || name == "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS" { products.push(e.id) }
+        if name != "NEXT_ASSEMBLY_USAGE_OCCURRENCE" { continue }
+        let (whole, part) = (r.list.ref_(e.id, 3)?, r.list.ref_(e.id, 4)?)
+        let some = inside.lookup(whole) ?? []
+        some.push(Child { part, name: "", link: links.lookup(e.id), entity: e.id })
+        inside.insert(whole, some)
+        let _ = children.insert(part)
+    }
+    let tops: Vec<u64> = [p for p in products if !children.contains(p)]
+    if tops.is_empty() && !products.is_empty() { fail r.list.fault(products[0], "every assembly in this file is a part of another") }
+    for p in tops { r.walk_product(p, Place.here(), [], [], shapes, inside)? }
+}
+
+fn Reader.walk_product(
+    mut r: Reader, id: u64, place: Place, path: Vec<str>, around: Vec<u64>, shapes: Map<u64, Vec<u64>>, inside: Map<u64, Vec<Child>>,
+) fails { ReadError } {
+    if around.contains(id) { fail r.list.fault(id, "this assembly is a part of itself") }
+    let name = r.product_name(id)?
+    let reps = shapes.lookup(id) ?? []
+    let owner = r.owners.len()
+    if owner >= PARTS { fail r.list.fault(id, "there are more than $PARTS parts") }
+    r.owners.push(Owner { name: name.clone(), path: path.clone() })
+    let seen: Set<u64> = Set.new()
+    for rep in reps { r.walk_rep(rep, place, owner, .None, 0, mut seen)? }
+    let (deeper, longer) = (around.clone(), path.clone())
+    deeper.push(id)
+    longer.push(name.clone())
+    for c in inside.lookup(id) ?? [] {
+        let there = Place.here()
+        if c.link is .Some(link) {
+            // The part's own representation comes first in most files, and last in some.
+            let k = r.list.record(link, "REPRESENTATION_RELATIONSHIP") ?? 0
+            let first = r.list.ref_(link, 2, k)?
+            let own = r.family(reps).contains(first) && !r.family(shapes.lookup(c.part) ?? []).contains(first)
+            there = r.moved_by(link)?
+            if own { there = there.back() }
+        } else {
+            r.note("#${c.entity}: it is not said where \"${r.product_name(c.part)?}\" is in \"$name\", so it stays where it was drawn")
+        }
+        r.walk_product(c.part, place.of(there), longer, deeper, shapes, inside)?
+    }
+}
+
+/// These representations and all that show the same.
+fn Reader.family(r: Reader, reps: Vec<u64>) -> Vec<u64> {
+    let out = reps.clone()
+    let k: u64 = 0
+    while k < out.len() {
+        for x in r.same.lookup(out[k]) ?? [] { if !out.contains(x) { out.push(x) } }
+        k += 1
+    }
+    out
+}
+
+fn Reader.product_name(r: Reader, id: u64) -> str fails { ReadError } {
+    let product = r.list.ref_(r.list.ref_(id, 2)?, 2)?
+    for k in [1u64, 0] { if r.list.value(product, k)? is .Text(t) && t.trim() != "" { return t.trim() } }
+    "part #$id"
+}
+
+/// The move that a relation makes, from its first representation to its second.
+fn Reader.moved_by(r: Reader, link: u64) -> Place fails { ReadError } {
+    let k = r.list.record(link, "REPRESENTATION_RELATIONSHIP") ?? 0
+    let .Some(m) = r.list.record(link, "REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") else { return Place.here() }
+    // Alone, the entry starts with the four values of every relation.
+    let by = r.list.ref_(link, if r.list.record(link, "REPRESENTATION_RELATIONSHIP") is .Some(_) { 0 } else { 4 }, m)?
+    let (one, two) = (r.list.units(r.list.ref_(link, 2, k)?)?, r.list.units(r.list.ref_(link, 3, k)?)?)
+    if !r.list.is(by, "ITEM_DEFINED_TRANSFORMATION") { return r.list.placement(by, two)? }
+    r.list.placement(r.list.ref_(by, 3)?, two)?.of(r.list.placement(r.list.ref_(by, 2)?, one)?.back())
+}
+
+// ------------------------------------------------------------------------------------------------------------- shapes
+
+/// Things that are no solid and mean nothing here.
+const SILENT: [str; 3] = ["AXIS2_PLACEMENT_3D", "AXIS2_PLACEMENT_2D", "CARTESIAN_POINT"]
+
+/// Collects the solids of a representation, and of those that show the same or are placed in it.
+fn Reader.walk_rep(mut r: Reader, rep: u64, place: Place, owner: u64, colour: Option<(f64, f64, f64)>, deep: u64, mut seen: Set<u64>) fails { ReadError } {
+    if deep > 40 { fail r.list.fault(rep, "this representation is placed in itself") }
+    if !seen.insert(rep) { return }
+    let _ = r.used.insert(rep)
+    let .Some((k, first)) = r.list.rep_record(rep) else { return }
+    let own = either(r.colours.lookup(rep), colour)
+    for item in r.list.refs(rep, r.list.list(rep, first + 1, k)?)? {
+        let name = r.list.name(item)
+        if name == "MANIFOLD_SOLID_BREP" || name == "BREP_WITH_VOIDS" {
+            r.add_piece(item, r.list.units(rep)?, place, owner, own)?
+        } else if name == "MAPPED_ITEM" {
+            let source = r.list.ref_(item, 1)?
+            let from = r.list.ref_(source, 1)?
+            let start = r.list.placement(r.list.ref_(source, 0)?, r.list.units(from)?)?
+            let there = r.list.placement(r.list.ref_(item, 2)?, r.list.units(rep)?)?.of(start.back())
+            let again: Set<u64> = Set.new()
+            r.walk_rep(from, place.of(there), owner, either(r.colours.lookup(item), own), deep + 1, mut again)?
+        } else if !one_of(SILENT, name) {
+            r.note("#$item: a $name is no solid, and was left out")
+        }
+    }
+    for link in r.inner.lookup(rep) ?? [] {
+        let from = r.list.ref_(link, 2, r.list.record(link, "REPRESENTATION_RELATIONSHIP") ?? 0)?
+        let again: Set<u64> = Set.new()
+        r.walk_rep(from, place.of(r.moved_by(link)?), owner, own, deep + 1, mut again)?
+    }
+    for other in r.same.lookup(rep) ?? [] { r.walk_rep(other, place, owner, own, deep + 1, mut seen)? }
+}
+
+fn Reader.add_piece(mut r: Reader, id: u64, units: Units, place: Place, owner: u64, around: Option<(f64, f64, f64)>) fails { ReadError } {
+    let _ = r.used.insert(id)
+    if r.pieces.len() >= PARTS { fail r.list.fault(id, "there are more than $PARTS solids") }
+    let fine = (r.tolerance / place.size().max(1.0)).max(1e-4)
+    let made: Option<u64> = .None
+    for k in 0..r.made.len() { if r.made[k].entity == id && r.made[k].tolerance <= fine { made = .Some(k) } }
+    if made is .None {
+        r.made.push(Made { entity: id, units, tolerance: fine, solid: r.list.solid(id, units, fine)? })
+        made = .Some(r.made.len() - 1)
+    }
+    let colour = r.colour_of(id, around)?
+    r.pieces.push(Placed { made: made ?? 0, place: place.clone(), owner, colour })
+}
+
+/// The colour of a solid: its own, that of its shell, that of what it is in, or the one that all its faces have.
+fn Reader.colour_of(mut r: Reader, id: u64, around: Option<(f64, f64, f64)>) -> Option<(f64, f64, f64)> fails { ReadError } {
+    let shell = r.list.ref_(id, 1)?
+    let whole = either(r.colours.lookup(id), either(r.colours.lookup(shell), around))
+    let faces = if r.list.is(shell, "CLOSED_SHELL") { r.list.refs(shell, r.list.list(shell, 1)?)? } else { [] }
+    let first: Option<(f64, f64, f64)> = if faces.is_empty() { .None } else { r.colours.lookup(faces[0]) }
+    let alike = true
+    let apart: u64 = 0
+    for f in faces {
+        let c = r.colours.lookup(f)
+        if c != first { alike = false }
+        if c is .Some(_) && c != whole { apart += 1 }
+    }
+    if alike && first is .Some(_) { return first }
+    if apart > 0 { r.note("#$id: $apart faces have a colour of their own, which was left out") }
+    whole
+}
+
+fn either(a: Option<(f64, f64, f64)>, b: Option<(f64, f64, f64)>) -> Option<(f64, f64, f64)> { if a is .Some(_) { a } else { b } }
+
+/// Solids and representations that belong to no part.
+fn Reader.walk_rest(mut r: Reader) fails { ReadError } {
+    let sources: Set<u64> = Set.new()
+    for e in r.list.entries { if e.records[0].name == "REPRESENTATION_MAP" { let _ = sources.insert(r.list.ref_(e.id, 1)?) } }
+    for links in r.inner.values() { for link in links { let _ = sources.insert(r.list.ref_(link, 2, r.list.record(link, "REPRESENTATION_RELATIONSHIP") ?? 0)?) } }
+    let ids: Vec<u64> = [e.id for e in r.list.entries]
+    let units: Option<Units> = .None
+    for id in ids {
+        let .Some((k, first)) = r.list.rep_record(id) else { continue }
+        if r.list.list(id, first + 1, k)?.is_empty() || !r.has_solid(id, k, first + 1) { continue }
+        if units is .None { units = .Some(r.list.units(id)?) }
+        if r.used.contains(id) || sources.contains(id) { continue }
+        let owner = r.owners.len()
+        let label = r.list.label(id)
+        r.owners.push(Owner { name: if label == "" { "part #$id" } else { label }, path: [] })
+        let seen: Set<u64> = Set.new()
+        r.walk_rep(id, Place.here(), owner, .None, 0, mut seen)?
+    }
+    for id in ids {
+        let name = r.list.name(id)
+        if name != "MANIFOLD_SOLID_BREP" && name != "BREP_WITH_VOIDS" || r.used.contains(id) { continue }
+        let .Some(u) = units else { fail r.list.fault(id, "nothing says which units this solid has") }
+        let label = r.list.label(id)
+        r.owners.push(Owner { name: if label == "" { "part #$id" } else { label }, path: [] })
+        r.add_piece(id, u, Place.here(), r.owners.len() - 1, .None)?
+    }
+}
+
+fn Reader.has_solid(r: Reader, rep: u64, record: u64, k: u64) -> bool {
+    let .Some(at) = r.list.place.lookup(rep) else { return false }
+    let .List(items) = r.list.entries[at].records[record].args[k].clone() else { return false }
+    for x in r.list.refs_in(items) {
+        let name = r.list.name(x)
+        if name == "MANIFOLD_SOLID_BREP" || name == "BREP_WITH_VOIDS" || name == "MAPPED_ITEM" { return true }
+    }
+    false
+}
+
+// ------------------------------------------------------------------------------------------------------------- results
+
+/// The parts, every one of them sound. The solids of one part that have one colour are one solid.
+fn Reader.parts(mut r: Reader) -> Vec<Part> needs { std.tasks.Tasks } fails { ReadError } {
+    for k in 0..r.made.len() { r.make_sound(k)? }
+    let out: Vec<Part> = []
+    let from: u64 = 0
+    while from < r.pieces.len() {
+        let owner = r.pieces[from].owner
+        let to = from
+        while to < r.pieces.len() && r.pieces[to].owner == owner { to += 1 }
+        let start = out.len()
+        for k in from..to {
+            let p = r.pieces[k].clone()
+            let solid = p.place.carry(r.made[p.made].solid)
+            let home: Option<u64> = .None
+            for m in start..out.len() { if out[m].colour == p.colour { home = .Some(m) } }
+            if home is .Some(m) {
+                let both = beside(out[m].solid, solid)
+                if both.inspect().sound {
+                    out[m].solid = both
+                    continue
+                }
+                r.note("two solids of \"${r.owners[owner].name}\" are in each other's way, so they are parts of their own")
+            }
+            out.push(Part { name: r.owners[owner].name.clone(), path: r.owners[owner].path.clone(), solid, colour: p.colour })
+        }
+        from = to
+    }
+    out
+}
+
+fn beside(a: bw.solid.Solid, b: bw.solid.Solid) -> bw.solid.Solid {
+    let out = a.clone()
+    let (v0, f0) = (a.verts.len(), a.faces.len())
+    for p in b.verts { out.verts.push(p) }
+    for t in b.tris { out.tris.push(bw.solid.Tri { a: t.a + v0, b: t.b + v0, c: t.c + v0 }) }
+    for f in b.face { out.face.push(f + f0) }
+    for f in b.faces { out.faces.push(f.clone()) }
+    out
+}
+
+/// Makes sure that a solid is sound. Facets of two faces that lie close may pass through each other, and finer ones do not.
+fn Reader.make_sound(mut r: Reader, k: u64) needs { std.tasks.Tasks } fails { ReadError } {
+    let id = r.made[k].entity
+    let health = r.made[k].solid.inspect()
+    let fine = r.made[k].tolerance
+    while !health.sound && fine > 1e-3 {
+        fine *= 0.25
+        r.made[k].solid = r.list.solid(id, r.made[k].units, fine)?
+        health = r.made[k].solid.inspect()
+    }
+    if health.sound { return }
+    fail r.list.fault(id, "this solid is not sound: ${if health.flaws.is_empty() { "it has no inside" } else { "${flaw_name(health.flaws[0].kind)} near ${spot(health.flaws[0].at)}" }}")
+}
+
+fn flaw_name(k: bw.solid.FlawKind) -> str {
+    match k {
+        .Broken => "a coordinate is no number"
+        .Open => "it is open"
+        .Shared => "more than two faces meet at an edge"
+        .Reversed => "two neighbours do not agree which way is out"
+        .Folded => "it is folded flat"
+        .Crossing => "its surface passes through itself"
+        .InsideOut => "a shell faces inwards"
+        .Buried => "a shell is inside another"
+    }
+}

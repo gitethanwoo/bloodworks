@@ -1,0 +1,364 @@
+/// Facets for one face of a STEP file: its edges on the map of its surface, and as many places in between as the shape needs.
+namespace bw.step
+
+/// An edge of the file, with the points that stand for it. `ids` are their numbers in the solid.
+struct Rim { entity: u64, from: u64, to: u64, track: Track, ahead: bool, tolerance: f64, pieces: u64, walk: Walk, ids: Vec<u64> }
+
+/// A face of the file. `outward` when its surface faces out of the metal.
+struct Side { entity: u64, name: str, kind: bw.solid.SurfaceKind, patch: Option<bw.solid.Patch>, outward: bool, uses: Vec<Use> }
+
+enum Trouble {
+    /// The points along its edges are too far apart.
+    Coarse
+    /// It cannot be done, for this reason.
+    Wrong { message: str }
+}
+
+/// The triangles of one face. Points of the flat triangles that are one place in space have one `twin`.
+struct Facing {
+    flat: Flat
+    chart: Chart
+    /// Where the map has step 0, and how long a step is.
+    base: (f64, f64)
+    step: (f64, f64)
+    /// The ends of the map that the face reaches and that are one place each.
+    poles: Vec<Pole>
+    spots: Vec<bw.solid.V3>
+    /// For points on edges: their number in the solid.
+    ids: Vec<Option<u64>>
+    twin: Vec<u64>
+    /// For points on edges: the other faces that touch them.
+    beside: Vec<Vec<u64>>
+    outward: bool
+    curved: bool
+    tolerance: f64
+}
+
+/// The map is this many steps wide. So is a full turn.
+const WIDE: i64 = 1 << 28
+const EDGE: i64 = 1 << 26
+
+/// More points than this on one face is a slip.
+const CROWD: u64 = 400000
+
+/// The edges that bound a face: those it has on one side only. An edge that has the face on both sides is where some
+/// programs cut a round face open, and no edge at all.
+fn Side.bounds(s: Side) -> Vec<Use> {
+    let out: Vec<Use> = []
+    for u in s.uses {
+        let times: u64 = 0
+        for w in s.uses { if w.edge == u.edge && w.forward != u.forward { times += 1 } }
+        if times == 0 { out.push(u) }
+    }
+    out
+}
+
+/// Where the points of an edge are on the map. A pole has every angle, so there the one next to it counts.
+fn Chart.places(c: Chart, pts: Vec<bw.solid.V3>, poles: Vec<Pole>) -> Vec<((f64, f64), Option<u64>)> {
+    let out: Vec<((f64, f64), Option<u64>)> = []
+    let near: Option<(f64, f64)> = .None
+    for p in pts {
+        let on: Option<u64> = .None
+        for k in 0..poles.len() { if poles[k].spot.sub(p).length() < 1e-6 { on = .Some(k) } }
+        let at = c.place(p, near)
+        if on is .None { near = .Some(at) }
+        out.push((at, on))
+    }
+    for k in 0..out.len() {
+        let .Some(pole) = out[k].1 else { continue }
+        let next = if k > 0 && out[k - 1].1 is .None { k - 1 } else if k + 1 < out.len() { k + 1 } else { continue }
+        if poles[pole].across_v { out[k].0.1 = out[next].0.1 } else { out[k].0.0 = out[next].0.0 }
+    }
+    out
+}
+
+fn wrong(move message: str) -> Trouble { Trouble.Wrong { message } }
+
+/// Triangles for a face. `touching` are the faces around every point on an edge, `me` is this one. `try_` moves the grid a little, for when a
+/// point of it was in the way.
+fn Side.facing(s: Side, rims: Vec<Rim>, touching: Vec<Vec<u64>>, me: u64, tolerance: f64, try_: u64) -> Facing fails { Trouble } {
+    let bounds = s.bounds()
+    let runs: Vec<Vec<bw.solid.V3>> = []
+    for u in bounds {
+        let run = rims[u.edge].walk.pts.clone()
+        // With the face on the left.
+        if u.forward != s.outward { run.reverse() }
+        runs.push(run)
+    }
+    let .Some(chart) = chart_of(s.kind, s.patch, runs) else { fail wrong("no place on its ball could be found that is off the face") }
+    let turns = chart.turns()
+    if runs.is_empty() && !chart.is_whole() { fail wrong("it has no edges, but its surface does not close") }
+    let poles = chart.poles()
+    let spread: Vec<Vec<((f64, f64), Option<u64>)>> = [chart.places(run, poles) for run in runs]
+    let used = Vec.filled<bool>(poles.len(), !(chart is .Cone { .. }))
+    // How often the edges go round, with the face on their left. When they do, the face goes on to the end of the map.
+    let around: f64 = 0.0
+    let far: f64 = if runs.is_empty() { 0.0 } else { 1e300 }
+    let lo = (far, far)
+    let hi = (0.0 - far, 0.0 - far)
+    for r in 0..runs.len() {
+        for k in 0..runs[r].len() {
+            let (at, on) = spread[r][k]
+            if on is .Some(pole) { used[pole] = true } else {
+                let off = chart.at(at.0, at.1).sub(runs[r][k]).length()
+                if !(off < ENDS) { fail wrong("edge #${rims[bounds[r].edge].entity} is ${rounded(off)} mm off its surface, near ${spot(runs[r][k])}") }
+            }
+            lo = (lo.0.min(at.0), lo.1.min(at.1))
+            hi = (hi.0.max(at.0), hi.1.max(at.1))
+            if k > 0 && turns.0 > 0.0 { around += near_turn(at.0 - spread[r][k - 1].0.0, turns.0) / turns.0 }
+        }
+    }
+    if chart is .Cone { .. } && around < -0.5 { used[0] = true }
+    if chart.limits() is .Some((from, to)) {
+        lo = (lo.0.min(from.0), lo.1.min(from.1))
+        hi = (hi.0.max(to.0), hi.1.max(to.1))
+    }
+    if chart is .Cone { .. } && used[0] { lo.1 = 0.0 }
+    let (wide, high) = ((hi.0 - lo.0).max(1e-9), (hi.1 - lo.1).max(1e-9))
+    let step = ((if turns.0 > 0.0 { turns.0 } else { wide }) / WIDE.to_f64(), (if turns.1 > 0.0 { turns.1 } else { high }) / WIDE.to_f64())
+    let base = lo
+    let scale = chart.scale(((lo.0 + hi.0) * 0.5, (lo.1 + hi.1) * 0.5))
+    let shift = try_.to_i64() * 1234577
+    let us = lines(turns.0 > 0.0, poles, used, true, shift + 40503007)
+    let vs = lines(turns.1 > 0.0, poles, used, false, shift + 57885161)
+    let round_ = Uv { u: if turns.0 > 0.0 { WIDE } else { 0 }, v: if turns.1 > 0.0 { WIDE } else { 0 } }
+    let flat = Flat.grid(us, vs, round_, (step.0 * scale.0, step.1 * scale.1))
+    let grid = flat.places.len()
+    let ids = Vec.filled<Option<u64>>(grid, .None)
+    let beside = Vec.filled<Vec<u64>>(grid, [])
+    let known: Map<u64, u64> = Map.new()
+    let walls: Vec<(u64, u64)> = []
+    for r in 0..runs.len() {
+        let rim = rims[bounds[r].edge].ids.clone()
+        if bounds[r].forward != s.outward { rim.reverse() }
+        let last: Option<u64> = .None
+        for k in 0..rim.len() {
+            let (at, on) = spread[r][k]
+            let id = rim[k]
+            let v: Option<u64> = if on is .None { known.lookup(id) } else { .None }
+            if v is .None {
+                let p = Uv { u: ((at.0 - base.0) / step.0).round().to_i64(), v: ((at.1 - base.1) / step.1).round().to_i64() }
+                if on is .Some(pole) { if poles[pole].across_v { p.u = if poles[pole].high { WIDE } else { 0 } } else { p.v = if poles[pole].high { WIDE } else { 0 } } }
+                v = flat.point(p, last ?? 0)
+                let .Some(x) = v else { fail wrong("its edges go beyond its surface near ${spot(runs[r][k])}") }
+                while ids.len() < flat.places.len() {
+                    ids.push(.None)
+                    beside.push([])
+                }
+                if x < grid && on is .None { fail Trouble.Coarse }
+                if ids[x] is .Some(there) && there != id { fail wrong("two of its corners are in one place near ${spot(runs[r][k])}") }
+                ids[x] = .Some(id)
+                if on is .None { known.insert(id, x) }
+            }
+            let x = v ?? 0
+            for other in touching[id] { if other != me && !beside[x].contains(other) { beside[x].push(other) } }
+            if last is .Some(before_) && before_ != x { walls.push((before_, x)) }
+            last = .Some(x)
+        }
+    }
+    for (a, b) in walls {
+        let way = flat.way(a, b)
+        // Which way round it goes is only clear when it is well under half a turn.
+        if round_.u > 0 && way.u.abs() > WIDE * 2 / 5 || round_.v > 0 && way.v.abs() > WIDE * 2 / 5 { fail Trouble.Coarse }
+        flat.wall(a, b, true) catch { _ => fail Trouble.Coarse }
+    }
+    if !flat.fill() { fail wrong("its edges do not go round it all the same way") }
+    let out = Facing {
+        flat, chart, base, step, poles: [poles[k] for k in 0..poles.len() if used[k]], spots: [], ids, twin: [], beside, outward: s.outward,
+        curved: !(s.kind is .Plane { .. }), tolerance,
+    }
+    out.settle_points(grid, poles, used, runs, rims, bounds, s.outward)?
+    let all: Vec<u64> = [h for h in 0..out.flat.sides.len()]
+    out.flat.improve(move all)
+    if out.curved { out.refine()? }
+    out
+}
+
+fn rounded(x: f64) -> str {
+    let s = ""
+    s.push_f64(x, 4)
+    s
+}
+
+fn near_turn(d: f64, turn: f64) -> f64 { d - (d / turn).round() * turn }
+
+/// Whether a surface closes in itself, so that a face may be all of it.
+fn Chart.is_whole(c: Chart) -> bool {
+    let (u, v) = c.turns()
+    if c is .Plane { .. } | .Round { .. } | .Cone { .. } | .Ball { .. } { return false }
+    let ends: u64 = 0
+    for p in c.poles() { if p.across_v == (v > 0.0) { ends += 1 } }
+    u > 0.0 && v > 0.0 || (u > 0.0 || v > 0.0) && ends == 2
+}
+
+/// Where the grid has its lines in one direction: three for a full turn, otherwise one well beyond each end, or on it at a pole.
+priv fn lines(round_: bool, poles: Vec<Pole>, used: Vec<bool>, along_u: bool, shift: i64) -> Vec<i64> {
+    if round_ { return [shift, shift + WIDE / 3, shift + WIDE / 3 * 2] }
+    let (low, high) = (0 - EDGE - shift / 8, WIDE + EDGE + shift / 8)
+    for k in 0..poles.len() {
+        if !used[k] || poles[k].across_v != along_u { continue }
+        if poles[k].high { high = WIDE } else { low = 0 }
+    }
+    [low, high]
+}
+
+/// The place in space of every point so far, and which of them are one.
+fn Facing.settle_points(
+    mut f: Facing, grid: u64, poles: Vec<Pole>, used: Vec<bool>, runs: Vec<Vec<bw.solid.V3>>, rims: Vec<Rim>, bounds: Vec<Use>, outward: bool,
+) fails { Trouble } {
+    let place: Map<u64, bw.solid.V3> = Map.new()
+    for r in 0..runs.len() {
+        let n = runs[r].len()
+        for k in 0..n { place.insert(rims[bounds[r].edge].ids[if bounds[r].forward != outward { n - 1 - k } else { k }], runs[r][k]) }
+    }
+    for v in 0..f.flat.places.len() {
+        f.twin.push(v)
+        let at = f.flat.places[v]
+        let on: Option<u64> = .None
+        for k in 0..poles.len() {
+            let here = if poles[k].across_v { at.u } else { at.v }
+            if used[k] && here == (if poles[k].high { WIDE } else { 0 }) { on = .Some(k) }
+        }
+        if on is .Some(k) {
+            f.spots.push(poles[k].spot)
+            // All points of a pole are the first one, and that has the number if any has.
+            for w in 0..v {
+                let there = if poles[k].across_v { f.flat.places[w].u } else { f.flat.places[w].v }
+                if there == (if poles[k].high { WIDE } else { 0 }) {
+                    f.twin[v] = w
+                    if f.ids[v] is .Some(id) {
+                        f.ids[w] = .Some(id)
+                        f.spots[w] = place.lookup(id) ?? poles[k].spot
+                    }
+                    break
+                }
+            }
+        } else if f.ids[v] is .Some(id) {
+            f.spots.push(place.lookup(id) ?? bw.solid.ORIGIN)
+        } else {
+            f.spots.push(f.lift(at))
+        }
+    }
+    // The face must not reach the lines beyond the ends.
+    let some = false
+    for h in 0..f.flat.sides.len() {
+        if !f.flat.inside[h / 3] { continue }
+        some = true
+        let at = f.flat.places[f.flat.sides[h].from]
+        if f.flat.round.u == 0 && (at.u < 0 - EDGE / 2 || at.u > WIDE + EDGE / 2) || f.flat.round.v == 0 && (at.v < 0 - EDGE / 2 || at.v > WIDE + EDGE / 2) {
+            fail wrong("its edges do not enclose it: its surface goes on without end")
+        }
+    }
+    if !some { fail wrong("its edges enclose nothing") }
+}
+
+fn Facing.lift(f: Facing, at: Uv) -> bw.solid.V3 { f.chart.at(f.base.0 + at.u.to_f64() * f.step.0, f.base.1 + at.v.to_f64() * f.step.1) }
+
+/// How far the straight line between two points is off the surface, at the worst of a few places.
+fn Facing.sag(f: Facing, p: bw.solid.V3, q: bw.solid.V3, a: Uv, b: Uv) -> f64 {
+    let worst: f64 = 0.0
+    let long = q.sub(p)
+    let parts: u64 = f.chart.pieces_between((b.u - a.u).to_f64() * f.step.0, (b.v - a.v).to_f64() * f.step.1)
+    for k in 1..parts {
+        let t = k.to_f64() / parts.to_f64()
+        let (u, v) = (f.base.0 + (a.u.to_f64() + (b.u - a.u).to_f64() * t) * f.step.0, f.base.1 + (a.v.to_f64() + (b.v - a.v).to_f64() * t) * f.step.1)
+        let away = f.chart.at(u, v).sub(p)
+        let gap = away.sub(long.scale((away.dot(long) / long.dot(long).max(1e-300)).clamp(0.0, 1.0)))
+        // Along the surface it may run as it likes.
+        worst = worst.max(if f.chart.facing(u, v) is .Some(out) { gap.dot(out).abs() } else { gap.length() })
+    }
+    worst
+}
+
+/// Into how many parts to cut a line on the map to see all bends of the surface along it.
+fn Chart.pieces_between(c: Chart, du: f64, dv: f64) -> u64 {
+    let .Free(p) = c else { return 4 }
+    let (n, m) = ((p.us.len() - 1).to_f64(), (p.vs.len() - 1).to_f64())
+    let across = (du / (p.us[p.us.len() - 1] - p.us[0]) * n).abs() + (dv / (p.vs[p.vs.len() - 1] - p.vs[0]) * m).abs()
+    4 + bw.solid.least((2.0 * across).to_u64(), 60)
+}
+
+/// Puts in points until no side of a triangle is further off the surface than the tolerance.
+///
+/// A side between two points that border on the same other face is cut as well. Otherwise the triangle beyond it could lie flat
+/// on that face: a cap of a ball on the disc below it.
+fn Facing.refine(mut f: Facing) fails { Trouble } {
+    let todo: Vec<u64> = [t for t in 0..f.flat.inside.len()]
+    f.flat.changed.clear()
+    while !todo.is_empty() {
+        let t = todo.pop() ?? 0
+        if !f.flat.inside[t] { continue }
+        if f.flat.places.len() > CROWD { fail wrong("it needs more than $CROWD points at this tolerance") }
+        for h in 3 * t..3 * t + 3 {
+            if !f.needs_cut(h) || !f.cut(h) { continue }
+            break
+        }
+        if f.flat.changed.is_empty() && f.bulges(t) {
+            let (a, b, c) = (f.flat.sides[3 * t].at, f.flat.sides[3 * t + 1].at, f.flat.sides[3 * t + 2].at)
+            let p = Uv { u: a.u + (b.u - a.u + c.u - a.u) / 3, v: a.v + (b.v - a.v + c.v - a.v) / 3 }
+            if uv_side(a, b, p) > 0 && uv_side(b, c, p) > 0 && uv_side(c, a, p) > 0 { f.added(f.flat.split_triangle(t, p), p) }
+        }
+        for x in std.mem.take(mut f.flat.changed) { todo.push(x) }
+    }
+}
+
+fn Facing.needs_cut(f: Facing, h: u64) -> bool {
+    let (s, e) = (f.flat.sides[h], f.flat.sides[after(h)])
+    if s.wall != Wall.Open || s.twin is .None || f.twin[s.from] == f.twin[e.from] { return false }
+    for k in f.beside[s.from] { if f.beside[e.from].contains(k) { return true } }
+    let (a, b) = (f.straightened(s.from, s.at, e.at), f.straightened(e.from, e.at, s.at))
+    // Where the surface turns away this much, triangles could fold over each other, however small they are.
+    if !f.is_pole(s.from) && !f.is_pole(e.from) {
+        if f.facing_at(a) is .Some(one) && f.facing_at(b) is .Some(two) && one.dot(two) < 0.5 { return true }
+    }
+    f.sag(f.spots[s.from], f.spots[e.from], a, b) > f.tolerance
+}
+
+/// Which end of the map a point is at when that end is one place: across v or u.
+fn Facing.pole_at(f: Facing, v: u64) -> Option<Pole> {
+    let at = f.flat.places[v]
+    for p in f.poles { if (if p.across_v { at.u } else { at.v }) == (if p.high { WIDE } else { 0 }) { return .Some(p) } }
+    .None
+}
+
+fn Facing.is_pole(f: Facing, v: u64) -> bool { f.pole_at(v) is .Some(_) }
+
+/// Where a side ends on the map. A pole is everywhere along its end of the map, so it counts as straight across from `other`.
+fn Facing.straightened(f: Facing, v: u64, at: Uv, other: Uv) -> Uv {
+    let .Some(p) = f.pole_at(v) else { return at }
+    if p.across_v { Uv { u: at.u, v: other.v } } else { Uv { u: other.u, v: at.v } }
+}
+
+fn Facing.facing_at(f: Facing, at: Uv) -> Option<bw.solid.V3> { f.chart.facing(f.base.0 + at.u.to_f64() * f.step.0, f.base.1 + at.v.to_f64() * f.step.1) }
+
+/// Whether the surface stands off the middle of a triangle whose sides are all close enough.
+fn Facing.bulges(f: Facing, t: u64) -> bool {
+    if f.chart is .Round { .. } | .Cone { .. } { return false }
+    let (a, b, c) = (f.flat.sides[3 * t], f.flat.sides[3 * t + 1], f.flat.sides[3 * t + 2])
+    if f.is_pole(a.from) || f.is_pole(b.from) || f.is_pole(c.from) { return false }
+    let (p, q, r) = (f.spots[a.from], f.spots[b.from], f.spots[c.from])
+    let (u, v) = ((a.at.u + b.at.u + c.at.u).to_f64() / 3.0 * f.step.0 + f.base.0, (a.at.v + b.at.v + c.at.v).to_f64() / 3.0 * f.step.1 + f.base.1)
+    let .Some(out) = f.chart.facing(u, v) else { return false }
+    let across = q.sub(p).cross(r.sub(p))
+    if across.dot(out).abs() < 0.5 * across.length() { return false }
+    f.chart.at(u, v).sub(p).dot(across.unit()).abs() > 2.0 * f.tolerance
+}
+
+/// Puts a point in the middle of a side. False when the map has no room for one.
+fn Facing.cut(mut f: Facing, h: u64) -> bool {
+    let .Some(g) = f.flat.sides[h].twin else { return false }
+    let q = f.flat.around(h, g)
+    let p = q[0].middle(q[1])
+    if uv_side(q[0], p, q[2]) <= 0 || uv_side(p, q[1], q[2]) <= 0 || uv_side(q[0], q[3], p) <= 0 || uv_side(q[3], q[1], p) <= 0 { return false }
+    f.added(f.flat.split_side(h, p), p)
+    true
+}
+
+/// Records a new point and turns the sides around it.
+fn Facing.added(mut f: Facing, v: u64, p: Uv) {
+    f.spots.push(f.lift(p))
+    f.ids.push(.None)
+    f.twin.push(v)
+    f.beside.push([])
+    f.flat.improve_around(v)
+}

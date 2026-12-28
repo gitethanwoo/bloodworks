@@ -1,0 +1,346 @@
+/// Points, directions, curves and surfaces as the entries of a STEP file describe them.
+namespace bw.step
+
+/// What a number in the file means: millimetres per unit of length, radians per unit of angle.
+@derive(Copy, Eq)
+struct Units { mm: f64, rad: f64 }
+
+fn Listing.fault(l: Listing, id: u64, move message: str) -> ReadError {
+    let line = if l.place.lookup(id) is .Some(k) { l.entries[k].line } else { 0 }
+    ReadError { message, line, entity: .Some(id) }
+}
+
+/// The place of an entry in the list.
+fn Listing.seek(l: Listing, id: u64, by: u64) -> u64 fails { ReadError } {
+    let .Some(k) = l.place.lookup(id) else { fail l.fault(by, "it uses #$id, which is not in the file") }
+    k
+}
+
+/// What an entry is, or the first thing of several.
+fn Listing.name(l: Listing, id: u64) -> str { if l.place.lookup(id) is .Some(k) { l.entries[k].records[0].name.clone() } else { "nothing" } }
+
+/// Which of its records has this name.
+fn Listing.record(l: Listing, id: u64, name: str) -> Option<u64> {
+    let .Some(k) = l.place.lookup(id) else { return .None }
+    for r in 0..l.entries[k].records.len() { if l.entries[k].records[r].name == name { return .Some(r) } }
+    .None
+}
+
+fn Listing.is(l: Listing, id: u64, name: str) -> bool { l.record(id, name) is .Some(_) }
+
+/// Value `k` of record `r` of an entry.
+fn Listing.value(l: Listing, id: u64, k: u64, r: u64 = 0) -> Value fails { ReadError } {
+    let at = l.seek(id, id)?
+    let args = l.entries[at].records[r].args.view_of()
+    if k >= args.len() { fail l.fault(id, "${l.entries[at].records[r].name} has too few values") }
+    args[k].clone()
+}
+
+fn Listing.number(l: Listing, id: u64, k: u64, r: u64 = 0) -> f64 fails { ReadError } {
+    let v = l.value(id, k, r)?
+    plain_number(v) ?? { fail l.fault(id, "${l.name(id)}: value ${k + 1} should be a number") }
+}
+
+/// A number, bare or as `LENGTH_MEASURE(1.)`.
+fn plain_number(v: Value) -> Option<f64> {
+    match v {
+        .Number(x) => .Some(x)
+        .Typed { args, .. } => if args.len() == 1 && args[0] is .Number(x) { .Some(x) } else { .None }
+        _ => .None
+    }
+}
+
+fn Listing.count(l: Listing, id: u64, k: u64, r: u64 = 0) -> u64 fails { ReadError } {
+    let x = l.number(id, k, r)?
+    if !(x >= 0.0 && x <= 1e6 && x == x.floor()) { fail l.fault(id, "${l.name(id)}: value ${k + 1} should be a whole number") }
+    x.to_u64()
+}
+
+fn Listing.ref_(l: Listing, id: u64, k: u64, r: u64 = 0) -> u64 fails { ReadError } {
+    let v = l.value(id, k, r)?
+    let .Ref(to) = v else { fail l.fault(id, "${l.name(id)}: value ${k + 1} should name another entry") }
+    let _ = l.seek(to, id)?
+    to
+}
+
+fn Listing.optional(l: Listing, id: u64, k: u64) -> Option<u64> fails { ReadError } {
+    if l.value(id, k)? is .Ref(_) { .Some(l.ref_(id, k)?) } else { .None }
+}
+
+fn Listing.list(l: Listing, id: u64, k: u64, r: u64 = 0) -> Vec<Value> fails { ReadError } {
+    let v = l.value(id, k, r)?
+    let .List(out) = v else { fail l.fault(id, "${l.name(id)}: value ${k + 1} should be a list") }
+    out.clone()
+}
+
+fn Listing.numbers(l: Listing, id: u64, values: Vec<Value>) -> Vec<f64> fails { ReadError } {
+    let out: Vec<f64> = []
+    for v in values { out.push(plain_number(v) ?? { fail l.fault(id, "${l.name(id)}: a list of numbers has something else in it") }) }
+    out
+}
+
+fn Listing.refs(l: Listing, id: u64, values: Vec<Value>) -> Vec<u64> fails { ReadError } {
+    let out: Vec<u64> = []
+    for v in values {
+        let .Ref(to) = v else { fail l.fault(id, "${l.name(id)}: a list of entries has something else in it") }
+        let _ = l.seek(to, id)?
+        out.push(to)
+    }
+    out
+}
+
+fn Listing.flag(l: Listing, id: u64, k: u64) -> bool fails { ReadError } {
+    let v = l.value(id, k)?
+    if v is .Word(w) { if w == "T" || w == "TRUE" { return true } else if w == "F" || w == "FALSE" { return false } }
+    fail l.fault(id, "${l.name(id)}: value ${k + 1} should be .T. or .F.")
+}
+
+/// The name an entry gives itself, which many leave empty.
+fn Listing.label(l: Listing, id: u64) -> str {
+    let .Some(k) = l.place.lookup(id) else { return "" }
+    for r in l.entries[k].records {
+        if (l.entries[k].records.len() == 1 || r.name == "REPRESENTATION_ITEM") && !r.args.is_empty() {
+            if r.args[0] is .Text(t) { return if t == "NONE" { "" } else { t.trim() } }
+        }
+    }
+    ""
+}
+
+/// Makes sure that an entry is what is wanted there.
+fn Listing.want(l: Listing, id: u64, name: str) fails { ReadError } {
+    if !l.is(id, name) { fail l.fault(id, "this is a ${l.name(id)} where a $name should be") }
+}
+
+fn Listing.point(l: Listing, id: u64, u: Units) -> bw.solid.V3 fails { ReadError } {
+    l.want(id, "CARTESIAN_POINT")?
+    let p = l.triple(id)?.scale(u.mm)
+    // Further out, a micrometre is lost to rounding.
+    if !(p.length() < 1e7) { fail l.fault(id, "this point is more than 10 km away") }
+    p
+}
+
+fn Listing.triple(l: Listing, id: u64) -> bw.solid.V3 fails { ReadError } {
+    let x = l.numbers(id, l.list(id, 1)?)?
+    if x.len() != 3 { fail l.fault(id, "${l.name(id)}: there should be 3 coordinates, not ${x.len()}") }
+    bw.solid.v3(x[0], x[1], x[2])
+}
+
+fn Listing.direction(l: Listing, id: u64) -> bw.solid.V3 fails { ReadError } {
+    l.want(id, "DIRECTION")?
+    let d = l.triple(id)?
+    if !(d.length() > 1e-12) { fail l.fault(id, "this direction has no length") }
+    d.unit()
+}
+
+/// A place with three directions, all square to each other.
+@derive(Copy)
+struct Axes { x: bw.solid.V3, z: bw.solid.V3 }
+
+fn Axes.y(a: Axes) -> bw.solid.V3 { a.z.cross(a.x) }
+
+fn Listing.axes(l: Listing, id: u64, u: Units) -> (bw.solid.V3, Axes) fails { ReadError } {
+    l.want(id, "AXIS2_PLACEMENT_3D")?
+    let at = l.point(l.ref_(id, 1)?, u)?
+    let z = if l.optional(id, 2)? is .Some(d) { l.direction(d)? } else { bw.solid.V3.Z }
+    let x = if l.optional(id, 3)? is .Some(d) { l.direction(d)? } else { sideways(z) }
+    x = x.sub(z.scale(x.dot(z)))
+    if x.length() < 1e-9 { x = sideways(z) }
+    (at, Axes { x: x.unit(), z })
+}
+
+/// A length that has to be more than nothing.
+fn Listing.size(l: Listing, id: u64, k: u64, u: Units) -> f64 fails { ReadError } {
+    let x = l.number(id, k)? * u.mm
+    if !(x > 1e-9 && x < 1e7) { fail l.fault(id, "${l.name(id)}: value ${k + 1} is no usable radius") }
+    x
+}
+
+// -------------------------------------------------------------------------------------------------------------- curves
+
+/// A curve, and whether it runs the way its entry says. A curve cut out of another may run against it.
+fn Listing.track(l: Listing, id: u64, u: Units, deep: u64 = 0) -> (Track, bool) fails { ReadError } {
+    if deep > 8 { fail l.fault(id, "this curve is made of itself") }
+    let name = l.name(id)
+    if name == "LINE" {
+        let at = l.point(l.ref_(id, 1)?, u)?
+        let way = l.ref_(id, 2)?
+        l.want(way, "VECTOR")?
+        return (.Line { at, way: l.direction(l.ref_(way, 1)?)? }, true)
+    }
+    if name == "CIRCLE" || name == "ELLIPSE" {
+        let (centre, a) = l.axes(l.ref_(id, 1)?, u)?
+        let first = l.size(id, 2, u)?
+        let second = if name == "CIRCLE" { first } else { l.size(id, 3, u)? }
+        return (.Round { centre, x: a.x.scale(first), y: a.y().scale(second) }, true)
+    }
+    if name == "PARABOLA" {
+        let (tip, a) = l.axes(l.ref_(id, 1)?, u)?
+        let focal = l.size(id, 2, u)?
+        return (.Parabola { tip, x: a.x.scale(focal), y: a.y().scale(focal) }, true)
+    }
+    if name == "HYPERBOLA" {
+        let (centre, a) = l.axes(l.ref_(id, 1)?, u)?
+        return (.Hyperbola { centre, x: a.x.scale(l.size(id, 2, u)?), y: a.y().scale(l.size(id, 3, u)?) }, true)
+    }
+    // Curves that say more about themselves, such as where they run on each surface: the curve in space is enough.
+    if name == "SURFACE_CURVE" || name == "SEAM_CURVE" || name == "INTERSECTION_CURVE" { return l.track(l.ref_(id, 1)?, u, deep + 1)? }
+    if name == "TRIMMED_CURVE" {
+        let (c, ahead) = l.track(l.ref_(id, 1)?, u, deep + 1)?
+        return (c, ahead == l.flag(id, 4)?)
+    }
+    if l.is(id, "B_SPLINE_CURVE") || one_of(SPLINE_CURVES, name) {
+        let known = l.record(id, "B_SPLINE_CURVE")
+        // In an entry of several records, each has only the values of its own.
+        let (r, first) = if known is .Some(r) && l.record(id, "REPRESENTATION_ITEM") is .Some(_) { (r, 0u64) } else { (0u64, 1u64) }
+        let degree = l.count(id, first, r)?
+        let points = l.refs(id, l.list(id, first + 1, r)?)?
+        let along = l.knots(id, degree, points.len(), if l.record(id, "B_SPLINE_CURVE_WITH_KNOTS") is .Some(k) { .Some((k, if first == 0 { 0u64 } else { 6u64 }, if first == 0 { 1u64 } else { 7u64 })) } else { .None })?
+        let weights = if l.record(id, "RATIONAL_B_SPLINE_CURVE") is .Some(k) { l.weights(id, l.numbers(id, l.list(id, 0, k)?)?, points.len())? } else { Vec.filled<f64>(points.len(), 1.0) }
+        let net: Vec<Heavy> = []
+        for k in 0..points.len() { net.push(Heavy { p: l.point(points[k], u)?.scale(weights[k]), w: weights[k] }) }
+        return (.Free(Spline { along, net }), true)
+    }
+    if name == "POLYLINE" {
+        let points = l.refs(id, l.list(id, 1)?)?
+        let along = l.knots(id, 1, points.len(), .None)?
+        let net: Vec<Heavy> = []
+        for p in points { net.push(Heavy { p: l.point(p, u)?, w: 1.0 }) }
+        return (.Free(Spline { along, net }), true)
+    }
+    fail l.fault(id, "an edge on a $name, a kind of curve that is not supported")
+}
+
+fn one_of(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+const SPLINE_CURVES: [str; 5] = ["B_SPLINE_CURVE", "B_SPLINE_CURVE_WITH_KNOTS", "QUASI_UNIFORM_CURVE", "UNIFORM_CURVE", "BEZIER_CURVE"]
+const SPLINE_SURFACES: [str; 5] = ["B_SPLINE_SURFACE", "B_SPLINE_SURFACE_WITH_KNOTS", "QUASI_UNIFORM_SURFACE", "UNIFORM_SURFACE", "BEZIER_SURFACE"]
+
+fn Listing.weights(l: Listing, id: u64, w: Vec<f64>, count: u64) -> Vec<f64> fails { ReadError } {
+    if w.len() != count { fail l.fault(id, "there are $count control points but ${w.len()} weights") }
+    for x in w { if !(x > 1e-9 && x < 1e9) { fail l.fault(id, "a weight is not more than 0") } }
+    w.clone()
+}
+
+/// The joints of a spline: record, place of the counts and place of the knots when the file gives them. The kind says
+/// otherwise how they lie.
+fn Listing.knots(l: Listing, id: u64, degree: u64, points: u64, given: Option<(u64, u64, u64)>) -> Knots fails { ReadError } {
+    if degree < 1 || degree > 25 { fail l.fault(id, "a spline of degree $degree") }
+    if points <= degree { fail l.fault(id, "a spline of degree $degree with only $points control points") }
+    let knots: Vec<f64> = []
+    if given is .Some((r, counts_at, knots_at)) {
+        let counts = l.numbers(id, l.list(id, counts_at, r)?)?
+        let places = l.numbers(id, l.list(id, knots_at, r)?)?
+        if counts.len() != places.len() || counts.len() < 2 { fail l.fault(id, "a spline with ${places.len()} knots but ${counts.len()} counts") }
+        for k in 0..places.len() {
+            if k > 0 && !(places[k] > places[k - 1]) { fail l.fault(id, "the knots of a spline do not go up") }
+            let outer = k == 0 || k + 1 == places.len()
+            if !(counts[k] >= 1.0 && counts[k] <= (degree + 1).to_f64() && counts[k] == counts[k].floor()) { fail l.fault(id, "a knot counts ${counts[k]} times") }
+            if !outer && counts[k] > degree.to_f64() { fail l.fault(id, "a spline that is in two parts") }
+            for _ in 0..counts[k].to_u64() { knots.push(places[k]) }
+        }
+        if knots.len() != points + degree + 1 { fail l.fault(id, "a spline of degree $degree with $points control points needs ${points + degree + 1} knots, not ${knots.len()}") }
+    } else if l.is(id, "UNIFORM_CURVE") || l.is(id, "UNIFORM_SURFACE") {
+        for k in 0..points + degree + 1 { knots.push(k.to_f64() - degree.to_f64()) }
+    } else if l.is(id, "BEZIER_CURVE") || l.is(id, "BEZIER_SURFACE") {
+        if (points - 1) % degree != 0 { fail l.fault(id, "$points control points do not make whole pieces of degree $degree") }
+        knots.push(0.0)
+        for k in 0..(points - 1) / degree + 1 { for _ in 0..degree { knots.push(k.to_f64()) } }
+        knots.push(((points - 1) / degree).to_f64())
+    } else {
+        // Even steps, with the ends on the first and last point.
+        let steps = points - degree
+        for k in 0..points + degree + 1 { knots.push(if k <= degree { 0.0 } else if k >= points { steps.to_f64() } else { (k - degree).to_f64() }) }
+    }
+    let out = Knots { degree, knots }
+    let (lo, hi) = out.ends()
+    if !(hi > lo) { fail l.fault(id, "a spline without length") }
+    out
+}
+
+// ------------------------------------------------------------------------------------------------------------ surfaces
+
+/// A surface, and whether the engine takes it to face the way the file does.
+fn Listing.surface(l: Listing, id: u64, u: Units, face: u64) -> (bw.solid.SurfaceKind, Option<bw.solid.Patch>, bool) fails { ReadError } {
+    let name = l.name(id)
+    if name == "PLANE" {
+        let (at, a) = l.axes(l.ref_(id, 1)?, u)?
+        return (.Plane { normal: a.z, offset: a.z.dot(at) }, .None, true)
+    }
+    if name == "CYLINDRICAL_SURFACE" {
+        let (origin, a) = l.axes(l.ref_(id, 1)?, u)?
+        return (.Cylinder { origin, axis: a.z, radius: l.size(id, 2, u)? }, .None, true)
+    }
+    if name == "CONICAL_SURFACE" {
+        let (at, a) = l.axes(l.ref_(id, 1)?, u)?
+        let radius = l.number(id, 2)? * u.mm
+        let angle = l.number(id, 3)? * u.rad
+        if !(radius >= 0.0 && radius < 1e7) { fail l.fault(id, "a cone with an impossible radius") }
+        if !(angle.abs() > 1e-9 && angle.abs() < std.f64.PI * 0.5 - 1e-9) { fail l.fault(id, "a cone with an impossible angle") }
+        let slope = angle.abs().tan()
+        let axis = if angle < 0.0 { a.z.scale(-1.0) } else { a.z }
+        return (.Cone { apex: at.sub(axis.scale(radius / slope)), axis, slope }, .None, true)
+    }
+    if name == "SPHERICAL_SURFACE" {
+        let (centre, _) = l.axes(l.ref_(id, 1)?, u)?
+        return (.Sphere { centre, radius: l.size(id, 2, u)? }, .None, true)
+    }
+    if name == "TOROIDAL_SURFACE" {
+        let (centre, a) = l.axes(l.ref_(id, 1)?, u)?
+        let (big, small) = (l.size(id, 2, u)?, l.size(id, 3, u)?)
+        if small >= big { fail l.fault(face, "it lies on a TOROIDAL_SURFACE that passes through itself, which is not supported") }
+        return (.Torus { centre, spin: a.z.scale(big), radius: small }, .None, true)
+    }
+    if !l.is(id, "B_SPLINE_SURFACE") && !one_of(SPLINE_SURFACES, name) { fail l.fault(face, "it lies on a $name, a kind of surface that is not supported") }
+    let s = l.sheeting(id, u)?
+    if s.weighted {
+        if s.plain() is .Some((kind, same)) { return (kind, .None, same) }
+    }
+    let patch = s.patch() catch {
+        SheetFault.Crease => fail l.fault(face, "it lies on a spline surface with a sharp crease inside, which is not supported")
+        SheetFault.Rough => fail l.fault(face, "its spline surface cannot be followed within $FIT mm by $PIECES pieces")
+    }
+    (.Free, .Some(patch), true)
+}
+
+fn Listing.sheeting(l: Listing, id: u64, u: Units) -> Sheeting fails { ReadError } {
+    let known = l.record(id, "B_SPLINE_SURFACE")
+    let several = l.record(id, "REPRESENTATION_ITEM") is .Some(_)
+    let (r, first) = if known is .Some(r) && several { (r, 0u64) } else { (0u64, 1u64) }
+    let (degree_u, degree_v) = (l.count(id, first, r)?, l.count(id, first + 1, r)?)
+    let rows: Vec<Vec<u64>> = []
+    for row in l.list(id, first + 2, r)? {
+        let .List(values) = row else { fail l.fault(id, "${l.name(id)}: the control points should be a list of lists") }
+        rows.push(l.refs(id, values)?)
+        if rows[rows.len() - 1].len() != rows[0].len() { fail l.fault(id, "the rows of control points are not all as long") }
+    }
+    if rows.is_empty() { fail l.fault(id, "a spline surface without control points") }
+    let wide = rows[0].len()
+    let given = l.record(id, "B_SPLINE_SURFACE_WITH_KNOTS")
+    let base: u64 = if several { 0 } else { 8 }
+    let along_u = l.knots(id, degree_u, rows.len(), if given is .Some(k) { .Some((k, base, base + 2)) } else { .None })?
+    let along_v = l.knots(id, degree_v, wide, if given is .Some(k) { .Some((k, base + 1, base + 3)) } else { .None })?
+    let weights: Vec<f64> = []
+    if l.record(id, "RATIONAL_B_SPLINE_SURFACE") is .Some(k) {
+        for row in l.list(id, 0, k)? {
+            let .List(values) = row else { fail l.fault(id, "the weights should be a list of lists") }
+            for w in l.numbers(id, values)? { weights.push(w) }
+        }
+        weights = l.weights(id, weights, rows.len() * wide)?
+    } else {
+        weights = Vec.filled<f64>(rows.len() * wide, 1.0)
+    }
+    let weighted = false
+    for w in weights { if (w - weights[0]).abs() > 1e-12 * weights[0] { weighted = true } }
+    let net: Vec<Heavy> = []
+    for i in 0..rows.len() {
+        for j in 0..wide {
+            // Weights that are all the same are none.
+            let w = if weighted { weights[i * wide + j] } else { 1.0 }
+            net.push(Heavy { p: l.point(rows[i][j], u)?.scale(w), w })
+        }
+    }
+    Sheeting { u: along_u, v: along_v, net, weighted }
+}
