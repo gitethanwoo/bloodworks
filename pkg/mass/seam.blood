@@ -1,0 +1,200 @@
+/// Sums along one edge, for the faces on both sides of it at once.
+///
+/// The curve that a solid keeps for an edge may stray 1e-5 mm from the surfaces, which would show in the seventh digit. So every
+/// place on it is first moved to where the two surfaces really cross. Where they only touch there is no such place: there the
+/// curve is used as it is, the thin gap between its two footprints is added up as well, and what it leaves open counts as doubt.
+namespace bw.mass
+
+/// An edge with the surface on its left, for which it runs forwards, and the one on its right.
+struct Seam { course: Course, left: u64, right: u64, edge: u64 }
+
+/// What one face gets from an edge, walked forwards. `turns` are the places where the angle was counted afresh: by how many whole
+/// turns it jumped there, and at which y.
+struct Side { sum: [f64; 12], doubt: [f64; 4], first: Place, last: Place, turns: Vec<(f64, f64)>, begun: bool }
+
+/// Both sides of an edge and the gap between them. `gap_doubt` is what the gap leaves open.
+struct Run { left: Side, right: Side, gap: [f64; 12], gap_doubt: [f64; 4], stretches: u64, edge: u64 }
+
+/// Two surfaces that cross at an angle with a smaller sine than this are taken to touch.
+const SHALLOW: f64 = 1e-3
+
+/// The furthest that a place may move onto both surfaces, in mm.
+const REACH: f64 = 0.02
+
+/// A stretch is halved at most this often. That is enough to get past a pole.
+const DEEPEST: u64 = 34
+
+/// The places of one stretch: both ends and the 15 between.
+struct Row { p: Vec<bw.solid.V3>, d: Vec<bw.solid.V3>, left: Vec<Place>, right: Vec<Place>, crossed: bool, angle: f64 }
+
+fn Side.new() -> Side { Side { sum: [0.0; 12], doubt: [0.0; 4], first: NOWHERE, last: NOWHERE, turns: [], begun: false } }
+
+/// Adds up the whole edge. `most` is how much doubt one stretch may have; without it, stretches are only halved where the angle
+/// would be lost.
+fn Seam.run(e: Seam, skins: Vec<Skin>, size: f64, most: Option<[f64; 4]>) -> Run fails { bw.solid.Error } {
+    let out = Run { left: Side.new(), right: Side.new(), gap: [0.0; 12], gap_doubt: [0.0; 4], stretches: 0, edge: e.edge }
+    let from = e.course.at(0.0, 0).p
+    let near = (skins[e.left].found(from), skins[e.right].found(from))
+    for span in 0..e.course.spans { near = e.stretch(skins, size, most, span, 0.0, 1.0, 0, near, mut out)? }
+    out
+}
+
+/// Adds up from fraction `f0` to `f1` of a span, and hands back the places where it ends.
+fn Seam.stretch(e: Seam, skins: Vec<Skin>, size: f64, most: Option<[f64; 4]>, span: u64, f0: f64, f1: f64, depth: u64, near: (Place, Place), mut out: Run) -> (Place, Place) fails { bw.solid.Error } {
+    let a: view Skin = skins[e.left]
+    let b: view Skin = skins[e.right]
+    let crossed = e.row(a, b, size, span, f0, f1, near, true)
+    let row = if crossed is .Some(_) { crossed } else { e.row(a, b, size, span, f0, f1, near, false) }
+    let .Some(r) = row else { return near }
+    let lost = turns_fast(a, r.left) || turns_fast(b, r.right)
+    let (one, one_doubt) = a.along(r.left, r, f1 - f0)
+    let (other, other_doubt) = b.along(r.right, r, f1 - f0)
+    let coarse = if most is .Some(m) {
+        let over = false
+        for k in 0..4 { if one_doubt[k] > m[k] || other_doubt[k] > m[k] { over = true } }
+        over
+    } else { false }
+    if (lost && depth < DEEPEST) || (coarse && depth < DEEPEST / 2) {
+        let half = 0.5 * (f0 + f1)
+        let next = e.stretch(skins, size, most, span, f0, half, depth + 1, near, mut out)?
+        return e.stretch(skins, size, most, span, half, f1, depth + 1, next, mut out)?
+    }
+    for p in 0..17 {
+        for off in [r.left[p].off, r.right[p].off] {
+            if off.abs() > 20.0 * bw.step.FIT { fail bw.solid.Error.Stuck { message: "an edge is ${text(off.abs())} mm off a surface that it belongs to, near ${spot_text(r.p[p])} from the middle of the part" } }
+        }
+    }
+    out.left.take(a, one, one_doubt, r.left[0], r.left[16])
+    out.right.take(b, other, other_doubt, r.right[0], r.right[16])
+    if !r.crossed { out.add_gap(a, b, r, f1 - f0, size) }
+    out.stretches += 1
+    (r.left[16], r.right[16])
+}
+
+fn text(x: f64) -> str {
+    let out = ""
+    out.push_f64(x, 6)
+    out
+}
+
+fn spot_text(p: bw.solid.V3) -> str { "(${text(p.x)}, ${text(p.y)}, ${text(p.z)})" }
+
+/// Reads the places of a stretch. With `cross`, each is moved to where both surfaces cross, and there is no answer when they
+/// only touch at one of them.
+fn Seam.row(e: Seam, a: Skin, b: Skin, size: f64, span: u64, f0: f64, f1: f64, near: (Place, Place), cross: bool) -> Option<Row> {
+    let out = Row { p: [], d: [], left: [], right: [], crossed: cross, angle: 1.0 }
+    let (one, other) = near
+    for k in 0..17 {
+        let part = if k == 0 { 0.0 } else if k == 16 { 1.0 } else { 0.5 * (1.0 + PLACES[k - 1]) }
+        let m = e.course.at(f0 + (f1 - f0) * part, span)
+        one = a.place(m.p, one)
+        other = b.place(m.p, other)
+        let (p, d) = (m.p, m.d)
+        if cross {
+            let speed = m.d.length()
+            if !(speed > 0.0) { return .None }
+            let t = m.d.scale(1.0 / speed)
+            let enough = 4e-16 * size
+            for _ in 0..12 {
+                let (n, o) = (one.way, other.way)
+                let both = n.cross(o)
+                let det = both.dot(t)
+                if det.abs() < SHALLOW { return .None }
+                let step = o.cross(t).scale(0.0 - one.off).add(t.cross(n).scale(0.0 - other.off)).add(both.scale(0.0 - t.dot(p.sub(m.p)))).scale(1.0 / det)
+                if step.length() <= enough { break }
+                let before = one.off.abs() + other.off.abs()
+                let next = p.add(step)
+                if next.sub(m.p).length() > REACH { return .None }
+                let (n1, n2) = (a.place(next, one), b.place(next, other))
+                // Down to rounding, another step no longer helps.
+                if n1.off.abs() + n2.off.abs() >= before && before < 1e-12 * size { break }
+                p = next
+                one = n1
+                other = n2
+            }
+            if one.off.abs() + other.off.abs() > 1e-10 * size { return .None }
+            let both = one.way.cross(other.way)
+            let det = both.dot(t)
+            if det.abs() < SHALLOW { return .None }
+            // Along the crossing, as fast as the plane square to the curve comes along.
+            d = both.scale((speed - m.dd.dot(p.sub(m.p)) / speed) / det)
+        } else { out.angle = out.angle.min(one.way.cross(other.way).length()) }
+        out.p.push(p)
+        out.d.push(d)
+        out.left.push(one)
+        out.right.push(other)
+    }
+    // Where the map ends in a point, the angle is that of the way in.
+    for (end, beside_it) in [(0u64, 1u64), (16u64, 15u64)] {
+        if a.is_tip(out.left[end]) { out.left[end].x = out.left[beside_it].x }
+        if b.is_tip(out.right[end]) { out.right[end].x = out.right[beside_it].x }
+    }
+    .Some(out)
+}
+
+/// Whether the angle about the axis changes so fast that whole turns could be missed.
+fn turns_fast(k: Skin, at: Vec<Place>) -> bool {
+    let .Some(turn) = k.x_turn else { return false }
+    for m in 1..17 { if (at[m].x - at[m - 1].x).abs() > 0.125 * turn { return true } }
+    false
+}
+
+/// Sums the strips beside a stretch, and tells how far a coarser sum differs.
+fn Skin.along(k: Skin, at: Vec<Place>, r: Row, wide: f64) -> ([f64; 12], [f64; 4]) {
+    let (fine, coarse): ([f64; 12], [f64; 12]) = ([0.0; 12], [0.0; 12])
+    for q in 0..15 {
+        let place = at[q + 1]
+        let step = k.climb(r.p[q + 1], place, r.d[q + 1]) * 0.5 * wide
+        if step == 0.0 { continue }
+        let s = k.strip(place.x, place.y)
+        add_to(mut fine, s, step * FINE[q])
+        if COARSE[q] > 0.0 { add_to(mut coarse, s, step * COARSE[q]) }
+    }
+    let doubt = apart(fine, coarse)
+    doubt[0] = (fine[0] - coarse[0]).abs()
+    (fine, doubt)
+}
+
+/// Whole turns and steps in y from one place to the next, which are the same point.
+fn Skin.jump(k: Skin, from: Place, to: Place) -> (f64, f64) {
+    let turns = if k.x_turn is .Some(t) { ((from.x - to.x) / t).round() } else { 0.0 }
+    let step = to.y - from.y
+    if k.y_turn is .Some(t) { step -= t * (step / t).round() }
+    (turns, step)
+}
+
+fn Side.take(mut s: Side, k: Skin, sum: [f64; 12], doubt: [f64; 4], from: Place, to: Place) {
+    if !s.begun { s.first = from } else {
+        let (turns, step) = k.jump(s.last, from)
+        if turns != 0.0 { s.turns.push((turns, from.y)) }
+        if step != 0.0 { add_to(mut s.sum, k.bridge(s.last.x, s.last.y, s.last.y + step), 1.0) }
+    }
+    add_to(mut s.sum, sum, 1.0)
+    for m in 0..4 { s.doubt[m] += doubt[m] }
+    s.last = to
+    s.begun = true
+}
+
+/// The ruled strip from the footprint of the edge on one surface to that on the other.
+fn Run.add_gap(mut out: Run, a: Skin, b: Skin, r: Row, wide: f64, size: f64) {
+    let (widest, long): (f64, f64) = (0.0, 0.0)
+    for q in 0..15 {
+        let p = r.p[q + 1]
+        let over = b.foot(p, r.right[q + 1]).sub(a.foot(p, r.left[q + 1]))
+        let n = over.cross(r.d[q + 1]).scale(0.5 * wide * FINE[q])
+        widest = widest.max(over.length())
+        long += r.d[q + 1].length() * 0.5 * wide * FINE[q]
+        let cone = p.dot(n)
+        let part: [f64; 12] = [
+            0.0, cone / 3.0, cone * p.x / 4.0, cone * p.y / 4.0, cone * p.z / 4.0, cone * p.x * p.x / 5.0, cone * p.y * p.y / 5.0, cone * p.z * p.z / 5.0
+            cone * p.x * p.y / 5.0, cone * p.y * p.z / 5.0, cone * p.z * p.x / 5.0, 0.0
+        ]
+        add_to(mut out.gap, part, 1.0)
+    }
+    if widest <= 1e-14 * size { return }
+    // How far to the side the true line of contact may be: where the surfaces cross at this angle, or part as slowly as rounds of
+    // the size of the part do.
+    let aside = (widest / r.angle.max(1e-9)).min((2.0 * widest * size).sqrt())
+    let volume = widest * aside * long
+    for (k, much) in [(0u64, (widest + aside * r.angle) * long), (1u64, volume), (2u64, volume * size), (3u64, volume * size * size)] { out.gap_doubt[k] += much }
+}
