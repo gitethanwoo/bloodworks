@@ -4,7 +4,7 @@ A pure Blood workspace. Limits on size, layout, privacy and slow code are checks
 
 ## Before work is done
 
-`scripts/gate.sh` must exit 0. While working, run only what you changed: `blood check` and `blood test -k WORD`.
+`scripts/gate.sh` must exit 0. While working, run only what you changed: `blood check` and `blood test --release -k WORD`.
 
 For CLI or oracle changes, also run:
 
