@@ -1,0 +1,155 @@
+/// Parts from the library (app/library) that were put into a design. Each is mated to a face by the name of that face, so it goes along
+/// when the design changes: into a hole along its axis, or flat onto a plane.
+///
+/// A library part has its seat at the origin and rises along z out of what it is put on: a cap screw has its head above z = 0.
+namespace bw.show
+
+/// What the viewer hands to the program of a design. `step` is the part. `onto`, `face` and `nth` name the face it is mated to: the `nth`
+/// of that name on that part. `out` is the way it rises there, and `at` where it was put down.
+@derive(std.Json)
+pub struct Placed {
+    pub name: str, pub step: str, pub colour: Vec<f64>, pub finish: str, pub onto: str, pub face: str, pub nth: u64, pub out: Vec<f64>, pub at: Vec<f64>
+    pub fit: Fit = Fit {}
+}
+
+/// What a part fits, in mm. It goes into holes from `least` on that are narrower than `wide`, or of the size `tap` that its thread is cut
+/// into, and onto shafts up to `bore`. 0 is no limit, no thread and no bore. It reaches from `low` to `high` along z.
+@derive(std.Json)
+pub struct Fit { pub least: f64 = 0.0, pub tap: f64 = 0.0, pub wide: f64 = 0.0, pub bore: f64 = 0.0, pub low: f64 = 0.0, pub high: f64 = 0.0 }
+
+/// How far off a size may be, for the last digits of a file.
+const NEAR: f64 = 0.01
+/// How far a drilled hole may be off the size for a thread.
+const TAP_OFF: f64 = 0.1
+
+/// Why it does not go into a hole of this diameter, or an empty text.
+pub fn Fit.into_hole(f: Fit, across: f64) -> str {
+    if f.tap > 0.0 && (across - f.tap).abs() <= TAP_OFF { return "" }
+    if across < f.least - NEAR { "a hole of ${std.text.fmt_f64_fixed(across, 2)} mm is too small, it needs ${std.text.fmt_f64_fixed(f.least, 2)} mm" } else if f.wide > 0.0 && across > f.wide - NEAR {
+        "it would fall through a hole of ${std.text.fmt_f64_fixed(across, 2)} mm"
+    } else { "" }
+}
+
+/// The same for a shaft.
+pub fn Fit.onto_shaft(f: Fit, across: f64) -> str {
+    if f.bore == 0.0 { "it has no bore for a shaft" } else if across > f.bore + NEAR { "a shaft of ${std.text.fmt_f64_fixed(across, 2)} mm is too thick for its bore of ${std.text.fmt_f64_fixed(f.bore, 2)} mm" } else { "" }
+}
+
+/// The same for a flat face. A screw is not driven into solid material.
+pub fn Fit.onto_flat(f: Fit) -> str { if f.least > 0.0 && f.bore == 0.0 { "it needs a hole" } else { "" } }
+
+/// A design with its library parts. `astray` says which of them are not seated and why; those stay where they were last put.
+pub struct Filled { pub pieces: Vec<Piece>, pub astray: Vec<str>, pub added: Vec<str> }
+
+/// Where a library part sits, and the way it rises from there.
+@derive(Copy)
+pub struct Seat { pub at: bw.solid.V3, pub out: bw.solid.V3 }
+
+fn vec_of(x: Vec<f64>) -> Option<bw.solid.V3> { if x.len() == 3 { .Some(bw.solid.v3(x[0], x[1], x[2])) } else { .None } }
+
+/// The seat on one face as it is now, or why there is none.
+fn seat_on(s: bw.solid.Solid, b: bw.step.Brep, p: Placed, last: Seat) -> Result<Seat, str> {
+    let named = [k for k in 0..b.faces.len() if b.faces[k].surface.name == p.face]
+    if p.nth >= named.len() { return .Err("${p.onto} has no face \"${p.face}\" any more") }
+    let f = b.faces[named[p.nth]]
+    match f.surface.kind {
+        .Plane { normal, offset } => {
+            let why = p.fit.onto_flat()
+            if why != "" { return .Err(why) }
+            let n = normal.unit()
+            let out: bw.solid.V3 = bw.solid.ORIGIN
+            for t in f.facets {
+                let c = s.tris[t]
+                out = out.add(s.verts[c.b].sub(s.verts[c.a]).cross(s.verts[c.c].sub(s.verts[c.a])))
+            }
+            let way = if out.dot(n) < 0.0 { n.scale(-1.0) } else { n }
+            .Ok(Seat { at: last.at.sub(n.scale(last.at.dot(n) - offset / normal.length())).sub(way.scale(p.fit.low)), out: way })
+        }
+        .Cylinder { origin, axis, .. } | .Cone { apex: origin, axis, .. } => {
+            let way = if axis.dot(last.out) < 0.0 { axis.unit().scale(-1.0) } else { axis.unit() }
+            let (high, inward): (f64, f64) = (-1e300, 0.0)
+            for t in f.facets {
+                let c = s.tris[t]
+                for v in [c.a, c.b, c.c] { high = high.max(s.verts[v].sub(origin).dot(way)) }
+                let from = s.verts[c.a].sub(origin)
+                inward -= s.verts[c.b].sub(s.verts[c.a]).cross(s.verts[c.c].sub(s.verts[c.a])).dot(from.sub(way.scale(from.dot(way))))
+            }
+            let rim = origin.add(way.scale(high))
+            // On a shaft it ends flush with the shaft; on a hole it bears on the rim.
+            let (why, back): (str, f64) = if inward < 0.0 {
+                (if f.surface.kind is .Cylinder { radius, .. } { p.fit.onto_shaft(2.0 * radius) } else { "it does not go onto a cone" }, p.fit.high)
+            } else { (if f.surface.kind is .Cylinder { radius, .. } { p.fit.into_hole(2.0 * radius) } else { "" }, 0.0) }
+            if why != "" { .Err(why) } else { .Ok(Seat { at: rim.sub(way.scale(back)), out: way }) }
+        }
+        _ => .Err("\"${p.face}\" is neither flat nor round")
+    }
+}
+
+/// Turned the short way from z to `out`, then moved to the seat.
+pub fn Seat.put(t: Seat, s: bw.solid.Solid) -> bw.solid.Solid fails { bw.solid.Error } {
+    let out = t.out.unit()
+    let side = bw.solid.V3.Z.cross(out)
+    let turned = if side.length() < 1e-9 {
+        if out.z > 0.0 { s } else { s.rotated(degrees: 180.0, axis: bw.solid.V3.X)? }
+    } else { s.rotated(degrees: side.length().atan2(out.z) * DEGREES, axis: side)? }
+    turned.moved(t.at)?
+}
+
+/// The other way round: a part of a design, brought to where a library part has its seat.
+pub fn Seat.taken(t: Seat, s: bw.solid.Solid) -> bw.solid.Solid fails { bw.solid.Error } {
+    let out = t.out.unit()
+    let side = bw.solid.V3.Z.cross(out)
+    let home = s.moved(t.at.scale(-1.0))?
+    if side.length() < 1e-9 {
+        if out.z > 0.0 { home } else { home.rotated(degrees: -180.0, axis: bw.solid.V3.X)? }
+    } else { home.rotated(degrees: -(side.length().atan2(out.z) * DEGREES), axis: side)? }
+}
+
+/// Adds the parts that `text` lists, a JSON list of `Placed`, one after the other: a screw can go through a washer that came before it.
+pub fn filled(pieces: Vec<Piece>, text: str) -> Filled needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let out = Filled { pieces: pieces.clone(), astray: [], added: [] }
+    let list = std.json.decode<Vec<Placed>>(text) catch { std.json.Bad { .. } => fail bw.solid.Error.BadInput { message: "the list of library parts is not JSON" } }
+    let traced: Map<str, bw.step.Brep> = Map.new()
+    let same: Map<str, bw.solid.Solid> = Map.new()
+    for p in list {
+        let (.Some(at), .Some(way)) = (vec_of(p.at), vec_of(p.out)) else { fail bw.solid.Error.BadInput { message: "${p.name} has no place" } }
+        if way.length() < 1e-9 || p.colour.len() != 3 { fail bw.solid.Error.BadInput { message: "${p.name} has no direction or no colour" } }
+        if !same.contains(p.step) {
+            let got = bw.step.read(p.step) catch { bw.step.ReadError { message, .. } => fail bw.solid.Error.BadInput { message: "${p.name}: $message" } }
+            if got.parts.len() != 1 { fail bw.solid.Error.BadInput { message: "${p.name} is ${got.parts.len()} parts, not one" } }
+            same.insert(p.step.clone(), got.parts[0].solid.clone())
+        }
+        let last = Seat { at, out: way.unit() }
+        let seat: Result<Seat, str> = .Err("there is no part \"${p.onto}\" any more")
+        for q in out.pieces {
+            if q.name != p.onto { continue }
+            if !traced.contains(q.name) { if (try bw.step.trace(q.solid)) is .Ok(b) { traced.insert(q.name.clone(), b) } }
+            if (try traced.get(q.name)) is .Ok(b) { seat = seat_on(q.solid, b, p, last) }
+            break
+        }
+        let to = match seat {
+            .Ok(found) => found
+            .Err(why) => {
+                out.astray.push("${p.name}: $why")
+                last
+            }
+        }
+        let .Ok(solid) = (try same.get(p.step)) else { continue }
+        out.added.push(p.name.clone())
+        out.pieces.push(Piece {
+            name: p.name.clone(), solid: to.put(solid)?, colour: (p.colour[0], p.colour[1], p.colour[2]), way: .Some(to.out.scale(-1.0)), finish: p.finish.clone()
+        })
+    }
+    out
+}
+
+/// The design, or only the part called `only`, as a STEP file.
+pub fn step_of(title: str, pieces: Vec<Piece>, only: Option<str> = .None) -> str needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let items: Vec<bw.step.Item> = []
+    for p in pieces {
+        if only is .Some(name) && p.name != name { continue }
+        items.push(bw.step.Item { name: p.name.clone(), solid: bw.step.trace(p.solid)?, colour: .Some(p.colour) })
+    }
+    if items.is_empty() { fail bw.solid.Error.BadInput { message: "there is no such part" } }
+    if only is .Some(name) { items[0].solid.step(name) } else { bw.step.assembly(title, items) }
+}
