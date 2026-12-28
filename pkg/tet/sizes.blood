@@ -1,0 +1,180 @@
+/// How long edges may be, place by place: shorter on tight curves, in thin walls and on narrow faces, and never changing
+/// abruptly from one place to the next.
+namespace bw.tet
+
+/// How fast sizes may grow with distance.
+const GROWTH: f64 = 0.35
+
+/// A place where the part is thinner than the finest edge allowed.
+@derive(Copy)
+struct Thin { face: u32, at: bw.solid.V3, wall: f64 }
+
+/// The edge length for a radius: each edge turns by at most `turn`. A surface that curves both ways loses twice as much
+/// volume to its flats, so its edges are shorter.
+fn Shape.round_size(s: Shape, r: (f64, bool)) -> f64 { r.0 * s.turn * (if r.1 { 0.64 } else { 1.0 }) }
+
+fn Sheet.limit(mut s: Sheet, leaf: u64, size: f64) {
+    for v in s.leaves[leaf].v { s.sizes[v.to_u64()] = s.sizes[v.to_u64()].min(size) }
+}
+
+/// Sizes from the wanted one and from how curved the surfaces are.
+fn Sheet.size_curves(mut s: Sheet, shape: Shape, size: f64) {
+    s.sizes = Vec.filled<f64>(s.points.len(), size)
+    for i in 0..s.leaves.len() {
+        let l = s.leaves[i]
+        let face = s.face[i]
+        for v in l.v {
+            if shape.radius_at(face, s.at(v)) is .Some(r) { s.sizes[v.to_u64()] = s.sizes[v.to_u64()].min(shape.round_size(r).max(shape.finest)) }
+        }
+        if !(shape.kinds[face.to_u64()] is .Free) { continue }
+        let n = s.cross(l.v[0], l.v[1], l.v[2])
+        for k in 0u64..3 {
+            if l.crease[k] is .Some(_) || l.next[k].to_u64() < i { continue }
+            let m = s.leaves[l.next[k].to_u64()]
+            let o = s.cross(m.v[0], m.v[1], m.v[2])
+            let bend = n.unit().cross(o.unit()).length()
+            let edge = s.gap(l.v[AFTER[k]], l.v[BEFORE[k]])
+            if bend < 0.01 || edge == 0.0 { continue }
+            let radius = (n.length() + o.length()) / edge * 0.5 / bend
+            let fit = shape.round_size((radius, true)).max(shape.finest)
+            s.limit(i, fit)
+            s.limit(l.next[k].to_u64(), fit)
+        }
+    }
+    s.grade()
+}
+
+/// Sizes from walls, gaps and narrow faces. Returns the places too thin for the finest size.
+fn Sheet.size_walls(mut s: Sheet, shape: Shape) -> Vec<Thin> {
+    let thin: Vec<Thin> = []
+    let reach: f64 = 0.0
+    for h in s.sizes { reach = reach.max(h) }
+    let tips = s.tips()
+    let borders: Vec<Vec<Border>> = []
+    for _ in shape.kinds { borders.push([]) }
+    for i in 0..s.leaves.len() {
+        if !s.live[i] { continue }
+        let l = s.leaves[i]
+        let n = s.cross(l.v[0], l.v[1], l.v[2]).unit()
+        if n.length() == 0.0 { continue }
+        let mid = s.at(l.v[0]).add(s.at(l.v[1])).add(s.at(l.v[2])).scale(1.0 / 3.0)
+        if shape.all.first_hit(mid, n.scale(-1.0), reach, false) is .Some(hit) {
+            // Two faces that lean towards each other and meet are a sharp edge, not a wall, however thin it gets.
+            if hit.normal.dot(n) < -0.866 && !is_tip(tips, mid, s.face[i], hit, hit.normal.cross(n).length(), shape.finest * 0.5) {
+                if hit.distance < shape.finest * 0.999 { thin.push(Thin { face: s.face[i], at: mid, wall: hit.distance }) }
+                s.limit(i, hit.distance.max(shape.finest))
+            }
+        }
+        if shape.radius_at(s.face[i], mid) is .Some(r) && shape.all.first_hit(mid, n, reach, true) is .Some(hit) {
+            // The flats must stay well clear of what is across the gap.
+            s.limit(i, (r.0 * hit.distance).sqrt().max(shape.finest))
+        }
+        for k in 0u64..3 {
+            if l.crease[k] is .None { continue }
+            let (a, b) = (s.at(l.v[AFTER[k]]), s.at(l.v[BEFORE[k]]))
+            borders[s.face[i].to_u64()].push(Border { a, b, into: n.cross(b.sub(a)).unit(), leaf: i.to_u32() })
+            // A short edge between two corners cannot be made longer.
+            if s.holds[l.v[AFTER[k]].to_u64()] == .Fixed && s.holds[l.v[BEFORE[k]].to_u64()] == .Fixed {
+                let fit = (a.sub(b).length() * 1.4).max(shape.finest)
+                for v in [l.v[AFTER[k]], l.v[BEFORE[k]]] { s.sizes[v.to_u64()] = s.sizes[v.to_u64()].min(fit) }
+            }
+        }
+    }
+    for face in borders {
+        for e in face {
+            let mid = e.a.add(e.b).scale(0.5)
+            let least = reach
+            for o in face {
+                if e.into.dot(o.into) > -0.9 { continue }
+                let across = span_to(mid, o.a, o.b).sub(mid)
+                if across.dot(e.into) > 0.9 * across.length() { least = least.min(across.length()) }
+            }
+            s.limit(e.leaf.to_u64(), (least * 1.4).max(shape.finest))
+        }
+    }
+    s.grade()
+    thin
+}
+
+/// An edge or, with a and b the same, a point at which two faces meet at less than 60 degrees.
+@derive(Copy)
+struct Tip { a: bw.solid.V3, b: bw.solid.V3, one: u32, two: u32 }
+
+fn Sheet.tips(s: Sheet) -> Vec<Tip> {
+    let out: Vec<Tip> = []
+    for i in 0..s.leaves.len() {
+        if !s.live[i] { continue }
+        let l = s.leaves[i]
+        for k in 0u64..3 {
+            if l.crease[k] is .None || l.next[k].to_u64() < i { continue }
+            let m = s.leaves[l.next[k].to_u64()]
+            let n = s.cross(l.v[0], l.v[1], l.v[2]).unit()
+            let is_sharp = n.dot(s.cross(m.v[0], m.v[1], m.v[2]).unit()) < -0.5
+            let (a, b) = (s.at(l.v[AFTER[k]]), s.at(l.v[BEFORE[k]]))
+            if is_sharp && s.at(s.facing_corner(i.to_u32(), k)).sub(a).dot(n) < 0.0 { out.push(Tip { a, b, one: s.face[i], two: s.face[l.next[k].to_u64()] }) }
+        }
+    }
+    // Across the tip of a cone or a pyramid, faces meet in one point only.
+    let fan: Vec<(u32, u64)> = []
+    for v in 0..s.points.len() {
+        if s.holds[v] != .Fixed || !s.is_used(v.to_u32()) { continue }
+        s.fan(v.to_u32(), mut fan)
+        let from = out.len()
+        for (i, _) in fan {
+            let (l, one) = (s.leaves[i.to_u64()], s.face[i.to_u64()])
+            let n = s.cross(l.v[0], l.v[1], l.v[2]).unit()
+            for (j, _) in fan {
+                let (m, two) = (s.leaves[j.to_u64()], s.face[j.to_u64()])
+                if j <= i || n.dot(s.cross(m.v[0], m.v[1], m.v[2]).unit()) >= -0.5 { continue }
+                let is_known = for k in from..out.len() { if out[k].one == one && out[k].two == two { break true } } else { false }
+                if !is_known { out.push(Tip { a: s.points[v], b: s.points[v], one, two }) }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the wall at p, between `face` and the one that was hit, tapers to an edge about where their lean says it should.
+/// Close to the edge the solid's flats are too coarse to tell, which is what `slack` is for.
+fn is_tip(tips: Vec<Tip>, p: bw.solid.V3, face: u32, hit: Hit, lean: f64, slack: f64) -> bool {
+    for t in tips {
+        if !(t.one == face && t.two == hit.face || t.two == face && t.one == hit.face) { continue }
+        if span_to(p, t.a, t.b).sub(p).length() * lean < 3.0 * hit.distance + slack { return true }
+    }
+    false
+}
+
+/// The point between a and b nearest to p.
+fn span_to(p: bw.solid.V3, a: bw.solid.V3, b: bw.solid.V3) -> bw.solid.V3 {
+    let step = b.sub(a)
+    let long = step.dot(step)
+    if long == 0.0 { a } else { a.add(step.scale((p.sub(a).dot(step) / long).clamp(0.0, 1.0))) }
+}
+
+/// An edge at the border of a face, and the way across the face from it.
+struct Border { a: bw.solid.V3, b: bw.solid.V3, into: bw.solid.V3, leaf: u32 }
+
+/// Lets no size differ from the next by more than their distance allows.
+fn Sheet.grade(mut s: Sheet) {
+    for _ in 0..200 {
+        let changed = false
+        for i in 0..s.leaves.len() {
+            if !s.live[i] { continue }
+            let l = s.leaves[i]
+            for k in 0u64..3 {
+                let (a, b) = (l.v[k], l.v[AFTER[k]])
+                let most = s.sizes[a.to_u64()] + GROWTH * s.gap(a, b)
+                if s.sizes[b.to_u64()] > most * 1.0001 {
+                    s.sizes[b.to_u64()] = most
+                    changed = true
+                }
+                let other = s.sizes[b.to_u64()] + GROWTH * s.gap(a, b)
+                if s.sizes[a.to_u64()] > other * 1.0001 {
+                    s.sizes[a.to_u64()] = other
+                    changed = true
+                }
+            }
+        }
+        if !changed { return }
+    }
+}

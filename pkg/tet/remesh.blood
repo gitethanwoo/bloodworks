@@ -1,0 +1,229 @@
+/// Cutting the skin up afresh: long edges are split, short ones shrunk to a point, edges turned and points slid until the
+/// triangles are even (Botsch and Kobbelt's method), with every point on its true surface and every crease kept.
+namespace bw.tet
+
+/// How round a triangle is: 1 when all sides are equal, 0 when it is flat.
+fn roundness(a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3) -> f64 {
+    let (u, v, w) = (b.sub(a), c.sub(b), a.sub(c))
+    let sum = u.dot(u) + v.dot(v) + w.dot(w)
+    if sum == 0.0 { return 0.0 }
+    u.cross(v).length() * 3.4641016151377544 / sum
+}
+
+/// Whether a triangle on a surface faces the right way. `was` is how the triangles there faced before.
+fn Shape.is_facing(s: Shape, face: u32, a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3, was: bw.solid.V3) -> bool {
+    let n = b.sub(a).cross(c.sub(a))
+    let k = face.to_u64()
+    match s.kinds[k] {
+        .Plane { normal, .. } => n.dot(normal) * s.hands[k] > 0.0
+        .Free => n.length() > 0.0 && n.unit().dot(was) > 0.5
+        kind => {
+            let way = offset_from(kind, a.add(b).add(c).scale(1.0 / 3.0)).way.scale(s.hands[k])
+            // Slivers between two creases may lie askew from the start. They must only not get worse.
+            n.length() > 0.0 && n.unit().dot(way) > was.dot(way).clamp(0.1, 0.7)
+        }
+    }
+}
+
+fn Sheet.wanted(s: Sheet, a: u32, b: u32) -> f64 { (s.sizes[a.to_u64()] + s.sizes[b.to_u64()]) * 0.5 }
+fn Sheet.gap(s: Sheet, a: u32, b: u32) -> f64 { s.at(a).sub(s.at(b)).length() }
+
+/// Where the middle of an edge belongs.
+fn Sheet.halfway(s: Sheet, shape: Shape, leaf: u32, k: u64) -> bw.solid.V3 {
+    let l = s.leaves[leaf.to_u64()]
+    let mid = s.at(l.v[AFTER[k]]).add(s.at(l.v[BEFORE[k]])).scale(0.5)
+    if l.crease[k] is .Some(c) { shape.onto_crease(c, mid) } else { shape.onto(s.face[leaf.to_u64()], mid) }
+}
+
+/// Splits an edge at its middle, unless that would turn a triangle over.
+fn Sheet.halve(mut s: Sheet, shape: Shape, leaf: u32, k: u64) -> Option<u32> {
+    let p = s.halfway(shape, leaf, k)
+    let l = s.leaves[leaf.to_u64()]
+    let other = l.next[k]
+    let (a, b, c, d) = (s.at(l.v[k]), s.at(l.v[AFTER[k]]), s.at(l.v[BEFORE[k]]), s.at(s.facing_corner(leaf, k)))
+    // Where a surface or crease turns sharply, the place nearest to the middle may be next to an end.
+    if p.sub(b).length().min(p.sub(c).length()) < 0.25 * b.sub(c).length() { return .None }
+    let (f, g) = (s.face[leaf.to_u64()], s.face[other.to_u64()])
+    let was = b.sub(a).cross(c.sub(a)).unit()
+    let is_good = shape.is_facing(f, a, b, p, was) && shape.is_facing(f, a, p, c, was)
+    let was_there = c.sub(d).cross(b.sub(d)).unit()
+    if !is_good || !shape.is_facing(g, d, c, p, was_there) || !shape.is_facing(g, d, p, b, was_there) { return .None }
+    let new = s.split(leaf, k, p)
+    if shape.radius_at(f, p) is .Some(r) { s.sizes[new.to_u64()] = s.sizes[new.to_u64()].min(shape.finest.max(shape.round_size(r))) }
+    .Some(new)
+}
+
+/// Cuts the longest edge of every leaf that is too long, once. Returns how many were cut. Edges must be turned before the
+/// next go: long thin leaves cut again and again as they are would make thousands of times too many.
+fn Sheet.cut_long(mut s: Sheet, shape: Shape) -> u64 {
+    let cut: u64 = 0
+    for i in 0..s.leaves.len() {
+        if !s.live[i] { continue }
+        let l = s.leaves[i]
+        let (worst, at) = (1.35f64, 3u64)
+        for k in 0u64..3 {
+            let r = s.gap(l.v[AFTER[k]], l.v[BEFORE[k]]) / s.wanted(l.v[AFTER[k]], l.v[BEFORE[k]])
+            if r > worst {
+                worst = r
+                at = k
+            }
+        }
+        if at < 3 && s.halve(shape, i.to_u32(), at) is .Some(_) { cut += 1 }
+    }
+    cut
+}
+
+/// Shrinks edge k of a leaf to its corner `keep` if nothing is lost by it.
+fn Sheet.shrink(mut s: Sheet, shape: Shape, leaf: u32, k: u64, keep: u32, lose: u32) -> bool {
+    let l = s.leaves[leaf.to_u64()]
+    match s.holds[lose.to_u64()] {
+        .Fixed => return false
+        .Crease(c) => if l.crease[k] != .Some(c) { return false }
+        .Smooth => {}
+    }
+    let (fan, rest): (Vec<(u32, u64)>, Vec<(u32, u64)>) = ([], [])
+    s.fan(lose, mut fan)
+    s.fan(keep, mut rest)
+    let other = l.next[k]
+    let (tip, tail) = (l.v[k], s.facing_corner(leaf, k))
+    // The two may share only the corners on either side of the edge, and those must keep three leaves.
+    let shared: u64 = 0
+    for f in fan {
+        let v = s.leaves[f.0.to_u64()].v[AFTER[f.1]]
+        for g in rest { if s.leaves[g.0.to_u64()].v[AFTER[g.1]] == v { shared += 1 } }
+    }
+    if shared != 2 || tip == tail { return false }
+    for v in [tip, tail] {
+        s.fan(v, mut rest)
+        if rest.len() <= 3 { return false }
+    }
+    let to = s.at(keep)
+    let (before, after) = (1.0f64, 1.0f64)
+    for (i, c) in fan {
+        let m = s.leaves[i.to_u64()]
+        let (p, q, r) = (s.at(lose), s.at(m.v[AFTER[c]]), s.at(m.v[BEFORE[c]]))
+        before = before.min(roundness(p, q, r))
+        if i == leaf || i == other {
+            // Two creases must not fall together.
+            if m.crease[0].is_some() && m.crease[1].is_some() && m.crease[2].is_some() { return false }
+            let far = if m.v[AFTER[c]] == keep { AFTER[c] } else { BEFORE[c] }
+            // The edge across from the kept corner goes; it may be a crease only if the other one is not.
+            if m.crease[far].is_some() && l.crease[k].is_none() { return false }
+            continue
+        }
+        if !shape.is_facing(s.face[i.to_u64()], to, q, r, q.sub(p).cross(r.sub(p)).unit()) { return false }
+        after = after.min(roundness(to, q, r))
+        if s.gap(keep, m.v[AFTER[c]]) > 1.35 * s.wanted(keep, m.v[AFTER[c]]) { return false }
+    }
+    if after < before.min(0.2) { return false }
+    s.merge(leaf, k, keep, lose, fan)
+    true
+}
+
+fn Sheet.merge_short(mut s: Sheet, shape: Shape) {
+    for i in 0..s.leaves.len() {
+        for k in 0u64..3 {
+            if !s.live[i] { break }
+            let l = s.leaves[i]
+            let (b, c) = (l.v[AFTER[k]], l.v[BEFORE[k]])
+            if s.gap(b, c) >= 0.7 * s.wanted(b, c) { continue }
+            if s.shrink(shape, i.to_u32(), k, b, c) || s.shrink(shape, i.to_u32(), k, c, b) { break }
+        }
+    }
+}
+
+/// Whether the edge can be turned to join a and d instead, given the leaf's corners a, b, c.
+fn Sheet.can_flip(s: Sheet, shape: Shape, leaf: u32, k: u64) -> bool {
+    let l = s.leaves[leaf.to_u64()]
+    if l.crease[k] is .Some(_) { return false }
+    let (a, b, c, d) = (l.v[k], l.v[AFTER[k]], l.v[BEFORE[k]], s.facing_corner(leaf, k))
+    if a == d { return false }
+    let (p, q, r, t) = (s.at(a), s.at(b), s.at(c), s.at(d))
+    let was = q.sub(p).cross(r.sub(p)).add(r.sub(t).cross(q.sub(t))).unit()
+    let face = s.face[leaf.to_u64()]
+    if !shape.is_facing(face, p, q, t, was) || !shape.is_facing(face, p, t, r, was) { return false }
+    // Two points can only be joined once.
+    let fan: Vec<(u32, u64)> = []
+    s.fan(a, mut fan)
+    for f in fan { if s.leaves[f.0.to_u64()].v[AFTER[f.1]] == d { return false } }
+    // On a round surface the new edge must not cut deeper than edges of this size do.
+    if shape.kinds[face.to_u64()] is .Plane { .. } | .Free { return true }
+    let deep = offset_from(shape.kinds[face.to_u64()], p.add(t).scale(0.5)).by.abs()
+    deep <= offset_from(shape.kinds[face.to_u64()], q.add(r).scale(0.5)).by.abs().max(shape.turn * p.sub(t).length() * 0.25)
+}
+
+/// Turns edges until no leaf's ball holds the next corner: the two angles across from each edge add up to less than 180.
+fn Sheet.turn_edges(mut s: Sheet, shape: Shape) {
+    for _ in 0..12 {
+        let turned: u64 = 0
+        for i in 0..s.leaves.len() {
+            if !s.live[i] { continue }
+            for k in 0u64..3 {
+                let l = s.leaves[i]
+                if l.crease[k] is .Some(_) || l.next[k] < i.to_u32() { continue }
+                let (a, b, c, d) = (s.at(l.v[k]), s.at(l.v[AFTER[k]]), s.at(l.v[BEFORE[k]]), s.at(s.facing_corner(i.to_u32(), k)))
+                let (u, v, w, z) = (b.sub(a), c.sub(a), b.sub(d), c.sub(d))
+                let across = u.dot(v) * w.cross(z).length() + w.dot(z) * u.cross(v).length()
+                if across >= -1e-9 * u.length() * v.length() * w.length() * z.length() { continue }
+                if s.can_flip(shape, i.to_u32(), k) {
+                    s.flip(i.to_u32(), k)
+                    turned += 1
+                }
+            }
+        }
+        if turned == 0 { return }
+    }
+}
+
+/// Slides each point towards the middle of its neighbours, over its surface or along its crease.
+fn Sheet.slide(mut s: Sheet, shape: Shape) {
+    let fan: Vec<(u32, u64)> = []
+    for v in 0u64..s.points.len() {
+        let hold = s.holds[v]
+        if hold == .Fixed || !s.is_used(v.to_u32()) { continue }
+        s.fan(v.to_u32(), mut fan)
+        let (sum, weight) = (bw.solid.ORIGIN, 0.0f64)
+        for (i, c) in fan {
+            let l = s.leaves[i.to_u64()]
+            let (q, r) = (l.v[AFTER[c]], l.v[BEFORE[c]])
+            if hold is .Crease(_) {
+                if l.crease[BEFORE[c]] is .Some(_) {
+                    let w = 1.0 / s.wanted(v.to_u32(), q)
+                    sum = sum.add(s.at(q).scale(w))
+                    weight += w
+                }
+                continue
+            }
+            let mid = s.at(q).add(s.at(r)).add(s.points[v]).scale(1.0 / 3.0)
+            let w = s.cross(v.to_u32(), q, r).length() / (s.wanted(q, r) * s.wanted(q, r) * s.wanted(q, r))
+            sum = sum.add(mid.scale(w))
+            weight += w
+        }
+        if weight == 0.0 { continue }
+        let aim = sum.scale(1.0 / weight)
+        let to = if hold is .Crease(c) { shape.onto_crease(c, aim) } else { shape.onto(s.face[fan[0].0.to_u64()], aim) }
+        let (before, after) = (1.0f64, 1.0f64)
+        let is_good = for (i, c) in fan {
+            let l = s.leaves[i.to_u64()]
+            let (p, q, r) = (s.points[v], s.at(l.v[AFTER[c]]), s.at(l.v[BEFORE[c]]))
+            if !shape.is_facing(s.face[i.to_u64()], to, q, r, q.sub(p).cross(r.sub(p)).unit()) { break false }
+            before = before.min(roundness(p, q, r))
+            after = after.min(roundness(to, q, r))
+        } else { true }
+        if is_good && after >= before.min(0.6) { s.points[v] = to }
+    }
+}
+
+/// `rounds` rounds of all four.
+fn Sheet.even_out(mut s: Sheet, shape: Shape, rounds: u64) {
+    for _ in 0..rounds {
+        for _ in 0..40 {
+            if s.cut_long(shape) == 0 { break }
+            s.turn_edges(shape)
+        }
+        s.merge_short(shape)
+        s.turn_edges(shape)
+        s.slide(shape)
+        s.turn_edges(shape)
+    }
+}

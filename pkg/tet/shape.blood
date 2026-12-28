@@ -1,0 +1,149 @@
+/// The part to be filled: its true surfaces, the curves in which they meet, and how to put a point back on them.
+namespace bw.tet
+
+/// The curve along which two surfaces meet, as the solid has it.
+/// `line` holds its pieces, each as a facet of no width.
+struct Crease { left: u32, right: u32, line: Tree }
+
+struct Shape {
+    kinds: Vec<bw.solid.SurfaceKind>
+    /// Whether a surface faces away from its axis or centre (1) or towards it (-1).
+    hands: Vec<f64>
+    /// The facets of each free-form surface; empty for the others.
+    trees: Vec<Tree>
+    all: Tree
+    creases: Vec<Crease>
+    /// How far one edge may turn on a curve, in radians.
+    turn: f64
+    /// No edge is made shorter than this for the sake of a curve or a wall, in mm.
+    finest: f64
+}
+
+/// How far a point is off a surface, and the direction in which that grows.
+@derive(Copy)
+struct Offset { by: f64, way: bw.solid.V3 }
+
+fn Shape.of(s: bw.solid.Solid, turn: f64, finest: f64) -> Shape {
+    let kinds: Vec<bw.solid.SurfaceKind> = []
+    for f in s.faces { kinds.push(tidy_kind(f.kind)) }
+    let hands = Vec.filled<f64>(kinds.len(), 0.0)
+    let every: Vec<Facet> = []
+    let own: Vec<Vec<Facet>> = []
+    for _ in kinds { own.push([]) }
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        let f = Facet { a: s.verts[t.a], b: s.verts[t.b], c: s.verts[t.c], face: s.face[i].to_u32() }
+        let k = s.face[i]
+        if kinds[k] is .Free { own[k].push(f.clone()) } else {
+            let mid = f.a.add(f.b).add(f.c).scale(1.0 / 3.0)
+            hands[k] += offset_from(kinds[k], mid).way.dot(f.b.sub(f.a).cross(f.c.sub(f.a)))
+        }
+        every.push(move f)
+    }
+    for h in mut hands { h = if h < 0.0 { -1.0 } else { 1.0 } }
+    let trees: Vec<Tree> = []
+    for f in own { trees.push(Tree.of(f.clone())) }
+    Shape { kinds, hands, trees, all: Tree.of(every), creases: [], turn, finest }
+}
+
+/// Every axis and normal is made exactly 1 long.
+fn tidy_kind(k: bw.solid.SurfaceKind) -> bw.solid.SurfaceKind {
+    match k {
+        .Plane { normal, offset } => .Plane { normal: normal.unit(), offset: offset / normal.length() }
+        .Cylinder { origin, axis, radius } => .Cylinder { origin, axis: axis.unit(), radius }
+        .Cone { apex, axis, slope } => .Cone { apex, axis: axis.unit(), slope: slope * axis.length() }
+        other => other
+    }
+}
+
+/// Height along an axis of length 1, distance from it, and the direction straight out from it.
+fn about(origin: bw.solid.V3, axis: bw.solid.V3, p: bw.solid.V3) -> (f64, f64, bw.solid.V3) {
+    let q = p.sub(origin)
+    let h = q.dot(axis)
+    let flat = q.sub(axis.scale(h))
+    (h, flat.length(), flat.unit())
+}
+
+/// Reads a point against a true surface; a free-form one gives nothing.
+fn offset_from(k: bw.solid.SurfaceKind, p: bw.solid.V3) -> Offset {
+    match k {
+        .Plane { normal, offset } => Offset { by: normal.dot(p) - offset, way: normal }
+        .Cylinder { origin, axis, radius } => {
+            let (_, r, out) = about(origin, axis, p)
+            Offset { by: r - radius, way: out }
+        }
+        .Cone { apex, axis, slope } => {
+            let (h, r, out) = about(apex, axis, p)
+            let long = (1.0 + slope * slope).sqrt()
+            Offset { by: (r - slope * h) / long, way: out.sub(axis.scale(slope)).scale(1.0 / long) }
+        }
+        .Sphere { centre, radius } => {
+            let q = p.sub(centre)
+            Offset { by: q.length() - radius, way: q.unit() }
+        }
+        .Torus { centre, spin, radius } => {
+            let (_, _, out) = about(centre, spin.unit(), p)
+            let q = p.sub(centre.add(out.scale(spin.length())))
+            Offset { by: q.length() - radius, way: q.unit() }
+        }
+        .Free => Offset { by: 0.0, way: bw.solid.ORIGIN }
+    }
+}
+
+/// The place on a surface nearest to p.
+fn Shape.onto(s: Shape, face: u32, p: bw.solid.V3) -> bw.solid.V3 {
+    let k = face.to_u64()
+    if s.kinds[k] is .Free { return if s.trees[k].nearest(p) is .Some(near) { near.0 } else { p } }
+    let o = offset_from(s.kinds[k], p)
+    p.sub(o.way.scale(o.by))
+}
+
+/// The way a surface faces at p, out of the part.
+fn Shape.facing(s: Shape, face: u32, p: bw.solid.V3) -> bw.solid.V3 {
+    let k = face.to_u64()
+    if s.kinds[k] is .Free { return if s.trees[k].nearest(p) is .Some(near) { near.1 } else { bw.solid.ORIGIN } }
+    offset_from(s.kinds[k], p).way.scale(s.hands[k])
+}
+
+/// The place on a crease nearest to p: on the solid's own line first, then moved onto both true surfaces.
+fn Shape.onto_crease(s: Shape, crease: u32, p: bw.solid.V3) -> bw.solid.V3 {
+    let c = s.creases[crease.to_u64()]
+    let best = if c.line.nearest(p) is .Some(near) { near.0 } else { p }
+    let (one, two) = (s.kinds[c.left.to_u64()], s.kinds[c.right.to_u64()])
+    let at = best
+    for _ in 0..8 {
+        let (u, v) = (offset_from(one, at), offset_from(two, at))
+        if u.by.abs() + v.by.abs() < 1e-13 { break }
+        let lean = u.way.dot(v.way)
+        let room = 1.0 - lean * lean
+        // Beside a free-form surface the solid's own line is as good as it gets, but the other surface is still met.
+        if one is .Free || two is .Free || c.left == c.right {
+            if !(one is .Free) { at = at.sub(u.way.scale(u.by)) } else if !(two is .Free) { at = at.sub(v.way.scale(v.by)) }
+            break
+        }
+        // Where the two are tangent, each is met in turn, a flat one last.
+        if room < 0.01 {
+            at = at.sub(if one is .Plane { .. } { v.way.scale(v.by) } else { u.way.scale(u.by) })
+            at = at.sub(if one is .Plane { .. } { offset_from(one, at).way.scale(offset_from(one, at).by) } else { offset_from(two, at).way.scale(offset_from(two, at).by) })
+            continue
+        }
+        let (a, b) = ((u.by - lean * v.by) / room, (v.by - lean * u.by) / room)
+        at = at.sub(u.way.scale(a)).sub(v.way.scale(b))
+    }
+    // The true curve is next to the line. Anything further off is another branch of it.
+    if at.sub(best).length() < 0.5 { at } else { best }
+}
+
+/// The tightest radius of a surface at p, and whether it curves both ways.
+fn Shape.radius_at(s: Shape, face: u32, p: bw.solid.V3) -> Option<(f64, bool)> {
+    match s.kinds[face.to_u64()] {
+        .Plane { .. } | .Free => .None
+        .Cylinder { radius, .. } => .Some((radius, false))
+        .Cone { apex, axis, slope } => {
+            let (_, r, _) = about(apex, axis, p)
+            .Some((r * (1.0 + slope * slope).sqrt(), false))
+        }
+        .Sphere { radius, .. } => .Some((radius, true))
+        .Torus { radius, .. } => .Some((radius, true))
+    }
+}
