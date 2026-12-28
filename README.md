@@ -51,6 +51,10 @@ blood build bw.main -o ./target/bw
 
 # Run pure-Blood differential verification oracle (add --live to cross-check SOLIDWORKS VM)
 ./target/bw oracle ./output/m1-bracket/report.json
+
+# Check any STEP file, or ask what the engine can do
+./target/bw verify part.step --process cnc --material al6061_t6
+./target/bw catalog "M4 screw"
 ```
 
 Build the enclosure, printed or milled, and check it. `--params` lists the sizes that `--set SIZE=VALUE` can change:

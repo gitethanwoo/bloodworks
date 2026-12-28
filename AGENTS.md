@@ -16,6 +16,17 @@ blood build bw.main -o ./target/bw
 ./target/bw oracle ./output/m1-bracket/report.json
 ```
 
+Ask before you search the source, and check what you made:
+
+```sh
+./target/bw catalog "round an edge"                 # calls, materials, screws, bearings, inserts, rules
+./target/bw verify part.step --process fdm --json   # CLEAN, or every fault and what would mend it
+./target/bw pick part.step 25,15,2.5                # what is at a point
+./target/bw compare before.step after.step          # what changed
+```
+
+`verify` does not check strength. After changing public signatures or comments in `pkg/`, run `./target/bw index` and commit `app/bw/index/`; a test fails until you do.
+
 ## Architecture & Scaling Laws (Learned from `anomalyco/bloodshot`)
 
 1. **Strict package DAG (never import upward):**

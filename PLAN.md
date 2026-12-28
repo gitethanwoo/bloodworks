@@ -136,11 +136,11 @@ app/<next> (robotic actuator & hardware benchmarks)
 ### Phase 5 — The SolidWorks-Killer Loop (M5: Autonomous Agent Optimization & Redesign)
 **Goal:** Demonstrate what desktop GUI CAD fundamentally cannot do: massive parallel headless exploration and self-correcting hardware redesign.
 
-- [ ] **Unified Agent CLI (`app/bw`):**
-  - `--params --json` & `--set KEY=VALUE` live sweeps without recompiling.
-  - `bw catalog "<query>" --json` self-discoverable API/material/fastener/DFM search.
-  - `bw pick <x,y,z>` spatial probe returning semantic face tag, local wall thickness, clearance, and Von Mises stress at any point.
-  - `bw verify` returning `CLEAN` or structured, machine-actionable defect diagnostics (exact violating feature, delta to fix, affected parameter).
+- [ ] **Unified Agent CLI (`app/bw`):** also `inspect`, `compare` and `draw`, for any STEP file. Open: `verify` with a load case.
+  - [ ] (`bw bracket` has it; the enclosure and the gear stage take `KEY=VALUE` or less) `--params --json` & `--set KEY=VALUE` live sweeps without recompiling.
+  - [x] `bw catalog "<query>" --json` self-discoverable API/material/fastener/DFM search.
+  - [x] `bw pick FILE X,Y,Z` spatial probe returning semantic face tag, local wall thickness, clearance, and Von Mises stress at any point.
+  - [x] `bw verify FILE` returning `CLEAN` or structured, machine-actionable defect diagnostics (exact violating feature, delta to fix, affected parameter).
 - [ ] **Closed-loop optimization benchmark:**
   - Given a cold spec change (*"switch motor from NEMA 17 to 5010 BLDC, increase gear ratio from 5:1 to 12:1, switch housing from PETG-CF to 6061-T6 3-axis CNC, minimize mass while keeping SF ≥ 2.5 and 0 DFM/assembly violations"*), agents sweep candidates in parallel, converge automatically via structured diagnostics, and output manufacturing-ready STEP + BOM + FEA + drawings in minutes with zero human clicking.
 - [ ] **Optional GPU acceleration (`pkg/gpu` / Metal):** Accelerate high-res shaded/heatmap renders and parallel SDF/ray queries when desired while keeping all CPU verifiers 100% deterministic.
