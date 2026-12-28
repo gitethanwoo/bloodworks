@@ -1,0 +1,275 @@
+/// What happens where edges meet: a rounding goes on into the next one, runs out through a face, meets another one in a mitre,
+/// or three of them go over into a ball. Any other corner is refused.
+namespace bw.blend
+
+/// One end of an edge that comes to a corner.
+@derive(Copy)
+struct Arm { edge: u64, at_start: bool }
+
+fn Arm.end(a: Arm) -> f64 { if a.at_start { 0.0 } else { 1.0 } }
+
+/// Finds how every rounding ends at one corner, and puts the corners it needs on the faces.
+fn Work.corner(mut w: Work, corner: u64) fails { bw.solid.Error } {
+    let chosen: Vec<Arm> = []
+    let rest: Vec<u64> = []
+    for (edge, at_start) in w.edges_at(corner) { if w.bend_of.contains(edge) { chosen.push(Arm { edge, at_start }) } else { rest.push(edge) } }
+    if chosen.is_empty() { return }
+    let at = place(w.brep.corners[corner])
+    let bends: Vec<u64> = [w.bend_of.lookup(a.edge) ?? 0 for a in chosen]
+    let what = w.bends[bends[0]].what.clone()
+    if chosen.len() == 2 && w.leaves(chosen[0].edge, chosen[0].at_start).dot(w.leaves(chosen[1].edge, chosen[1].at_start)) < -1.0 + 0.5 * SMOOTH * SMOOTH {
+        for e in rest { if !w.seams[e].smooth { fail refused("$what: another edge comes in at $at, where the rounding runs on; this corner is not supported") } }
+        return w.join(corner, chosen, bends, rest)?
+    }
+    for a in chosen {
+        if w.seams[a.edge].convex != w.seams[chosen[0].edge].convex { fail refused("$what: outer and inner edges meet at $at; round them in two steps, or leave one of them out") }
+    }
+    if chosen.len() == 1 && rest.len() == 2 { return w.run_out(corner, chosen[0], bends[0], rest)? }
+    if chosen.len() == 2 && rest.len() == 1 { return w.mitre(corner, chosen, bends, rest[0])? }
+    if chosen.len() == 3 && rest.is_empty() { return w.cap(chosen, bends)? }
+    fail refused("$what: ${chosen.len() + rest.len()} edges meet at $at, ${chosen.len()} of them to be rounded; this corner is not supported")
+}
+
+/// The corner of the facets at a true corner.
+fn Work.facet_corner(w: Work, corner: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..w.seams.len() {
+        if w.brep.edges[k].from == corner { v = w.seams[k].run[0] }
+        if w.brep.edges[k].to == corner { v = w.seams[k].run[w.seams[k].run.len() - 1] }
+    }
+    v
+}
+
+/// The part of a border that a rounding takes away, from a true corner to `to`.
+fn Work.trimmed(w: Work, corner: u64, one: u64, other: u64, to: u64, what: str) -> Vec<u64> fails { bw.solid.Error } {
+    w.skin.follow(w.facet_corner(corner), one, other, to, what)?
+}
+
+fn Skin.open(mut k: Skin, path: Vec<u64>, wall: bool) {
+    for i in 1..path.len() {
+        for (a, b) in [(path[i - 1], path[i]), (path[i], path[i - 1])] { let _ = if wall { k.walls.insert(key(a, b)) } else { k.doors.insert(key(a, b)) } }
+    }
+}
+
+fn reversed<T: std.Clone>(list: Vec<T>) -> Vec<T> {
+    let out = list.clone()
+    out.reverse()
+    out
+}
+
+/// Even steps across a rounding at one place along it.
+fn Work.level(w: Work, s: f64) -> Vec<(f64, f64)> { [(s, j.to_f64() / w.across.to_f64()) for j in 0..w.across + 1] }
+
+/// The corners across a rounding between two that are there.
+fn Work.row(mut w: Work, bend: u64, at: Vec<(f64, f64)>, first: u64, last: u64) -> Vec<u64> fails { bw.solid.Error } {
+    let out: Vec<u64> = [first]
+    for j in 1..at.len() - 1 { out.push(w.skin.add(w.bends[bend].spot(at[j].0, at[j].1)?)) }
+    out.push(last)
+    out
+}
+
+fn Work.bare(w: Work, at: Vec<(f64, f64)>, corners: Vec<u64>) -> End { End { at: at.clone(), corners: corners.clone(), between: Vec.filled<Vec<u64>>(w.across, []) } }
+
+/// Two edges that run on into each other, or a ring that closes: both share one row. It is where the ball goes over from one
+/// face to the next, which need not be square to the edge at the corner.
+fn Work.join(mut w: Work, corner: u64, arms: Vec<Arm>, bends: Vec<u64>, rest: Vec<u64>) fails { bw.solid.Error } {
+    let (one, other) = (w.bends[bends[0]].clone(), w.bends[bends[1]].clone())
+    let near = place(w.brep.corners[corner])
+    let tight = "${one.what}: the ball does not fit near $near; use a smaller radius"
+    // The left face of one is the left face of the other when one starts where the other stops.
+    let same = arms[0].at_start != arms[1].at_start
+    let (a, z) = (w.seams[one.edge].clone(), w.seams[other.edge].clone())
+    let pairs = [(a.left, if same { z.left } else { z.right }, 0.0f64), (a.right, if same { z.right } else { z.left }, 1.0f64)]
+    let turns: Vec<f64> = []
+    for (f, g, v) in pairs {
+        if f == g { continue }
+        for k in rest {
+            let line = w.seams[k].clone()
+            if !((line.left == f && line.right == g) || (line.left == g && line.right == f)) { continue }
+            let e = w.brep.edges[k].clone()
+            let (from, to) = (w.brep.corners[e.from], w.brep.corners[e.to])
+            let start: f64 = if e.from == corner { 0.01 } else { 0.99 }
+            let .Some((s, _)) = crossing(arms[0].end(), start, { x => one.roll.spot(x, v) }, { x => .Some(e.spot(from, to, x).0) }) else { fail refused(tight) }
+            turns.push(s)
+        }
+    }
+    let s = if turns.is_empty() { arms[0].end() } else { turns[0] }
+    let .Some(b) = one.roll.at(s) else { fail refused(tight) }
+    let t = arms[1].end()
+    if one.edge != other.edge {
+        let .Some(there) = root(t, w.radius / other.roll.length * 1e-3, { x => .Some(b.centre.sub(other.roll.at(x)?.centre).dot(other.roll.base(x).1)) }) else { fail refused(tight) }
+        t = there
+    }
+    let .Some(c) = other.roll.at(t) else { fail refused(tight) }
+    let odd = turns.len() == 2 && (turns[0] - turns[1]).abs() * one.roll.length > CLOSE
+    if odd || b.centre.sub(c.centre).length() > CLOSE { fail refused("${one.what}: the faces do not go over into the next ones quite smoothly, or not both in one place, near $near") }
+    let ends: Vec<u64> = []
+    for (f, g, v) in pairs {
+        let p = one.spot(s, v)?
+        if f == g {
+            ends.push(w.skin.insert(f, p, one.what)?)
+            continue
+        }
+        let x = w.skin.insert_between(f, g, p, one.what)?
+        let path = w.trimmed(corner, f, g, x, one.what)?
+        w.skin.open(path, false)
+        ends.push(x)
+    }
+    let at = w.level(s)
+    let row = w.row(bends[0], at, ends[0], ends[1])?
+    w.set_end(bends[0], arms[0].at_start, w.bare(at, row))
+    w.set_end(bends[1], arms[1].at_start, w.bare(w.level(t), if same { row.clone() } else { reversed(row) }))
+}
+
+/// A rounding that ends at a face across it goes on until it is through.
+fn Work.run_out(mut w: Work, corner: u64, arm: Arm, bend: u64, rest: Vec<u64>) fails { bw.solid.Error } {
+    let b = w.bends[bend].clone()
+    let near = place(w.brep.corners[corner])
+    let seam = w.seams[b.edge].clone()
+    let (one, other) = (w.seams[rest[0]].clone(), w.seams[rest[1]].clone())
+    let over: Option<u64> = .None
+    for f in [one.left, one.right] { if (f == other.left || f == other.right) && f != seam.left && f != seam.right { over = .Some(f) } }
+    let .Some(face) = over else { fail refused("${b.what}: it ends at $near without a face across it; this corner is not supported") }
+    let title = w.title(face)
+    if w.leaves(b.edge, arm.at_start).dot(w.skin.out(face, w.brep.corners[corner])).abs() < 0.05 {
+        fail refused("${b.what}: \"$title\" runs along the edge at its end near $near; this corner is not supported")
+    }
+    if one.convex != other.convex { fail refused("${b.what}: \"$title\" is an outer face on one side and an inner one on the other near $near; this corner is not supported") }
+    let at: Vec<(f64, f64)> = []
+    for (_, v) in w.level(0.0) {
+        let .Some(s) = b.exit(w.skin.on[face], v, if at.is_empty() { arm.end() } else { at[at.len() - 1].0 }) else {
+            fail refused("${b.what}: it does not come out through \"$title\" near $near")
+        }
+        at.push((s, v))
+    }
+    let ends: Vec<u64> = []
+    let paths: Vec<Vec<u64>> = []
+    // The bit of the face at the corner goes when the rounding cuts away an outer corner or fills an inner one. Otherwise the
+    // face grows.
+    let grows = one.convex != seam.convex
+    for (f, v) in [(seam.left, 0u64), (seam.right, w.across)] {
+        let p = b.spot(at[v].0, at[v].1)?
+        let x = w.skin.insert_between(f, face, p, b.what)?
+        let path = w.trimmed(corner, f, face, x, b.what)?
+        w.skin.open(path, grows)
+        paths.push(path)
+        ends.push(x)
+    }
+    if !grows {
+        w.exits.push(Exit { bend, at_start: arm.at_start, face })
+        w.set_end(bend, arm.at_start, End { at, corners: ends, between: [] })
+        return
+    }
+    let row = w.row(bend, at, ends[0], ends[1])?
+    let ring = reversed(paths[0])
+    for k in 1..paths[1].len() { ring.push(paths[1][k]) }
+    for k in 1..row.len() - 1 { ring.push(row[row.len() - 1 - k]) }
+    w.gains.push(Gain { face, ring, at: w.facet_corner(corner) })
+    w.set_end(bend, arm.at_start, w.bare(at, row))
+}
+
+/// Where the line `v` along a rounding goes through a surface.
+fn Bend.exit(b: Bend, face: bw.solid.Surface, v: f64, near: f64) -> Option<f64> {
+    root(near, b.roll.radius / b.roll.length * 0.1) { s => .Some(bw.step.reading(face, b.roll.spot(s, v)?).off) }
+}
+
+/// Two roundings on one face that meet at an angle: they cut each other off along a mitre, down to the edge between their
+/// other faces.
+fn Work.mitre(mut w: Work, corner: u64, arms: Vec<Arm>, bends: Vec<u64>, rest: u64) fails { bw.solid.Error } {
+    let (one, other) = (w.bends[bends[0]].clone(), w.bends[bends[1]].clone())
+    let near = place(w.brep.corners[corner])
+    let (a, z) = (w.seams[one.edge].clone(), w.seams[other.edge].clone())
+    let shared = if a.left == z.left || a.left == z.right { a.left } else { a.right }
+    if shared != z.left && shared != z.right { fail refused("${one.what}: two roundings meet at $near without a face in common; this corner is not supported") }
+    // `v` on the shared face, for each.
+    let v: f64 = if a.left == shared { 0.0 } else { 1.0 }
+    let u: f64 = if z.left == shared { 0.0 } else { 1.0 }
+    let (f, g) = (if v == 0.0 { a.right } else { a.left }, if u == 0.0 { z.right } else { z.left })
+    let uneven = "${one.what}: it does not meet the next one evenly at $near; round the edge between \"${w.title(f)}\" and \"${w.title(g)}\" first, or as well"
+    let (.Some(s_end), .Some(t_end)) = (one.exit(w.skin.on[g], 1.0 - v, arms[0].end()), other.exit(w.skin.on[f], 1.0 - u, arms[1].end())) else { fail refused(uneven) }
+    if one.spot(s_end, 1.0 - v)?.sub(other.spot(t_end, 1.0 - u)?).length() > CLOSE { fail refused(uneven) }
+    // Where the two lines on the shared face cross.
+    let .Some((s, t)) = crossing(arms[0].end(), arms[1].end(), { x => one.roll.spot(x, v) }, { x => other.roll.spot(x, u) }) else { fail refused(uneven) }
+    // From the edge up to the shared face: there the two rounds touch, and a second place where they cross comes close.
+    let first: Vec<(f64, f64)> = [(s_end, 1.0 - v)]
+    let second: Vec<(f64, f64)> = [(t_end, 1.0 - u)]
+    for i in 1..w.across {
+        let j = w.across - i
+        let part = j.to_f64() / w.across.to_f64()
+        let x = if v == 0.0 { part } else { 1.0 - part }
+        let .Some(at) = root(first[i - 1].0, w.radius / one.roll.length * 0.05) { s =>
+            let p = one.roll.spot(s, x)?
+            let (t, _) = other.roll.find(p, second[i - 1].0)?
+            .Some(p.sub(other.roll.at(t)?.centre).length() - w.radius)
+        } else { fail refused(uneven) }
+        let p = one.spot(at, x)?
+        let .Some(there) = other.roll.find(p, second[i - 1].0) else { fail refused(uneven) }
+        first.push((at, x))
+        second.push(there)
+    }
+    first.push((s, v))
+    second.push((t, u))
+    first.reverse()
+    second.reverse()
+    let top = w.skin.insert(shared, one.spot(s, v)?, one.what)?
+    let low = w.skin.insert_between(f, g, one.spot(s_end, 1.0 - v)?, one.what)?
+    if !((w.seams[rest].left == f && w.seams[rest].right == g) || (w.seams[rest].left == g && w.seams[rest].right == f)) { fail refused(uneven) }
+    let path = w.trimmed(corner, f, g, low, one.what)?
+    w.skin.open(path, false)
+    let row = w.row(bends[0], first, top, low)?
+    w.set_end(bends[0], arms[0].at_start, if v == 0.0 { w.bare(first, row) } else { w.bare(reversed(first), reversed(row)) })
+    w.set_end(bends[1], arms[1].at_start, if u == 0.0 { w.bare(second, row) } else { w.bare(reversed(second), reversed(row)) })
+}
+
+/// Three roundings of one radius meet in part of a ball that touches all three faces.
+fn Work.cap(mut w: Work, arms: Vec<Arm>, bends: Vec<u64>) fails { bw.solid.Error } {
+    let faces: Vec<u64> = []
+    let offs: Vec<f64> = []
+    for k in bends {
+        let b = w.bends[k].clone()
+        for (f, off) in [(w.seams[b.edge].left, b.roll.off_left), (w.seams[b.edge].right, b.roll.off_right)] {
+            if !faces.contains(f) {
+                faces.push(f)
+                offs.push(off)
+            }
+        }
+    }
+    let first = w.bends[bends[0]].clone()
+    let near = place(first.roll.base(arms[0].end()).0)
+    if faces.len() != 3 { fail refused("${first.what}: three roundings meet at $near, but not three faces; this corner is not supported") }
+    let c = first.roll.base(arms[0].end()).0
+    let odd = "${first.what}: no ball of ${w.radius} mm touches all three faces at $near; use a smaller radius"
+    for _ in 0..50 {
+        let r: Vec<bw.step.Reading> = [bw.step.reading(w.skin.on[f], c) for f in faces]
+        let .Some(step) = meeting(r[0].way, offs[0] - r[0].off, r[1].way, offs[1] - r[1].off, r[2].way, offs[2] - r[2].off) else { fail refused(odd) }
+        c = c.add(step.scale((w.radius / step.length().max(1e-300)).min(1.0)))
+        if step.length() < 1e-12 { break }
+    }
+    let feet: Vec<u64> = []
+    for k in 0..3 {
+        let r = bw.step.reading(w.skin.on[faces[k]], c)
+        if (r.off - offs[k]).abs() > 1e-8 { fail refused(odd) }
+        feet.push(w.skin.insert(faces[k], c.sub(r.way.scale(r.off)), first.what)?)
+    }
+    let arcs: Vec<Vec<u64>> = []
+    for k in 0..3 {
+        let b = w.bends[bends[k]].clone()
+        let .Some(s) = root(arms[k].end(), w.radius / b.roll.length * 0.1, { x => .Some(c.sub(b.roll.at(x)?.centre).dot(b.roll.base(x).1)) }) else { fail refused(odd) }
+        let at = w.level(s)
+        let foot = [0u64, 0]
+        for m in 0..3 {
+            if faces[m] == w.seams[b.edge].left { foot[0] = feet[m] }
+            if faces[m] == w.seams[b.edge].right { foot[1] = feet[m] }
+        }
+        let row = w.row(bends[k], at, foot[0], foot[1])?
+        w.set_end(bends[k], arms[k].at_start, w.bare(at, row))
+        arcs.push(row)
+    }
+    // Put the arcs head to tail.
+    let ring: Vec<Vec<u64>> = [arcs[0].clone()]
+    let end = arcs[0][w.across]
+    let (next, last) = if arcs[1].contains(end) { (1u64, 2u64) } else { (2u64, 1u64) }
+    ring.push(if arcs[next][0] == end { arcs[next].clone() } else { reversed(arcs[next]) })
+    ring.push(if arcs[last][w.across] == arcs[0][0] { arcs[last].clone() } else { reversed(arcs[last]) })
+    w.caps.push(Cap { name: "${w.name} at the corner of \"${w.title(faces[0])}\", \"${w.title(faces[1])}\" and \"${w.title(faces[2])}\"", centre: c, convex: first.roll.convex, arcs: ring })
+}

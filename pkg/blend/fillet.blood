@@ -1,2 +1,101 @@
-/// Rounded edges: a ball rolled along the true edges of a solid.
+/// Rounded edges, as a ball leaves them that is rolled along an edge and touches both faces all the way.
+///
+///     let soft = bw.blend.fillet(part, edges: [("plate top", "plate +x side"), ("plate top", "boss side")], radius: 2.0)?
+///
+/// An edge is named by the two faces it lies between, in either order; all edges between those two are rounded, and so are the
+/// edges that run on smoothly from them. Outer edges are cut away, inner ones filled. The new faces are true rounds, rings,
+/// balls or patches, named `fillet between "a" and "b"`, and later steps can use those names.
+///
+/// How it works: the ball is rolled along the true surfaces (`roll`). Where it touches a face, a line is drawn across the
+/// facets of that face (`skin`). Where edges meet, `corners` decides how the roundings end. Then the facets between the lines
+/// go, and the roundings fill the gap (`fill`). No facet elsewhere changes, and nothing is cut with a tool, so the roundings
+/// touch the faces exactly where they should.
+///
+/// Refused, with the reason and the place: a ball that does not fit, roundings that run into each other or into another face,
+/// and corners other than these: an edge that runs on smoothly; one that ends at a face across it; two that meet on one face at
+/// equal angles; and three that meet at a corner of three faces.
 namespace bw.blend
+
+pub struct Fillet {
+    /// The names of the two faces beside each edge.
+    pub edges: Vec<(str, str)> = []
+    /// Rounds every edge there is, instead of those named.
+    pub all: bool = false
+    pub radius: f64
+    pub name: str = "fillet"
+    /// How far the facets may stray from the true shape, in mm.
+    pub tolerance: f64 = 0.01
+}
+
+pub fn fillet(s: bw.solid.Solid, o: Fillet) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if !(o.radius >= 0.01 && o.radius <= 1e5) { fail refused("${o.name}: radius must be from 0.01 to 100000 mm") }
+    if !(o.tolerance >= 1e-4 && o.tolerance <= 10.0) { fail refused("${o.name}: tolerance must be from 0.0001 to 10 mm") }
+    let w = Work.new(s, o.name, o.radius, o.tolerance)?
+    let chosen: Vec<u64> = []
+    if o.all { for k in 0..w.seams.len() { if !w.seams[k].smooth { chosen.push(k) } } }
+    for (one, other) in o.edges {
+        let found = w.between(one, other)
+        if found.is_empty() { fail refused("${o.name}: no edge between \"$one\" and \"$other\"") }
+        for k in found { if !chosen.contains(k) { chosen.push(k) } }
+    }
+    if chosen.is_empty() { fail refused("${o.name}: no edges to round; name the two faces beside each") }
+    for k in w.chained(chosen) { w.take(k)? }
+    for c in 0..w.brep.corners.len() { w.corner(c)? }
+    w.finish(s)?
+}
+
+/// Draws all lines, takes away what is between them, fills the gap and checks the result.
+fn Work.finish(mut w: Work, s: bw.solid.Solid) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    for e in w.exits.clone() { w.draw_exit(e)? }
+    let strips: Vec<Strip> = []
+    for k in 0..w.bends.len() { strips.push(w.outline(k)?) }
+    let gone = w.cleared()?
+    let faces = s.faces.clone()
+    let fresh: Vec<Fresh> = []
+    for k in 0..w.bends.len() {
+        let b = w.bends[k].clone()
+        let rows = strips[k].rows.clone()
+        let lo: f64 = 1e300
+        let hi: f64 = -1e300
+        for (x, _) in rows[0] { lo = lo.min(x) }
+        for (x, _) in rows[rows.len() - 1] { hi = hi.max(x) }
+        let e = b.roll.edge.clone()
+        let .Some(surface) = b.roll.surface(b.what, lo, hi, e.from == e.to) else { fail refused("${b.what}: no smooth surface follows the ball") }
+        faces.push(surface)
+        w.fill(k, strips[k], faces.len() - 1, mut fresh)?
+    }
+    for c in w.caps.clone() {
+        faces.push(bw.solid.Surface { name: c.name.clone(), kind: .Sphere { centre: c.centre, radius: w.radius } })
+        w.fill_cap(c, faces.len() - 1, mut fresh)
+    }
+    for g in w.gains.clone() {
+        // The new bit belongs to the same face of the solid as the facets beside it.
+        let home: u64 = 0
+        for h in w.skin.fan(g.at) { if w.skin.label[h / 3] == g.face { home = w.skin.home[h / 3] } }
+        w.fill_gain(g, home, mut fresh)?
+    }
+    let place_of = Vec.filled<Option<u64>>(w.skin.verts.len(), .None)
+    let out = bw.solid.Solid { verts: [], tris: [], face: [], faces }
+    for t in 0..w.skin.tris.len() { if !gone.contains(t) { fresh.push(Fresh { a: w.skin.tris[t].a, b: w.skin.tris[t].b, c: w.skin.tris[t].c, home: w.skin.home[t] }) } }
+    for t in fresh {
+        let at: [u64; 3] = [t.a, t.b, t.c]
+        for x in mut at {
+            let seen = place_of[x]
+            if seen is .None {
+                place_of[x] = .Some(out.verts.len())
+                out.verts.push(w.skin.verts[x])
+            }
+            x = place_of[x] ?? 0
+        }
+        out.tris.push(bw.solid.Tri { a: at[0], b: at[1], c: at[2] })
+        out.face.push(t.home)
+    }
+    let open = out.mesh().open_edges()
+    if open > 0 { fail bw.solid.Error.Stuck { message: "${w.name}: the result did not close; $open edges are open" } }
+    let health = out.inspect()
+    if !health.sound {
+        let at = if health.flaws.is_empty() { "" } else { " near ${place(health.flaws[0].at)}" }
+        fail refused("${w.name}: the rounding runs into another part of the solid$at; use a smaller radius")
+    }
+    out
+}

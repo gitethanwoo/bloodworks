@@ -1,0 +1,161 @@
+/// The state of one rounding job: the solid's true faces and edges, its open facets, and the edges that are being rounded.
+namespace bw.blend
+
+/// One true edge as the job sees it. `convex` when the metal turns away there, `smooth` when the faces go over into each other.
+struct Seam { left: u64, right: u64, convex: bool, smooth: bool, run: Vec<u64> }
+
+/// How a rounding ends: a row of places across it from the left face to the right one, the corners there, and any further
+/// corners between them.
+struct End { at: Vec<(f64, f64)>, corners: Vec<u64>, between: Vec<Vec<u64>> }
+
+/// One edge to be rounded.
+struct Bend { edge: u64, what: str, roll: Roll, start: Option<End> = .None, stop: Option<End> = .None }
+
+/// A line still to be drawn on the face that a rounding runs out through.
+@derive(Copy)
+struct Exit { bend: u64, at_start: bool, face: u64 }
+
+/// A bit of a face to be added where a rounding meets a wall: its outline, counter-clockwise or not.
+struct Gain { face: u64, ring: Vec<u64>, at: u64 }
+
+/// Part of a ball where three roundings meet. Each arc runs from one corner to the next.
+struct Cap { name: str, centre: bw.solid.V3, convex: bool, arcs: Vec<Vec<u64>> }
+
+struct Work {
+    brep: bw.step.Brep
+    skin: Skin
+    seams: Vec<Seam>
+    bends: Vec<Bend>
+    bend_of: Map<u64, u64>
+    exits: Vec<Exit>
+    gains: Vec<Gain>
+    caps: Vec<Cap>
+    name: str
+    radius: f64
+    tolerance: f64
+    /// How many flats go across a rounding. The same for all, so that they fit where they meet.
+    across: u64
+}
+
+/// Faces that meet at less than this angle (its sine) go over into each other: there is no edge to round.
+const SMOOTH: f64 = 2e-3
+
+fn Work.new(s: bw.solid.Solid, name: str, radius: f64, tolerance: f64) -> Work fails { bw.solid.Error } {
+    let brep = bw.step.trace(s)?
+    let skin = Skin.of(s, brep)?
+    let left = Vec.filled<u64>(brep.edges.len(), 0)
+    let right = left.clone()
+    for k in 0..brep.faces.len() {
+        for ring in brep.faces[k].loops { for u in ring { if u.forward { left[u.edge] = k } else { right[u.edge] = k } } }
+    }
+    let seams: Vec<Seam> = []
+    for k in 0..brep.edges.len() {
+        let e = brep.edges[k].clone()
+        let run: Vec<u64> = [skin.tail(h) for h in e.sides]
+        run.push(skin.head(e.sides[e.sides.len() - 1]))
+        let (p, way) = e.spot(brep.corners[e.from], brep.corners[e.to], 0.5)
+        let fold = skin.fold(left[k], right[k], p, way)
+        seams.push(Seam { left: left[k], right: right[k], convex: fold > 0.0, smooth: fold.abs() < SMOOTH, run })
+    }
+    Work {
+        brep, skin, seams, bends: [], bend_of: Map.new(), exits: [], gains: [], caps: [], name: name.clone(), radius, tolerance, across: 3
+    }
+}
+
+/// The sine of the angle by which the surface turns from one face to the other across an edge that runs `way`: positive where
+/// the metal turns away.
+fn Skin.fold(k: Skin, left: u64, right: u64, p: bw.solid.V3, way: bw.solid.V3) -> f64 { k.out(left, p).cross(k.out(right, p)).dot(way) }
+
+fn Work.title(w: Work, face: u64) -> str { w.skin.on[face].name.clone() }
+
+/// Names of the edges between two faces, in either order.
+fn Work.between(w: Work, one: str, other: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..w.seams.len() {
+        let (a, b) = (w.title(w.seams[k].left), w.title(w.seams[k].right))
+        if (a == one && b == other) || (a == other && b == one) { out.push(k) }
+    }
+    out
+}
+
+/// The edges that come to a corner, and whether each starts there.
+fn Work.edges_at(w: Work, corner: u64) -> Vec<(u64, bool)> {
+    let out: Vec<(u64, bool)> = []
+    for k in 0..w.brep.edges.len() {
+        if w.brep.edges[k].from == corner { out.push((k, true)) }
+        if w.brep.edges[k].to == corner { out.push((k, false)) }
+    }
+    out
+}
+
+/// The way an edge leaves the corner at one of its ends.
+fn Work.leaves(w: Work, edge: u64, at_start: bool) -> bw.solid.V3 {
+    let e = w.brep.edges[edge].clone()
+    let (_, way) = e.spot(w.brep.corners[e.from], w.brep.corners[e.to], if at_start { 0.0 } else { 1.0 })
+    way.scale(if at_start { 1.0 } else { -1.0 })
+}
+
+/// Adds the edges that run on smoothly from the chosen ones.
+fn Work.chained(w: Work, chosen: Vec<u64>) -> Vec<u64> {
+    let out = chosen.clone()
+    let k: u64 = 0
+    while k < out.len() {
+        let e = w.brep.edges[out[k]].clone()
+        for (corner, at_start) in [(e.from, true), (e.to, false)] {
+            let way = w.leaves(out[k], at_start)
+            for (other, starts) in w.edges_at(corner) {
+                if out.contains(other) || w.seams[other].smooth || w.seams[other].convex != w.seams[out[k]].convex { continue }
+                if way.dot(w.leaves(other, starts)) < -1.0 + 0.5 * SMOOTH * SMOOTH { out.push(other) }
+            }
+        }
+        k += 1
+    }
+    out
+}
+
+/// Sets the ball beside an edge.
+fn Work.take(mut w: Work, edge: u64) fails { bw.solid.Error } {
+    let seam = w.seams[edge].clone()
+    let what = "${w.name} between \"${w.title(seam.left)}\" and \"${w.title(seam.right)}\""
+    let e = w.brep.edges[edge].clone()
+    let (from, to) = (w.brep.corners[e.from], w.brep.corners[e.to])
+    for f in [seam.left, seam.right] {
+        let s = w.skin.on[f].clone()
+        if s.kind is .Free && s.patch is .None { fail refused("$what: the true shape of \"${s.name}\" is not known") }
+    }
+    let length: f64 = 0.0
+    for k in 0..16 {
+        let (p, way) = e.spot(from, to, (k.to_f64() + 0.5) / 16.0)
+        length += e.spot(from, to, k.to_f64() / 16.0).0.sub(e.spot(from, to, (k.to_f64() + 1.0) / 16.0).0).length()
+        let fold = w.skin.fold(seam.left, seam.right, p, way)
+        if fold.abs() < 10.0 * SMOOTH { fail refused("$what: the faces are flush or folded flat near ${place(p)}, so there is no edge to round") }
+        if (fold > 0.0) != seam.convex { fail refused("$what: the edge changes from an outer to an inner one near ${place(p)}") }
+    }
+    // An outer edge is rounded by a ball in the metal, an inner one by a ball outside.
+    let off = if seam.convex { 0.0 - w.radius } else { w.radius }
+    let roll = Roll {
+        left: w.skin.on[seam.left].clone(), right: w.skin.on[seam.right].clone(), off_left: off * w.skin.hand[seam.left]
+        off_right: off * w.skin.hand[seam.right], radius: w.radius, convex: seam.convex, edge: e, from, to, length
+    }
+    let step = 2.0 * (1.0 - (w.tolerance / w.radius).min(0.5)).acos()
+    for k in 0..17 {
+        let s = k.to_f64() / 16.0
+        let near = roll.base(s).0
+        let .Some(b) = roll.at(s) else { fail refused("$what: no ball of ${w.radius} mm touches both faces near ${place(near)}; use a smaller radius") }
+        if !is_loose(roll.left, b.centre, w.radius) || !is_loose(roll.right, b.centre, w.radius) {
+            fail refused("$what: a face curves more tightly than the ball of ${w.radius} mm near ${place(near)}; use a smaller radius")
+        }
+        if b.turn() > 3.05 { fail refused("$what: the edge is too sharp near ${place(near)}") }
+        w.across = bw.solid.most(w.across, (b.turn() / step - 1e-9).ceil().to_u64())
+    }
+    w.bend_of.insert(edge, w.bends.len())
+    w.bends.push(Bend { edge, what, roll })
+}
+
+fn Work.set_end(mut w: Work, bend: u64, at_start: bool, move end: End) { if at_start { w.bends[bend].start = .Some(end) } else { w.bends[bend].stop = .Some(end) } }
+
+/// One place of a rounding, or a refusal.
+fn Bend.spot(b: Bend, s: f64, v: f64) -> bw.solid.V3 fails { bw.solid.Error } {
+    let .Some(p) = b.roll.spot(s, v) else { fail refused("${b.what}: the ball does not fit near ${place(b.roll.base(s).0)}; use a smaller radius") }
+    p
+}
