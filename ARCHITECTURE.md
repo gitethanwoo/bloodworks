@@ -13,6 +13,18 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ---
 
+### Which package may use which
+
+Packages only use what stands to their left; `blood map --deps` shows it as it is.
+
+- `bw.solid` → `bw.step` → `bw.blend`, `bw.shell`, `bw.parts`, `bw.mass`, `bw.reuse`, `bw.io`, and the programs
+- `bw.math`, `bw.solid` → `bw.dfm`, `bw.tet`
+- `bw.solid` → `bw.kin`
+- `bw.math`, `bw.solid`, `bw.tet` → `bw.fea`
+- `bw.dfm`, `bw.fea`, `bw.io` → `bw` (the command line and the oracle)
+
+A new part gets a folder in `app/` and uses `bw.solid`.
+
 ## Layer Blueprint
 
 ### Layer 0 — Exact Math & Solvers (`pkg/math`, `bw.math`)

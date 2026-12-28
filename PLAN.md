@@ -164,6 +164,6 @@ No phase is complete on internal tests alone:
 ## 5. Parallel Agent Workstream Guide
 
 When fanning out parallel agents on Bloodworks:
-- Follow [AGENTS.md](AGENTS.md) and [GLOSSARY.md](GLOSSARY.md): pure `caps: []` in all `pkg/*` crates, `≤ 750` lines/file, `≤ 25` files/folder, zero Python, and `blood check && blood lint && blood test` green (`0` lint findings) before merging.
+- `scripts/gate.sh` exits 0 before anything is merged. Names follow [GLOSSARY.md](GLOSSARY.md).
 - Keep workstreams cleanly partitioned by package (`pkg/solid`, `pkg/step`, `pkg/fea`, `pkg/dfm`, `pkg/kin`, `pkg/io`, `app/bw`, `app/<benchmark>`) so parallel branches rarely conflict.
 - Every new kernel primitive or solver ships with both unit tests and an objective oracle test (randomized fuzzing, analytical closed-form formula, or differential check).
