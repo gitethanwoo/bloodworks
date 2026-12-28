@@ -1,0 +1,263 @@
+/// Parts with one deliberate fault each for the three printing processes, and the same parts without it.
+namespace bw.dfm
+
+/// Checks a part as it stands and turned with its bed. The fault must be the same one, in the same place on the part.
+priv fn assert_printed(s: bw.solid.Solid, rules: PrintRules, rule: Rule, value: f64, within: f64, spot: bw.solid.V3, near: f64, faces: Vec<str>) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    assert_only(check_print([s], rules)?, rule, value, within, spot, near, faces)
+    assert_only(check_print([s.rotated(TURN)?], rules, turned_way(bw.solid.V3.Z))?, rule, value, within + 1e-6, turned(spot), near + 1e-6, faces)
+}
+
+priv fn assert_prints(s: bw.solid.Solid, rules: PrintRules) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    assert_clean(check_print([s], rules)?)
+    assert_clean(check_print([s.rotated(TURN)?], rules, turned_way(bw.solid.V3.Z))?)
+}
+
+/// An outline in x and z, 12 mm deep.
+priv fn slab(points: Vec<(f64, f64)>) -> bw.solid.Solid fails { bw.solid.Error } {
+    let s = bw.solid.Sketch.start(points[0].0, points[0].1)
+    for k in 1..points.len() { s = s.line(points[k].0, points[k].1, name: "edge $k") }
+    s.extrude(height: 12.0, axis: bw.solid.V3.Y, centred: true, name: "slab")?
+}
+
+test "an arm held at one end is a ledge, and one line of it is not" {
+    provide { std.tasks.PoolTasks } {
+        // A post 10 mm wide with an arm that reaches `far` beyond it, 20 mm up.
+        for far in [3.0f64, 12.0, 25.0] {
+            let s = slab([(0.0, 0.0), (10.0, 0.0), (10.0, 20.0), (10.0 + far, 20.0), (10.0 + far, 30.0), (0.0, 30.0)])?
+            assert_printed(s, PrintRules.fdm(), .Ledge, far, 1e-9, at(10.0 + far, 0.0, 20.0), 6.1, ["slab edge 3"])?
+        }
+        assert_prints(slab([(0.0, 0.0), (10.0, 0.0), (10.0, 20.0), (10.3, 20.0), (10.3, 30.0), (0.0, 30.0)])?, PrintRules.fdm())?
+    }
+}
+
+test "an underside held at both ends is a bridge up to its limit" {
+    provide { std.tasks.PoolTasks } {
+        for (span, passes) in [(9.9f64, true), (10.0, true), (10.1, false), (24.0, false)] {
+            let s = slab([(0.0, 0.0), (8.0, 0.0), (8.0, 15.0), (8.0 + span, 15.0), (8.0 + span, 0.0), (16.0 + span, 0.0), (16.0 + span, 20.0), (0.0, 20.0)])?
+            if passes { assert_prints(s, PrintRules.fdm())? } else {
+                assert_printed(s, PrintRules.fdm(), .Bridge, span, 1e-9, at(8.0 + 0.5 * span, 0.0, 15.0), 6.1, ["slab edge 3"])?
+            }
+        }
+    }
+}
+
+test "a slope is judged by its angle, and a slope between two walls as a bridge" {
+    provide { std.tasks.PoolTasks } {
+        for (degrees, passes) in [(30.0f64, true), (45.0, true), (46.0, false), (60.0, false)] {
+            let rise = 10.0 / (degrees * std.f64.PI / 180.0).tan()
+            let s = slab([(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (20.0, 5.0 + rise), (20.0, 30.0), (0.0, 30.0)])?
+            if passes { assert_prints(s, PrintRules.fdm())? } else {
+                assert_printed(s, PrintRules.fdm(), .Overhang, degrees, 1e-6, at(20.0, 0.0, 5.0 + rise), 6.1, ["slab edge 3"])?
+            }
+        }
+        // A gable 60 degrees from upright: both slopes hang, and hold each other up over 9 mm.
+        let half = 4.5 / 3.0f64.sqrt()
+        assert_prints(slab([(0.0, 0.0), (8.0, 0.0), (8.0, 10.0), (12.5, 10.0 + half), (17.0, 10.0), (17.0, 0.0), (25.0, 0.0), (25.0, 20.0), (0.0, 20.0)])?, PrintRules.fdm())?
+    }
+}
+
+test "a round tunnel hangs over the part of it that is flat enough" {
+    provide { std.tasks.PoolTasks } {
+        for tolerance in [0.005f64, 0.05] {
+            for (radius, passes) in [(4.0f64, true), (7.0, true), (7.2, false), (12.0, false)] {
+                let tunnel = bw.solid.Solid.cylinder(radius: radius, height: 40.0, at: at(0.0, -20.0, 15.0), axis: bw.solid.V3.Y, name: "tunnel", tolerance: tolerance)?
+                let s = block(at(-20.0, -10.0, 0.0), at(20.0, 10.0, 40.0), "body")?.cut(tunnel)?
+                // From 45 degrees on one side to 45 degrees on the other.
+                let span = radius * 2.0f64.sqrt()
+                if passes { assert_prints(s, PrintRules.fdm())? } else {
+                    let top = at(0.0, 0.0, 15.0 + radius)
+                    assert_printed(s, PrintRules.fdm(), .Bridge, span, 2.0 * tolerance, top, 10.0 + radius, ["tunnel side"])?
+                }
+            }
+        }
+    }
+}
+
+test "a ceiling is a bridge in its shortest direction, and a ring under a counterbore is not held" {
+    provide { std.tasks.PoolTasks } {
+        let body = block(at(-20.0, -20.0, 0.0), at(20.0, 20.0, 20.0), "body")?
+        // 8 by 30 mm spans 8 mm; 12 by 30 mm spans 12.
+        assert_prints(body.cut(block(at(-4.0, -15.0, -1.0), at(4.0, 15.0, 10.0), "pit")?)?, PrintRules.fdm())?
+        let wide = body.cut(block(at(-6.0, -15.0, -1.0), at(6.0, 15.0, 10.0), "pit")?)?
+        assert_printed(wide, PrintRules.fdm(), .Bridge, 12.0, 1e-9, at(0.0, 0.0, 10.0), 15.1, ["pit top"])?
+        // The same ceiling seen from the bed as a ring: 5 mm around a hole of 2.
+        let bore = bw.solid.Solid.cylinder(radius: 5.0, height: 11.0, at: at(0.0, 0.0, -1.0), name: "bore")?
+        let hole = bw.solid.Solid.cylinder(radius: 2.0, height: 30.0, at: at(0.0, 0.0, -2.0), name: "hole")?
+        assert_printed(body.cut(bore)?.cut(hole)?, PrintRules.fdm(), .Ledge, 3.0, 0.02, at(0.0, 0.0, 10.0), 2.02, ["bore top"])?
+    }
+}
+
+test "what starts in mid-air is found, flat or pointed" {
+    provide { std.tasks.PoolTasks } {
+        // Between the legs of a portal a peg hangs from the beam and ends 6 mm over the bed.
+        let portal = slab([(0.0, 0.0), (8.0, 0.0), (8.0, 15.0), (24.0, 15.0), (24.0, 0.0), (32.0, 0.0), (32.0, 20.0), (0.0, 20.0)])?
+        let peg = portal.join(block(at(14.0, -6.0, 6.0), at(18.0, 6.0, 16.0), "peg")?)?
+        assert_printed(peg, PrintRules.fdm(), .Floating, 6.0, 1e-9, at(16.0, 0.0, 6.0), 7.0, ["peg base"])?
+        let tip = bw.solid.Sketch.start(14.0, 15.5).line(16.0, 6.0, name: "left").line(18.0, 15.5, name: "right").extrude(height: 12.0, axis: bw.solid.V3.Y, centred: true, name: "tip")?
+        let r = check_print([portal.join(tip)?], PrintRules.fdm())?
+        assert r.count(.Floating) == 1 && r.findings.len() == 1
+        for f in r.findings { assert bw.math.approx_eq(f.value, 6.0, 1e-9) && f.faces.contains("tip left") && f.faces.contains("tip right") }
+    }
+}
+
+test "too little on the bed is found, and round faces only touch it" {
+    provide { std.tasks.PoolTasks } {
+        assert_printed(block(at(0.0, 0.0, 0.0), at(4.0, 4.0, 9.0), "pin")?, PrintRules.fdm(), .BedContact, 16.0, 1e-9, at(2.0, 2.0, 0.0), 1e-6, ["pin base"])?
+        assert_prints(block(at(0.0, 0.0, 0.0), at(4.0, 5.0, 9.0), "pin")?, PrintRules.fdm())?
+        for tolerance in [0.01f64, 0.05] {
+            let rod = bw.solid.Solid.cylinder(radius: 6.0, height: 20.0, at: at(0.0, 0.0, 6.0), axis: bw.solid.V3.X, name: "rod", tolerance: tolerance)?
+            let r = check_print([rod], PrintRules.fdm())?
+            assert r.findings.len() == 2 && r.count(.Overhang) == 1 && r.count(.BedContact) == 1
+            for f in r.findings { if f.rule == .Overhang { assert bw.math.approx_eq(f.value, 90.0, 1e-6) } else { assert f.value == 0.0 && f.faces.contains("rod side") } }
+        }
+        // Resin hangs on supports, and powder holds up anything.
+        assert_prints(block(at(0.0, 0.0, 0.0), at(4.0, 4.0, 9.0), "pin")?, PrintRules.sla())?
+        assert_prints(slab([(0.0, 0.0), (10.0, 0.0), (10.0, 20.0), (40.0, 20.0), (40.0, 30.0), (0.0, 30.0)])?, PrintRules.sls())?
+    }
+}
+
+test "a thin wall is measured on the true surfaces" {
+    provide { std.tasks.PoolTasks } {
+        for tolerance in [0.01f64, 0.05] {
+            for (wall, passes) in [(0.7f64, false), (0.79, false), (0.81, true), (2.0, true)] {
+                let s = bw.solid.Solid.tube(outer_radius: 8.0, inner_radius: 8.0 - wall, height: 10.0, tolerance: tolerance)?
+                if passes { assert_prints(s, PrintRules.fdm())? } else {
+                    assert_printed(s, PrintRules.fdm(), .ThinWall, wall, 1e-7, at(0.0, 0.0, 5.0), 10.0, ["tube outside", "tube bore"])?
+                }
+            }
+            // A hole near a side: the thinnest place is a line, and hardly ever at a corner of a facet.
+            let hole = bw.solid.Solid.cylinder(radius: 3.0, height: 20.0, at: at(6.4, 0.7, -5.0), name: "hole", tolerance: tolerance)?
+            let near = block(at(-10.0, -10.0, 0.0), at(10.0, 10.0, 10.0), "body")?.cut(hole)?
+            assert_printed(near, PrintRules.fdm(), .ThinWall, 0.6, 1e-7, at(9.7, 0.7, 5.0), 5.1, ["body +x side", "hole side"])?
+        }
+        // A rib between two pockets with rounded corners is one wall.
+        let pockets = bw.solid.Solid.block(width: 10.0, depth: 16.0, height: 12.0, corner: 3.0, at: at(-5.3, 0.0, 4.0), name: "left")?
+            .join(bw.solid.Solid.block(width: 10.0, depth: 16.0, height: 12.0, corner: 3.0, at: at(5.3, 0.0, 4.0), name: "right")?)?
+        let r = check_print([block(at(-14.0, -12.0, 0.0), at(14.0, 12.0, 14.0), "body")?.cut(pockets)?], PrintRules.fdm())?
+        assert r.findings.len() == 1 && r.findings[0].rule == .ThinWall && bw.math.approx_eq(r.findings[0].value, 0.6, 1e-7)
+        assert r.findings[0].faces[0] == "left +x side" || r.findings[0].faces[0] == "right -x side"
+    }
+}
+
+test "a slit and a small hole close up" {
+    provide { std.tasks.PoolTasks } {
+        let body = block(at(-10.0, -10.0, 0.0), at(10.0, 10.0, 10.0), "body")?
+        for (wide, passes) in [(0.3f64, false), (0.41, true)] {
+            let s = body.cut(block(at(0.0, -11.0, 5.0), at(wide, 11.0, 11.0), "slit")?)?
+            if passes { assert_prints(s, PrintRules.fdm())? } else {
+                assert_printed(s, PrintRules.fdm(), .NarrowGap, wide, 1e-9, at(0.5 * wide, 0.0, 7.5), 10.5, ["slit -x side", "slit +x side"])?
+            }
+            for tolerance in [0.004f64, 0.01] {
+                let s = body.cut(bw.solid.Solid.cylinder(radius: 0.5 * wide, height: 20.0, at: at(2.0, 3.0, -5.0), name: "hole", tolerance: tolerance)?)?
+                if passes { assert_prints(s, PrintRules.fdm())? } else {
+                    assert_printed(s, PrintRules.fdm(), .NarrowGap, wide, 1e-7, at(2.0, 3.0, 5.0), 5.1, ["hole side"])?
+                }
+            }
+        }
+    }
+}
+
+test "a pin printed in its ring needs room, and fuses where it touches" {
+    provide { std.tasks.PoolTasks } {
+        for tolerance in [0.008f64, 0.03] {
+            let ring = bw.solid.Solid.tube(outer_radius: 12.0, inner_radius: 6.0, height: 10.0, name: "ring", tolerance: tolerance)?
+            for (room, passes) in [(0.25f64, false), (0.39, false), (0.41, true), (1.0, true)] {
+                let pin = bw.solid.Solid.cylinder(radius: 6.0 - room, height: 14.0, name: "pin", tolerance: tolerance)?
+                let r = check_print([ring, pin], PrintRules.fdm())?
+                if passes { assert_clean(r) } else { assert_only(r, .NarrowGap, room, 1e-7, at(0.0, 0.0, 5.0), 8.0, ["ring bore", "pin side"]) }
+            }
+        }
+        let foot = block(at(0.0, 0.0, 0.0), at(10.0, 10.0, 5.0), "foot")?
+        assert_only(check_print([foot, block(at(10.0, 2.0, 0.0), at(18.0, 8.0, 5.0), "arm")?], PrintRules.sls())?, .Fused, 0.0, 1e-9, at(10.0, 5.0, 2.5), 5.1, ["foot +x side", "arm -x side"])
+        assert_clean(check_print([foot, block(at(10.6, 2.0, 0.0), at(18.0, 8.0, 5.0), "arm")?], PrintRules.sls())?)
+    }
+}
+
+test "a hollow has to drain" {
+    provide { std.tasks.PoolTasks } {
+        let body = block(at(-8.0, -7.0, 0.0), at(8.0, 7.0, 14.0), "body")?.cut(block(at(-6.0, -5.0, 2.0), at(6.0, 5.0, 12.0), "hollow")?)?
+        let inside: Vec<str> = ["hollow base", "hollow top", "hollow +x side", "hollow -x side", "hollow +y side", "hollow -y side"]
+        assert_printed(body, PrintRules.sls(), .Trapped, 1200.0, 1e-6, at(0.0, 0.0, 7.0), 1e-6, inside)?
+        for (wide, passes) in [(2.0f64, false), (3.9, false), (4.0, true), (6.0, true)] {
+            for tolerance in [0.005f64, 0.04] {
+                let hole = bw.solid.Solid.cylinder(radius: 0.5 * wide, height: 4.0, at: at(1.0, 1.0, 11.0), name: "drain", tolerance: tolerance)?
+                let r = check_print([body.cut(hole)?], PrintRules.sls())?
+                if passes { assert_clean(r) } else {
+                    assert r.findings.len() == 1 && r.findings[0].rule == .NarrowDrain && r.findings[0].faces[0] == "drain side"
+                    assert bw.math.approx_eq(r.findings[0].value, wide, 1e-9) && r.findings[0].at.sub(at(1.0, 1.0, 13.0)).length() < 1.7
+                }
+            }
+        }
+        // A square way out is measured on the grid, and only as finely as that is.
+        let r = check_print([body.cut(block(at(0.0, 0.0, 11.0), at(2.0, 2.0, 15.0), "slot")?)?], PrintRules.sls())?
+        assert r.findings.len() == 1 && r.findings[0].rule == .NarrowDrain && (r.findings[0].value - 2.0).abs() < 4.0 / 3.0
+        // A cup is open, and a blind hole too small to matter.
+        assert_prints(block(at(-8.0, -7.0, 0.0), at(8.0, 7.0, 14.0), "body")?.cut(block(at(-6.0, -5.0, 2.0), at(6.0, 5.0, 15.0), "cup")?)?, PrintRules.sls())?
+    }
+}
+
+test "round undersides are judged by the part of them that is flat enough" {
+    provide { std.tasks.PoolTasks } {
+        for tolerance in [0.02f64, 0.05] {
+            // A dome of 6 mm is flat over 8.5 mm at its top, one of 12 mm over 17.
+            for (radius, passes) in [(6.0f64, true), (12.0, false)] {
+                let dome = bw.solid.Sketch.start(0.0, 0.0 - radius).arc((radius, 0.0), (0.0, radius), name: "dome").revolve(tolerance: tolerance)?
+                let s = block(at(-20.0, -20.0, 0.0), at(20.0, 20.0, 20.0), "body")?.cut(dome)?
+                if passes { assert_prints(s, PrintRules.fdm())? } else {
+                    assert_printed(s, PrintRules.fdm(), .Bridge, radius * 2.0f64.sqrt(), 3.0 * tolerance, at(0.0, 0.0, radius), 1.0, ["turning dome"])?
+                }
+            }
+            // A cup that widens from its foot at 45 degrees.
+            let cup = bw.solid.Sketch.start(0.0, 0.0).line(8.0, 0.0).line(12.0, 4.0).line(12.0, 30.0).line(10.0, 30.0).line(10.0, 5.0).line(7.0, 2.0).line(0.0, 2.0).revolve(name: "cup", tolerance: tolerance)?
+            assert_prints(cup, PrintRules.fdm())?
+            assert_clean(check_print([cup], PrintRules.sls())?)
+        }
+    }
+}
+
+/// A wall bracket: a foot with two screw holes, a back with a cable hole and a rounded pocket, and a gusset of 45 degrees.
+priv fn printed_bracket(tolerance: f64) -> bw.solid.Solid fails { bw.solid.Error } {
+    let side = bw.solid.Sketch.start(0.0, 0.0).line(50.0, 0.0).line(50.0, 6.0).line(18.0, 6.0).line(6.0, 18.0).line(6.0, 50.0).line(0.0, 50.0)
+        .extrude(height: 40.0, axis: bw.solid.V3.Y, centred: true, name: "bracket")?
+    let screw = bw.solid.Solid.cylinder(radius: 2.7, height: 10.0, at: at(36.0, -12.0, -2.0), name: "screw", tolerance: tolerance, facets: .Over)?.row(count: 2, step: at(0.0, 24.0, 0.0))?
+    let cable = bw.solid.Solid.cylinder(radius: 4.0, height: 10.0, at: at(-2.0, 0.0, 34.0), axis: bw.solid.V3.X, name: "cable", tolerance: tolerance, facets: .Over)?
+    let pocket = bw.solid.Solid.block(width: 14.0, depth: 30.0, height: 4.0, corner: 3.0, at: at(27.0, 0.0, 3.0), name: "pocket", tolerance: tolerance)?
+    side.cut(screw)?.cut(cable)?.cut(pocket)?
+}
+
+test "a real bracket prints in every process" {
+    provide { std.tasks.PoolTasks } {
+        for tolerance in [0.005f64, 0.04] {
+            let s = printed_bracket(tolerance)?
+            assert_prints(s, PrintRules.fdm())?
+            for rules in [PrintRules.sla(), PrintRules.sls()] { assert_clean(check_print([s], rules)?) }
+        }
+    }
+}
+
+test "one change to a real bracket is found" {
+    provide { std.tasks.PoolTasks } {
+        for tolerance in [0.02f64, 0.04] {
+            let s = printed_bracket(tolerance)?
+            // A shelf without a gusset under it.
+            let shelf = s.join(block(at(5.0, -20.0, 44.0), at(17.0, 20.0, 50.0), "shelf")?)?
+            assert_printed(shelf, PrintRules.fdm(), .Ledge, 11.0, 1e-9, at(17.0, 0.0, 44.0), 20.1, ["shelf base"])?
+            // A nut trap too close to the back.
+            let trap = s.cut(block(at(-1.0, 10.0, 24.0), at(5.4, 18.0, 30.0), "trap")?)?
+            assert_printed(trap, PrintRules.sls(), .ThinWall, 0.6, 1e-9, at(5.7, 14.0, 27.0), 5.1, ["trap +x side", "bracket side 5"])?
+        }
+    }
+}
+
+test "rules and parts that make no sense are refused" {
+    provide { std.tasks.PoolTasks } {
+        let s = block(at(0.0, 0.0, 0.0), at(9.0, 9.0, 9.0), "body")?
+        assert (try check_print([], PrintRules.fdm())).is_err()
+        assert (try check_print([s], PrintRules.fdm(), bw.solid.ORIGIN)).is_err()
+        assert (try check_print([s], PrintRules { min_wall_mm: -1.0, ..PrintRules.fdm() })).is_err()
+        let open = s.clone()
+        let _ = open.tris.pop()?
+        let _ = open.face.pop()?
+        assert (try check_print([open], PrintRules.fdm())).is_err()
+    }
+}

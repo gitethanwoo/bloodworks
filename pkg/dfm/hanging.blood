@@ -1,0 +1,336 @@
+/// What a printer has to build over nothing.
+///
+/// A surface hangs where it leans out further than the limit. Neighbouring triangles that hang make one region, seen from
+/// below as a flat shape. Its rim is held where the part goes on down from it, or where it stands on the bed, and free
+/// elsewhere. A region is good if some direction can be filled with straight lines that are all held at both ends and no
+/// longer than a bridge, or if nothing in it is further than a ledge from what holds it.
+///
+/// Not seen: a region that winds over itself, like the underside of a spiral stair, is measured as if it were flat; bridges
+/// that a slicer builds in two directions, and the trick of a thin sacrificial layer under a counterbore, count as unheld;
+/// and one solid does not hold up another.
+namespace bw.dfm
+
+/// A stretch of the edge of a region, seen from above.
+@derive(Copy)
+struct Rim { a: bw.math.Vec2, b: bw.math.Vec2, held: bool }
+
+/// Everything about the direction of printing.
+struct Bed { up: bw.solid.V3, u: bw.solid.V3, v: bw.solid.V3, level: f64, sine: f64 }
+
+/// How close to the bed is on it.
+const ON_BED: f64 = 1e-3
+
+struct Region {
+    tris: Vec<u64>
+    rims: Vec<Rim>
+    /// Where a point or a line of a round face rests on the bed.
+    rests: Vec<bw.math.Vec2>
+}
+
+/// What a region needs and does not have.
+@derive(Copy)
+enum Hanging {
+    Ledge { far: f64, at: bw.math.Vec2 }
+    Bridge { span: f64, at: bw.math.Vec2 }
+    Unheld
+}
+
+fn Bed.flat(b: Bed, p: bw.solid.V3) -> bw.math.Vec2 { bw.math.Vec2.new(p.dot(b.u), p.dot(b.v)) }
+
+/// Lies flat on the bed. A round face only touches it, whatever its facets say.
+fn Shape.on_bed(s: Shape, i: u64, bed: Bed) -> bool {
+    if s.kind(i) is .Plane { .. } | .Free {} else { return false }
+    if s.normal[i].dot(bed.up) > -0.5 { return false }
+    for c in corners(s.tris[i]) { if s.verts[c].dot(bed.up) - bed.level > ON_BED { return false } }
+    true
+}
+
+/// The stretches of the line p-q, as parts of it, along which the surface of triangle `i` hangs.
+fn Shape.hangs_along(s: Shape, i: u64, p: bw.solid.V3, q: bw.solid.V3, bed: Bed) -> Vec<(f64, f64)> {
+    if s.is_sliver(i) || s.on_bed(i, bed) { return [] }
+    if s.kind(i) is .Plane { .. } | .Free { return if s.hangs_at(i, p, bed) { [(0.0, 1.0)] } else { [] } }
+    let out: Vec<(f64, f64)> = []
+    let steps: u64 = 8
+    let from: Option<f64> = if s.hangs_at(i, p, bed) { .Some(0.0) } else { .None }
+    for k in 0..steps {
+        let (lo, hi) = (k.to_f64() / steps.to_f64(), (k + 1).to_f64() / steps.to_f64())
+        let after = s.hangs_at(i, p.add(q.sub(p).scale(hi)), bed)
+        if after == from.is_some() { continue }
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi)
+            if s.hangs_at(i, p.add(q.sub(p).scale(mid)), bed) == after { hi = mid } else { lo = mid }
+        }
+        if from is .Some(x) { out.push((x, hi)) }
+        from = if after { .Some(hi) } else { .None }
+    }
+    if from is .Some(x) { out.push((x, 1.0)) }
+    out
+}
+
+fn Shape.hangs_at(s: Shape, i: u64, p: bw.solid.V3, bed: Bed) -> bool { 0.0 - s.out_at(i, p).dot(bed.up) > bed.sine + 1e-7 }
+
+/// Both triangles beside a side must cut it at the same places, so it always runs from the lower corner number.
+fn Shape.side(s: Shape, i: u64, k: u64) -> (bw.solid.V3, bw.solid.V3, bool) {
+    let c = corners(s.tris[i])
+    let (a, b) = (c[k], c[(k + 1) % 3])
+    if a < b { (s.verts[a], s.verts[b], false) } else { (s.verts[b], s.verts[a], true) }
+}
+
+fn Shape.regions(s: Shape, bed: Bed) -> Vec<Region> {
+    let spans: Vec<Vec<(f64, f64)>> = Vec.with_capacity(3 * s.tris.len())
+    for i in 0..s.tris.len() {
+        for k in 0..3 {
+            let (p, q, _) = s.side(i, k)
+            spans.push(s.hangs_along(i, p, q, bed))
+        }
+    }
+    let hangs = [!(spans[3 * i].is_empty() && spans[3 * i + 1].is_empty() && spans[3 * i + 2].is_empty()) for i in 0..s.tris.len()]
+    let (group, count) = s.linked({ i, j => hangs[i] && hangs[j] })
+    let which: Vec<Option<u64>> = Vec.filled<Option<u64>>(count, .None)
+    let out: Vec<Region> = []
+    for i in 0..s.tris.len() {
+        if !hangs[i] { continue }
+        let r = which[group[i]] ?? out.len()
+        if r == out.len() {
+            which[group[i]] = .Some(r)
+            out.push(Region { tris: [], rims: [], rests: [] })
+        }
+        out[r].tris.push(i)
+        for c in corners(s.tris[i]) { if s.verts[c].dot(bed.up) - bed.level <= ON_BED { out[r].rests.push(bed.flat(s.verts[c])) } }
+        s.rims(i, spans, bed, mut out[r].rims)
+    }
+    out
+}
+
+/// The parts of a triangle's outline beyond which nothing hangs.
+fn Shape.rims(s: Shape, i: u64, spans: Vec<Vec<(f64, f64)>>, bed: Bed, mut out: Vec<Rim>) {
+    // Once around the triangle, the stretches that hang.
+    let round: Vec<(bw.solid.V3, bw.solid.V3)> = []
+    for k in 0..3 {
+        let (p, q, turned) = s.side(i, k)
+        let mine = spans[3 * i + k].clone()
+        let j = s.across[3 * i + k]
+        let held = s.holds(i, j, if turned { p.sub(q) } else { q.sub(p) }, bed)
+        for x in apart(mine, s.hangs_along(j, p, q, bed)) {
+            let (a, b) = (p.add(q.sub(p).scale(x.0)), p.add(q.sub(p).scale(x.1)))
+            out.push(Rim { a: bed.flat(a), b: bed.flat(b), held })
+        }
+        if turned { mine.reverse() }
+        for x in mine {
+            let (a, b) = (p.add(q.sub(p).scale(x.0)), p.add(q.sub(p).scale(x.1)))
+            round.push(if turned { (b, a) } else { (a, b) })
+        }
+    }
+    // And the lines across it that join them.
+    for k in 0..round.len() {
+        let (a, b) = (round[k].1, round[(k + 1) % round.len()].0)
+        let way = b.sub(a)
+        if way.length() < 1e-9 { continue }
+        out.push(Rim { a: bed.flat(a), b: bed.flat(b), held: way.cross(s.normal[i]).dot(bed.up) < 0.0 })
+    }
+}
+
+/// Whether the part goes on down across a side of triangle `i` that runs along `way`, so that `i` rests on it there.
+fn Shape.holds(s: Shape, i: u64, j: u64, way: bw.solid.V3, bed: Bed) -> bool {
+    if s.on_bed(j, bed) { return true }
+    let (a, b) = (s.normal[i], s.normal[j])
+    let turn = a.cross(b).dot(way.unit()).atan2(a.dot(b))
+    if turn.abs() > 0.0017 { turn < 0.0 } else { way.cross(b).dot(bed.up) < 0.0 }
+}
+
+/// What is in `a` and not in `b`. Both are sorted.
+fn apart(a: Vec<(f64, f64)>, b: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for x in a {
+        let from = x.0
+        for y in b {
+            if y.1 <= from || y.0 >= x.1 { continue }
+            if y.0 > from + 1e-9 { out.push((from, y.0)) }
+            from = from.max(y.1)
+        }
+        if x.1 > from + 1e-9 { out.push((from, x.1)) }
+    }
+    out
+}
+
+/// What is wrong with how a region is held, if anything.
+fn Region.fault(r: Region, max_ledge: f64, max_bridge: f64) -> Option<Hanging> {
+    if r.best_span(max_ledge, false) is .Some((span, at)) { return if span > max_bridge { .Some(Hanging.Bridge { span, at }) } else { .None } }
+    if r.rests.is_empty() && !r.rims.any({ x => x.held }) { return .Some(Hanging.Unheld) }
+    let far: f64 = 0.0
+    let at = r.rims[0].a
+    for x in r.rims {
+        if x.held { continue }
+        for p in [x.a, x.b, x.a.add(x.b).scale(0.5)] {
+            let d = r.from_hold(p)
+            if d > far {
+                far = d
+                at = p
+            }
+        }
+    }
+    if far > max_ledge { return .Some(Hanging.Ledge { far, at }) }
+    // The free stretches are only notches in a rim that is held.
+    if r.best_span(max_ledge, true) is .Some((span, at)) && span > max_bridge { .Some(Hanging.Bridge { span, at }) } else { .None }
+}
+
+fn Region.from_hold(r: Region, p: bw.math.Vec2) -> f64 {
+    let best: f64 = 1e300
+    for x in r.rims { if x.held { best = best.min(from_stretch(p, x.a, x.b)) } }
+    for q in r.rests { best = best.min(p.sub(q).norm()) }
+    best
+}
+
+/// Of the directions in which every line across the region is held at both ends, the one with the shortest longest line: how
+/// long that is, and its middle. Lines no longer than a ledge need no hold. Nothing if there is no such direction.
+fn Region.best_span(r: Region, max_ledge: f64, all_held: bool) -> Option<(f64, bw.math.Vec2)> {
+    let best: Option<(f64, bw.math.Vec2)> = .None
+    for way in r.directions() {
+        if r.longest(way, max_ledge, all_held) is .Some(x) && x.0 < (if best is .Some(b) { b.0 } else { 1e300 }) { best = .Some(x) }
+    }
+    best
+}
+
+/// Along and across the longest stretches of the rim, and evenly round from the first of them.
+fn Region.directions(r: Region) -> Vec<bw.math.Vec2> {
+    let order = [k for k in 0..r.rims.len()]
+    order.sort_by { a, b =>
+        let (x, y) = (r.rims[a].b.sub(r.rims[a].a).norm(), r.rims[b].b.sub(r.rims[b].a).norm())
+        if x > y { .Less } else if x < y { .Greater } else { a.cmp(b) }
+    }
+    let out: Vec<bw.math.Vec2> = []
+    for k in order {
+        let way = r.rims[k].b.sub(r.rims[k].a)
+        if way.norm() < 1e-6 || out.len() >= 16 { break }
+        way = way.scale(1.0 / way.norm())
+        if out.any({ d => d.cross(way).abs() < 0.01 || d.dot(way).abs() < 0.01 }) { continue }
+        out.push(way)
+        out.push(bw.math.Vec2.new(0.0 - way.y, way.x))
+    }
+    if out.is_empty() { return out }
+    let first = out[0]
+    for k in 1..12 {
+        let (s, c) = (std.f64.PI * k.to_f64() / 12.0).sin_cos()
+        out.push(bw.math.Vec2.new(first.x * c - first.y * s, first.x * s + first.y * c))
+    }
+    out
+}
+
+/// The longest line along `way` across the region. Between two corners of the rim lengths change evenly, so it is enough to
+/// look just beside each corner.
+fn Region.longest(r: Region, way: bw.math.Vec2, max_ledge: f64, all_held: bool) -> Option<(f64, bw.math.Vec2)> {
+    let side = bw.math.Vec2.new(0.0 - way.y, way.x)
+    let marks: Vec<f64> = []
+    for x in r.rims {
+        marks.push(x.a.dot(side))
+        marks.push(x.b.dot(side))
+    }
+    marks.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let best = (0.0f64, r.rims[0].a)
+    for k in 0..(marks.len() - 1) {
+        let wide = marks[k + 1] - marks[k]
+        if wide < 1e-5 { continue }
+        for at in [marks[k] + 1e-3 * wide, marks[k + 1] - 1e-3 * wide] {
+            let met: Vec<(f64, bool)> = []
+            for x in r.rims {
+                let (p, q) = (x.a.dot(side) - at, x.b.dot(side) - at)
+                if (p < 0.0) != (q < 0.0) { met.push((x.a.add(x.b.sub(x.a).scale(p / (p - q))).dot(way), x.held || all_held)) }
+            }
+            met.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+            for m in 0..met.len() / 2 {
+                let (from, to) = (met[2 * m], met[2 * m + 1])
+                let long = to.0 - from.0
+                if !(from.1 && to.1) && long > max_ledge { return .None }
+                if long > best.0 { best = (long, way.scale(0.5 * (from.0 + to.0)).add(side.scale(at))) }
+            }
+        }
+    }
+    .Some(best)
+}
+
+/// The place on a region over or under a point of its flat shape.
+fn Shape.lifted(s: Shape, r: Region, p: bw.math.Vec2, bed: Bed) -> bw.solid.V3 {
+    let best = s.centre(r.tris[0])
+    let near: f64 = 1e300
+    for i in r.tris {
+        let c = corners(s.tris[i])
+        let q = [bed.flat(s.verts[c[0]]), bed.flat(s.verts[c[1]]), bed.flat(s.verts[c[2]])]
+        let whole = q[1].sub(q[0]).cross(q[2].sub(q[0]))
+        if whole.abs() < 1e-12 { continue }
+        // How much each corner counts, kept inside the triangle.
+        let x = [q[2].sub(q[1]).cross(p.sub(q[1])) / whole, q[0].sub(q[2]).cross(p.sub(q[2])) / whole, q[1].sub(q[0]).cross(p.sub(q[0])) / whole]
+        for k in 0..3 { x[k] = x[k].max(0.0) }
+        let sum = x[0] + x[1] + x[2]
+        let at = s.verts[c[0]].scale(x[0] / sum).add(s.verts[c[1]].scale(x[1] / sum)).add(s.verts[c[2]].scale(x[2] / sum))
+        let d = bed.flat(at).sub(p).norm()
+        if d < near - 1e-9 {
+            near = d
+            best = at
+        }
+    }
+    best
+}
+
+/// The flattest that a triangle's surface gets, in degrees from upright: 90 for a flat underside.
+fn Shape.lean(s: Shape, i: u64, up: bw.solid.V3) -> f64 {
+    let c = corners(s.tris[i])
+    let p = [s.verts[c[0]], s.verts[c[1]], s.verts[c[2]]]
+    let least: f64 = 1.0
+    for x in 0..7 {
+        for y in 0..(7 - x) {
+            let (a, b) = (x.to_f64() / 6.0, y.to_f64() / 6.0)
+            least = least.min(s.out_at(i, p[0].scale(a).add(p[1].scale(b)).add(p[2].scale(1.0 - a - b))).dot(up))
+        }
+    }
+    // Between those points a round face may still go through its very lowest line.
+    if s.kind(i) is .Cylinder { origin, axis, .. } {
+        let low = off_axis(up.scale(-1.0), axis.unit()).unit()
+        let hand = if off_axis(p[0].sub(origin), axis.unit()).dot(s.normal[i]) < 0.0 { -1.0 } else { 1.0 }
+        let sides = [off_axis(q.sub(origin), axis.unit()).scale(hand).cross(low).dot(axis) for q in p]
+        let ahead = s.normal[i].dot(low) > 0.0
+        if ahead && sides[0].min(sides[1]).min(sides[2]) <= 0.0 && sides[0].max(sides[1]).max(sides[2]) >= 0.0 { least = least.min(low.dot(up)) }
+    }
+    (0.0 - least).clamp(-1.0, 1.0).asin() * 180.0 / std.f64.PI
+}
+
+/// Tips and edges that point down in mid-air and are too steep to hang: the lowest corner of each.
+fn Shape.tips(s: Shape, hangs: Vec<bool>, bed: Bed) -> Vec<u64> {
+    let next: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(s.verts.len(), [])
+    let facing: Vec<f64> = Vec.filled<f64>(s.verts.len(), 0.0)
+    let covered: Vec<bool> = Vec.filled<bool>(s.verts.len(), false)
+    for i in 0..s.tris.len() {
+        let c = corners(s.tris[i])
+        for k in 0..3 {
+            next[c[k]].push(c[(k + 1) % 3])
+            facing[c[k]] += s.normal[i].dot(bed.up)
+            if hangs[i] || s.on_bed(i, bed) { covered[c[k]] = true }
+        }
+    }
+    let out: Vec<u64> = []
+    let done: Vec<bool> = Vec.filled<bool>(s.verts.len(), false)
+    for first in 0..s.verts.len() {
+        if done[first] || next[first].is_empty() { continue }
+        done[first] = true
+        // All corners at one height that are joined.
+        let level: Vec<u64> = [first]
+        let height = s.verts[first].dot(bed.up)
+        let (lowest, down, free) = (height - bed.level > ON_BED, 0.0f64, true)
+        let at: u64 = 0
+        while at < level.len() {
+            let v = level[at]
+            down += facing[v]
+            if covered[v] { free = false }
+            for w in next[v] {
+                let rise = s.verts[w].dot(bed.up) - height
+                if rise < -1e-6 { lowest = false }
+                if rise.abs() <= 1e-6 && !done[w] {
+                    done[w] = true
+                    level.push(w)
+                }
+            }
+            at += 1
+        }
+        if lowest && free && down < -1e-6 { out.push(first) }
+    }
+    out
+}

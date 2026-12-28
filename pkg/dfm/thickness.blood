@@ -1,0 +1,159 @@
+/// Walls that are too thin, and room that is too narrow. Both are `bw.solid.Solid.walls`: a gap is a wall of the space
+/// around the part, so the part is turned inside out in a larger box and measured the same way.
+///
+/// Not seen: what `Solid.walls` does not see, such as a bar of triangular section, and anything that tapers to nothing at an
+/// edge of less than about 50 degrees or in the round, be it a knife edge or the bottom of a V. Those have no thickness to compare.
+namespace bw.dfm
+
+/// Two places that face each other, on triangles `i` and `j`, measured on the true surfaces.
+struct Pinch { wide: f64, from: bw.solid.V3, to: bw.solid.V3, i: u64, j: u64, lo: bw.solid.V3, hi: bw.solid.V3, area: f64 }
+
+/// A group of pinches that share faces, thinnest first, and all their triangles.
+struct Tight { pinch: Pinch, tris: Vec<u64> }
+
+fn Shape.thin_walls(s: Shape, solid: bw.solid.Solid, limit: f64, mut unseen: Vec<str>) -> Vec<Tight> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let found = solid.walls(limit + 2.2 * s.slack)?
+    if found.unsettled > 0 { unseen.push("${found.unsettled} places are too cluttered to measure the wall there") }
+    s.settled(found, limit)
+}
+
+/// Room in and around a part that is narrower than `limit`.
+fn Shape.narrow_gaps(s: Shape, limit: f64, mut unseen: Vec<str>) -> Vec<Tight> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let found = s.surroundings(10.0 * limit + 1.0).walls(limit + 2.2 * s.slack)?
+    if found.unsettled > 0 { unseen.push("${found.unsettled} places are too cluttered to measure the gap there") }
+    s.settled(found, limit)
+}
+
+/// The space around a part, as a solid: a box that is larger by `room`, less the part. Triangle i is triangle i of the part,
+/// and the box comes last.
+fn Shape.surroundings(s: Shape, room: f64) -> bw.solid.Solid {
+    let out = bw.solid.Solid { verts: s.verts.clone(), tris: [bw.solid.Tri { a: t.a, b: t.c, c: t.b } for t in s.tris], face: s.face.clone(), faces: s.on.clone() }
+    let (lo, hi) = out.mesh().bounds()
+    let first = out.verts.len()
+    let r = bw.solid.v3(room, room, room)
+    let (from, to) = (lo.sub(r), hi.add(r))
+    for k in 0..8 { out.verts.push(bw.solid.v3(if k % 2 == 0 { from.x } else { to.x }, if k / 2 % 2 == 0 { from.y } else { to.y }, if k < 4 { from.z } else { to.z })) }
+    out.faces.push(bw.solid.Surface { name: "around", kind: .Free })
+    for q in [(0u64, 2u64, 3u64, 1u64), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5)] {
+        out.tris.push(bw.solid.Tri { a: first + q.0, b: first + q.1, c: first + q.2 })
+        out.tris.push(bw.solid.Tri { a: first + q.0, b: first + q.2, c: first + q.3 })
+        for _ in 0..2 { out.face.push(out.faces.len() - 1) }
+    }
+    out
+}
+
+/// Measures again on the true surfaces, so that the facets do not decide, and joins what belongs together.
+fn Shape.settled(s: Shape, found: bw.solid.Walls, limit: f64) -> Vec<Tight> {
+    let some: Vec<Pinch> = []
+    for t in found.thin {
+        if t.sharp || t.from.tri >= s.tris.len() || t.to.tri >= s.tris.len() { continue }
+        let p = s.measured(Pinch { wide: t.thickness, from: t.from.at, to: t.to.at, i: t.from.tri, j: t.to.tri, lo: t.lo, hi: t.hi, area: t.area })
+        if p.wide < limit - 1e-6 { some.push(move p) }
+    }
+    some.sort_by { a, b => if a.wide < b.wide { .Less } else if a.wide > b.wide { .Greater } else { .Equal } }
+    let out: Vec<Tight> = []
+    let used = Vec.filled<bool>(some.len(), false)
+    for first in 0..some.len() {
+        if used[first] { continue }
+        used[first] = true
+        let group: Vec<u64> = [first]
+        let at: u64 = 0
+        while at < group.len() {
+            for k in 0..some.len() {
+                if !used[k] && s.is_one_place(some[group[at]], some[k]) {
+                    used[k] = true
+                    group.push(k)
+                }
+            }
+            at += 1
+        }
+        // Where a rounded corner runs into a wall both are as thin. The larger of them stands for the place.
+        let lead = first
+        for k in group { if some[k].wide < some[first].wide + 1e-6 && some[k].area > some[lead].area { lead = k } }
+        let tris: Vec<u64> = [some[lead].i, some[lead].j]
+        for k in group {
+            tris.push(some[k].i)
+            tris.push(some[k].j)
+        }
+        out.push(Tight { pinch: some[lead].clone(), tris })
+    }
+    out
+}
+
+/// A wall beside a pocket goes on past the rounded corners of the pocket, which are faces of their own.
+fn Shape.is_one_place(s: Shape, p: Pinch, q: Pinch) -> bool {
+    let shared = s.piece[p.i] == s.piece[q.i] || s.piece[p.i] == s.piece[q.j] || s.piece[p.j] == s.piece[q.i] || s.piece[p.j] == s.piece[q.j]
+    let near = 1e-6 + 2.0 * s.slack
+    let (a, b) = (p.lo.sub(q.hi), q.lo.sub(p.hi))
+    shared && a.x <= near && a.y <= near && a.z <= near && b.x <= near && b.y <= near && b.z <= near
+}
+
+/// The same line between the true surfaces instead of between two facets. It is square to one surface, then to the other, and
+/// so on, until it settles. It stays as it was where a face is a free form.
+fn Shape.measured(s: Shape, p: Pinch) -> Pinch {
+    let (a, b) = (s.kind(p.i), s.kind(p.j))
+    if (a is .Plane { .. }) && (b is .Plane { .. }) { return p.clone() }
+    // Across one round it is the diameter, wherever the line was.
+    if s.piece[p.i] == s.piece[p.j] && a is .Cylinder { origin, axis, radius } {
+        let w = axis.unit()
+        let foot = origin.add(w.scale(p.from.add(p.to).scale(0.5).sub(origin).dot(w)))
+        let out = off_axis(p.from.sub(origin), w).unit().scale(radius)
+        return Pinch { wide: 2.0 * radius, from: foot.add(out), to: foot.sub(out), ..p }
+    }
+    // `Solid.walls` may give a line that leans, for example into the round end of a slot. The one that is straight across is
+    // what counts, as long as both of its ends are on the part.
+    let across = s.straightened(p, 0.6 * p.wide)
+    if s.is_on(p.i, across.from) && s.is_on(p.j, across.to) { return across }
+    // Else no further than the width of a facet.
+    let round = roundness(a, b).max(radius_at(a, p.from)).max(radius_at(b, p.to))
+    s.straightened(p, 1e-6 + 2.0 * s.slack + 3.0 * (2.0 * s.slack * round).sqrt())
+}
+
+fn Shape.straightened(s: Shape, p: Pinch, near: f64) -> Pinch {
+    let (a, b) = (s.kind(p.i), s.kind(p.j))
+    let best = p.clone()
+    let (from, to) = (p.from, p.to)
+    for k in 0..40 {
+        let ahead = k % 2 == 0
+        let line = if ahead { crossing(a, b, from, to) } else { crossing(b, a, to, from) }
+        let .Some((x, y)) = line else { break }
+        let (was_from, was_to) = (from, to)
+        from = if ahead { x } else { y }
+        to = if ahead { y } else { x }
+        if from.sub(p.from).length() > near || to.sub(p.to).length() > near { break }
+        best.wide = to.sub(from).length()
+        best.from = from
+        best.to = to
+        if from.sub(was_from).length() + to.sub(was_to).length() < 1e-12 { break }
+    }
+    best
+}
+
+/// Is `p` on the piece of face that triangle `i` belongs to, as well as its facets can tell?
+fn Shape.is_on(s: Shape, i: u64, p: bw.solid.V3) -> bool {
+    let near = 2.0 * s.slack + 1e-6
+    for j in 0..s.tris.len() {
+        if s.piece[j] != s.piece[i] { continue }
+        let t = s.tris[j]
+        if p.sub(nearest(p, s.verts[t.a], s.verts[t.b], s.verts[t.c])).length() < near { return true }
+    }
+    false
+}
+
+fn radius_at(kind: bw.solid.SurfaceKind, p: bw.solid.V3) -> f64 { if kind is .Cone { apex, axis, .. } { off_axis(p.sub(apex), axis.unit()).length() } else { 0.0 } }
+
+/// From the place on surface `a` nearest to `p`, square to it and towards `q`, to where that line meets surface `b` near `q`.
+fn crossing(a: bw.solid.SurfaceKind, b: bw.solid.SurfaceKind, p: bw.solid.V3, q: bw.solid.V3) -> Option<(bw.solid.V3, bw.solid.V3)> {
+    let (off, d) = reading(a, p)?
+    let start = p.sub(d.scale(off))
+    let way = if d.dot(q.sub(p)) < 0.0 { d.scale(-1.0) } else { d }
+    let t = q.sub(start).dot(way)
+    for _ in 0..20 {
+        let (gap, lean) = reading(b, start.add(way.scale(t)))?
+        let rate = lean.dot(way)
+        if rate.abs() < 0.3 { return .None }
+        t -= gap / rate
+        if gap.abs() < 1e-13 { break }
+    }
+    if t <= 0.0 { .None } else { .Some((start, start.add(way.scale(t)))) }
+}

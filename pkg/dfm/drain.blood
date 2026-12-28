@@ -1,0 +1,247 @@
+/// Hollows that keep their resin or powder.
+///
+/// A hollow with no way out is found exactly. Whether the way out of an open one is wide enough is looked at on a grid: in
+/// which places does a ball as wide as the least drain fit, and can it get from there to the outside?
+///
+/// Not seen: hollows too small for that ball to fit in; ways out that are too narrow by less than the grid is fine, a third of
+/// the ball's radius, unless they are round holes, which are measured exactly; and whether a hollow drains in the direction it
+/// is printed in, or sucks itself onto the vat.
+namespace bw.dfm
+
+/// More cells than this take too long. The grid is made coarser first.
+const CROWD: f64 = 2.0e6
+/// How finely distances are told apart, in steps for the radius of the ball.
+const LEVELS: u64 = 120
+
+struct Hollow { at: bw.solid.V3, volume: f64, faces: Vec<str> }
+
+/// The way out of a hollow: how wide it is at its narrowest, where, and between which faces.
+struct Neck { wide: f64, at: bw.solid.V3, faces: Vec<str> }
+
+/// Closed surfaces that face inwards.
+fn Shape.hollows(s: Shape) -> Vec<Hollow> {
+    let (shell, count) = s.linked({ _, _ => true })
+    let six: Vec<f64> = Vec.filled<f64>(count, 0.0)
+    let whole: Vec<f64> = Vec.filled<f64>(count, 0.0)
+    let sum: Vec<bw.solid.V3> = Vec.filled<bw.solid.V3>(count, bw.solid.ORIGIN)
+    let names: Vec<Vec<str>> = Vec.filled<Vec<str>>(count, [])
+    for i in 0..s.tris.len() {
+        let (t, k) = (s.tris[i], shell[i])
+        six[k] += s.verts[t.a].dot(s.verts[t.b].cross(s.verts[t.c]))
+        whole[k] += s.size[i]
+        sum[k] = sum[k].add(s.centre(i).scale(s.size[i]))
+        note(mut names[k], s.on[s.face[i]].name)
+    }
+    [Hollow { at: sum[k].scale(1.0 / whole[k]), volume: six[k] / -6.0, faces: names[k].clone() } for k in 0..count if six[k] < 0.0]
+}
+
+/// A block of cells. Cell (i, j, k) has its middle at `lo` plus i, j and k times `step`.
+@derive(Copy)
+struct Grid { lo: bw.solid.V3, step: f64, nx: u64, ny: u64, nz: u64 }
+
+fn Grid.at(g: Grid, c: u64) -> bw.solid.V3 {
+    g.lo.add(bw.solid.v3((c % g.nx).to_f64(), (c / g.nx % g.ny).to_f64(), (c / g.nx / g.ny).to_f64()).scale(g.step))
+}
+
+/// The first and last cell in a row of `n` that a stretch covers, or nothing.
+fn cells(from: f64, to: f64, lo: f64, step: f64, n: u64) -> Option<(u64, u64)> {
+    let a = ((from - lo) / step).ceil().max(0.0)
+    let b = ((to - lo) / step).floor().min(n.to_f64() - 1.0)
+    if a > b { .None } else { .Some((a.to_u64(), b.to_u64())) }
+}
+
+/// Every way out that a ball of diameter `least` does not fit through although it fits into the hollow behind it.
+fn Shape.necks(s: Shape, least: f64, mut unseen: Vec<str>) -> Vec<Neck> needs { std.tasks.Tasks } {
+    let r = 0.5 * least
+    let lo = bw.solid.v3(1e300, 1e300, 1e300)
+    let hi = bw.solid.v3(-1e300, -1e300, -1e300)
+    for v in s.verts {
+        lo = bw.solid.v3(lo.x.min(v.x), lo.y.min(v.y), lo.z.min(v.z))
+        hi = bw.solid.v3(hi.x.max(v.x), hi.y.max(v.y), hi.z.max(v.z))
+    }
+    let step = r / 3.0
+    let size = hi.sub(lo)
+    while (size.x / step + 10.0) * (size.y / step + 10.0) * (size.z / step + 10.0) > CROWD { step *= 1.1 }
+    if step > r / 1.5 {
+        unseen.push("the part is too large next to a drain of ${mm(least)} mm to follow the way out of its hollows")
+        return []
+    }
+    let room = r + 2.0 * step
+    // Shifted by odd amounts, so that no column of cells runs along a face.
+    let corner = lo.sub(bw.solid.v3(room + 0.317 * step, room + 0.271 * step, room + 0.193 * step))
+    let g = Grid { lo: corner, step, nx: across(size.x, room, step), ny: across(size.y, room, step), nz: across(size.z, room, step) }
+    let far = s.distances(g, r)
+    let inside = s.filled(g)
+    s.narrowest(g, r, far, inside)
+}
+
+fn across(size: f64, room: f64, step: f64) -> u64 { ((size + 2.0 * room) / step).ceil().to_u64() + 2 }
+
+fn level(far: f64, r: f64) -> u64 { (far / r * LEVELS.to_f64()).floor().to_u64() }
+
+/// How far each cell is from the surface, up to `cap`.
+fn Shape.distances(s: Shape, g: Grid, cap: f64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let layers = [k for k in 0..g.nz]
+    let done = std.tasks.par_map_dynamic(layers, 1, { k =>
+        let out: Vec<f64> = Vec.filled<f64>(g.nx * g.ny, cap)
+        let z = g.lo.z + k.to_f64() * g.step
+        for t in s.tris {
+            let (a, b, c) = (s.verts[t.a], s.verts[t.b], s.verts[t.c])
+            if a.z.min(b.z).min(c.z) > z + cap || a.z.max(b.z).max(c.z) < z - cap { continue }
+            let .Some((i0, i1)) = cells(a.x.min(b.x).min(c.x) - cap, a.x.max(b.x).max(c.x) + cap, g.lo.x, g.step, g.nx) else { continue }
+            let .Some((j0, j1)) = cells(a.y.min(b.y).min(c.y) - cap, a.y.max(b.y).max(c.y) + cap, g.lo.y, g.step, g.ny) else { continue }
+            for j in j0..(j1 + 1) {
+                for i in i0..(i1 + 1) {
+                    let p = bw.solid.v3(g.lo.x + i.to_f64() * g.step, g.lo.y + j.to_f64() * g.step, z)
+                    out[j * g.nx + i] = out[j * g.nx + i].min(p.sub(nearest(p, a, b, c)).length())
+                }
+            }
+        }
+        out
+    })
+    let all: Vec<f64> = Vec.with_capacity(g.nx * g.ny * g.nz)
+    for layer in done { for x in layer { all.push(x) } }
+    all
+}
+
+/// The point of a triangle nearest to `p`.
+fn nearest(p: bw.solid.V3, a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3) -> bw.solid.V3 {
+    let n = b.sub(a).cross(c.sub(a))
+    let nn = n.dot(n)
+    if nn > 0.0 && n.cross(b.sub(a)).dot(p.sub(a)) >= 0.0 && n.cross(c.sub(b)).dot(p.sub(b)) >= 0.0 && n.cross(a.sub(c)).dot(p.sub(c)) >= 0.0 {
+        return p.sub(n.scale(p.sub(a).dot(n) / nn))
+    }
+    let best = a
+    let far: f64 = 1e300
+    for side in [(a, b), (b, c), (c, a)] {
+        let way = side.1.sub(side.0)
+        let long = way.dot(way)
+        let q = if long > 0.0 { side.0.add(way.scale((p.sub(side.0).dot(way) / long).clamp(0.0, 1.0))) } else { side.0 }
+        let d = p.sub(q).length()
+        if d < far {
+            far = d
+            best = q
+        }
+    }
+    best
+}
+
+/// Which cells lie in the material: those below more ways out of it than into it.
+fn Shape.filled(s: Shape, g: Grid) -> Vec<bool> {
+    let turns: Vec<i64> = Vec.filled<i64>(g.nx * g.ny * g.nz, 0)
+    for t in s.tris {
+        let v = corners(t)
+        let p = [s.verts[v[0]], s.verts[v[1]], s.verts[v[2]]]
+        let whole = turn(p[0].x, p[0].y, p[1], p[2])
+        if whole == 0.0 { continue }
+        let .Some((i0, i1)) = cells(p[0].x.min(p[1].x).min(p[2].x), p[0].x.max(p[1].x).max(p[2].x), g.lo.x, g.step, g.nx) else { continue }
+        let .Some((j0, j1)) = cells(p[0].y.min(p[1].y).min(p[2].y), p[0].y.max(p[1].y).max(p[2].y), g.lo.y, g.step, g.ny) else { continue }
+        for j in j0..(j1 + 1) {
+            for i in i0..(i1 + 1) {
+                let (x, y) = (g.lo.x + i.to_f64() * g.step, g.lo.y + j.to_f64() * g.step)
+                // Neighbours must agree on which side of their common line a cell is, so it always runs from the lower number.
+                let w = [0.0f64, 0.0, 0.0]
+                for k in 0..3 {
+                    let (m, n) = ((k + 1) % 3, (k + 2) % 3)
+                    w[k] = if v[m] < v[n] { turn(x, y, p[m], p[n]) } else { 0.0 - turn(x, y, p[n], p[m]) }
+                }
+                if !((w[0] >= 0.0 && w[1] >= 0.0 && w[2] >= 0.0) || (w[0] < 0.0 && w[1] < 0.0 && w[2] < 0.0)) { continue }
+                let z = (w[0] * p[0].z + w[1] * p[1].z + w[2] * p[2].z) / (w[0] + w[1] + w[2])
+                let k = ((z - g.lo.z) / g.step).floor().to_u64()
+                turns[(k * g.ny + j) * g.nx + i] += if whole > 0.0 { 1 } else { -1 }
+            }
+        }
+    }
+    let layer = g.nx * g.ny
+    let c = turns.len() - layer
+    while c > 0 {
+        c -= 1
+        turns[c] += turns[c + layer]
+    }
+    [n > 0 for n in turns]
+}
+
+fn turn(x: f64, y: f64, p: bw.solid.V3, q: bw.solid.V3) -> f64 { (p.x - x) * (q.y - y) - (p.y - y) * (q.x - x) }
+
+/// Fills the cells from the roomiest to the tightest. The cell at which a hollow first joins the outside is its way out.
+fn Shape.narrowest(s: Shape, g: Grid, r: f64, far: Vec<f64>, inside: Vec<bool>) -> Vec<Neck> {
+    let n = far.len()
+    let starts: Vec<u64> = Vec.filled<u64>(LEVELS + 2, 0)
+    for c in 0..n { if !inside[c] { starts[LEVELS - level(far[c], r) + 1] += 1 } }
+    for k in 0..(LEVELS + 1) { starts[k + 1] += starts[k] }
+    let order: Vec<u64> = Vec.filled<u64>(starts[LEVELS + 1], 0)
+    for c in 0..n {
+        if inside[c] { continue }
+        let k = LEVELS - level(far[c], r)
+        order[starts[k]] = c
+        starts[k] += 1
+    }
+    // The outside is one more cell, next to every cell at the edge of the grid.
+    let up: Vec<u64> = [c for c in 0..(n + 1)]
+    let open: Vec<bool> = Vec.filled<bool>(n + 1, false)
+    let roomy: Vec<bool> = Vec.filled<bool>(n + 1, false)
+    let layer = g.nx * g.ny
+    let out: Vec<Neck> = []
+    for c in order {
+        open[c] = true
+        roomy[c] = far[c] >= r
+        let (i, j, k) = (c % g.nx, c / g.nx % g.ny, c / layer)
+        let near: Vec<u64> = []
+        if i == 0 || j == 0 || k == 0 || i + 1 == g.nx || j + 1 == g.ny || k + 1 == g.nz { near.push(n) }
+        if i > 0 { near.push(c - 1) }
+        if i + 1 < g.nx { near.push(c + 1) }
+        if j > 0 { near.push(c - g.nx) }
+        if j + 1 < g.ny { near.push(c + g.nx) }
+        if k > 0 { near.push(c - layer) }
+        if k + 1 < g.nz { near.push(c + layer) }
+        for d in near {
+            if d < n && !open[d] { continue }
+            let (a, b) = (root(mut up, c), root(mut up, d))
+            if a == b { continue }
+            // The outside has the highest number and stays on top.
+            let (top, under) = if a > b { (a, b) } else { (b, a) }
+            if top == n && roomy[under] && far[c] < r { if s.neck(g, r, c, under, far[c]) is .Some(x) { out.push(x.clone()) } }
+            up[under] = top
+            roomy[top] = roomy[top] || roomy[under]
+        }
+    }
+    out
+}
+
+fn root(mut up: Vec<u64>, c: u64) -> u64 {
+    let k = c
+    while up[k] != k {
+        up[k] = up[up[k]]
+        k = up[k]
+    }
+    k
+}
+
+/// What the narrowest cell of a way out says about it. Nothing if the grid is too coarse to be sure that it is too narrow.
+fn Shape.neck(s: Shape, g: Grid, r: f64, cell: u64, room: u64, far: f64) -> Option<Neck> {
+    let p = g.at(cell)
+    let coarse = 0.87 * g.step + s.slack
+    let i = s.nearest_tri(p)
+    let faces: Vec<str> = [s.name(i)]
+    note(mut faces, s.name(s.nearest_tri(g.at(room))))
+    if s.kind(i) is .Cylinder { origin, axis, radius } && (radius - far).abs() <= coarse {
+        let k = axis.unit()
+        if radius >= r - 1e-6 { return .None }
+        return .Some(Neck { wide: 2.0 * radius, at: origin.add(k.scale(p.sub(origin).dot(k))), faces })
+    }
+    if far + coarse < r { .Some(Neck { wide: 2.0 * far, at: p, faces }) } else { .None }
+}
+
+fn Shape.nearest_tri(s: Shape, p: bw.solid.V3) -> u64 {
+    let best: u64 = 0
+    let near: f64 = 1e300
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        let d = p.sub(nearest(p, s.verts[t.a], s.verts[t.b], s.verts[t.c])).length()
+        if d < near {
+            near = d
+            best = i
+        }
+    }
+    best
+}

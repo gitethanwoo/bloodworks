@@ -1,0 +1,243 @@
+/// Can this be 3D printed as it stands? One set of rules for each process: `PrintRules.fdm`, `sla` and `sls`.
+///
+///     let report = bw.dfm.check_print([part], bw.dfm.PrintRules.fdm())?
+///     for f in report.findings { log(f.text) }
+///
+/// The files `thickness`, `hanging` and `drain` say what each check does not see. Not looked at at all: warping, shrinkage,
+/// tall thin parts that wobble, the marks that supports leave, and whether the part fits the machine.
+namespace bw.dfm
+
+/// Checks solids that are printed together, in the places where they are. The bed is square to `up` under the lowest of them.
+/// Findings come in the order of the solids. Refuses a solid that is not sound.
+pub fn check_print(parts: [view bw.solid.Solid], rules: PrintRules, up: bw.solid.V3 = bw.solid.V3.Z) -> Report needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    rules.vet()?
+    if !(up.length() > 1e-9 && up.length() < 1e9) { fail refused("up has no direction") }
+    if parts.len() == 0 { fail refused("there is nothing to print") }
+    let out = Report { findings: [], unseen: [] }
+    let shapes: Vec<Shape> = []
+    for k in 0..parts.len() { shapes.push(sound(parts[k], "part $k")?) }
+    let w = up.unit()
+    let (u, v) = beside(w)
+    let bed = Bed { up: w, u, v, level: 1e300, sine: 1.0 }
+    for s in shapes { for p in s.verts { bed.level = bed.level.min(p.dot(w)) } }
+    if rules.max_overhang_deg is .Some(degrees) {
+        bed.sine = (degrees * std.f64.PI / 180.0).sin()
+        for k in 0..shapes.len() { shapes[k].report_support(k, rules, degrees, bed, mut out) }
+    }
+    if rules.min_bed_mm2 is .Some(least) { report_bed(shapes, least, bed, mut out) }
+    for k in 0..shapes.len() {
+        for t in shapes[k].thin_walls(parts[k], rules.min_wall_mm, mut out.unseen)? { shapes[k].report_wall(k, t, rules.min_wall_mm, mut out) }
+        for t in shapes[k].narrow_gaps(rules.min_gap_mm, mut out.unseen)? {
+            let names = shapes[k].names_of(t)
+            let at = middle_of(t.pinch)
+            let text = "The gap at ${place(at)} between ${quoted(names)} is ${mm(t.pinch.wide)} mm wide. Anything under ${mm(rules.min_gap_mm)} mm closes up in ${rules.process}: widen it, or fill it in."
+            out.findings.push(Finding { rule: .NarrowGap, part: k, faces: names, at, value: t.pinch.wide, limit: rules.min_gap_mm, text })
+        }
+        if rules.min_drain_mm is .Some(least) { shapes[k].report_drain(k, least, mut out) }
+    }
+    for i in 0..parts.len() { for j in (i + 1)..parts.len() { report_between(parts, shapes, i, j, rules, mut out)? } }
+    out
+}
+
+fn PrintRules.vet(r: PrintRules) fails { bw.solid.Error } {
+    if r.max_overhang_deg is .Some(d) && !(d >= 0.0 && d < 90.0) { fail refused("max_overhang_deg must be from 0 up to 90 degrees from upright") }
+    for x in [r.max_ledge_mm, r.max_bridge_mm, r.min_bed_mm2 ?? 0.0, r.min_wall_mm, r.min_gap_mm] {
+        if !(x >= 0.0 && x < 1e6) { fail refused("a limit for printing must be 0 or more mm") }
+    }
+    if r.min_drain_mm is .Some(d) && !(d > 0.0 && d < 1e6) { fail refused("min_drain_mm must be more than 0 mm") }
+}
+
+/// Every check here relies on a closed surface that faces outwards.
+fn sound(s: bw.solid.Solid, what: str) -> Shape needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if s.tris.is_empty() { fail refused("$what is empty") }
+    let health = s.inspect()
+    if !health.sound { fail refused("$what is not a sound solid: it has ${health.flaw_count} flaws, see bw.solid.Solid.inspect") }
+    Shape.of(s)
+}
+
+fn middle_of(p: Pinch) -> bw.solid.V3 { p.from.add(p.to).scale(0.5) }
+
+fn Shape.names_of(s: Shape, t: Tight) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in t.tris { note(mut out, s.on[s.face[i]].name) }
+    out
+}
+
+fn Shape.report_wall(s: Shape, part: u64, t: Tight, limit: f64, mut out: Report) {
+    let names = s.names_of(t)
+    let at = middle_of(t.pinch)
+    let text = "The wall at ${place(at)} between ${quoted(names)} is ${mm(t.pinch.wide)} mm thick. It must be at least ${mm(limit)} mm: move one of the faces out by ${mm(limit - t.pinch.wide)} mm."
+    out.findings.push(Finding { rule: .ThinWall, part, faces: names, at, value: t.pinch.wide, limit, text })
+}
+
+fn Shape.report_support(s: Shape, part: u64, rules: PrintRules, degrees: f64, bed: Bed, mut out: Report) {
+    let hangs: Vec<bool> = Vec.filled<bool>(s.tris.len(), false)
+    for r in s.regions(bed) {
+        for i in r.tris { hangs[i] = true }
+        let .Some(fault) = r.fault(rules.max_ledge_mm, rules.max_bridge_mm) else { continue }
+        // The faces, the largest first.
+        let share: Map<u64, f64> = Map.new()
+        let (whole, level) = (0.0f64, 0.0f64)
+        let lean: f64 = 0.0
+        let lowest = s.centre(r.tris[0])
+        for i in r.tris {
+            share.insert(s.face[i], (share.lookup(s.face[i]) ?? 0.0) + s.size[i])
+            whole += s.size[i]
+            if s.normal[i].dot(bed.up) < -0.999999 { level += s.size[i] }
+            lean = lean.max(s.lean(i, bed.up))
+            for c in corners(s.tris[i]) { if s.verts[c].dot(bed.up) < lowest.dot(bed.up) { lowest = s.verts[c] } }
+        }
+        let order = share.entries()
+        order.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
+        let faces: Vec<str> = []
+        for e in order { note(mut faces, s.on[e.0].name) }
+        let names = quoted(faces)
+        match fault {
+            .Bridge { span, at } => {
+                let p = s.lifted(r, at, bed)
+                let text = "The underside ${names} spans ${mm(span)} mm at ${place(p)} with nothing below. Held at both ends, it may span ${mm(rules.max_bridge_mm)} mm: bring the ends closer, add a rib below, or turn the part."
+                out.findings.push(Finding { rule: .Bridge, part, faces, at: p, value: span, limit: rules.max_bridge_mm, text })
+            }
+            .Unheld => {
+                let high = lowest.dot(bed.up) - bed.level
+                let text = "The part starts in mid-air at ${place(lowest)} with ${names}, ${mm(high)} mm over the bed. Nothing holds it when it is printed: join it to the rest, or turn the part."
+                out.findings.push(Finding { rule: .Floating, part, faces, at: lowest, value: high, limit: 0.0, text })
+            }
+            .Ledge { far, at } => {
+                let p = s.lifted(r, at, bed)
+                if level > 0.5 * whole {
+                    let text = "The flat underside ${names} sticks out ${mm(far)} mm at ${place(p)}, held at one end only. It may stick out ${mm(rules.max_ledge_mm)} mm: put a slope of ${mm(degrees)} degrees from upright or steeper under it, or turn the part."
+                    out.findings.push(Finding { rule: .Ledge, part, faces, at: p, value: far, limit: rules.max_ledge_mm, text })
+                } else {
+                    let text = "The surface ${names} leans out ${mm(lean)} degrees from upright and reaches ${mm(far)} mm past what holds it, to ${place(p)}. It may lean ${mm(degrees)} degrees: make it steeper, or turn the part."
+                    out.findings.push(Finding { rule: .Overhang, part, faces, at: p, value: lean, limit: degrees, text })
+                }
+            }
+        }
+    }
+    for v in s.tips(hangs, bed) {
+        let p = s.verts[v]
+        let faces: Vec<str> = []
+        for i in 0..s.tris.len() { if corners(s.tris[i]).any({ c => c == v }) { note(mut faces, s.on[s.face[i]].name) } }
+        let high = p.dot(bed.up) - bed.level
+        let text = "The part starts in mid-air at ${place(p)}, at the tip of ${quoted(faces)}, ${mm(high)} mm over the bed. Nothing holds it when it is printed: join it to the rest, or turn the part."
+        out.findings.push(Finding { rule: .Floating, part, faces, at: p, value: high, limit: 0.0, text })
+    }
+}
+
+fn report_bed(shapes: Vec<Shape>, least: f64, bed: Bed, mut out: Report) {
+    let (sum, part) = (0.0f64, 0u64)
+    let at = bw.solid.ORIGIN
+    let names: Vec<str> = []
+    let touching: Vec<str> = []
+    for k in 0..shapes.len() {
+        let s = shapes[k]
+        for i in 0..s.tris.len() {
+            if s.on_bed(i, bed) {
+                sum += s.size[i]
+                at = at.add(s.centre(i).scale(s.size[i]))
+                note(mut names, s.on[s.face[i]].name)
+                if names.len() == 1 { part = k }
+            }
+        }
+    }
+    if sum >= least * (1.0 - 1e-9) { return }
+    if sum > 0.0 { at = at.scale(1.0 / sum) } else {
+        // Only a line or a point is on the bed.
+        for k in 0..shapes.len() {
+            let s = shapes[k]
+            for i in 0..s.tris.len() {
+                if s.is_sliver(i) || s.normal[i].dot(bed.up) >= 0.0 { continue }
+                for c in corners(s.tris[i]) {
+                    if s.verts[c].dot(bed.up) - bed.level > ON_BED { continue }
+                    if touching.is_empty() {
+                        part = k
+                        at = s.verts[c]
+                    }
+                    note(mut touching, s.on[s.face[i]].name)
+                }
+            }
+        }
+        names = touching
+    }
+    let text = "Only ${mm(sum)} mm2 of ${quoted(names)} lies flat on the bed, near ${place(at)}. It takes ${mm(least)} mm2 to hold the part down: turn it onto a larger flat, or add a foot."
+    out.findings.push(Finding { rule: .BedContact, part, faces: names, at, value: sum, limit: least, text })
+}
+
+fn Shape.report_drain(s: Shape, part: u64, least: f64, mut out: Report) needs { std.tasks.Tasks } {
+    for h in s.hollows() {
+        let text = "The hollow inside ${quoted(h.faces)} around ${place(h.at)} holds ${mm(h.volume)} mm3 and has no way out. Open it with a hole of at least ${mm(least)} mm, better two."
+        out.findings.push(Finding { rule: .Trapped, part, faces: h.faces.clone(), at: h.at, value: h.volume, limit: 0.0, text })
+    }
+    for n in s.necks(least, mut out.unseen) {
+        let text = "The way out of the hollow behind ${quoted(n.faces)} is ${mm(n.wide)} mm wide at ${place(n.at)}. It takes ${mm(least)} mm to drain: widen it."
+        out.findings.push(Finding { rule: .NarrowDrain, part, faces: n.faces.clone(), at: n.at, value: n.wide, limit: least, text })
+    }
+}
+
+/// The room between two solids that are printed in place.
+fn report_between(parts: [view bw.solid.Solid], shapes: Vec<Shape>, i: u64, j: u64, rules: PrintRules, mut out: Report) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let (a, b) = (parts[i].mesh().bounds(), parts[j].mesh().bounds())
+    let limit = rules.min_gap_mm
+    let (p, q) = (a.0.sub(b.1), b.0.sub(a.1))
+    if p.x.max(p.y).max(p.z).max(q.x).max(q.y).max(q.z) > limit { return }
+    let c = parts[i].clearance(parts[j])?
+    if !(c.state is .Apart) {
+        let names = meeting(shapes[i], shapes[j], c)
+        let at = c.on_a.at.add(c.on_b.at).scale(0.5)
+        let text = "Parts $i and $j meet at ${place(at)}, at ${quoted(names)}, and will be printed as one. To move, they need ${mm(limit)} mm between them."
+        out.findings.push(Finding { rule: .Fused, part: i, faces: names, at, value: c.depth, limit, text })
+        return
+    }
+    // True round faces can be closer than their facets.
+    if c.gap >= limit + 2.2 * shapes[i].slack.max(shapes[j].slack) { return }
+    let (one, other) = (parts[i], parts[j])
+    let both = bw.solid.Solid { verts: one.verts.clone(), tris: one.tris.clone(), face: one.face.clone(), faces: one.faces.clone() }
+    let first = both.tris.len()
+    let (corner, face) = (both.verts.len(), both.faces.len())
+    for v in other.verts { both.verts.push(v) }
+    for t in other.tris { both.tris.push(bw.solid.Tri { a: t.a + corner, b: t.b + corner, c: t.c + corner }) }
+    for f in other.face { both.face.push(f + face) }
+    for f in other.faces { both.faces.push(f.clone()) }
+    let s = Shape.of(both)
+    for t in s.narrow_gaps(limit, mut out.unseen)? {
+        if (t.pinch.i < first) == (t.pinch.j < first) { continue }
+        let faces = s.names_of(t)
+        let at = middle_of(t.pinch)
+        let text = "Parts $i and $j are ${mm(t.pinch.wide)} mm apart at ${place(at)}, between ${quoted(faces)}. Under ${mm(limit)} mm they fuse in ${rules.process}: leave more room."
+        out.findings.push(Finding { rule: .NarrowGap, part: i, faces, at, value: t.pinch.wide, limit, text })
+    }
+}
+
+/// The faces with which two solids meet. At the edge of a contact several faces are equally near: take the two that face each
+/// other best.
+fn meeting(a: Shape, b: Shape, c: bw.solid.Clearance) -> Vec<str> {
+    let (i, j) = (c.on_a.tri, c.on_b.tri)
+    if c.state is .Touching {
+        let best = a.normal[i].dot(b.normal[j]) - 1e-6
+        let theirs = b.around(c.on_b.at)
+        for x in a.around(c.on_a.at) {
+            for y in theirs {
+                let facing = a.normal[x].dot(b.normal[y])
+                if facing < best {
+                    best = facing - 1e-6
+                    i = x
+                    j = y
+                }
+            }
+        }
+    }
+    let names: Vec<str> = [a.name(i)]
+    note(mut names, b.name(j))
+    names
+}
+
+/// The triangles that a point of the surface lies on.
+fn Shape.around(s: Shape, p: bw.solid.V3) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        if !s.is_sliver(i) && p.sub(nearest(p, s.verts[t.a], s.verts[t.b], s.verts[t.c])).length() < 1e-6 { out.push(i) }
+    }
+    out
+}
