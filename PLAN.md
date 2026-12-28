@@ -137,7 +137,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 **Goal:** Demonstrate what desktop GUI CAD fundamentally cannot do: massive parallel headless exploration and self-correcting hardware redesign.
 
 - [ ] **Unified Agent CLI (`app/bw`):** also `inspect`, `compare` and `draw`, for any STEP file. Open: `verify` with a load case.
-  - [ ] (`bw bracket` has it; the enclosure and the gear stage take `KEY=VALUE` or less) `--params --json` & `--set KEY=VALUE` live sweeps without recompiling.
+  - [ ] (`bw bracket` and the enclosure have it; the gear stage only takes `KEY=VALUE`, the sconce nothing) `--params --json` & `--set KEY=VALUE` live sweeps without recompiling.
   - [x] `bw catalog "<query>" --json` self-discoverable API/material/fastener/DFM search.
   - [x] `bw pick FILE X,Y,Z` spatial probe returning semantic face tag, local wall thickness, clearance, and Von Mises stress at any point.
   - [x] `bw verify FILE` returning `CLEAN` or structured, machine-actionable defect diagnostics (exact violating feature, delta to fix, affected parameter).
