@@ -29,7 +29,8 @@ pub enum FlawKind {
 pub struct Flaw { pub kind: FlawKind, pub at: V3, pub tri: u64, pub other: u64 }
 
 /// One connected surface. A void is a hollow with no way out. The volume is always positive.
-pub struct Shell { pub void: bool, pub volume: f64, pub tris: u64, pub lo: V3, pub hi: V3 }
+/// `handles` counts the holes in this surface alone, 1 for a ring. Nothing when it is not closed.
+pub struct Shell { pub void: bool, pub handles: Option<u64>, pub volume: f64, pub tris: u64, pub lo: V3, pub hi: V3 }
 
 pub struct Health {
     /// Closed, facing outwards and not passing through itself: fit for every other check here.
@@ -39,6 +40,10 @@ pub struct Health {
     pub flaw_count: u64
     pub bodies: u64
     pub voids: u64
+    /// How many holes go through the bodies, all together. A blind hole is none, and one with three mouths is two: it takes
+    /// two cuts to open it. Voids do not count, whatever their shape: nothing gets into them. `Shell.handles` has theirs.
+    /// Nothing unless `sound`.
+    pub holes: Option<u64>
     pub shells: Vec<Shell>
     /// Pairs of triangles from different places that touch without crossing, and one such place. Allowed,
     /// but two bodies that touch this way are not joined.
@@ -173,6 +178,25 @@ fn ChkTri.blur(t: ChkTri) -> f64 {
     1e-15 * long * long.sqrt() / chk_max(ab.cross(ac).length(), 1e-300)
 }
 
+/// How many corners each shell of a closed surface has. A corner is counted once for every fan of triangles round it, so
+/// shells that share a corner, or one that touches itself in a point, each have their own.
+fn chk_corner_counts(mates: Vec<u64>, shell: Vec<u64>, shells: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(shells, 0)
+    let done: Vec<bool> = Vec.filled<bool>(mates.len(), false)
+    for h in 0..mates.len() {
+        if done[h] { continue }
+        out[shell[h / 3]] += 1
+        // Over the side that leaves this corner, and on to the next one that does.
+        let at = h
+        while !done[at] {
+            done[at] = true
+            let m = mates[at]
+            at = m - m % 3 + (m + 1) % 3
+        }
+    }
+    out
+}
+
 struct ChkMess { crossings: Vec<Flaw>, count: u64, touches: u64, touch_at: Option<V3> }
 
 /// Everywhere a surface runs into itself.
@@ -242,7 +266,7 @@ fn chk_tangle_part(s: Solid, tree: ChkTree, from: u64, to: u64) -> ChkMess {
 pub fn Solid.inspect(s: Solid) -> Health needs { std.tasks.Tasks } {
     let flaws = chk_broken(s)
     let (lo, hi) = s.mesh().bounds()
-    let out = Health { sound: false, flaws: [], flaw_count: 0, bodies: 0, voids: 0, shells: [], touches: 0, touch_at: .None, slivers: 0, volume: 0.0, area: 0.0, centre: ORIGIN, lo, hi }
+    let out = Health { sound: false, flaws: [], flaw_count: 0, bodies: 0, voids: 0, holes: .None, shells: [], touches: 0, touch_at: .None, slivers: 0, volume: 0.0, area: 0.0, centre: ORIGIN, lo, hi }
     if flaws.len() > 0 || s.tris.len() == 0 {
         out.flaw_count = flaws.len()
         flaws.truncate(CHK_LISTED)
@@ -264,7 +288,7 @@ pub fn Solid.inspect(s: Solid) -> Health needs { std.tasks.Tasks } {
     // Measures, from the middle of the box so that a part far from the origin loses no precision.
     let mid = chk_even(lo, hi)
     let (shell, count) = chk_shells(mates)
-    let shells: Vec<Shell> = Vec.filled<Shell>(count, Shell { void: false, volume: 0.0, tris: 0, lo: v3(CHK_FAR, CHK_FAR, CHK_FAR), hi: v3(0.0 - CHK_FAR, 0.0 - CHK_FAR, 0.0 - CHK_FAR) })
+    let shells: Vec<Shell> = Vec.filled<Shell>(count, Shell { void: false, handles: .None, volume: 0.0, tris: 0, lo: v3(CHK_FAR, CHK_FAR, CHK_FAR), hi: v3(0.0 - CHK_FAR, 0.0 - CHK_FAR, 0.0 - CHK_FAR) })
     let widest: Vec<u64> = Vec.filled<u64>(count, 0)
     let widest_area: Vec<f64> = Vec.filled<f64>(count, -1.0)
     let six: f64 = 0.0
@@ -309,6 +333,7 @@ pub fn Solid.inspect(s: Solid) -> Health needs { std.tasks.Tasks } {
     out.volume = six / 6.0
     out.centre = if six != 0.0 { mid.add(lean.scale(0.25 / six)) } else { mid }
     if closed {
+        let corners = chk_corner_counts(mates, shell, count)
         for k in 0..count {
             let i = widest[k]
             let t = chk_tri(s.verts[s.tris[i].a], s.verts[s.tris[i].b], s.verts[s.tris[i].c], i)
@@ -319,17 +344,26 @@ pub fn Solid.inspect(s: Solid) -> Health needs { std.tasks.Tasks } {
                 if k < CHK_LISTED { out.flaws.push(Flaw { kind, at: t.centre(), tri: i, other: i }) }
             }
             shells[k].void = shells[k].volume < 0.0
+            // Euler: corners - sides + triangles is 2 for a ball and 2 less for every handle. There are three sides to two triangles.
+            let most_corners = 2 + shells[k].tris / 2
+            // More only when a triangle uses one corner twice, and then there is nothing to count.
+            if corners[k] <= most_corners { shells[k].handles = .Some((most_corners - corners[k]) / 2) }
             shells[k].volume = shells[k].volume.abs()
             if shells[k].void { out.voids += 1 } else { out.bodies += 1 }
         }
     }
-    out.shells = shells
     let mess = chk_tangle(s, tree)
     out.flaw_count += mess.count
     for i in 0..least(CHK_LISTED, mess.crossings.len()) { out.flaws.push(mess.crossings[i]) }
     out.touches = mess.touches
     out.touch_at = mess.touch_at
     out.sound = out.flaw_count == 0
+    if out.sound {
+        let through: u64 = 0
+        for s in shells { if !s.void { through += s.handles ?? 0 } }
+        out.holes = .Some(through)
+    }
+    out.shells = shells
     out
 }
 
