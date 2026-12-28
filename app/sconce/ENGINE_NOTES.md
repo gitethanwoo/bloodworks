@@ -61,11 +61,12 @@ shell. Voids do not count, a hole with three mouths counts as two, and a solid t
 a scene has its `part`. `Sheet` and `Look` take a `palette`; `Palette.spread(n)` makes one. Marks that are hidden, cut away or
 off the plane of a cut are dashed, and the drawing says so. A `Group` keeps parts and their names in one list for every check.
 
-## Falls short
+**9. STEP export refused many swept bars.** "No curve fits", for sharp and for rounded corners. There were two causes. The pieces
+of a seam ended at equal fractions, never where the bend of the path changes. And where two faces go on into each other
+smoothly, the place where they cross says little about where the seam is. Now a seam along the edge of a patch is read from the
+patch itself, and so is a corner on it; elsewhere the pieces may also end at the corners of the facets.
 
-**5. STEP export refuses some sharp-edged bars.** Along a smooth path with long runs between its points, `trace` can fail with
-"no curve fits", for uneven and for evenly spaced points. Likely cause, not verified: `spline_through` in
-`pkg/step/curve.blood` puts its joints at equal fractions, not where the bend of the path changes.
+## Falls short
 
 **7. What is left of it.** `walls` leaves out the 2 mm front edge of the bracket's spigot, between two chamfers. That is within
 its documented limit of 50 degrees, but such an edge is worth a finding.

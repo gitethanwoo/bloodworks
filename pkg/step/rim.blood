@@ -1,0 +1,157 @@
+/// Seams that run along the edge of a patch. There the patch itself says exactly where the seam is, also when the face beside
+/// it goes on so smoothly that the place where the two cross is hard to tell.
+namespace bw.step
+
+/// One edge of a patch: cubic pieces that end at `at`.
+struct Rim { at: Vec<f64>, net: Vec<bw.solid.V3> }
+
+fn rims(s: bw.solid.Patch) -> Vec<Rim> {
+    let row = s.row()
+    let rows = 3 * (s.us.len() - 1) + 1
+    [
+        Rim { at: s.vs.clone(), net: [s.net[j] for j in 0..row] }
+        Rim { at: s.vs.clone(), net: [s.net[(rows - 1) * row + j] for j in 0..row] }
+        Rim { at: s.us.clone(), net: [s.net[i * row] for i in 0..rows] }
+        Rim { at: s.us.clone(), net: [s.net[i * row + row - 1] for i in 0..rows] }
+    ]
+}
+
+/// The part of a patch's edge that runs through these points, from the first to the last. None when they lie elsewhere, or
+/// when it is not on both surfaces.
+fn rim_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>) -> Option<Curve> {
+    for s in on {
+        let .Some(patch) = all[s].patch.clone() else { continue }
+        for rim in rims(patch) {
+            let (from, near) = rim.place(pts[0])
+            let (to, close) = rim.place(pts[pts.len() - 1])
+            if near > FIT || close > FIT || (to - from).abs() < 1e-12 { continue }
+            // On the way from the first to the last, and in that order.
+            let last = from
+            let along = for p in pts {
+                let (x, far) = rim.place(p)
+                if far > FIT || (x - last) * (to - from) < -1e-9 * (to - from) * (to - from) { break false }
+                last = x
+            } else { true }
+            if !along { continue }
+            let part = rim.part(from.min(to), from.max(to))
+            if from > to { part = part.reversed() }
+            part.net[0] = pts[0]
+            part.net[part.net.len() - 1] = pts[pts.len() - 1]
+            let c = Curve.Spline { at: part.at.clone(), net: part.net.clone() }
+            if spline_fits(c, all, on) { return .Some(c) }
+        }
+    }
+    .None
+}
+
+/// A point of piece `k` at fraction `f`, and how fast it moves there.
+fn Rim.at(r: Rim, k: u64, f: f64) -> (bw.solid.V3, bw.solid.V3) {
+    let g = 1.0 - f
+    let (a, b, c, d) = (r.net[3 * k], r.net[3 * k + 1], r.net[3 * k + 2], r.net[3 * k + 3])
+    let p = a.scale(g * g * g).add(b.scale(3.0 * g * g * f)).add(c.scale(3.0 * g * f * f)).add(d.scale(f * f * f))
+    (p, b.sub(a).scale(3.0 * g * g).add(c.sub(b).scale(6.0 * g * f)).add(d.sub(c).scale(3.0 * f * f)))
+}
+
+/// The place nearest to a point, and how far that is.
+fn Rim.place(r: Rim, p: bw.solid.V3) -> (f64, f64) {
+    let (best, k, f) = (std.f64.INFINITY, 0u64, 0.0f64)
+    for m in 0..r.at.len() - 1 {
+        for q in 0..9 {
+            let part = q.to_f64() / 8.0
+            let far = r.at(m, part).0.sub(p).length()
+            if far < best {
+                best = far
+                k = m
+                f = part
+            }
+        }
+    }
+    for _ in 0..30 {
+        let (at, way) = r.at(k, f)
+        let step = p.sub(at).dot(way) / way.dot(way).max(1e-300)
+        f += step
+        // Over the end of a piece and on into the next.
+        if f > 1.0 && k + 2 < r.at.len() {
+            k += 1
+            f = 0.0
+        } else if f < 0.0 && k > 0 {
+            k -= 1
+            f = 1.0
+        }
+        f = f.clamp(0.0, 1.0)
+        if step.abs() < 1e-14 { break }
+    }
+    (r.at[k] + (r.at[k + 1] - r.at[k]) * f, r.at(k, f).0.sub(p).length())
+}
+
+/// The stretch between two places, `from` before `to`.
+fn Rim.part(r: Rim, from: f64, to: f64) -> Rim {
+    let out = Rim { at: [from], net: [] }
+    for k in 0..r.at.len() - 1 {
+        let wide = r.at[k + 1] - r.at[k]
+        let (a, b) = (((from - r.at[k]) / wide).max(0.0), ((to - r.at[k]) / wide).min(1.0))
+        if b - a < 1e-9 { continue }
+        let (p, v) = r.at(k, a)
+        let (q, w) = r.at(k, b)
+        if out.net.is_empty() { out.net.push(p) }
+        out.net.push(p.add(v.scale((b - a) / 3.0)))
+        out.net.push(q.sub(w.scale((b - a) / 3.0)))
+        out.net.push(q)
+        out.at.push(r.at[k] + wide * b)
+    }
+    out
+}
+
+fn Rim.reversed(r: Rim) -> Rim {
+    let (n, m) = (r.at.len(), r.net.len())
+    Rim { at: [0.0 - r.at[n - 1 - k] for k in 0..n], net: [r.net[m - 1 - k] for k in 0..m] }
+}
+
+/// Where a seam between two surfaces that go on into each other smoothly runs into the others around a corner. Moving the corner
+/// onto all of them says nothing about where along the touch it belongs, but the edge of a patch does. None when no two of them
+/// touch along such an edge near `from`.
+fn rim_corner(all: Vec<bw.solid.Surface>, on: Vec<u64>, from: bw.solid.V3, slack: f64) -> Option<bw.solid.V3> {
+    if on.len() < 3 { return .None }
+    let enough = exact(all, on)
+    for s in on {
+        let .Some(patch) = all[s].patch.clone() else { continue }
+        for rim in rims(patch) {
+            let (start, far) = rim.place(from)
+            if far > slack { continue }
+            let (p, _) = rim.spot(start)
+            // The seam lies on these two all along, and crosses the rest.
+            let way = reading(all[s], p).way
+            let touching: Vec<u64> = [k for k in on if k != s && reading(all[k], p).off.abs() <= enough && reading(all[k], p).way.cross(way).length() < 3e-4]
+            if touching.is_empty() { continue }
+            let others: Vec<u64> = [k for k in on if k != s && !touching.contains(k)]
+            if others.is_empty() { continue }
+            let x = start
+            for _ in 0..30 {
+                let (at, slope) = rim.spot(x)
+                let (up, down): (f64, f64) = (0.0, 0.0)
+                for k in others {
+                    let r = reading(all[k], at)
+                    up += r.way.dot(slope) * r.off
+                    down += r.way.dot(slope) * r.way.dot(slope)
+                }
+                if down < 1e-18 * slope.dot(slope) { break }
+                let next = (x - up / down).clamp(rim.at[0], rim.at[rim.at.len() - 1])
+                let done = (next - x).abs() * slope.length() < 1e-13
+                x = next
+                if done { break }
+            }
+            let (corner, _) = rim.spot(x)
+            if stray(all, on, corner) <= enough && corner.sub(from).length() <= slack { return .Some(corner) }
+        }
+    }
+    .None
+}
+
+/// The point at a place along the rim, and how fast it moves there.
+fn Rim.spot(r: Rim, x: f64) -> (bw.solid.V3, bw.solid.V3) {
+    let k: u64 = 0
+    while k + 2 < r.at.len() && x > r.at[k + 1] { k += 1 }
+    let wide = r.at[k + 1] - r.at[k]
+    let (p, v) = r.at(k, (x - r.at[k]) / wide)
+    (p, v.scale(1.0 / wide))
+}
