@@ -87,6 +87,6 @@ The plane solver uses D2Q9 with BGK collision, halfway bounce-back and [Guo forc
 
 For the plane, the Reynolds number uses the full height and the lid speed or empty-channel peak. With this time step, Re above roughly `6.75 × ny` needs more rows. Increase both grid dimensions in proportion to preserve the geometry. The CLI also declines Re above 2,000 as a conservative scope limit. Transition depends on the geometry and disturbances. These models do not cover turbulence, heat transfer, a free surface or two fluids sharing the domain.
 
-## Future 3D fan validation
+## 3D fan comparisons
 
-Use the [EAA FAN-01 data](https://doi.org/10.5281/zenodo.8418341) with the published rotor geometry and test rig. At 1,486 rpm and 1.4 m³/s, the measured pressure rise was 126.5 Pa and the efficiency was 53% ([Schoder and Czwielong, Table 2 and measurements](https://arxiv.org/pdf/2211.12014#page=3)). Prescribe speed and flow, then compare predicted pressure rise and velocity profiles against measurements withheld from the solver. Check sensitivity to grid, time step and tip clearance before evaluating noise against the separate acoustic measurements. This requires a rotating 3D model. The current benchmarks only verify the laminar solvers above.
+See the [FAN-01 results](fan01.md) for the separate rotating actuator and [3D solver](flow-3d.md). The laminar cases above do not establish the accuracy of a turbulence model, blade loading or tip clearance flow.

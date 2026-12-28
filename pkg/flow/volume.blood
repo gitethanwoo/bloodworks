@@ -1,0 +1,471 @@
+/// Transient incompressible flow on a cubic staggered grid, periodic in z.
+namespace bw.flow
+
+/// Cell indices are x + nx * (y + ny * z). All supplied fields are cell-centred.
+/// The duct repeats in z. Lateral walls and masked solids are stationary with no slip.
+pub struct VolumeStudy {
+    pub fluid: Fluid
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub cell_mm: f64
+    pub dt_s: f64
+    pub steps: u64
+    /// True inside solids. Empty for an open rectangular duct.
+    pub blocked: Vec<bool> = []
+    /// Distributed acceleration in each direction. An empty vector gives zero.
+    pub ax_m_s2: Vec<f64> = []
+    pub ay_m_s2: Vec<f64> = []
+    pub az_m_s2: Vec<f64> = []
+    /// When set, start with this bulk speed and balance the net drive at each step.
+    /// Otherwise start from rest with no imposed pressure gradient.
+    pub bulk_m_s: Option<f64> = .None
+    /// WALE coefficient in [0, 1]. Zero omits the subgrid stress.
+    pub cw: f64 = 0.0
+    /// Add a minmod-limited transport correction. Halves the explicit stability limit.
+    pub limited: bool = false
+    /// Optional rotating body drive evaluated at each time step.
+    pub rotation: Option<Rotation> = .None
+    /// Relative pressure residual and iteration limit per projection.
+    pub tol: f64 = 1e-6
+    pub max_steps: u64 = 250
+}
+
+/// Final snapshot at steps * dt_s. All fields are cell-centred and zero inside solids.
+pub struct VolumeResult {
+    pub u_m_s: Vec<f64>
+    pub v_m_s: Vec<f64>
+    pub w_m_s: Vec<f64>
+    /// Mean velocities over steps with zero-based index >= steps / 2.
+    pub mean_u_m_s: Vec<f64>
+    pub mean_v_m_s: Vec<f64>
+    pub mean_w_m_s: Vec<f64>
+    /// Periodic pressure relative to its fluid mean, excluding the linear drop.
+    pub pressure_pa: Vec<f64>
+    /// Positive for a pressure drop in +z. Negative when an external drive overcomes resistance.
+    pub gradient_pa_m: f64
+    /// Mean balancing pressure drop per metre over the latter half of the steps.
+    pub mean_gradient_pa_m: f64
+    /// Axial velocity averaged over fluid volume.
+    pub bulk_m_s: f64
+    pub peak_m_s: f64
+    pub steps: u64
+    /// Largest absolute face-flux divergence at the final step, per second.
+    pub divergence_s: f64
+    /// Relative L2 pressure residual at the final step.
+    pub residual: f64
+    /// Largest final change of a face velocity divided by the largest absolute face speed.
+    pub steady_change: f64
+    /// Largest WALE kinematic eddy viscosity used in the run.
+    pub max_eddy_m2_s: f64
+    /// Largest sum of local directional Courant numbers in the run.
+    pub cfl: f64
+}
+
+@derive(Copy)
+priv struct Neighbours {
+    xm: u64, xp: u64, ym: u64, yp: u64, zm: u64, zp: u64
+}
+
+priv struct Grid {
+    near: Vec<Neighbours>
+    wet: Vec<u64>
+}
+
+priv struct Speeds {
+    u: Vec<f64>, v: Vec<f64>, w: Vec<f64>
+}
+
+priv fn quiet(n: u64) -> Speeds {
+    Speeds { u: Vec.filled(n, 0.0), v: Vec.filled(n, 0.0), w: Vec.filled(n, 0.0) }
+}
+
+priv fn check_force(a: [f64], n: u64) -> () fails { Error } {
+    if a.len() != 0 && a.len() != n { fail .InvalidDrive }
+    for f in a { if !f.is_finite() { fail .InvalidDrive } }
+}
+
+priv fn on_wall(s: VolumeStudy, i: u64) -> bool { !s.blocked.is_empty() && s.blocked[i] }
+
+// A missing neighbour refers to the cell itself: a zero pressure difference at the wall.
+priv fn grid_for(s: VolumeStudy) -> Grid fails { Error } {
+    if !valid_fluid(s.fluid) { fail .InvalidFluid }
+    if s.nx < 2 || s.ny < 2 || s.nz < 3 || s.nx > 1048576 / s.ny / s.nz { fail .InvalidGrid }
+    let layer = s.nx * s.ny
+    let n = layer * s.nz
+    let h = s.cell_mm * 0.001
+    if !(h > 0.0 && h.is_finite()) { fail .InvalidGrid }
+    if !(s.dt_s > 0.0 && s.dt_s.is_finite() && s.tol > 0.0 && s.tol < 1.0 && s.cw >= 0.0 && s.cw <= 1.0) ||
+        s.max_steps == 0 || s.max_steps > 100000 || s.steps == 0 || s.steps > 1000000 { fail .InvalidLimit }
+    if !((s.bulk_m_s ?? 0.0).is_finite()) { fail .InvalidDrive }
+    if !s.blocked.is_empty() && s.blocked.len() != n { fail .InvalidMask }
+    check_force(s.ax_m_s2, n)?
+    check_force(s.ay_m_s2, n)?
+    check_force(s.az_m_s2, n)?
+    let g = Grid { near: Vec.with_capacity(n), wet: [] }
+    for i in 0..n {
+        let x = i % s.nx
+        let y = (i / s.nx) % s.ny
+        let zm = if i < layer { i + n - layer } else { i - layer }
+        let zp = if i + layer >= n { i + layer - n } else { i + layer }
+        if !on_wall(s, i) { g.wet.push(i) }
+        g.near.push(Neighbours {
+            xm: if x == 0 || on_wall(s, i - 1) { i } else { i - 1 }
+            xp: if x + 1 == s.nx || on_wall(s, i + 1) { i } else { i + 1 }
+            ym: if y == 0 || on_wall(s, i - s.nx) { i } else { i - s.nx }
+            yp: if y + 1 == s.ny || on_wall(s, i + s.nx) { i } else { i + s.nx }
+            zm: if on_wall(s, zm) { i } else { zm }
+            zp: if on_wall(s, zp) { i } else { zp }
+        })
+    }
+    if g.wet.is_empty() { fail .InvalidMask }
+    g
+}
+
+priv fn incoming(q: [f64], i: u64, prev: u64) -> f64 {
+    if prev == i { 0.0 } else { q[prev] }
+}
+
+priv fn net(q: Speeds, i: u64, b: Neighbours) -> f64 {
+    (q.u[i] - incoming(q.u, i, b.xm)) + (q.v[i] - incoming(q.v, i, b.ym)) + (q.w[i] - incoming(q.w, i, b.zm))
+}
+
+// One buffer holds the minmod slopes of a transported component in x, y and z.
+// At extrema or a missing neighbour the slope is zero, so the flux reverts to upwind.
+priv fn minmod(a: f64, b: f64) -> f64 {
+    if a > 0.0 && b > 0.0 { a.min(b) } else if a < 0.0 && b < 0.0 { a.max(b) } else { 0.0 }
+}
+
+priv fn slopes(g: Grid, q: [f64], mut slope: Speeds) {
+    if slope.u.is_empty() { return }
+    for i in g.wet {
+        let a = g.near[i]
+        let p = q[i]
+        slope.u[i] = minmod(p - q[a.xm], q[a.xp] - p)
+        slope.v[i] = minmod(p - q[a.ym], q[a.yp] - p)
+        slope.w[i] = minmod(p - q[a.zm], q[a.zp] - p)
+    }
+}
+
+// At each open interface use the upstream state with a limited Lax-Wendroff
+// correction. sign = -1 when the outgoing direction opposes the grid axis.
+priv fn carried(speed: f64, left: f64, right: f64, slope: [f64], i: u64, j: u64, sign: f64, scale: f64) -> f64 {
+    let flux = speed * (if speed >= 0.0 { left } else { right })
+    if slope.is_empty() || sign == 0.0 { return flux }
+    let limited = if speed >= 0.0 { slope[i] } else { slope[j] }
+    let rate = speed.abs()
+    flux + sign * 0.5 * rate * (1.0 - rate * scale) * limited
+}
+
+// Momentum across the two cell centres on either side of a face, plus the body force.
+// Flux = upwind advection minus viscous stress. Normal stress is 2 (nu + nu_t) du/dx.
+priv fn normal(q: [f64], eddy: [f64], a: [f64], i: u64, prev: u64, j: u64, nu: f64, h: f64, slope: [f64], scale: f64) -> f64 {
+    let l = incoming(q, i, prev)
+    let c = q[i]
+    let r = q[j]
+    let drag = (nu + eddy[j]) * (r - c) - (nu + eddy[i]) * (c - l)
+    let body = if a.len() == 0 { 0.0 } else { h * 0.5 * (a[i] + a[j]) }
+    carried(0.5 * (l + c), l, c, slope, prev, i, 1.0, scale) -
+        carried(0.5 * (c + r), c, r, slope, i, j, 1.0, scale) + 2.0 * drag / h + body
+}
+
+// Flux of q across a transverse edge. The edge is shared by i, j and their neighbours
+// p, r on the other side. Shear stress includes both velocity gradients. At a flat
+// wall a reflected ghost puts zero tangential speed halfway between cell centres.
+priv fn side(q: [f64], cross: [f64], eddy: [f64], i: u64, j: u64, p: u64, r: u64, sign: f64, nu: f64, h: f64, slope: [f64], scale: f64) -> f64 {
+    let wall = p == i || r == j
+    let other = if !wall { q[p] } else if p == i && r == j { -q[i] } else { 0.0 }
+    let a = if sign > 0.0 { cross[i] } else { incoming(cross, i, p) }
+    let b = if sign > 0.0 { cross[j] } else { incoming(cross, j, r) }
+    let shear = other - q[i] + sign * (b - a)
+    let mix = if wall { 0.0 } else { 0.25 * (eddy[i] + eddy[j] + eddy[p] + eddy[r]) }
+    (nu + mix) * shear / h - carried(sign * 0.5 * (a + b), q[i], other, slope, i, p, if wall { 0.0 } else { sign }, scale)
+}
+
+priv fn predict(g: Grid, s: VolumeStudy, body: Acceleration, q: Speeds, eddy: [f64], nu: f64, h: f64, mut slope: Speeds, mut next: Speeds) {
+    let scale = s.dt_s / h
+    slopes(g, q.u, mut slope)
+    for i in g.wet {
+        let a = g.near[i]
+        if a.xp != i {
+            let j = a.xp
+            let b = g.near[j]
+            let flux = normal(q.u, eddy, body.ax_m_s2, i, a.xm, j, nu, h, slope.u, scale)
+            flux += side(q.u, q.v, eddy, i, j, a.ym, b.ym, -1.0, nu, h, slope.v, scale)
+            flux += side(q.u, q.v, eddy, i, j, a.yp, b.yp, 1.0, nu, h, slope.v, scale)
+            flux += side(q.u, q.w, eddy, i, j, a.zm, b.zm, -1.0, nu, h, slope.w, scale)
+            flux += side(q.u, q.w, eddy, i, j, a.zp, b.zp, 1.0, nu, h, slope.w, scale)
+            next.u[i] = q.u[i] + scale * flux
+        }
+    }
+    slopes(g, q.v, mut slope)
+    for i in g.wet {
+        let a = g.near[i]
+        if a.yp != i {
+            let j = a.yp
+            let b = g.near[j]
+            let flux = normal(q.v, eddy, body.ay_m_s2, i, a.ym, j, nu, h, slope.v, scale)
+            flux += side(q.v, q.u, eddy, i, j, a.xm, b.xm, -1.0, nu, h, slope.u, scale)
+            flux += side(q.v, q.u, eddy, i, j, a.xp, b.xp, 1.0, nu, h, slope.u, scale)
+            flux += side(q.v, q.w, eddy, i, j, a.zm, b.zm, -1.0, nu, h, slope.w, scale)
+            flux += side(q.v, q.w, eddy, i, j, a.zp, b.zp, 1.0, nu, h, slope.w, scale)
+            next.v[i] = q.v[i] + scale * flux
+        }
+    }
+    slopes(g, q.w, mut slope)
+    for i in g.wet {
+        let a = g.near[i]
+        if a.zp != i {
+            let j = a.zp
+            let b = g.near[j]
+            let flux = normal(q.w, eddy, body.az_m_s2, i, a.zm, j, nu, h, slope.w, scale)
+            flux += side(q.w, q.u, eddy, i, j, a.xm, b.xm, -1.0, nu, h, slope.u, scale)
+            flux += side(q.w, q.u, eddy, i, j, a.xp, b.xp, 1.0, nu, h, slope.u, scale)
+            flux += side(q.w, q.v, eddy, i, j, a.ym, b.ym, -1.0, nu, h, slope.v, scale)
+            flux += side(q.w, q.v, eddy, i, j, a.yp, b.yp, 1.0, nu, h, slope.v, scale)
+            next.w[i] = q.w[i] + scale * flux
+        }
+    }
+}
+
+// Potential phi = dt * p / (rho * h), in m/s. The pressure matrix is the
+// negative six-neighbour Laplacian. Flux differences give a compatible RHS
+// on each connected fluid region. The arbitrary pressure gauge drops out.
+priv struct Projection {
+    phi: Vec<f64>
+    r: Vec<f64>
+    d: Vec<f64>
+    ad: Vec<f64>
+}
+
+priv fn projections(n: u64) -> Projection {
+    Projection { phi: Vec.filled(n, 0.0), r: Vec.filled(n, 0.0), d: Vec.filled(n, 0.0), ad: Vec.filled(n, 0.0) }
+}
+
+priv fn laplace(q: [f64], i: u64, b: Neighbours) -> f64 {
+    6.0 * q[i] - (q[b.xm] + q[b.xp] + q[b.ym] + q[b.yp] + q[b.zm] + q[b.zp])
+}
+
+// Warm-start conjugate gradients from the previous pressure. Check convergence
+// against a freshly evaluated residual before accepting a projection.
+priv fn pressure(g: Grid, q: Speeds, tol: f64, limit: u64, mut p: Projection) -> f64 fails { Error } {
+    let rr: f64 = 0.0
+    let size: f64 = 0.0
+    for i in g.wet {
+        let b = g.near[i]
+        let rhs = -net(q, i, b)
+        let r = rhs - laplace(p.phi, i, b)
+        p.r[i] = r
+        p.d[i] = r
+        rr += r * r
+        size += rhs * rhs
+    }
+    if !size.is_finite() || !rr.is_finite() { fail .Unstable }
+    if size == 0.0 {
+        for i in g.wet { p.phi[i] = 0.0 }
+        return 0.0
+    }
+    let target = size * tol * tol
+    if rr <= target { return (rr / size).sqrt() }
+    for _ in 0..limit {
+        let curve: f64 = 0.0
+        for i in g.wet {
+            let ad = laplace(p.d, i, g.near[i])
+            p.ad[i] = ad
+            curve += p.d[i] * ad
+        }
+        if !(curve > 0.0 && curve.is_finite()) { fail .Unconverged }
+        let step = rr / curve
+        let rr_next: f64 = 0.0
+        for i in g.wet {
+            p.phi[i] += step * p.d[i]
+            p.r[i] -= step * p.ad[i]
+            rr_next += p.r[i] * p.r[i]
+        }
+        if !rr_next.is_finite() { fail .Unstable }
+        let check = rr_next <= target
+        if check {
+            rr_next = 0.0
+            for i in g.wet {
+                let b = g.near[i]
+                let r = -net(q, i, b) - laplace(p.phi, i, b)
+                p.r[i] = r
+                rr_next += r * r
+            }
+            if rr_next <= target { return (rr_next / size).sqrt() }
+        }
+        let beta = if check { 0.0 } else { rr_next / rr }
+        for i in g.wet { p.d[i] = p.r[i] + beta * p.d[i] }
+        rr = rr_next
+    }
+    fail .Unconverged
+}
+
+// The projection of unit axial forcing is constant for a straight bore. With
+// obstacles, compute it once and use linearity to impose a target flux without
+// reintroducing divergence. A duct without a through path cannot support flux.
+priv struct Response {
+    q: Speeds
+    phi: Vec<f64>
+    bulk: f64
+}
+
+priv fn unit_drop(g: Grid, s: VolumeStudy) -> Response fails { Error } {
+    let n = g.near.len()
+    let q = quiet(n)
+    let p = projections(n)
+    let sum: f64 = 0.0
+    if s.bulk_m_s is .Some(_) {
+        for i in g.wet {
+            if g.near[i].zp != i { q.w[i] = 1.0 }
+        }
+        let _ = pressure(g, q, s.tol.min(1e-9), s.max_steps, mut p)?
+        for i in g.wet {
+            let b = g.near[i]
+            q.u[i] = p.phi[i] - p.phi[b.xp]
+            q.v[i] = p.phi[i] - p.phi[b.yp]
+            q.w[i] += p.phi[i] - p.phi[b.zp]
+            sum += q.w[i]
+        }
+        if !(sum > 1e-8 * g.wet.len().to_f64()) { fail .InvalidMask }
+    }
+    Response { q, phi: p.phi, bulk: sum / g.wet.len().to_f64() }
+}
+
+priv fn axial_mean(g: Grid, q: Speeds) -> f64 {
+    let sum: f64 = 0.0
+    for i in g.wet { sum += q.w[i] }
+    sum / g.wet.len().to_f64()
+}
+
+priv fn correct(g: Grid, phi: [f64], target: Option<f64>, response: Response, mut predicted: Speeds, mut q: Speeds) -> (f64, f64) {
+    for i in g.wet {
+        let b = g.near[i]
+        predicted.u[i] += phi[i] - phi[b.xp]
+        predicted.v[i] += phi[i] - phi[b.yp]
+        predicted.w[i] += phi[i] - phi[b.zp]
+    }
+    let balance = if target is .Some(speed) { (speed - axial_mean(g, predicted)) / response.bulk } else { 0.0 }
+    let change: f64 = 0.0
+    let peak: f64 = 0.0
+    for i in g.wet {
+        let u = predicted.u[i] + balance * response.q.u[i]
+        let v = predicted.v[i] + balance * response.q.v[i]
+        let w = predicted.w[i] + balance * response.q.w[i]
+        peak = peak.max(u.abs()).max(v.abs()).max(w.abs())
+        change = change.max((u - q.u[i]).abs()).max((v - q.v[i]).abs()).max((w - q.w[i]).abs())
+        q.u[i] = u
+        q.v[i] = v
+        q.w[i] = w
+    }
+    (balance, if peak > 0.0 { change / peak } else if change == 0.0 { 0.0 } else { 1.0 })
+}
+
+priv fn courant(g: Grid, q: Speeds, scale: f64) -> f64 fails { Error } {
+    let speed: f64 = 0.0
+    for i in g.wet {
+        let b = g.near[i]
+        let u = q.u[i].abs().max(incoming(q.u, i, b.xm).abs())
+        let v = q.v[i].abs().max(incoming(q.v, i, b.ym).abs())
+        let w = q.w[i].abs().max(incoming(q.w, i, b.zm).abs())
+        if !(q.u[i] + q.v[i] + q.w[i]).is_finite() { fail .Unstable }
+        speed = speed.max(u + v + w)
+    }
+    let cfl = speed * scale
+    if !(cfl <= 1.0) { fail .Unstable }
+    cfl
+}
+
+priv fn average(g: Grid, q: Speeds, factor: f64, mut mean: Speeds) {
+    for i in g.wet {
+        let b = g.near[i]
+        mean.u[i] += factor * (q.u[i] + incoming(q.u, i, b.xm))
+        mean.v[i] += factor * (q.v[i] + incoming(q.v, i, b.ym))
+        mean.w[i] += factor * (q.w[i] + incoming(q.w, i, b.zm))
+    }
+}
+
+/// Advance incompressible flow for a fixed number of explicit steps, with a staggered pressure projection.
+/// First-order upwind transport adds grid-dependent diffusion. Use limited for less diffusive fluxes.
+/// Keep directional Courant sum + 12 (nu + max_eddy) dt / h² at most 1, or 0.5 with limited.
+/// Enforces the Courant and viscous step limits and rejects unfinished pressure solves.
+/// A snapshot may still be transient. Check steady_change or compare means over longer runs.
+pub fn solve_volume(study: VolumeStudy) -> VolumeResult fails { Error } {
+    let g = grid_for(study)?
+    let n = g.near.len()
+    let h = study.cell_mm * 0.001
+    let rho = study.fluid.density_kg_m3
+    let nu = study.fluid.viscosity_pa_s / rho
+    let scale = study.dt_s / h
+    if !(scale > 0.0 && scale.is_finite()) { fail .InvalidLimit }
+    let response = unit_drop(g, study)?
+    let q = quiet(n)
+    if study.bulk_m_s is .Some(speed) {
+        let initial = speed / response.bulk
+        for i in g.wet {
+            q.u[i] = initial * response.q.u[i]
+            q.v[i] = initial * response.q.v[i]
+            q.w[i] = initial * response.q.w[i]
+        }
+    }
+    let eddy: Vec<f64> = Vec.filled(n, 0.0)
+    let predicted = quiet(n)
+    let slope = quiet(if study.limited { n } else { 0 })
+    let bound: f64 = if study.limited { 0.5 } else { 1.0 }
+    let p = projections(n)
+    let mean = quiet(n)
+    let samples = (study.steps - study.steps / 2).to_f64()
+    let cfl = courant(g, q, scale)?
+    let max_cfl = cfl
+    let max_eddy: f64 = 0.0
+    let mean_gradient: f64 = 0.0
+    let balance: f64 = 0.0
+    let change: f64 = 0.0
+    let residual: f64 = 0.0
+    for step in 0..study.steps {
+        let mix = if study.cw > 0.0 {
+            eddy_volume(study.nx, study.ny, study.nz, h, study.cw, study.blocked, q.u, q.v, q.w, mut eddy)?
+        } else { 0.0 }
+        max_eddy = max_eddy.max(mix)
+        if !(cfl + 12.0 * (nu + mix) * scale / h <= bound) { fail .Unstable }
+        let a = forcing(study, step)?
+        predict(g, study, a, q, eddy, nu, h, mut slope, mut predicted)
+        residual = pressure(g, predicted, study.tol, study.max_steps, mut p)?
+        let (increment, delta) = correct(g, p.phi, study.bulk_m_s, response, mut predicted, mut q)
+        balance = increment
+        change = delta
+        cfl = courant(g, q, scale)?
+        if cfl > bound { fail .Unstable }
+        max_cfl = max_cfl.max(cfl)
+        if step >= study.steps / 2 {
+            mean_gradient += balance * rho / study.dt_s / samples
+            average(g, q, 0.5 / samples, mut mean)
+        }
+    }
+    let centred = quiet(n)
+    average(g, q, 0.5, mut centred)
+    let pressure_pa: Vec<f64> = Vec.filled(n, 0.0)
+    let gauge: f64 = 0.0
+    let speed: f64 = 0.0
+    let divergence: f64 = 0.0
+    for i in g.wet {
+        let u = centred.u[i]
+        let v = centred.v[i]
+        let w = centred.w[i]
+        speed = speed.max(u*u + v*v + w*w)
+        divergence = divergence.max(net(q, i, g.near[i]).abs() / h)
+        pressure_pa[i] = (p.phi[i] + balance * response.phi[i]) * rho / scale
+        gauge += pressure_pa[i]
+    }
+    gauge /= g.wet.len().to_f64()
+    let gradient = balance * rho / study.dt_s
+    if !(speed + divergence + gauge + mean_gradient + gradient + change).is_finite() { fail .Unstable }
+    for i in g.wet { pressure_pa[i] -= gauge }
+    VolumeResult {
+        u_m_s: centred.u, v_m_s: centred.v, w_m_s: centred.w, pressure_pa
+        mean_u_m_s: mean.u, mean_v_m_s: mean.v, mean_w_m_s: mean.w
+        gradient_pa_m: gradient, mean_gradient_pa_m: mean_gradient
+        bulk_m_s: axial_mean(g, q), peak_m_s: speed.sqrt(), steps: study.steps
+        divergence_s: divergence, residual, steady_change: change, max_eddy_m2_s: max_eddy, cfl: max_cfl
+    }
+}

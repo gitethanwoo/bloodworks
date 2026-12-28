@@ -1,0 +1,92 @@
+/// Wall-adapting local eddy viscosity for the staggered volume solver.
+namespace bw.flow
+
+// Nicoud & Ducros (1999), doi:10.1023/A:1009995426001.
+// G is the velocity gradient, S = sym(G) and D = dev(sym(G G)).
+// Return (D:D)^(3/2) / [(S:S)^(5/2) + (D:D)^(5/4)].
+// This is homogeneous of degree one in G. Normalise before taking high powers,
+// restoring the scale once, without an arbitrary dimensional floor near rest.
+fn wale_rate(xx: f64, xy: f64, xz: f64, yx: f64, yy: f64, yz: f64, zx: f64, zy: f64, zz: f64) -> f64 {
+    let scale = xx.abs() + xy.abs() + xz.abs() + yx.abs() + yy.abs() + yz.abs() + zx.abs() + zy.abs() + zz.abs()
+    if scale == 0.0 { return 0.0 }
+    let inv = 1.0 / scale
+    let (a, b, c) = (xx * inv, xy * inv, xz * inv)
+    let (d, e, f) = (yx * inv, yy * inv, yz * inv)
+    let (g, h, k) = (zx * inv, zy * inv, zz * inv)
+    let strain = a*a + e*e + k*k + 0.5 * ((b+d)*(b+d) + (c+g)*(c+g) + (f+h)*(f+h))
+    // Square the full matrix before taking the symmetric part.
+    let p = a*a + b*d + c*g
+    let q = e*e + b*d + f*h
+    let r = k*k + c*g + f*h
+    let mean = (p + q + r) / 3.0
+    let u = (a+e)*(b+d) + c*h + f*g
+    let v = (a+k)*(c+g) + b*f + d*h
+    let w = (e+k)*(f+h) + d*c + g*b
+    let dev = (p-mean)*(p-mean) + (q-mean)*(q-mean) + (r-mean)*(r-mean) + 0.5 * (u*u + v*v + w*w)
+    if dev == 0.0 { return 0.0 }
+    let root = dev.sqrt()
+    scale * (dev * root / (strain * strain * strain.sqrt() + dev * root.sqrt()))
+}
+
+// Twice a cell-centred velocity, reconstructed from its two normal faces.
+// The outer negative x and y faces are not stored and are zero by no slip.
+priv fn face_sum(q: [f64], i: u64, stride: u64, at_wall: bool) -> f64 {
+    q[i] + (if at_wall { 0.0 } else { q[i - stride] })
+}
+
+// Positive-face MAC layout, x fastest, z periodic. The caller has validated the
+// grid, zeroed impermeable faces and allocated one output per cell. Use opposing
+// faces for diagonal derivatives. For a cross derivative, difference neighbouring
+// cell means. Reflect tangential velocity oddly at each half-cell no-slip wall.
+// Factor one cell width out of (Cw Δ)² because the gradients below are Δ G.
+fn eddy_volume(nx: u64, ny: u64, nz: u64, cell_m: f64, cw: f64, blocked: [bool],
+               u: [f64], v: [f64], w: [f64], mut eddy: Vec<f64>) -> f64 fails { Error } {
+    let slab = nx * ny
+    let cells = slab * nz
+    let masked = !blocked.is_empty()
+    let factor = cw * cw * cell_m
+    let peak: f64 = 0.0
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let i = x + nx * y + slab * z
+                if cw == 0.0 || (masked && blocked[i]) {
+                    eddy[i] = 0.0
+                    continue
+                }
+                let back = if z == 0 { i + cells - slab } else { i - slab }
+                let front = if z + 1 == nz { i + slab - cells } else { i + slab }
+                let left = x == 0 || (masked && blocked[i - 1])
+                let right = x + 1 == nx || (masked && blocked[i + 1])
+                let down = y == 0 || (masked && blocked[i - nx])
+                let up = y + 1 == ny || (masked && blocked[i + nx])
+                let u0 = if x == 0 { 0.0 } else { u[i - 1] }
+                let v0 = if y == 0 { 0.0 } else { v[i - nx] }
+                let gu = -(u[i] + u0)
+                let gv = -(v[i] + v0)
+                let gw = -(w[i] + w[back])
+                let uy = (if up { gu } else { face_sum(u, i + nx, 1, x == 0) }) -
+                    (if down { gu } else { face_sum(u, i - nx, 1, x == 0) })
+                let uz = (if masked && blocked[front] { gu } else { face_sum(u, front, 1, x == 0) }) -
+                    (if masked && blocked[back] { gu } else { face_sum(u, back, 1, x == 0) })
+                let vx = (if right { gv } else { face_sum(v, i + 1, nx, y == 0) }) -
+                    (if left { gv } else { face_sum(v, i - 1, nx, y == 0) })
+                let vz = (if masked && blocked[front] { gv } else { face_sum(v, front, nx, y == 0) }) -
+                    (if masked && blocked[back] { gv } else { face_sum(v, back, nx, y == 0) })
+                let wx = (if right { gw } else { w[i + 1] + w[back + 1] }) -
+                    (if left { gw } else { w[i - 1] + w[back - 1] })
+                let wy = (if up { gw } else { w[i + nx] + w[back + nx] }) -
+                    (if down { gw } else { w[i - nx] + w[back - nx] })
+                let nu = factor * wale_rate(
+                    u[i] - u0, 0.25 * uy, 0.25 * uz,
+                    0.25 * vx, v[i] - v0, 0.25 * vz,
+                    0.25 * wx, 0.25 * wy, w[i] - w[back]
+                )
+                if !nu.is_finite() || nu < 0.0 { fail .Unstable }
+                eddy[i] = nu
+                peak = peak.max(nu)
+            }
+        }
+    }
+    peak
+}

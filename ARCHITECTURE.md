@@ -104,11 +104,13 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Next:** modal frequencies, steady-state thermal.
 - **Oracle:** **Roark's & NAFEMS benchmarks** (cantilever beam tip deflection & root stress `< 1e-9` for beam FEM, `< 2%` for 3D tet FEM vs. NAFEMS LE1/LE10). The LE10 result depends on how the mesh is graded: the test's mesh is within 1 %, others tried were still 2 to 3 % off at 34,000 unknowns.
 
-### Layer 6 — Laminar flow (`pkg/flow`, `bw.flow`)
+### Layer 6 — Fluid flow (`pkg/flow`, `bw.flow`)
 
 The pure flow kernel depends only on `bw.math`. `solve_duct` solves the axial momentum equation over the cross section of a uniform straight duct by finite volumes and conjugate gradients. `solve_plane` advances a D2Q9 lattice Boltzmann model from rest until the velocity change settles in two successive windows. It accepts a moving lid on a closed cavity or a constant pressure gradient along a periodic channel. Both solvers accept solid cell masks.
 
-The [verification cases](docs/flow-references.md) check pressure-driven flow, recirculation, resolution and conservation. CLI summaries include the residual and Reynolds number. Only `--field` emits cell arrays. A solve that exhausts its budget returns an error. These cases exclude three-dimensional rotating machinery, turbulent flow, interfaces between fluids, acoustics and heat transfer.
+The [laminar verification cases](docs/flow-references.md) check pressure-driven flow, recirculation, resolution and conservation. Only `--field` emits cell arrays. A solve that exhausts its pressure or steady iteration budget returns an error.
+
+The [3D solver](docs/flow-3d.md) advances face velocities and projects out divergence in a periodic duct. The optional WALE closure supplies eddy viscosity. `solve_rotor` computes strip loads from geometry. `disk_volume` maps them onto the staggered grid. `solve_disk` can feed the 3D axial profile back to the rotor. The [FAN-01 command](docs/fan01.md) holds experimental values outside the kernel and reports errors separately from solver residuals. Neither blade surfaces nor the complete rig are resolved. These models exclude fluid interfaces, acoustics and heat transfer.
 
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.

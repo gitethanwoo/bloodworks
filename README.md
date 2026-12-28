@@ -29,7 +29,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `bw.dfm` | `pkg/dfm` | `caps: []` | Layer 5: Checks for printing (FDM, SLA, SLS) and three-axis milling, with the faces, place and value of every finding |
 | `bw.tet` | `pkg/tet` | `caps: []` | Fills a solid with tetrahedra for the stress solver |
 | `bw.fea` | `pkg/fea` | `caps: []` | Layer 6: Prefab material library (PLA, PETG-CF, PA12, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V) & multi-element Euler-Bernoulli FEM verified vs. Roark's beam theory; mass, centre and inertia of any solid, and beam sections measured on it; 3D stress in tetrahedra with loads by face name, held against NAFEMS LE1 and LE10 |
-| `bw.flow` | `pkg/flow` | `caps: []` | Steady laminar duct, channel and cavity flow for a single fluid, with [reference tests](docs/flow-references.md) |
+| `bw.flow` | `pkg/flow` | `caps: []` | [Laminar flow](docs/flow-references.md), [3D incompressible flow with optional WALE](docs/flow-3d.md) and rotating actuator disks with [FAN-01 comparisons](docs/fan01.md) |
 | `bw.io` | `pkg/io` | `caps: []` | Layer 7: 3MF 1.2.3 writer, text STL writer, and audits of 3MF, binary STL and STEP files |
 | `sconce` | `app/sconce` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A brass wall sconce of 26 parts with its acceptance checks, drawings, and STL and STEP files |
 | `enclosure` | `app/enclosure` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A two-piece bolted box for a circuit board, printed or milled from one source, that checks its fit, tolerances, making and strength |
@@ -73,6 +73,19 @@ Use `duct` for the volume flow through a straight passage, `channel` for flow be
 ./target/bw flow cavity --set fluid=water --set nx=48 --set ny=48 --field
 blood test bw.flow
 ```
+
+### Rotating fans
+
+Compare pressure and shaft power at 20 measured FAN-01 flow rates. Add `--wake` for a transient 3D run with nine rotating blade loads and compare all three velocity components at 26 probe locations. Use a release build for these runs.
+
+```sh
+blood build bw.main --release -o ./target/bw
+./target/bw fan01
+./target/bw fan01 --cascade --wake --set grid=32 --set limited=true --set sweeps=4
+./target/bw fan01 --params
+```
+
+The [comparison](docs/fan01.md) reports model errors. The blade model overpredicts pressure, and the Cartesian mesh cannot resolve the tip gap. For other rotors and fluid domains use [the Blood API](docs/flow-3d.md).
 
 ### Example designs
 

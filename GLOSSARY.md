@@ -93,6 +93,11 @@
 - `DuctStudy`, `DuctResult` — A straight cross section, pressure drop and length, and the axial speeds and flow rate they give
 - `PlaneStudy`, `PlaneResult` — A grid of square cells and its `Drive`, and the settled velocity and pressure fields
 - `Drive` — A moving lid on a cavity or a pressure drop per metre along a periodic channel
+- `VolumeStudy`, `VolumeResult` — A transient cubic grid study and its velocity, pressure and conservation diagnostics
+- `Rotation` — Angular speed and blade count for a rotating load about the grid axis
+- `BladeStation`, `BladePolar` — Blade geometry at one radius and the section lift and drag model
+- `RotorStudy`, `RotorResult`, `RotorStrip` — Operating point and blade sections, integrated rotor performance and loading on each annulus
+- `DiskStudy`, `DiskResult` — A rotor in an annular duct and its predicted loads, 3D wake and feedback mismatch
 
 ## Closed Suffixes & Style Laws
 - **`Spec`** — Input geometry/design definition (`LBracketSpec`)
