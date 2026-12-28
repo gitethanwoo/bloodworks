@@ -6,7 +6,7 @@ SolidWorks and traditional desktop CAD were built around a single human clicking
 
 ## Workspace Layout (Strict Compile-Time DAG)
 
-`bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.io, bw, sconce }`
+`bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.mass, bw.io, bw, sconce }`
 
 `{ bw.math, bw.solid }` → `{ bw.dfm, bw.tet }`, `bw.solid` → `bw.kin`, `{ bw.math, bw.solid, bw.tet }` → `bw.fea`
 

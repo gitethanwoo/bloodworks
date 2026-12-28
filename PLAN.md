@@ -48,7 +48,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 **Goal:** Eliminate the split between the early v0 prototype (`pkg/geom`, `pkg/io`) and the real kernel (`pkg/solid`, `pkg/step`), lock in version control, and resolve the open `bw.solid` findings discovered by `app/sconce`.
 
 - [x] **Git baseline:** Create clean initial commit on `main`/`master` capturing the verified `238/238` green state.
-- [ ] **Resolve open items #4–#7 in [app/sconce/ENGINE_NOTES.md](app/sconce/ENGINE_NOTES.md):**
+- [x] **Resolve open items #4–#7 in [app/sconce/ENGINE_NOTES.md](app/sconce/ENGINE_NOTES.md):**
   - [x] `#4`: Add straight vs. curved groove fade mode and allow fading across multi-segment outlines.
   - [x] `#5`: Switch smooth sweep spline parameterization to chord-length spacing so uneven point intervals do not overshoot or spuriously refuse valid paths.
   - [x] `#6`: Add a direct blind-hole full-depth seating query alongside `passage`.

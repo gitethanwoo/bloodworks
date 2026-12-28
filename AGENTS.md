@@ -19,13 +19,13 @@ blood build bw.main -o ./target/bw
 ## Architecture & Scaling Laws (Learned from `anomalyco/bloodshot`)
 
 1. **Strict package DAG (never import upward):**
-   `bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.io, bw, sconce }`
+   `bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.mass, bw.io, bw, sconce }`
    `{ bw.math, bw.solid }` → `{ bw.dfm, bw.tet }`, `bw.solid` → `bw.kin`, `{ bw.math, bw.solid, bw.tet }` → `bw.fea`
    `{ bw.dfm, bw.fea, bw.io }` → `bw` (CLI & oracle)
    New parts go in `app/` and use `bw.solid`.
    Verify with `blood map --deps`.
 2. **Pure kernel packages (`caps: []`):**
-   `bw.math`, `bw.solid`, `bw.step`, `bw.blend`, `bw.shell`, `bw.parts`, `bw.tet`, `bw.kin`, `bw.dfm`, `bw.fea`, and `bw.io` declare `caps: []` — statically proven zero disk, network, clock, or process I/O. Only the programs in `app/` declare host capabilities (`.Fs`, `.Env`, `.Stdio`, `.Process`, `.Scheduler`).
+   `bw.math`, `bw.solid`, `bw.step`, `bw.blend`, `bw.shell`, `bw.parts`, `bw.mass`, `bw.tet`, `bw.kin`, `bw.dfm`, `bw.fea`, and `bw.io` declare `caps: []` — statically proven zero disk, network, clock, or process I/O. Only the programs in `app/` declare host capabilities (`.Fs`, `.Env`, `.Stdio`, `.Process`, `.Scheduler`).
 3. **Hard size caps for agent context hygiene:**
    - **≤ 750 lines** per `.blood` file outside tests (≤ 800 total). Split by capability into a sibling file in the same package.
    - **≤ 25 non-test `.blood` files** per folder; **max folder depth 3**.
