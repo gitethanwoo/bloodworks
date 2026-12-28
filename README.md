@@ -72,6 +72,8 @@ Build the actuator, which takes about a minute. `--params` lists what `--set KEY
 ```sh
 blood build actuator.main --release -o ./target/actuator
 ./target/actuator ./output/actuator --set motor=bldc5010 --set housing=al6061_t6
+# or let it find the lightest machine for a task; search.txt tells what was tried and what holds the winner back
+./target/actuator ./output/lightest --goal "motor=bldc5010, ratio=12, housing=al6061_t6, torque=3.1"
 ```
 
 Build the planetary stage and turn it through 360 degrees, which takes about a minute with all checks. A shorter `--turn` is quicker, but the report then fails on purpose:
