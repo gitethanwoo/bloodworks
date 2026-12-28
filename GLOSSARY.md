@@ -20,6 +20,11 @@
 - `Brep` — A solid as its true faces, edges and corners, without facets; made by `bw.step.trace`
 - `Curve` — Line, circle, ellipse or spline in which two faces of a `Brep` meet
 - `Clearance` — Whether two solids are `Apart`, `Touching` or `Overlapping`, and by how much
+- `Seating` — How a pin sits in a hole: how deep it gets, how much room is left, and whether a wall surrounds it
+- `Landing` — What the pin meets first
+- `Group` — Parts and their names in one order, for every check that takes a list
+- `Palette` — The colours of the parts in a drawing
+- `Handle` — A hole in one closed surface; `Health.holes` adds them up without the voids
 - `Walls` — Every place where a solid is thinner than a limit
 - `Sketch` — Outline of lines and arcs to extrude, revolve or sweep
 - `Facets` — Whether the flats of a round lie inside it (`Under`) or outside (`Over`, for cutters)

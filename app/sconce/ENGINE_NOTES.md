@@ -40,6 +40,17 @@ later. The floor was cut at the same fraction of its length as the outline, so o
 with a corner 0.002 mm off the ramp. The STEP export found it: the corner was not on both surfaces. Now the floor is cut at the
 point beside the outline, and the channel is 5.338 mm from the end of the flute instead of 5.349.
 
+**6. Asking whether something fits all the way into a blind hole.** `passage` called a blind hole not clear, and there was no
+short way to ask. `seating` pushes a round pin straight in and tells whether it gets to its depth with a wall round its tip,
+what it lands on, how much room is left, and the thickest pin that would fit. For a path that bends, `Passage.reaches` says
+that the probe gets to the end, whatever lies beyond. `enclosed` is exact along the path now, looking in 16 directions; a slit
+narrower than that can still be missed.
+
+**7. Counting, telling apart and listing parts.** `Health.holes` counts the holes that go through, from the Euler number of each
+shell. Voids do not count, a hole with three mouths counts as two, and a solid that is not sound gets no number. Every `Face` of
+a scene has its `part`. `Sheet` and `Look` take a `palette`; `Palette.spread(n)` makes one. Marks that are hidden, cut away or
+off the plane of a cut are dashed, and the drawing says so. A `Group` keeps parts and their names in one list for every check.
+
 ## Falls short
 
 **4. A groove can fade only within its last edge, and only in a curve.** An outline traced from a photo has short edges, so
@@ -52,20 +63,8 @@ off the drawing. A choice between the two would do.
 that nobody drew, so the message is hard to understand. Spacing the curve by the distance between the points should help
 (not tried). Meanwhile `wire_line` in `outlines.blood` puts points in between on the straight runs.
 
-**6. `passage` calls a blind hole not clear.** That is documented, but there is no short way to ask "does it fit all the way
-in?". The sconce looks at `tightest.reserve` and `enclosed` instead. `enclosed` is sampled every half millimetre, so as a
-length of thread it reads 10.389 where 10.2 is drawn.
-
-**7. The rest, seen but without a case of their own.**
-- `Health` does not count through holes. `holes_through` in `checks_solid.blood` does, from corners and triangles. It is the
-  quickest way to notice that a cut has missed.
-- A render `Face` does not know its part. To tell what a camera sees, the sconce builds one `Scene` per part.
-- Drawings have 8 colours. With 26 parts each comes up three times or more, and they cannot be chosen.
-- Marks on places that are hidden look the same as marks on places that can be seen.
-- `walls` leaves out the 2 mm front edge of the bracket's spigot, between two chamfers. That is within its documented limit of
-  50 degrees, but such an edge is worth a finding.
-- Lists of parts have to be written out at every call, 24 names each for the wire way. A list that can be kept would also
-  rule out that a part is forgotten in one of them.
+**7. What is left of it.** `walls` leaves out the 2 mm front edge of the bracket's spigot, between two chamfers. That is within
+its documented limit of 50 degrees, but such an edge is worth a finding.
 
 ## Looked into, and not the engine
 
