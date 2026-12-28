@@ -1,0 +1,80 @@
+/// Saves native STEP from the current design through the local parts library.
+namespace view
+
+const CATALOG: str = "/catalog"
+const CATALOG_SCRIPT: str = "app/view/catalog.js"
+const MAX_CATALOG_REQUEST: u64 = 4096
+
+@derive(std.Json)
+struct CatalogRequest {
+    kind: str
+    name: str
+    label: str
+    version: u64
+}
+
+fn catalog_request(body: [u8]) -> Option<CatalogRequest> {
+    if body.len() > MAX_CATALOG_REQUEST { return .None }
+    let request = std.json.decode<CatalogRequest>(std.text.from_utf8_lossy(body)) catch { std.json.Bad { .. } => return .None }
+    if request.kind != "part" && request.kind != "assembly" { return .None }
+    for value in [request.name.clone(), request.label.clone()] {
+        if value.trim() == "" || value.len() > 200 || std.bytes.of_str(value).contains(0u8) { return .None }
+    }
+    .Some(request)
+}
+
+fn catalog_reply(status: str, message: str) -> Answer {
+    Answer { status: status.clone(), body: std.bytes.of_str(message) }
+}
+
+/// Spawn only the compiled design and pass the selection as arguments. The browser never provides
+/// a path to execute or read. Holding the model lock prevents a rebuild from replacing the producer.
+fn save_to_catalog(body: Vec<u8>, shown: std.sync.Mutex<Shown>) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(request) = catalog_request(body) else {
+        return catalog_reply("400 Bad Request", "Choose a part or assembly and a catalog label.")
+    }
+    let exported: Result<str, Answer> = shown.with { mut state =>
+        if state.design != "sconce.show" {
+            .Err(catalog_reply("501 Not Implemented", "This design has no STEP selection exporter."))
+        } else if state.told.busy || state.told.trouble != "" || request.version == 0 || state.told.version != request.version {
+            .Err(catalog_reply("409 Conflict", "The model changed. Select the item again after the rebuild."))
+        } else {
+            let command = std.sys.command("$FOLDER/${state.design}")
+            for argument in ["--step", request.kind.clone(), request.name.clone()] { std.sys.arg(mut command, argument) }
+            match try std.sys.Process.run_status(command) {
+                .Ok(result) => if result.status is .Code { code } && code == 0u8 {
+                    .Ok(result.stdout.clone())
+                } else {
+                    .Err(catalog_reply("422 Unprocessable Content", "Could not export the selected part or assembly."))
+                }
+                .Err(_) => .Err(catalog_reply("500 Internal Server Error", "Could not start the design exporter."))
+            }
+        }
+    }
+    let step = match exported { .Ok(data) => data, .Err(answer) => return answer }
+    let override_path = std.sys.Env.var("BLOODWORKS_LIBRARY_DB") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    if override_path == "" && home == "" {
+        return catalog_reply("500 Internal Server Error", "No home directory or catalog path configured.")
+    }
+    let folder = "$home/Library/Application Support/Bloodworks"
+    let db = if override_path == "" { "$folder/library.sqlite3" } else { override_path }
+    try {
+        if override_path == "" { std.sys.Fs.make_dir_all(folder)? }
+        let staged = std.sys.AtomicFile.create("$FOLDER/catalog.step", 384u32)?
+        let (temporary, fd) = staged.into_parts()
+        std.sys.Fs.close_quiet(move fd)
+        defer { let _ = try std.sys.Fs.remove_os(temporary) }
+        let path = temporary.to_str_lossy()
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(step))?
+        library.save(db, request.label, path)?
+        catalog_reply("201 Created", "Saved to the parts catalog.")
+    } catch {
+        library.Error.Sqlite { detail } => if detail.contains("UNIQUE constraint failed: bloodworks_assets.name") {
+            catalog_reply("409 Conflict", "That catalog label already exists.")
+        } else {
+            catalog_reply("500 Internal Server Error", "SQLite could not save the entry.")
+        }
+        std.sys.IoError { .. } | library.Error.InvalidName | library.Error.InvalidStep | library.Error.Missing { .. } => catalog_reply("500 Internal Server Error", "Could not save the STEP export to the parts catalog.")
+    }
+}
