@@ -39,6 +39,7 @@
 - `Motion` — The ways in which one part can turn and slide
 - `Walls` — Every place where a solid is thinner than a limit
 - `Sketch` — Outline of lines and arcs to extrude, revolve or sweep
+- `Rail` — A smooth curve to draw along, or beside at an even distance
 - `Sketch.Ramp` — How a groove's floor rises to the surface: `Curved` or `Straight`
 - `Facets` — Whether the flats of a round lie inside it (`Under`) or outside (`Over`, for cutters)
 - `Face` — True face of a `Brep`, named by its `Surface`
