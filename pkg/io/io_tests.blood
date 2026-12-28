@@ -1,45 +1,84 @@
+/// Files read back by code that did not write them.
 namespace bw.io
 
-test "binary and ASCII STL exports round-trip exact volume and dimensions" {
-    let spec = bw.geom.LBracketSpec.default()
-    let s = bw.geom.l_bracket_solid(spec)
-    let bin = encode_stl_binary(s)
+/// An L of 80 by 60 mm, 8 mm thick and 50 mm wide: 52800 mm3.
+priv fn bracket() -> bw.solid.Solid fails { bw.solid.Error } {
+    bw.solid.Sketch.start(0.0, 0.0).line(80.0, 0.0).line(80.0, 8.0).line(8.0, 8.0).line(8.0, 60.0).line(0.0, 60.0)
+        .extrude(height: 50.0, axis: bw.solid.V3.X, name: "bracket")?
+}
+
+/// A plate of 40 by 30 by 10 mm with a round hole of 6 mm radius through it.
+priv fn plate() -> bw.solid.Solid fails { bw.solid.Error } {
+    bw.solid.Solid.block(width: 40.0, depth: 30.0, height: 10.0)?.cut(bw.solid.Solid.cylinder(radius: 6.0, height: 30.0, centred: true)?)?
+}
+
+test "binary STL reads back with the exact volume and size" {
+    let s = bracket()?
+    let bin = s.mesh().stl()
     // 80 byte header + 4 byte count + 50 bytes per triangle
-    assert bin.len() == 84 + 50 * s.triangles.len()
-
-    let stl_audit = audit_stl_binary(bin.view_of())
-    assert stl_audit.ok
-    assert stl_audit.triangle_count == s.triangles.len()
-    assert bw.math.rel_approx_eq(stl_audit.volume_mm3, spec.analytical_volume_mm3(), 1e-5, 1e-3)
-    assert bw.math.approx_eq(stl_audit.size_x_mm, spec.width_mm, 1e-4)
-    assert bw.math.approx_eq(stl_audit.size_y_mm, spec.flange_len_mm, 1e-4)
-    assert bw.math.approx_eq(stl_audit.size_z_mm, spec.web_height_mm, 1e-4)
-
-    let ascii = encode_stl_ascii(s)
-    assert ascii.starts_with("solid m1_l_bracket\n")
-    assert ascii.ends_with("endsolid m1_l_bracket\n")
+    assert bin.len() == 84 + 50 * s.tris.len()
+    let audit = audit_stl_binary(bin.view_of())
+    assert audit.ok && audit.triangle_count == s.tris.len()
+    assert bw.math.rel_approx_eq(audit.volume_mm3, 52800.0, 1e-5, 1e-3)
+    assert bw.math.approx_eq(audit.size_x_mm, 50.0, 1e-4) && bw.math.approx_eq(audit.size_y_mm, 80.0, 1e-4) && bw.math.approx_eq(audit.size_z_mm, 60.0, 1e-4)
+    // A round hole and a place away from the origin make no difference, beyond the 7 digits that STL keeps.
+    let round = plate()?.moved(bw.solid.v3(50.0, -20.0, 7.0))?
+    let audit = audit_stl_binary(round.mesh().stl().view_of())
+    assert audit.ok && bw.math.rel_approx_eq(audit.volume_mm3, round.mesh().volume(), 1e-5, 1e-3)
+    assert !audit_stl_binary(bin.view_of()[0..(bin.len() - 1)]).ok
 }
 
-test "STEP AP214 export passes pure-Blood Parasolid manifold integrity audit" {
-    let s = bw.geom.l_bracket_solid(bw.geom.LBracketSpec.default())
-    let step = encode_step(s)
-    let audit = audit_step_text(step, 8, 18)
-
-    assert audit.ok
-    assert audit.entity_count > 100
-    assert audit.advanced_face_count == 8
-    assert audit.edge_curve_count == 18
-    assert audit.duplicate_ids == 0
-    assert audit.dangling_refs == 0
-    assert audit.non_manifold_edges == 0
-    assert audit.has_millimeter_unit
+test "text STL has every triangle" {
+    let s = bracket()?
+    let ascii = encode_stl_ascii(s, "bracket")
+    assert ascii.starts_with("solid bracket\n  facet normal ") && ascii.ends_with("endsolid bracket\n")
+    assert ascii.split("facet normal ").len() == s.tris.len() + 1 && ascii.split("vertex ").len() == 3 * s.tris.len() + 1
+    assert ascii.contains("vertex 50.000000 80.000000 8.000000\n")
 }
 
-test "3MF 1.2.3 archive export passes OPC ZIP structure and IEEE CRC-32 audit" {
-    let s = bw.geom.l_bracket_solid(bw.geom.LBracketSpec.default())
-    let archive = encode_3mf(s)
+test "the STEP audit passes what bw.step writes, flat, round, hollow and assembled" {
+    let ell = bw.step.trace(bracket()?)?
+    let audit = audit_step_text(ell.step("bracket"), 8, 18)
+    assert audit.ok && audit.entity_count > 100 && audit.advanced_face_count == 8 && audit.edge_curve_count == 18
+    assert audit.duplicate_ids == 0 && audit.dangling_refs == 0 && audit.non_manifold_edges == 0 && audit.has_millimeter_unit
+    // Each end of the hole is one round edge.
+    let pierced = bw.step.trace(plate()?)?
+    assert audit_step_text(pierced.step("plate"), 7, 14).ok
+    let pocket = bw.solid.Solid.block(width: 4.0, depth: 4.0, height: 4.0, at: bw.solid.v3(0.0, 0.0, 3.0))?
+    let hollow = bw.step.trace(bw.solid.Solid.block(width: 10.0, depth: 10.0, height: 10.0)?.cut(pocket)?)?
+    assert audit_step_text(hollow.step("hollow"), 12, 24).ok
+    // A number sign in a name refers to nothing.
+    let both = bw.step.assembly("pair #9999999", [bw.step.Item { name: "bolt's #8888888", solid: ell }, bw.step.Item { name: "plate", solid: pierced }])
+    assert audit_step_text(both, 15, 32).ok
+}
+
+test "the STEP audit catches a damaged file" {
+    let text = bw.step.trace(bracket()?)?.step("bracket")
+    assert !audit_step_text(text, 7, 18).ok && !audit_step_text(text, 8, 17).ok
+    assert audit_step_text(text.replace("=PLANE(", "=PLANE('',#99999999);\n#1=PLANE("), 8, 18).dangling_refs > 0
+    assert audit_step_text(text.replace("=PLANE(", "=PLANE('',#99999999);\n#1=PLANE("), 8, 18).duplicate_ids > 0
+    assert audit_step_text(text.replace(",.F.);\n", ",.T.);\n"), 8, 18).non_manifold_edges == 18
+    assert !audit_step_text(text.replace(".MILLI.", ".CENTI."), 8, 18).ok
+}
+
+test "a 3MF archive is whole, holds the mesh, and escapes the name" {
+    let s = plate()?
+    let archive = encode_3mf(s, "R&D <\"plate\">")?
     let audit = audit_3mf_archive(archive.view_of())
-    assert audit.ok
-    assert audit.entry_count == 3
-    assert audit.crc_mismatches == 0
+    assert audit.ok && audit.entry_count == 3 && audit.crc_mismatches == 0
+    // Stored without packing, so the text is there to read between the zip's own bytes.
+    let text = std.text.from_utf8([if b < 128 { b } else { '?' } for b in archive])?
+    assert text.contains("name=\"R&amp;D &lt;&quot;plate&quot;&gt;\"")
+    assert text.split("<vertex ").len() == s.verts.len() + 1 && text.split("<triangle ").len() == s.tris.len() + 1
+    // One changed byte shows.
+    archive[200] = archive[200] ^ 1
+    assert audit_3mf_archive(archive.view_of()).crc_mismatches == 1
+}
+
+test "3MF refuses a mesh that is open or empty" {
+    let open = plate()?
+    let _ = open.tris.pop()?
+    let _ = open.face.pop()?
+    assert (try encode_3mf(open, "open")).is_err()
+    assert (try encode_3mf(bw.solid.Solid { verts: [], tris: [], face: [], faces: [] }, "nothing")).is_err()
 }
