@@ -55,6 +55,9 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Oracle:** exact volumes for boxes, brackets, ribs, trays and pockets, Pappus for rods, bosses and holes, and separate integrals for crossing rods and changing sizes. Open CASCADE 8 read all 102 sample shapes as valid solids. Of the 60 newest, 23 have an exact volume, and it agreed to 2 parts in 10 million.
 - **Next:** setbacks, and corners of four or more edges.
 
+### Mass (`pkg/mass`, `bw.mass`)
+- **Exact mass properties:** `weigh` gives volume, area, centre and inertia of the true faces, not of the facets, each with a `doubt` (an estimate on the safe side, not a proof) and `met`. `placed` and `together` make assemblies of it without measuring again. A face known only by its facets is refused by name; `weigh_facets` is the choice to use them anyway. Of 61 parts, 55 agree with the adaptive sums of Open CASCADE to 1e-6 or better. The other six come down to those sums: closed formulas (equal crossing rods, helical gear) or its other methods side with `weigh`.
+
 ### Shells (`pkg/shell`, `bw.shell`)
 - **Scope (implemented):** `hollow` leaves a wall of one thickness inside or outside a solid, with any flat faces open and round ones where they end at an edge. The true faces move, so a cylinder stays a cylinder and a free form gets a new patch. The engine measures the wall of every result and refuses one that is too thin.
 - **Refuses:** opening a round face that runs smoothly into its neighbour, and walls so thick that other faces would meet at a corner than before. Some of these have a valid answer.
@@ -101,6 +104,6 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.
-- **Questions about any STEP file (`app/bw`):** `inspect`, `pick`, `verify`, `compare` and `draw` read our files and foreign ones. `verify` never says CLEAN when a check could not run. Exit codes: 0 good, 1 faults or differences, 2 called wrongly, 3 something could not be checked, 4 bad file. Volumes still come from facets. `catalog` finds calls by plain words in a list made from the source (`bw index`), which a test holds against the code; materials and standard parts are asked of the engine itself.
+- **Questions about any STEP file (`app/bw`):** `inspect`, `pick`, `verify`, `compare` and `draw` read our files and foreign ones. `verify` never says CLEAN when a check could not run. Exit codes: 0 good, 1 faults or differences, 2 called wrongly, 3 something could not be checked, 4 bad file. `inspect` weighs by the true faces and says so where it could not. `catalog` finds calls by plain words in a list made from the source (`bw index`), which a test holds against the code; materials and standard parts are asked of the engine itself.
 - **Next:** 3MF with units/materials, DXF/SVG 2D profiles, headless GPU orthographic/section renderer using Blood's `pkg/gpu`.
 - **Oracle:** STEP imports into SolidWorks/FreeCAD as a valid closed solid with 0 faulty faces; binary STL exact byte-size & watertight check.

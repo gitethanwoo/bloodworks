@@ -68,7 +68,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 ### Phase 1 — True Structural Physics (`bw.fea`: 3D Tetrahedral Meshing & Linear-Static FEA)
 **Goal:** Graduate from 1D Euler-Bernoulli beam theory to arbitrary 3D solid structural verification directly on `bw.solid.Solid`.
 
-- [ ] **Exact mass properties & inertia tensor** on `bw.solid.Solid` (verified against SolidWorks mass properties `< 1e-5` on complex curved/hollow sconce parts).
+- [x] **Exact mass properties & inertia tensor** on `bw.solid.Solid` (`bw.mass`; checked against formulas and Open CASCADE, sconce parts to 1e-6). Open: `bw.fea.mass_props` and the apps' parts lists still weigh facets.
 - [x] **Watertight surface → 3D tetrahedral mesher** (constrained Delaunay / advancing-front tet mesh with quality/aspect-ratio guards, pure Blood `caps: []`).
 - [x] **Sparse linear algebra (`bw.math`):** sparse matrices and conjugate gradients guided by coarser layers of the same problem. 1.8 million unknowns take 31 steps, so incomplete and sparse Cholesky were not needed.
 - [x] **3D linear-elastic FEM solver (`bw.fea`):**
