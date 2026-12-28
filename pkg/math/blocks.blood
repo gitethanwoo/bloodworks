@@ -1,0 +1,263 @@
+/// Large matrices that are mostly zero, in blocks of three by three, made for many threads: rows are kept in bands, and every
+/// band is worked out by one thread. Sums always run in the same order, so any number of threads gives the same bits.
+namespace bw.math
+
+
+const NO_BLOCK: [f64; 9] = [0.0; 9]
+
+/// Rows of blocks to a band, and numbers to a stretch of a vector.
+const BAND: u64 = 512
+const STRETCH: u64 = 1536
+
+/// Some rows one after another. Row `i` has the blocks from `start[i]` up to `start[i + 1]`.
+pub struct Band {
+    priv start: Vec<u64>
+    priv col: Vec<u32>
+    priv value: Vec<[f64; 9]>
+}
+
+pub struct BlockMatrix {
+    priv rows: u64
+    priv cols: u64
+    priv bands: Vec<Band>
+}
+
+fn Band.new() -> Band { Band { start: [0], col: [], value: [] } }
+
+fn Band.push(mut b: Band, col: u64, value: [f64; 9]) {
+    b.col.push(col.to_u32())
+    b.value.push(value)
+}
+
+fn Band.end_row(mut b: Band) { b.start.push(b.col.len()) }
+
+/// The first row of each band, for a matrix of so many rows. A band runs up to the next one's first row.
+pub fn band_starts(rows: u64) -> Vec<u64> { [k * BAND for k in 0..(rows + BAND - 1) / BAND] }
+
+/// Puts a matrix together from its bands, one for each of `band_starts`.
+pub fn BlockMatrix.of(rows: u64, cols: u64, move bands: Vec<Band>) -> BlockMatrix fails { LinearError } {
+    let starts = band_starts(rows)
+    if bands.len() != starts.len() { fail .DimensionMismatch }
+    for k in 0..bands.len() {
+        if bands[k].start.len() != up_to(starts[k] + BAND, rows) - starts[k] + 1 { fail .DimensionMismatch }
+        for c in bands[k].col { if c.to_u64() >= cols { fail .DimensionMismatch } }
+    }
+    BlockMatrix { rows, cols, bands }
+}
+
+/// A band in the making, to which blocks are added in any order.
+pub struct BandSum { priv first: u64, priv rows: Vec<RowSum> }
+
+/// For the band that starts at row `first`.
+pub fn BandSum.new(first: u64, rows: u64) -> BandSum { BandSum { first, rows: [RowSum.new() for _ in first..up_to(first + BAND, rows)] } }
+
+/// Whether the row is in this band.
+pub fn BandSum.holds(s: BandSum, row: u64) -> bool { row >= s.first && row - s.first < s.rows.len() }
+
+/// Adds to what block (row, col) already has.
+pub fn BandSum.add(mut s: BandSum, row: u64, col: u64, value: [f64; 9]) requires s.holds(row) { s.rows[row - s.first].add(col.to_u32(), value) }
+
+pub fn BandSum.done(mut s: BandSum) -> Band {
+    let out = Band.new()
+    for r in mut s.rows { r.close(mut out) }
+    out
+}
+
+fn up_to(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Rows of blocks.
+pub fn BlockMatrix.size(m: BlockMatrix) -> u64 { m.rows }
+
+/// Blocks that are stored.
+pub fn BlockMatrix.stored(m: BlockMatrix) -> u64 {
+    let sum: u64 = 0
+    for b in m.bands { sum += b.col.len() }
+    sum
+}
+
+priv fn Band.times(b: Band, x: [f64], mut y: [f64]) {
+    for r in 0..b.start.len() - 1 {
+        let (p, q, s): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        for k in b.start[r]..b.start[r + 1] {
+            let c = b.col[k].to_u64() * 3
+            let v = b.value[k]
+            let (i, j, l) = (x[c], x[c + 1], x[c + 2])
+            p += v[0] * i + v[1] * j + v[2] * l
+            q += v[3] * i + v[4] * j + v[5] * l
+            s += v[6] * i + v[7] * j + v[8] * l
+        }
+        y[3 * r] = p
+        y[3 * r + 1] = q
+        y[3 * r + 2] = s
+    }
+}
+
+/// y = A x.
+pub fn BlockMatrix.times(m: BlockMatrix, x: [f64], mut y: Vec<f64>) needs { std.tasks.Tasks } requires x.len() == 3 * m.cols && y.len() == 3 * m.rows {
+    std.tasks.par_for_chunks_mut(mut y, STRETCH, { i, mut part => m.bands[i].times(x, mut part) })
+}
+
+/// r = b - A x.
+fn BlockMatrix.left_over(m: BlockMatrix, b: [f64], x: [f64], mut r: Vec<f64>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut r, STRETCH, { i, mut part =>
+        m.bands[i].times(x, mut part)
+        let from = i * STRETCH
+        for k in 0..part.len() { part[k] = b[from + k] - part[k] }
+    })
+}
+
+fn block_times(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let out = NO_BLOCK
+    for r in 0u64..3 { for c in 0u64..3 { out[3 * r + c] = a[3 * r] * b[c] + a[3 * r + 1] * b[3 + c] + a[3 * r + 2] * b[6 + c] } }
+    out
+}
+
+fn block_turned(a: [f64; 9]) -> [f64; 9] { [a[0], a[3], a[6], a[1], a[4], a[7], a[2], a[5], a[8]] }
+
+fn block_size(a: [f64; 9]) -> f64 {
+    let sum: f64 = 0.0
+    for v in a { sum += v * v }
+    sum.sqrt()
+}
+
+/// The inverse of a symmetric positive block, or nothing.
+fn block_inverse(a: [f64; 9]) -> Option<[f64; 9]> {
+    let (p, q, r) = (a[4] * a[8] - a[5] * a[7], a[5] * a[6] - a[3] * a[8], a[3] * a[7] - a[4] * a[6])
+    let det = a[0] * p + a[1] * q + a[2] * r
+    if !(a[0] > 0.0) || !(a[0] * a[4] - a[1] * a[3] > 0.0) || !(det > 0.0) { return .None }
+    let s = 1.0 / det
+    if !s.is_finite() { return .None }
+    .Some([p * s, (a[2] * a[7] - a[1] * a[8]) * s, (a[1] * a[5] - a[2] * a[4]) * s, q * s, (a[0] * a[8] - a[2] * a[6]) * s, (a[2] * a[3] - a[0] * a[5]) * s, r * s, (a[1] * a[6] - a[0] * a[7]) * s, (a[0] * a[4] - a[1] * a[3]) * s])
+}
+
+/// Row `r` of the matrix: where it is stored.
+@inline
+fn BlockMatrix.row(m: BlockMatrix, r: u64) -> (u64, u64, u64) {
+    let (b, k) = (r / BAND, r % BAND)
+    (b, m.bands[b].start[k], m.bands[b].start[k + 1])
+}
+
+/// Adds up the blocks of one row by their columns. A small table finds a column's place again.
+struct RowSum { slot: Vec<u32>, mark: Vec<u32>, turn: u32, first: u64, cols: Vec<u32>, value: Vec<[f64; 9]> }
+
+fn RowSum.new() -> RowSum { RowSum { slot: Vec.filled(64, 0), mark: Vec.filled(64, 0), turn: 1, first: 0, cols: [], value: [] } }
+
+fn RowSum.find(s: RowSum, col: u32) -> u64 {
+    let mask = s.slot.len() - 1
+    let at = (col.to_u64() * 40503 >> 4) & mask
+    while s.mark[at] == s.turn && s.cols[s.slot[at].to_u64()] != col { at = (at + 1) & mask }
+    at
+}
+
+fn RowSum.add(mut s: RowSum, col: u32, value: [f64; 9]) {
+    let at = s.find(col)
+    if s.mark[at] == s.turn {
+        let k = s.slot[at].to_u64()
+        for i in 0u64..9 { s.value[k][i] += value[i] }
+        return
+    }
+    s.mark[at] = s.turn
+    s.slot[at] = s.cols.len().to_u32()
+    s.cols.push(col)
+    s.value.push(value)
+    if s.cols.len() * 2 < s.slot.len() { return }
+    let room = s.slot.len() * 2
+    s.slot = Vec.filled(room, 0)
+    s.mark = Vec.filled(room, 0)
+    s.turn = 1
+    for k in 0..s.cols.len() {
+        let to = s.find(s.cols[k])
+        s.mark[to] = 1
+        s.slot[to] = k.to_u32()
+    }
+}
+
+/// Writes the row out and starts an empty one.
+fn RowSum.close(mut s: RowSum, mut out: Band) {
+    for k in 0..s.cols.len() {
+        out.col.push(s.cols[k])
+        out.value.push(s.value[k])
+    }
+    out.end_row()
+    s.cols.clear()
+    s.value.clear()
+    s.turn += 1
+}
+
+/// The matrix product A B.
+fn BlockMatrix.by(a: BlockMatrix, b: BlockMatrix) -> BlockMatrix needs { std.tasks.Tasks } {
+    let bands = std.tasks.par_map_dynamic(band_starts(a.rows), 1, { first =>
+        let last = up_to(first + BAND, a.rows)
+        let (out, sum) = (Band.new(), RowSum.new())
+        for r in first..last {
+            let (i, from, to) = a.row(r)
+            for k in from..to {
+                let (j, lo, hi) = b.row(a.bands[i].col[k].to_u64())
+                for q in lo..hi { sum.add(b.bands[j].col[q], block_times(a.bands[i].value[k], b.bands[j].value[q])) }
+            }
+            sum.close(mut out)
+        }
+        out
+    })
+    BlockMatrix { rows: a.rows, cols: b.cols, bands }
+}
+
+/// Rows and columns changed about.
+fn BlockMatrix.turned(m: BlockMatrix) -> BlockMatrix {
+    let count: Vec<u64> = Vec.filled(m.cols, 0)
+    for b in m.bands { for c in b.col { count[c.to_u64()] += 1 } }
+    let out = BlockMatrix { rows: m.cols, cols: m.rows, bands: [] }
+    let next: Vec<u64> = []
+    for c in 0..m.cols {
+        if c % BAND == 0 { out.bands.push(Band.new()) }
+        let b = c / BAND
+        let at = out.bands[b].start[c % BAND]
+        next.push(at)
+        out.bands[b].start.push(at + count[c])
+    }
+    for b in mut out.bands {
+        let all = b.start[b.start.len() - 1]
+        b.col = Vec.filled(all, 0)
+        b.value = Vec.filled(all, NO_BLOCK)
+    }
+    for r in 0..m.rows {
+        let (b, from, to) = m.row(r)
+        for k in from..to {
+            let c = m.bands[b].col[k].to_u64()
+            out.bands[c / BAND].col[next[c]] = r.to_u32()
+            out.bands[c / BAND].value[next[c]] = block_turned(m.bands[b].value[k])
+            next[c] += 1
+        }
+    }
+    out
+}
+
+/// [f64; 9] (row, col). Zero where nothing is stored.
+pub fn BlockMatrix.at(m: BlockMatrix, row: u64, col: u64) -> [f64; 9] {
+    let (b, from, to) = m.row(row)
+    for k in from..to { if m.bands[b].col[k].to_u64() == col { return m.bands[b].value[k] } }
+    NO_BLOCK
+}
+
+/// Where the stretches of a vector of `n` numbers begin.
+fn stretches(n: u64) -> Vec<u64> { [k * STRETCH for k in 0..(n + STRETCH - 1) / STRETCH] }
+
+/// The sum of a[i] b[i]: first within each stretch, then over those.
+fn long_dot(from: Vec<u64>, a: Vec<f64>, b: Vec<f64>) -> f64 needs { std.tasks.Tasks } {
+    let parts = std.tasks.par_map_dynamic(from, 8, { first =>
+        let sum: f64 = 0.0
+        for i in first..up_to(first + STRETCH, a.len()) { sum += a[i] * b[i] }
+        sum
+    })
+    let sum: f64 = 0.0
+    for p in parts { sum += p }
+    sum
+}
+
+/// y = c y + s x.
+fn long_mix(mut y: Vec<f64>, c: f64, x: Vec<f64>, s: f64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut y, 8 * STRETCH, { i, mut part =>
+        let from = i * 8 * STRETCH
+        for k in 0..part.len() { part[k] = c * part[k] + s * x[from + k] }
+    })
+}

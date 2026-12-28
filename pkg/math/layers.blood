@@ -1,0 +1,465 @@
+/// A stand-in for the inverse of a large stiffness matrix, in layers: each one has far fewer unknowns than the one above it and
+/// takes care of the smooth part of the answer, which the layer above would need very many steps for (algebraic multigrid by
+/// smoothed aggregation, after Vanek, Mandel and Brezina). Every part of it is symmetric, as conjugate gradients need.
+namespace bw.math
+
+/// How the unknowns of a stiffness matrix hang together, which its numbers do not tell.
+pub struct LayerPlan {
+    /// Gives the unknowns from those of a first coarser layer, for example the middles of edges from their ends. None to do without.
+    pub spread: Option<BlockMatrix>
+    /// The moves of the first coarser layer (or of the matrix itself, without one) that cost no force but for the supports: six in
+    /// turn for every unknown.
+    pub free: Vec<f64>
+}
+
+/// One layer. `per` blocks belong together: a node, or the six moves of a group of nodes.
+struct Layer {
+    a: BlockMatrix
+    inverse: Vec<[f64; 9]>
+    /// No stretch of the smoothed matrix is larger than this.
+    top: f64
+    down: Option<BlockMatrix>
+    up: Option<BlockMatrix>
+    from: Vec<u64>
+}
+
+struct Layers { all: Vec<Layer>, last: Vec<f64> }
+
+/// Vectors to work in, for each layer.
+struct Room { b: Vec<f64>, x: Vec<f64>, r: Vec<f64>, d: Vec<f64> }
+
+/// Below this many unknowns the matrix is solved outright.
+const SMALL: u64 = 600
+
+/// A good guide needs some tens of steps. One that needs this many is no help.
+const GUIDED: u64 = 1000
+
+/// Steps of smoothing before and after each visit to the layers below.
+const SMOOTH: u64 = 3
+
+/// Smoothing takes care of the stretches from the largest down to this part of it.
+const RANGE: f64 = 0.05
+
+fn Layer.of(move a: BlockMatrix) -> Layer needs { std.tasks.Tasks } fails { LinearError } {
+    let rows: Vec<u64> = [r for r in 0..a.rows]
+    let found = std.tasks.par_map(rows, { r => block_inverse(a.at(r, r)) })
+    let inverse: Vec<[f64; 9]> = []
+    for f in found { inverse.push(f ?? fail .SingularMatrix) }
+    let from = stretches(3 * a.rows)
+    let out = Layer { a, inverse, top: 1.0, down: .None, up: .None, from }
+    out.top = 1.1 * out.largest()?
+    out
+}
+
+/// z = D⁻¹ r, with D the blocks on the diagonal.
+fn Layer.ease(l: Layer, r: Vec<f64>, c: f64, mut d: Vec<f64>, s: f64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut d, STRETCH, { i, mut part =>
+        let first = i * BAND
+        for k in 0..part.len() / 3 {
+            let v = l.inverse[first + k]
+            let at = 3 * (first + k)
+            let (x, y, z) = (r[at], r[at + 1], r[at + 2])
+            part[3 * k] = c * part[3 * k] + s * (v[0] * x + v[1] * y + v[2] * z)
+            part[3 * k + 1] = c * part[3 * k + 1] + s * (v[3] * x + v[4] * y + v[5] * z)
+            part[3 * k + 2] = c * part[3 * k + 2] + s * (v[6] * x + v[7] * y + v[8] * z)
+        }
+    })
+}
+
+/// The largest stretch of D⁻¹ A, nearly: what a few steps of conjugate gradients from a rough start show of it (Lanczos).
+fn Layer.largest(l: Layer) -> f64 needs { std.tasks.Tasks } fails { LinearError } {
+    let n = 3 * l.a.rows
+    let r: Vec<f64> = [((i * 2654435761 % 4093).to_f64() / 4093.0) - 0.5 for i in 0..n]
+    let (z, q): (Vec<f64>, Vec<f64>) = (Vec.filled(n, 0.0), Vec.filled(n, 0.0))
+    l.ease(r, 0.0, mut z, 1.0)
+    let p = z.clone()
+    let rz = long_dot(l.from, r, z)
+    let (first, start) = (rz, 1.0f64)
+    let (alphas, betas): (Vec<f64>, Vec<f64>) = ([], [])
+    for _ in 0..12 {
+        if !(rz > first * 1e-20) { break }
+        l.a.times(p, mut q)
+        let curve = long_dot(l.from, p, q)
+        if !(curve > 0.0) { fail .SingularMatrix }
+        start = rz / curve
+        alphas.push(start)
+        long_mix(mut r, 1.0, q, 0.0 - start)
+        l.ease(r, 0.0, mut z, 1.0)
+        let next = long_dot(l.from, r, z)
+        betas.push(next / rz)
+        rz = next
+        long_mix(mut p, betas[betas.len() - 1], z, 1.0)
+    }
+    let m = alphas.len()
+    if m == 0 { return 1.0 }
+    let t: Vec<f64> = Vec.filled(m * m, 0.0)
+    for i in 0..m {
+        t[i * m + i] = 1.0 / alphas[i] + (if i > 0 { betas[i - 1] / alphas[i - 1] } else { 0.0 })
+        if i + 1 < m {
+            let side = betas[i].max(0.0).sqrt() / alphas[i]
+            t[i * m + i + 1] = side
+            t[(i + 1) * m + i] = side
+        }
+    }
+    symmetric_eigen(m, t)?.values[0]
+}
+
+/// Brings x nearer to the solution of A x = b, evenly over all but the smooth part (Chebyshev's polynomials).
+fn Layer.smooth(l: Layer, b: Vec<f64>, mut x: Vec<f64>, mut r: Vec<f64>, mut d: Vec<f64>, is_zero: bool) needs { std.tasks.Tasks } {
+    let (middle, half) = (l.top * (1.0 + RANGE) * 0.5, l.top * (1.0 - RANGE) * 0.5)
+    let ratio = middle / half
+    let rho = 1.0 / ratio
+    for k in 0..SMOOTH {
+        if k == 0 {
+            if is_zero { l.ease(b, 0.0, mut d, 1.0 / middle) } else {
+                l.a.left_over(b, x, mut r)
+                l.ease(r, 0.0, mut d, 1.0 / middle)
+            }
+        } else {
+            l.a.left_over(b, x, mut r)
+            let next = 1.0 / (2.0 * ratio - rho)
+            l.ease(r, next * rho, mut d, 2.0 * next / half)
+            rho = next
+        }
+        long_mix(mut x, if is_zero && k == 0 { 0.0 } else { 1.0 }, d, 1.0)
+    }
+}
+
+/// Builds the layers for a symmetric positive matrix. If the ones below cannot be made, the first has to do alone: that takes more
+/// steps, but is as sure.
+fn Layers.of(move a: BlockMatrix, plan: LayerPlan) -> Layers needs { std.tasks.Tasks } fails { LinearError } {
+    let out = Layers { all: [Layer.of(a)?], last: [] }
+    out.add_below(plan) catch { LinearError.SingularMatrix | LinearError.NonConvergent | LinearError.DimensionMismatch => out.keep_first() }
+    out
+}
+
+fn Layers.keep_first(mut s: Layers) {
+    s.all.truncate(1)
+    s.last = []
+    s.all[0].down = .None
+    s.all[0].up = .None
+}
+
+fn Layers.add_below(mut s: Layers, plan: LayerPlan) needs { std.tasks.Tasks } fails { LinearError } {
+    let (free, per) = (plan.free.clone(), 1u64)
+    if plan.spread is .Some(p) {
+        if p.rows != s.all[0].a.rows { fail .DimensionMismatch }
+        let below = s.all[0].join_down(p.clone())
+        s.all.push(Layer.of(below)?)
+    }
+    loop {
+        let at = s.all.len() - 1
+        let rows = s.all[at].a.rows
+        if free.len() != 18 * rows { fail .DimensionMismatch }
+        if 3 * rows <= SMALL {
+            s.last = s.all[at].a.factor()?
+            return
+        }
+        let (group, groups) = s.all[at].group(per)
+        // Groups of hardly more than one node are not worth a layer.
+        if groups == 0 || 20 * groups > 7 * rows { return }
+        let (rough, below_free) = tentative(group, groups, per, free)
+        let smooth = s.all[at].smoothed(rough)
+        let below = s.all[at].join_down(smooth)
+        s.all.push(Layer.of(below)?)
+        free = below_free
+        per = 2
+    }
+}
+
+/// Links the layer to one below, whose unknowns `p` spreads out over this one's, and gives that one's matrix.
+fn Layer.join_down(mut l: Layer, move p: BlockMatrix) -> BlockMatrix needs { std.tasks.Tasks } {
+    let turned = p.turned()
+    let below = turned.by(l.a.by(p))
+    l.down = .Some(turned)
+    l.up = .Some(p)
+    // A move that no unknown takes part in keeps a row of its own.
+    for b in 0..below.bands.len() {
+        for r in 0..below.bands[b].start.len() - 1 {
+            let (from, to) = (below.bands[b].start[r], below.bands[b].start[r + 1])
+            for k in from..to {
+                if below.bands[b].col[k].to_u64() != b * BAND + r { continue }
+                for i in 0u64..3 { if below.bands[b].value[k][4 * i] == 0.0 { below.bands[b].value[k][4 * i] = 1.0 } }
+            }
+        }
+    }
+    below
+}
+
+/// Puts nodes that pull hard on each other in groups: first a node with all its neighbours wherever none of them is taken, then the
+/// rest with a neighbour's group.
+fn Layer.group(l: Layer, per: u64) -> (Vec<Option<u32>>, u64) {
+    let n = l.a.rows / per
+    let own: Vec<f64> = []
+    for i in 0..n {
+        let most: f64 = 0.0
+        for k in 0..per { most = most.max(block_size(l.a.at(i * per + k, i * per + k))) }
+        own.push(most)
+    }
+    let start: Vec<u64> = [0]
+    let near: Vec<u32> = []
+    for i in 0..n {
+        for row in i * per..(i + 1) * per {
+            let (b, from, to) = l.a.row(row)
+            for k in from..to {
+                let j = l.a.bands[b].col[k].to_u64() / per
+                if j == i { continue }
+                // The first blocks of two groups of moves are their shifts, which can be compared.
+                if per > 1 && (row % per != 0 || l.a.bands[b].col[k].to_u64() % per != 0) { continue }
+                let size = block_size(l.a.bands[b].value[k])
+                if size * size > 0.0016 * own[i] * own[j] { near.push(j.to_u32()) }
+            }
+        }
+        start.push(near.len())
+    }
+    let group: Vec<Option<u32>> = Vec.filled(n, .None)
+    let count: u32 = 0
+    for i in 0..n {
+        if start[i] == start[i + 1] || group[i] is .Some(_) { continue }
+        let is_open = for k in start[i]..start[i + 1] { if group[near[k].to_u64()] is .Some(_) { break false } } else { true }
+        if !is_open { continue }
+        group[i] = .Some(count)
+        for k in start[i]..start[i + 1] { group[near[k].to_u64()] = .Some(count) }
+        count += 1
+    }
+    let before = group.clone()
+    for i in 0..n {
+        if group[i] is .Some(_) { continue }
+        for k in start[i]..start[i + 1] {
+            if before[near[k].to_u64()] is .Some(g) {
+                group[i] = .Some(g)
+                break
+            }
+        }
+    }
+    for i in 0..n {
+        if start[i] == start[i + 1] || group[i] is .Some(_) { continue }
+        group[i] = .Some(count)
+        for k in start[i]..start[i + 1] { if group[near[k].to_u64()] is .None { group[near[k].to_u64()] = .Some(count) } }
+        count += 1
+    }
+    (group, count.to_u64())
+}
+
+/// Lets each group move only as its free moves do. Gives those moves of the groups, at right angles to each other, spread over the
+/// unknowns, and the free moves in terms of them.
+fn tentative(group: Vec<Option<u32>>, groups: u64, per: u64, free: Vec<f64>) -> (BlockMatrix, Vec<f64>) needs { std.tasks.Tasks } {
+    let members: Vec<Vec<u32>> = Vec.filled(groups, [])
+    let place: Vec<u32> = []
+    for i in 0..group.len() {
+        let .Some(g) = group[i] else {
+            place.push(0)
+            continue
+        }
+        place.push(members[g.to_u64()].len().to_u32())
+        members[g.to_u64()].push(i.to_u32())
+    }
+    let tall = 3 * per
+    // For each group its moves, a column after another, and then what they are combined with.
+    let bases = std.tasks.par_map_dynamic(members, 16, { list =>
+        let rows = list.len() * tall
+        let q: Vec<f64> = Vec.filled(6 * rows + 36, 0.0)
+        for c in 0u64..6 { for k in 0..list.len() { for t in 0..tall { q[c * rows + k * tall + t] = free[(list[k].to_u64() * tall + t) * 6 + c] } } }
+        for c in 0u64..6 {
+            let whole: f64 = 0.0
+            for t in 0..rows { whole += q[c * rows + t] * q[c * rows + t] }
+            for _ in 0..2 {
+                for e in 0..c {
+                    let along: f64 = 0.0
+                    for t in 0..rows { along += q[e * rows + t] * q[c * rows + t] }
+                    for t in 0..rows { q[c * rows + t] -= along * q[e * rows + t] }
+                    q[6 * rows + 6 * e + c] += along
+                }
+            }
+            let left: f64 = 0.0
+            for t in 0..rows { left += q[c * rows + t] * q[c * rows + t] }
+            // A lone node cannot turn, and nodes in a line not about it.
+            let is_real = left > 1e-16 * whole && left > 0.0
+            let scale = if is_real { 1.0 / left.sqrt() } else { 0.0 }
+            for t in 0..rows { q[c * rows + t] *= scale }
+            q[6 * rows + 6 * c + c] = if is_real { left.sqrt() } else { 0.0 }
+        }
+        q
+    })
+    let all = group.len() * per
+    let bands = std.tasks.par_map_dynamic(band_starts(all), 1, { first =>
+        let last = up_to(first + BAND, all)
+        let out = Band.new()
+        for r in first..last {
+            let (i, t) = (r / per, r % per)
+            if group[i] is .Some(g) {
+                let q = bases[g.to_u64()]
+                let rows = members[g.to_u64()].len() * tall
+                let at = place[i].to_u64() * tall + 3 * t
+                for half in 0u64..2 {
+                    let v = NO_BLOCK
+                    for a in 0u64..3 { for c in 0u64..3 { v[3 * a + c] = q[(3 * half + c) * rows + at + a] } }
+                    out.push(2 * g.to_u64() + half, v)
+                }
+            }
+            out.end_row()
+        }
+        out
+    })
+    let below: Vec<f64> = []
+    for g in 0..groups {
+        let q = bases[g]
+        for k in q.len() - 36..q.len() { below.push(q[k]) }
+    }
+    (BlockMatrix { rows: all, cols: 2 * groups, bands }, below)
+}
+
+/// P = (1 - w D⁻¹ A) T: rough moves made smooth, so that they cost less force.
+fn Layer.smoothed(l: Layer, rough: BlockMatrix) -> BlockMatrix needs { std.tasks.Tasks } {
+    let w = 4.0 / (3.0 * l.top)
+    let pull = l.a.by(rough)
+    let bands = std.tasks.par_map_dynamic(band_starts(rough.rows), 1, { first =>
+        let last = up_to(first + BAND, rough.rows)
+        let (out, sum) = (Band.new(), RowSum.new())
+        for r in first..last {
+            let (b, from, to) = rough.row(r)
+            for k in from..to { sum.add(rough.bands[b].col[k], rough.bands[b].value[k]) }
+            let (d, lo, hi) = pull.row(r)
+            for k in lo..hi {
+                let v = block_times(l.inverse[r], pull.bands[d].value[k])
+                for i in 0u64..9 { v[i] *= 0.0 - w }
+                sum.add(pull.bands[d].col[k], v)
+            }
+            sum.close(mut out)
+        }
+        out
+    })
+    BlockMatrix { rows: rough.rows, cols: rough.cols, bands }
+}
+
+/// The lower triangle L with L Lᵀ = A, row by row in full.
+fn BlockMatrix.factor(m: BlockMatrix) -> Vec<f64> fails { LinearError } {
+    let n = 3 * m.rows
+    let l: Vec<f64> = Vec.filled(n * n, 0.0)
+    for r in 0..m.rows {
+        let (b, from, to) = m.row(r)
+        for k in from..to {
+            let c = m.bands[b].col[k].to_u64()
+            for i in 0u64..3 { for j in 0u64..3 { l[(3 * r + i) * n + 3 * c + j] = m.bands[b].value[k][3 * i + j] } }
+        }
+    }
+    for i in 0..n {
+        let whole = l[i * n + i]
+        for j in 0..i + 1 {
+            let sum = l[i * n + j]
+            for k in 0..j { sum -= l[i * n + k] * l[j * n + k] }
+            if j < i {
+                l[i * n + j] = sum / l[j * n + j]
+                continue
+            }
+            if !(sum > -1e-9 * whole) { fail .SingularMatrix }
+            // Nothing of its own is left of a move that others make up already.
+            l[i * n + i] = if sum > 1e-13 * whole { sum.sqrt() } else { 1e150 }
+        }
+        for j in i + 1..n { l[i * n + j] = 0.0 }
+    }
+    l
+}
+
+fn Layers.rooms(s: Layers) -> Vec<Room> {
+    [Room { b: Vec.filled(3 * l.a.rows, 0.0), x: Vec.filled(3 * l.a.rows, 0.0), r: Vec.filled(3 * l.a.rows, 0.0), d: Vec.filled(3 * l.a.rows, 0.0) } for l in s.all]
+}
+
+/// Solves layer `i` for `rooms[i].b` roughly, into `rooms[i].x`.
+fn Layers.visit(s: Layers, i: u64, mut rooms: Vec<Room>) needs { std.tasks.Tasks } {
+    let l = s.all[i]
+    let room = std.mem.replace(mut rooms[i], Room { b: [], x: [], r: [], d: [] })
+    if i + 1 == s.all.len() && !s.last.is_empty() {
+        let n = room.b.len()
+        for r in 0..n {
+            let sum = room.b[r]
+            for k in 0..r { sum -= s.last[r * n + k] * room.x[k] }
+            room.x[r] = sum / s.last[r * n + r]
+        }
+        for back in 0..n {
+            let r = n - 1 - back
+            room.x[r] /= s.last[r * n + r]
+            let v = room.x[r]
+            for k in 0..r { room.x[k] -= s.last[r * n + k] * v }
+        }
+        rooms[i] = room
+        return
+    }
+    l.smooth(room.b, mut room.x, mut room.r, mut room.d, true)
+    if l.down is .Some(down) && l.up is .Some(up) {
+        l.a.left_over(room.b, room.x, mut room.r)
+        down.times(room.r, mut rooms[i + 1].b)
+        s.visit(i + 1, mut rooms)
+        up.times(rooms[i + 1].x, mut room.r)
+        long_mix(mut room.x, 1.0, room.r, 1.0)
+    }
+    l.smooth(room.b, mut room.x, mut room.r, mut room.d, false)
+    rooms[i] = room
+}
+
+/// Solves A x = b for a symmetric positive A by conjugate gradients, as `Sparse.solve_pcg` does and by the same rule for stopping, with
+/// layers for a guide. Any number of threads gives the same bits.
+pub fn BlockMatrix.solve_layered(move a: BlockMatrix, b: Vec<f64>, plan: LayerPlan, options: PcgOptions) -> PcgResult needs { std.tasks.Tasks } fails { LinearError } {
+    let n = 3 * a.rows
+    if b.len() != n || a.cols != a.rows { fail .DimensionMismatch }
+    let from = stretches(n)
+    let size = long_dot(from, b, b).sqrt()
+    if size == 0.0 { return PcgResult { x: Vec.filled(n, 0.0), steps: 0, residual: 0.0 } }
+    if !size.is_finite() { fail .DimensionMismatch }
+    let floor = 4.0 * std.f64.EPSILON * a.row_bound()
+    let layers = Layers.of(a, plan)?
+    if layers.all.len() > 1 {
+        layers.descend(b, from, size, floor, PcgOptions { tol: options.tol, max_steps: up_to(options.max_steps, GUIDED) }) catch { _ => {
+            // The layers mislead, by rounding or by a wrong plan. Without them it takes longer, but they are not needed.
+            layers.keep_first()
+            layers.descend(b, from, size, floor, options)?
+        } }
+    } else { layers.descend(b, from, size, floor, options)? }
+}
+
+fn Layers.descend(s: Layers, b: Vec<f64>, from: Vec<u64>, size: f64, floor: f64, options: PcgOptions) -> PcgResult needs { std.tasks.Tasks } fails { LinearError } {
+    let n = b.len()
+    let x: Vec<f64> = Vec.filled(n, 0.0)
+    let rooms = s.rooms()
+    let r = b.clone()
+    let q: Vec<f64> = Vec.filled(n, 0.0)
+    rooms[0].b = r.clone()
+    s.visit(0, mut rooms)
+    let p = rooms[0].x.clone()
+    let rz = long_dot(from, r, rooms[0].x)
+    for step in 1..=options.max_steps {
+        s.all[0].a.times(p, mut q)
+        let curve = long_dot(from, p, q)
+        if !(curve > 0.0) || !(rz > 0.0) { fail .SingularMatrix }
+        let alpha = rz / curve
+        long_mix(mut x, 1.0, p, alpha)
+        long_mix(mut r, 1.0, q, 0.0 - alpha)
+        let enough = (options.tol * size).max(floor * long_dot(from, x, x).sqrt())
+        let is_afresh = long_dot(from, r, r).sqrt() <= enough
+        if is_afresh {
+            s.all[0].a.left_over(b, x, mut r)
+            let left = long_dot(from, r, r).sqrt()
+            if left <= enough { return PcgResult { x, steps: step, residual: left / size } }
+        }
+        long_mix(mut rooms[0].b, 0.0, r, 1.0)
+        s.visit(0, mut rooms)
+        let next = long_dot(from, r, rooms[0].x)
+        // After a fresh residual the old direction no longer fits, so start again from here.
+        long_mix(mut p, if is_afresh { 0.0 } else { next / rz }, rooms[0].x, 1.0)
+        rz = next
+    }
+    fail .NonConvergent
+}
+
+/// The largest sum of absolute values in a row, which no stretch of the matrix exceeds.
+fn BlockMatrix.row_bound(m: BlockMatrix) -> f64 {
+    let most: f64 = 0.0
+    for b in m.bands {
+        for r in 0..b.start.len() - 1 {
+            let sums: [f64; 3] = [0.0, 0.0, 0.0]
+            for k in b.start[r]..b.start[r + 1] { for i in 0u64..9 { sums[i / 3] += b.value[k][i].abs() } }
+            most = most.max(sums[0]).max(sums[1]).max(sums[2])
+        }
+    }
+    most
+}

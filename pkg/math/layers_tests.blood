@@ -1,0 +1,129 @@
+/// The solver in layers agrees with the plain ones, needs few steps however fine the matrix, and does without its layers if it must.
+namespace bw.math
+
+/// A box of nodes joined to all their neighbours by springs, those with x = 0 held.
+struct Truss { nodes: u64, blocks: BlockMatrix, plain: Sparse, free: Vec<f64> }
+
+priv fn truss(nx: u64, ny: u64, nz: u64) -> Truss fails { LinearError } {
+    let n = nx * ny * nz
+    let ends: Vec<u64> = []
+    for i in 0..n {
+        let (x, y, z) = (i % nx, i / nx % ny, i / nx / ny)
+        for (a, b, c) in [(1u64, 0u64, 0u64), (0u64, 1u64, 0u64), (0u64, 0u64, 1u64), (1u64, 1u64, 0u64), (0u64, 1u64, 1u64), (1u64, 0u64, 1u64)] {
+            if x + a >= nx || y + b >= ny || z + c >= nz { continue }
+            ends.push(i)
+            ends.push(i + a + nx * (b + ny * c))
+        }
+    }
+    let plain = Sparse.linking(n, 3, ends, 2)?
+    let sums: Vec<BandSum> = [BandSum.new(first, n) for first in band_starts(n)]
+    for k in 0..ends.len() / 2 {
+        let (i, j) = (ends[2 * k], ends[2 * k + 1])
+        let far = j - i
+        let d: [f64; 3] = [(j % nx).to_f64() - (i % nx).to_f64(), (j / nx % ny).to_f64() - (i / nx % ny).to_f64(), (j / nx / ny).to_f64() - (i / nx / ny).to_f64()]
+        // Unlike springs, so that nothing cancels by chance.
+        let pull = (1.0 + (far * 7 + i % 5).to_f64() * 0.1) / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+        let local: Vec<f64> = Vec.filled(36, 0.0)
+        for p in 0u64..2 { for q in 0u64..2 {
+            let v: [f64; 9] = [0.0; 9]
+            let (from, to) = (if p == 0 { i } else { j }, if q == 0 { i } else { j })
+            if from % nx == 0 || to % nx == 0 { continue }
+            for a in 0u64..3 { for c in 0u64..3 {
+                v[3 * a + c] = (if p == q { pull } else { 0.0 - pull }) * d[a] * d[c]
+                local[(3 * p + a) * 6 + 3 * q + c] = v[3 * a + c]
+            } }
+            sums[from / 512].add(from, to, v)
+        } }
+        plain.add_group([i, j], local)?
+    }
+    let free: Vec<f64> = []
+    for i in 0..n {
+        let (x, y, z) = ((i % nx).to_f64(), (i / nx % ny).to_f64(), (i / nx / ny).to_f64())
+        let is_held = i % nx == 0
+        if is_held {
+            sums[i / 512].add(i, i, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+            plain.add_group([i], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])?
+        }
+        for v in [1.0f64, 0.0, 0.0, 0.0, z, 0.0 - y, 0.0, 1.0, 0.0, 0.0 - z, 0.0, x, 0.0, 0.0, 1.0, y, 0.0 - x, 0.0] { free.push(if is_held { 0.0 } else { v }) }
+    }
+    let bands: Vec<Band> = []
+    for s in mut sums { bands.push(s.done()) }
+    Truss { nodes: n, blocks: BlockMatrix.of(n, n, bands)?, plain, free }
+}
+
+priv fn load(n: u64) -> Vec<f64> { [((i * 37 % 101).to_f64() - 50.0) for i in 0..3 * n] }
+
+priv fn apart(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let (most, size): (f64, f64) = (0.0, 0.0)
+    for i in 0..a.len() {
+        most = most.max((a[i] - b[i]).abs())
+        size = size.max(b[i].abs())
+    }
+    most / size
+}
+
+/// Runs one thing at a time, and says so.
+layer OneThread: std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { 1 }
+    ..
+}
+
+test "layers give what the plain solver gives, in few steps, and the same bits on one thread or many" {
+    provide { std.tasks.PoolTasks } {
+        let t = truss(20, 8, 7)?
+        let b = load(t.nodes)
+        for i in [0u64, 1u64, 700u64] { for j in [0u64, 1u64, 2u64, 701u64] { for a in 0u64..9 { assert (t.blocks.at(i, j)[a] - t.plain.at(3 * i + a / 3, 3 * j + a % 3)).abs() < 1e-12 } } }
+        let want = t.plain.solve_pcg(b, PcgOptions { tol: 1e-12 })?
+        let got = t.blocks.clone().solve_layered(b, LayerPlan { spread: .None, free: t.free.clone() }, PcgOptions { tol: 1e-12 })?
+        assert apart(got.x, want.x) < 1e-9
+        assert got.steps * 3 < want.steps
+        provide { OneThread } {
+            let alone = t.blocks.clone().solve_layered(b, LayerPlan { spread: .None, free: t.free.clone() }, PcgOptions { tol: 1e-12 })?
+            assert alone.steps == got.steps
+            assert alone.x == got.x
+        }
+    }
+}
+
+test "a small matrix is solved outright" {
+    provide { std.tasks.PoolTasks } {
+        let t = truss(5, 4, 4)?
+        let b = load(t.nodes)
+        let got = t.blocks.clone().solve_layered(b, LayerPlan { spread: .None, free: t.free.clone() }, PcgOptions { tol: 1e-12 })?
+        assert got.steps <= 2
+        assert apart(got.x, t.plain.solve_pcg(b, PcgOptions { tol: 1e-13 })?.x) < 1e-10
+    }
+}
+
+test "a plan that is no use costs steps, not the answer" {
+    provide { std.tasks.PoolTasks } {
+        let t = truss(16, 6, 6)?
+        let b = load(t.nodes)
+        let want = t.plain.solve_pcg(b, PcgOptions { tol: 1e-12 })?
+        // None at all, one with holes in it, and one with something that is not a number.
+        let spoiled = t.free.clone()
+        spoiled[500] = 0.0 / 0.0
+        let none: Vec<f64> = []
+        for free in [none, Vec.filled(18 * t.nodes, 0.0), spoiled] {
+            let got = t.blocks.clone().solve_layered(b, LayerPlan { spread: .None, free: free.clone() }, PcgOptions { tol: 1e-12 })?
+            assert apart(got.x, want.x) < 1e-9
+        }
+    }
+}
+
+test "what cannot be solved in layers is refused, with the reason" {
+    provide { std.tasks.PoolTasks } {
+        let t = truss(16, 6, 6)?
+        let b = load(t.nodes)
+        let short = try t.blocks.clone().solve_layered(b, LayerPlan { spread: .None, free: t.free.clone() }, PcgOptions { tol: 1e-12, max_steps: 3 })
+        assert short.err() is .Some(.NonConvergent)
+        let odd = try t.blocks.clone().solve_layered([1.0], LayerPlan { spread: .None, free: t.free.clone() }, PcgOptions {})
+        assert odd.err() is .Some(.DimensionMismatch)
+        // Two nodes that want to run away from each other: every block on the diagonal is sound, the whole is not.
+        let s = BandSum.new(0, 2)
+        for (i, j, v) in [(0u64, 0u64, 1.0f64), (1u64, 1u64, 1.0f64), (0u64, 1u64, -2.0f64), (1u64, 0u64, -2.0f64)] { s.add(i, j, [v, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, v]) }
+        let m = BlockMatrix.of(2, 2, [s.done()])?
+        let loose = try m.clone().solve_layered([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], LayerPlan { spread: .None, free: [] }, PcgOptions {})
+        assert loose.err() is .Some(.SingularMatrix)
+    }
+}
