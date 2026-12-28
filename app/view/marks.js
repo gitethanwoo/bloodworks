@@ -58,7 +58,7 @@ function letters(c, [x, y], text, hue) {
   c.font = '600 16px system-ui, sans-serif'; c.textBaseline = 'middle'; c.lineJoin = 'round';
   c.strokeStyle = '#000c'; c.lineWidth = 5; c.strokeText(text, x, y); c.fillStyle = hue; c.fillText(text, x, y);
 }
-afterPaint = () => {
+painted.push(() => {
   if (!restored && parts.length) { restored = true; try { marks = JSON.parse(localStorage.getItem(shelf())) || []; } catch { marks = []; } show(); sendSoon(); }
   ink.width = canvas.width; ink.height = canvas.height; brush.scale(devicePixelRatio, devicePixelRatio);
   const r = rig();
@@ -68,7 +68,7 @@ afterPaint = () => {
     if (m.kind === 'text') letters(brush, at[0], m.text, m.colour); else trace(brush, at, m.kind, m.colour);
   }
   if (live?.at) trace(brush, live.at, live.kind, live.colour);
-};
+});
 
 // ---- the list of marks
 const shelf = () => `marks ${document.title}`;
@@ -161,7 +161,7 @@ async function send() {
     paint();
     const all = document.createElement('canvas'); all.width = canvas.width; all.height = canvas.height;
     const c = all.getContext('2d'); c.fillStyle = getComputedStyle(document.body).backgroundColor; c.fillRect(0, 0, all.width, all.height);
-    c.drawImage(canvas, 0, 0); c.drawImage(ink, 0, 0);
+    c.drawImage(canvas, 0, 0); for (const f of beneath) f(c); c.drawImage(ink, 0, 0);
     const short = x => typeof x === 'number' ? Math.round(x * 100) / 100 : x;
     const words = new TextEncoder().encode(JSON.stringify({ design: document.title, version, view: { ...cam, eye: rig().eye }, apart: spread, step: $('step').textContent, hidden: [...hidden], marks }, (k, v) => short(v)));
     const long = new Uint8Array(4); new DataView(long.buffer).setUint32(0, words.length, true);
