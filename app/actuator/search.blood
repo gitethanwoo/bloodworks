@@ -24,10 +24,14 @@ pub struct Space {
     pub axes: Vec<Axis>
     /// Findings of the calculation that do not count, to see what they cost.
     pub ignoring: Vec<str>
+    /// The choices to start from, once they were worked out; empty before. They hold for every load and limit of the task, because nothing
+    /// is drawn by those.
+    pub known: Vec<Root> = []
 }
 
-/// One choice of everything without an order. `floor` is where each axis starts, as a place in its values.
-pub struct Root { pub params: Params, pub floor: Vec<u64>, pub mass: f64, pub fault: str }
+/// One choice of everything without an order. `floor` is where each axis starts, as a place in its values, and `drawn` the lightest that
+/// can be drawn, if that is known.
+pub struct Root { pub params: Params, pub floor: Vec<u64>, pub drawn: Vec<u64> = [], pub mass: f64, pub fault: str }
 
 /// A design, and what the calculation says of it. `fault` is why it cannot be drawn at all.
 pub struct Judged { pub params: Params, pub at: Vec<u64>, pub mass: f64, pub fault: str, pub failed: Vec<Finding> }
@@ -72,15 +76,11 @@ fn refused_for(message: str) -> str {
     if colon is .Some(i) { "cannot be drawn: ${message[0..i]}" } else { "cannot be drawn: ${about(message)}" }
 }
 
-fn said_error(e: bw.solid.Error) -> str {
-    match e {
-        .BadInput { message } | .Stuck { message } => message.clone()
-        .Empty => "nothing is left of a part"
-    }
-}
-
 /// The first of the values that is at least `x`.
 fn Axis.place_of(a: Axis, x: f64) -> Option<u64> { a.values.find_index({ v => v >= x - 1e-6 }) }
+
+/// The name of the check for what the layout would refuse, where it is known how much is missing.
+const DRAWING: str = "drawing"
 
 /// The design at these places of the axes.
 fn Space.design(s: Space, root: Params, at: Vec<u64>) -> Params {
@@ -89,8 +89,14 @@ fn Space.design(s: Space, root: Params, at: Vec<u64>) -> Params {
     p
 }
 
-/// By the calculation alone. `least` is what the design surely weighs, for one that cannot be drawn before its wall has grown.
-fn Space.judge(s: Space, root: Params, at: Vec<u64>, least: f64) -> Judged {
+/// How far a design is looked at in the search.
+@derive(Copy, Eq)
+enum Depth { Drawn, Calculated }
+
+/// By the calculation alone. `least` is what the design surely weighs, for one that cannot be drawn before something has grown.
+fn Space.judge(s: Space, root: Params, at: Vec<u64>, least: f64) -> Judged { s.judge_to(.Calculated, root, at, least) }
+
+fn Space.judge_to(s: Space, depth: Depth, root: Params, at: Vec<u64>, least: f64) -> Judged {
     let p = Params { ..root.clone() }
     try {
         p = s.design(root, at)
@@ -98,29 +104,33 @@ fn Space.judge(s: Space, root: Params, at: Vec<u64>, least: f64) -> Judged {
         let wall = p.least_wall()?
         if p.wall < wall - 1e-9 {
             let r = Report {}
-            r.at_least("calculation", "wall of the front housing, to reach around the motor and the bearing, mm", p.wall, wall, 2, [p.lever("wall", .From(wall)), p.lever("ring_rim", .From(p.ring_rim + wall - p.wall))])
+            r.at_least(DRAWING, "wall of the front housing, to reach around the motor and the bearing, mm", p.wall, wall, 2, [p.lever("wall", .From(wall)), p.lever("ring_rim", .From(p.ring_rim + wall - p.wall))])
             return Judged { params: p, at: at.clone(), mass: least, fault: "", failed: [Finding { ..f.clone() } for f in r.findings] }
         }
         // A wider housing asks for a wider way for the key, and that for a thicker mount.
         let mount = p.least_mount()?
         if p.mount < mount - 1e-9 {
             let r = Report {}
-            r.at_least("calculation", "plate of the mount around the way for the key of the set screw, mm", p.mount, mount, 2, [p.lever("mount", .From(mount))])
+            r.at_least(DRAWING, "plate of the mount around the way for the key of the set screw, mm", p.mount, mount, 2, [p.lever("mount", .From(mount))])
             return Judged { params: p, at: at.clone(), mass: least, fault: "", failed: [Finding { ..f.clone() } for f in r.findings] }
         }
         let l = p.layout()?
         let r = Report {}
-        r.check_calculation(p, l)?
+        if depth == .Calculated { r.check_calculation(p, l)? }
         let failed = [Finding { ..f.clone() } for f in r.findings if !f.passed && !s.ignoring.contains(f.about())]
         Judged { params: p, at: at.clone(), mass: p.mass_by_formula(l)?, fault: "", failed }
     } catch {
-        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => Judged { params: p, at: at.clone(), mass: std.f64.INFINITY, fault: message, failed: [] }
-        bw.solid.Error.Empty => Judged { params: p, at: at.clone(), mass: std.f64.INFINITY, fault: "nothing is left of a part", failed: [] }
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => Judged { params: p, at: at.clone(), mass: least, fault: message, failed: [] }
+        bw.solid.Error.Empty => Judged { params: p, at: at.clone(), mass: least, fault: "nothing is left of a part", failed: [] }
     }
 }
 
 /// Every choice of what has no order, with the least values that can be drawn. The lightest first.
 fn Space.roots(s: Space) -> Vec<Root> needs { std.tasks.Tasks } {
+    if !s.known.is_empty() {
+        let b = s.base
+        return [Root { params: Params { torque: b.torque, radial_load: b.radial_load, motor_torque: b.motor_torque, lost_motion: b.lost_motion, ..r.params.clone() }, ..r.clone() } for r in s.known]
+    }
     let all: Vec<Params> = []
     for motor in s.motors { for housing in s.housings { for module in s.modules { for ring in s.rings {
         for ratio in ratios_in(ring, s.ratio) { for bearing in s.bearings { for screws in s.screws {
@@ -138,27 +148,16 @@ fn Space.roots(s: Space) -> Vec<Root> needs { std.tasks.Tasks } {
 }
 
 fn Space.root(s: Space, p: Params) -> Root {
-    let q = Params { ..p.clone() }
     let floor: Vec<u64> = [0 for _ in s.axes]
-    try {
-        for i in 0..s.axes.len() { q.put(s.axes[i].key, s.axes[i].values[0]) }
-        for key in ["rear_wall", "mount", "wall"] {
-            let least = match key {
-                "rear_wall" => q.process().thinnest().1
-                "mount" => q.least_mount()?
-                _ => q.least_wall()?
-            }
-            let axis = s.axes.find_index({ a => a.key == key })
-            if axis is .Some(i) {
-                let .Some(k) = s.axes[i].place_of(least) else { fail refusal("$key: at least ${fixed(least, 1)} mm, which is out of its range") }
-                // The wall may be thinner than this where the ring is thicker, so the search starts it at what the process allows.
-                floor[i] = if key == "wall" { s.axes[i].place_of(q.process().thinnest().0) ?? k } else { k }
-                q.put(key, s.axes[i].values[k])
-            }
-        }
-        let l = q.layout()?
-        Root { params: q, floor, mass: q.mass_by_formula(l)?, fault: "" }
-    } catch { e => Root { params: q, floor, mass: std.f64.INFINITY, fault: said_error(e) } }
+    let (wall, rear) = p.process().thinnest()
+    for i in 0..s.axes.len() {
+        if s.axes[i].key == "wall" { floor[i] = s.axes[i].place_of(wall) ?? 0 }
+        if s.axes[i].key == "rear_wall" { floor[i] = s.axes[i].place_of(rear) ?? 0 }
+    }
+    // The lightest that can be drawn, whatever it carries. Nothing that passes weighs less.
+    let start = Root { params: p.clone(), floor, mass: 0.0, fault: "" }
+    let drawn = s.climb(.Drawn, start, std.f64.INFINITY)
+    if drawn.best is .Some(d) { Root { mass: d.mass, drawn: d.at.clone(), ..start } } else { Root { mass: std.f64.INFINITY, fault: drawn.why, ..start } }
 }
 
 /// What comes out larger than these say, because pins are sold in lengths and the ring has a round diameter. The value that a check names is
@@ -179,7 +178,35 @@ fn Space.steps(s: Space, at: Vec<u64>, f: Finding) -> Vec<(u64, u64)> {
         }
         out.push((i, next))
     }
-    if out.len() > 1 { [(o.0, at[o.0] + 1) for o in out] } else { out }
+    // What the drawing needs is known exactly, so the first parameter goes there at once and the others by one step: every mixture is still met.
+    if out.len() > 1 { [(out[k].0, if k == 0 && f.check == DRAWING { out[k].1 } else { at[out[k].0] + 1 }) for k in 0..out.len()] } else { out }
+}
+
+/// The ways out of a refusal to draw: for each parameter the least value with which this refusal is gone. A refusal names what does not fit,
+/// but not all that could make room for it, so this tries them.
+fn Space.redrawn(s: Space, root: Params, d: Judged) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for i in 0..s.axes.len() {
+        let last = s.axes[i].values.len() - 1
+        // What the greatest value does not change, those between do not either.
+        if d.at[i] >= last || !s.helps(root, d, i, last) { continue }
+        for k in d.at[i] + 1..last + 1 {
+            if !s.helps(root, d, i, k) { continue }
+            let at = d.at.clone()
+            at[i] = k
+            out.push(at)
+            break
+        }
+    }
+    out
+}
+
+/// Is the refusal of `d` gone with this value of one parameter?
+fn Space.helps(s: Space, root: Params, d: Judged, axis: u64, k: u64) -> bool {
+    let at = d.at.clone()
+    at[axis] = k
+    let next = s.judge_to(.Drawn, root, at, d.mass)
+    next.fault.is_empty() || refused_for(next.fault) != refused_for(d.fault)
 }
 
 /// Pins are sold in lengths, so a step up may make a plate thinner and save a few grams. The search looks this much further, in g, before it
@@ -207,8 +234,14 @@ fn closer(mut best: Option<Judged>, d: Judged) {
 }
 
 /// The lightest design of a root that passes, if it is not heavier than `bound`.
-fn Space.climb(s: Space, root: Root, bound: f64) -> Climb {
-    let open: Vec<Judged> = [s.judge(root.params, root.floor, 0.0)]
+fn Space.climb(s: Space, depth: Depth, root: Root, bound: f64) -> Climb {
+    // What no parameter of the search can mend, such as a motor that is too weak, needs no search.
+    if depth == .Calculated && !root.drawn.is_empty() {
+        let d = s.judge(root.params, root.drawn, root.mass)
+        let hopeless = d.failed.find_index({ f => !f.advice.any({ a => s.axes.any({ x => x.key == a.key }) }) })
+        if hopeless is .Some(i) { return Climb { best: .None, tried: 1, cut_short: false, why: d.failed[i].about(), closest: .Some(d) } }
+    }
+    let open: Vec<Judged> = [s.judge_to(depth, root.params, root.floor, root.mass)]
     let seen: Set<str> = Set.new()
     let _ = seen.insert("${root.floor}")
     let (tried, why, close) = (1u64, "", 0u64)
@@ -223,6 +256,10 @@ fn Space.climb(s: Space, root: Root, bound: f64) -> Climb {
         let .Some(d) = popped else { break }
         if !d.fault.is_empty() {
             if why.is_empty() { why = refused_for(d.fault) }
+            for at in s.redrawn(root.params, d) { if seen.insert("$at") {
+                open.push(s.judge_to(depth, root.params, at, d.mass))
+                tried += 1
+            } }
             continue
         }
         let limit = if best is .Some(b) { b.mass.min(bound) } else { bound }
@@ -238,7 +275,7 @@ fn Space.climb(s: Space, root: Root, bound: f64) -> Climb {
                 let at = d.at.clone()
                 at[i] += 1
                 if seen.contains("$at") { continue }
-                let next = s.judge(root.params, at, d.mass)
+                let next = s.judge_to(depth, root.params, at, d.mass)
                 tried += 1
                 if next.fault.is_empty() && next.mass < d.mass - WORTH {
                     let _ = seen.insert("$at")
@@ -275,7 +312,7 @@ fn Space.climb(s: Space, root: Root, bound: f64) -> Climb {
             next.push(at)
         } }
         for at in next { if seen.insert("$at") {
-            open.push(s.judge(root.params, at, d.mass))
+            open.push(s.judge_to(depth, root.params, at, d.mass))
             tried += 1
         } }
     }
@@ -296,11 +333,14 @@ pub fn Space.search(s: Space, keep: u64) -> Found needs { std.tasks.Tasks } {
         let bound = if out.best.len() >= keep { out.best[keep - 1].mass } else { std.f64.INFINITY }
         let open: Vec<u64> = []
         for i in begin..end {
-            if !all[i].fault.is_empty() { count_reason(mut out.dropped, refused_for(all[i].fault), 1) }
+            if !all[i].fault.is_empty() {
+                count_reason(mut out.dropped, all[i].fault.clone(), 1)
+                if all[i].fault.starts_with("given up") { out.cut_short += 1 }
+            }
             else if all[i].mass > bound { count_reason(mut out.dropped, "heavier than the best ones even at its least", 1) }
             else { open.push(i) }
         }
-        let climbs = std.tasks.par_map_dynamic(open, 1) { i => s.climb(all[i], bound) }
+        let climbs = std.tasks.par_map_dynamic(open, 1) { i => s.climb(.Calculated, all[i], bound) }
         for c in climbs {
             out.tried += c.tried
             if c.closest is .Some(d) { closer(mut out.closest, d) }
