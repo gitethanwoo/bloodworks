@@ -59,7 +59,7 @@ function letters(c, [x, y], text, hue) {
   c.strokeStyle = '#000c'; c.lineWidth = 5; c.strokeText(text, x, y); c.fillStyle = hue; c.fillText(text, x, y);
 }
 afterPaint = () => {
-  if (!restored && parts.length) { restored = true; try { marks = JSON.parse(localStorage.getItem(shelf())) || []; } catch { marks = []; } show(); }
+  if (!restored && parts.length) { restored = true; try { marks = JSON.parse(localStorage.getItem(shelf())) || []; } catch { marks = []; } show(); tell(); }
   ink.width = canvas.width; ink.height = canvas.height; brush.scale(devicePixelRatio, devicePixelRatio);
   const r = rig();
   for (const m of marks) {
@@ -73,13 +73,13 @@ afterPaint = () => {
 // ---- the list of marks
 const shelf = () => `marks ${document.title}`;
 function set(next) { past.push(marks); future = []; marks = next; keep(); }
-function keep() { try { localStorage.setItem(shelf(), JSON.stringify(marks)); } catch { /* Without storage they last until the page closes. */ } show(); draw(); }
+function keep() { try { localStorage.setItem(shelf(), JSON.stringify(marks)); } catch { /* Without storage they last until the page closes. */ } show(); draw(); tell(); }
 function undo() { if (past.length) { future.push(marks); marks = past.pop(); keep(); } }
 function redo() { if (future.length) { past.push(marks); marks = future.pop(); keep(); } }
 function show() {
   for (const b of document.querySelectorAll('[data-tool]')) b.setAttribute('aria-pressed', b.dataset.tool === tool);
   for (const b of document.querySelectorAll('[data-colour]')) b.setAttribute('aria-pressed', b.dataset.colour === colour);
-  $('undo').disabled = !past.length; $('clear').disabled = $('send').disabled = !marks.length;
+  $('undo').disabled = !past.length; $('clear').disabled = !marks.length;
   ink.style.pointerEvents = tool === 'turn' ? 'none' : 'auto';
   ink.style.cursor = tool === 'text' ? 'text' : 'crosshair';
 }
@@ -147,24 +147,31 @@ function finishNote() {
 note.onblur = finishNote;
 note.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') finishNote(); if (e.key === 'Escape') { note.value = ''; finishNote(); } };
 
-// ---- sending
+// ---- sending: every change goes to Claude by itself, once the hand has rested for a moment
+const REST = 1200, AGAIN = 3000, sentShelf = () => `sent ${document.title}`;
+let due = 0, sending = false;
+function tell(ms = REST) { clearTimeout(due); due = setTimeout(send, ms); }
+function sent() { try { return localStorage.getItem(sentShelf()) || '[]'; } catch { return ''; } }
 async function send() {
-  finishNote();
-  const button = $('send'), say = text => { button.textContent = text; setTimeout(() => { button.textContent = 'Send to Claude'; show(); }, 2500); };
-  button.disabled = true;
+  if (live || !note.hidden || sending) return tell();
+  const now = JSON.stringify(marks), say = text => { $('sent').textContent = text; };
+  if (now === sent()) return say(marks.length ? 'Claude can see this' : '');
+  sending = true; say('Sending');
   try {
     paint();
     const all = document.createElement('canvas'); all.width = canvas.width; all.height = canvas.height;
     const c = all.getContext('2d'); c.fillStyle = getComputedStyle(document.body).backgroundColor; c.fillRect(0, 0, all.width, all.height);
     c.drawImage(canvas, 0, 0); c.drawImage(ink, 0, 0);
-    const picture = await new Promise((yes, no) => all.toBlob(b => b ? yes(b) : no(Error('no picture')), 'image/png'));
     const short = x => typeof x === 'number' ? Math.round(x * 100) / 100 : x;
     const words = new TextEncoder().encode(JSON.stringify({ design: document.title, version, view: { ...cam, eye: rig().eye }, apart: spread, step: $('step').textContent, hidden: [...hidden], marks }, (k, v) => short(v)));
     const long = new Uint8Array(4); new DataView(long.buffer).setUint32(0, words.length, true);
+    const picture = await new Promise((yes, no) => all.toBlob(b => b ? yes(b) : no(Error('no picture')), 'image/png'));
     const got = await fetch('/marks', { method: 'POST', body: new Blob([long, words, picture]) });
     if (!got.ok) throw Error(got.status);
-    say('Sent');
-  } catch { say('Not sent, try again'); }
+    try { localStorage.setItem(sentShelf(), now); } catch { /* Then a reload sends it once more. */ }
+    if (now === JSON.stringify(marks)) say(marks.length ? 'Claude can see this' : '');
+  } catch { say('Not sent, trying again'); tell(AGAIN); }
+  sending = false;
 }
 
 // ---- buttons and keys
@@ -172,7 +179,7 @@ const KEYS = { v: 'turn', p: 'pen', o: 'circle', a: 'arrow', t: 'text', e: 'eras
 for (const b of document.querySelectorAll('[data-tool]')) b.onclick = () => choose(b.dataset.tool);
 for (const b of document.querySelectorAll('[data-colour]')) b.onclick = () => { colour = b.dataset.colour; if (tool === 'turn') tool = 'pen'; show(); };
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => { [cam.turn, cam.tilt] = JSON.parse(b.dataset.view); fit(); draw(); };
-$('undo').onclick = undo; $('clear').onclick = () => set([]); $('send').onclick = send;
+$('undo').onclick = undo; $('clear').onclick = () => set([]);
 addEventListener('keydown', e => {
   if (e.key === ' ') { space = true; if (e.target === document.body) e.preventDefault(); return; }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
