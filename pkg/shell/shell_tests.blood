@@ -1,0 +1,264 @@
+/// Hollow solids against what they must be: exact volumes, walls measured one place at a time, and a closed set of true faces.
+namespace bw.shell
+
+fn v(x: f64, y: f64, z: f64) -> bw.solid.V3 { bw.solid.v3(x, y, z) }
+
+const PI: f64 = std.f64.PI
+
+fn near(got: f64, want: f64, slack: f64) {
+    if (got - want).abs() > slack { let _ = dbg("got $got want $want slack $slack") }
+    assert((got - want).abs() <= slack)
+}
+
+/// Checks what holds for every hollow solid and hands back its volume. `whole` is the solid before. Every place on a new face is
+/// looked up against every facet of the old closed faces, with none of the shortcuts of the engine: never nearer than the wall, and
+/// somewhere on every new face exactly as far. That can only be as sharp as the facets are fine, so the corners of the facets are
+/// held against the true faces as well: they are exactly one wall away, whatever the tolerance.
+fn proven(s: bw.solid.Solid, whole: bw.solid.Solid, open: Vec<str>, wall: f64, faces: u64, tolerance: f64) -> f64 needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let h = s.inspect()
+    if !h.sound { let _ = dbg("${h.flaw_count} flaws") }
+    assert(h.sound)
+    let b = bw.step.trace(s)?
+    if b.faces.len() != faces {
+        let _ = dbg("${b.faces.len()} faces instead of $faces")
+        for f in b.faces { let _ = dbg(f.surface.name.clone()) }
+    }
+    assert(b.faces.len() == faces)
+    // Flat faces are exact. The facets of round ones stray by the tolerance on either skin, and one tenth more on the new one.
+    let flat = for f in s.faces { if !(f.kind is .Plane { .. }) { break false } } else { true }
+    let slack = if flat { 1e-6 } else { 2.1 * tolerance }
+    let exact = Vec.filled<bool>(s.faces.len(), false)
+    let seen = Vec.filled<bool>(s.faces.len(), false)
+    // Of fine nets, a part is enough.
+    let every = 1 + s.tris.len() * whole.tris.len() / 300000
+    for i in 0..s.tris.len() {
+        if i % every != 0 { continue }
+        let f = s.faces[s.face[i]].name.clone()
+        if !f.starts_with("inside of ") && !f.starts_with("outside of ") { continue }
+        let t = s.tris[i]
+        let p = s.verts[t.a].add(s.verts[t.b]).add(s.verts[t.c]).scale(1.0 / 3.0)
+        let far: f64 = 1e300
+        for k in 0..whole.tris.len() {
+            if open.contains(whole.faces[whole.face[k]].name) { continue }
+            let c = whole.tris[k]
+            far = far.min(gap(p, whole.verts[c.a], whole.verts[c.b], whole.verts[c.c]))
+        }
+        if far < wall - slack { let _ = dbg("$f is $far away") }
+        assert(far >= wall - slack)
+        seen[s.face[i]] = true
+        if far <= wall + slack { exact[s.face[i]] = true }
+    }
+    assert(seen.contains(true))
+    for k in 0..seen.len() {
+        if seen[k] && !exact[k] { let _ = dbg("nothing on ${s.faces[k].name} is as near as the wall") }
+        assert(!seen[k] || exact[k])
+    }
+    let old = bw.step.trace(whole)?
+    let cut = Vec.filled<bool>(s.verts.len(), false)
+    for i in 0..s.tris.len() {
+        let f = s.faces[s.face[i]].name.clone()
+        if f.starts_with("inside of ") || f.starts_with("outside of ") { continue }
+        for x in [s.tris[i].a, s.tris[i].b, s.tris[i].c] { cut[x] = true }
+    }
+    for i in 0..s.tris.len() {
+        let f = s.faces[s.face[i]].name.clone()
+        if !f.starts_with("inside of ") && !f.starts_with("outside of ") { continue }
+        let p = s.verts[s.tris[i].a]
+        // Where the room was cut open, a corner may lie on facets.
+        let most = if cut[s.tris[i].a] && !flat { 1.2 * tolerance } else { 2e-5 }
+        let off: f64 = 1e300
+        for b in old.faces {
+            // Past the end of a patch there is nothing to measure from.
+            if f.ends_with(" \"${b.surface.name}\"") && b.surface.patch is .Some(patch) && is_past(patch, p) { off = 0.0 }
+            if f == "inside of \"${b.surface.name}\"" || f == "outside of \"${b.surface.name}\"" { off = off.min((bw.step.reading(b.surface, p).off.abs() - wall).abs()) }
+        }
+        if off > most { let _ = dbg("$f: a corner is $off off its true place") }
+        assert(off <= most)
+    }
+    h.volume
+}
+
+/// Whether the place on a patch nearest to `p` would lie past its end.
+fn is_past(s: bw.solid.Patch, p: bw.solid.V3) -> bool {
+    let (u, v) = foot(s, p)
+    let (round_u, round_v) = bw.step.is_closed(s)
+    let (n, m) = (s.us.len() - 1, s.vs.len() - 1)
+    (!round_u && (u < s.us[0] - 1e-9 || u > s.us[n] + 1e-9)) || (!round_v && (v < s.vs[0] - 1e-9 || v > s.vs[m] + 1e-9))
+}
+
+fn block() -> bw.solid.Solid fails { bw.solid.Error } { bw.solid.Solid.block(width: 20.0, depth: 30.0, height: 10.0)? }
+
+/// Hollows a solid, checks everything and hands back the volume that is left.
+fn shelled(whole: bw.solid.Solid, open: Vec<str>, wall: f64, faces: u64, outward: bool = false, tolerance: f64 = 0.01) -> f64 needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let s = hollow(whole, open: open.clone(), wall: wall, outward: outward, tolerance: tolerance)?
+    proven(s, whole, open, wall, faces, tolerance)?
+}
+
+test "a box hollows to a smaller box, closed, open at the top, or open at several faces" {
+    provide { std.tasks.PoolTasks } {
+        near(shelled(block()?, [], 2.0, 12)?, 6000.0 - 16.0 * 26.0 * 6.0, 1e-6)
+        near(shelled(block()?, ["block top"], 2.0, 11)?, 6000.0 - 16.0 * 26.0 * 8.0, 1e-6)
+        near(shelled(block()?, ["block top", "block +x side"], 2.0, 10)?, 6000.0 - 18.0 * 26.0 * 8.0, 1e-6)
+        near(shelled(block()?, ["block -y side", "block +y side"], 3.0, 10)?, 6000.0 - 14.0 * 30.0 * 4.0, 1e-6)
+        near(shelled(block()?, ["block top"], 2.0, 11, true)?, 24.0 * 34.0 * 12.0 - 6000.0, 1e-6)
+        near(shelled(block()?, [], 2.0, 12, true)?, 24.0 * 34.0 * 14.0 - 6000.0, 1e-6)
+    }
+}
+
+const T: f64 = 0.01
+
+test "a rod and a tube" {
+    provide { std.tasks.PoolTasks } {
+        let rod = bw.solid.Solid.cylinder(radius: 10.0, height: 20.0, tolerance: T)?
+        near(shelled(rod, ["cylinder top"], 2.0, 5)?, PI * (100.0 * 20.0 - 64.0 * 18.0), T * PI * 40.0 * 20.0)
+        near(shelled(rod, ["cylinder top"], 2.0, 5, true)?, PI * (144.0 * 22.0 - 100.0 * 20.0), T * PI * 48.0 * 22.0)
+        let tube = bw.solid.Solid.tube(outer_radius: 10.0, inner_radius: 5.0, height: 20.0, tolerance: T)?
+        near(shelled(tube, [], 1.5, 8)?, PI * (75.0 * 20.0 - (8.5 * 8.5 - 6.5 * 6.5) * 17.0), T * PI * 60.0 * 20.0)
+        near(shelled(tube, ["tube top"], 1.5, 8)?, PI * (75.0 * 20.0 - (8.5 * 8.5 - 6.5 * 6.5) * 18.5), T * PI * 60.0 * 20.0)
+        // A net without true faces is taken for what it is: a prism with many flat sides.
+        let net = bw.solid.Solid.cylinder(radius: 3.0, height: 20.0, tolerance: 0.05)?
+        let sides = net.inspect().volume / 20.0
+        let part = 2.0 / (3.0 * (PI / ((net.tris.len() + 4).to_f64() / 4.0)).cos())
+        near(shelled(bw.solid.Solid.of(net.mesh(), "lump"), [], 1.0, (net.tris.len() + 4) / 2 + 4)?, sides * 20.0 - sides * (1.0 - 0.5 * part) * (1.0 - 0.5 * part) * 18.0, 1e-6)
+        // Open all round, two flanges on a pipe are left.
+        near(shelled(tube, ["tube outside"], 1.5, 8)?, PI * (75.0 * 20.0 - (100.0 - 6.5 * 6.5) * 17.0), T * PI * 60.0 * 20.0)
+    }
+}
+
+test "an L-bracket keeps a sharp inner edge" {
+    provide { std.tasks.PoolTasks } {
+        let l = bw.solid.Sketch.start(0.0, 0.0).line(30.0, 0.0).line(30.0, 5.0).line(5.0, 5.0).line(5.0, 30.0).line(0.0, 30.0).line(0.0, 0.0).extrude(height: 20.0, name: "L")?
+        near(shelled(l, [], 1.5, 16)?, 5500.0 - 104.0 * 17.0, 1e-6)
+        near(shelled(l, ["L top", "L base"], 1.5, 14)?, 5500.0 - 104.0 * 20.0, 1e-6)
+        near(shelled(l, ["L top"], 1.5, 15, true)?, (33.0 * 8.0 + 25.0 * 8.0) * 21.5 - 5500.0, 1e-6)
+    }
+}
+
+test "a box with rounded edges, thinner and thicker than their radius" {
+    provide { std.tasks.PoolTasks } {
+        let soft = bw.solid.Solid.block(width: 20.0, depth: 30.0, height: 10.0, corner: 3.0, tolerance: T)?
+        let area = 600.0 - (4.0 - PI) * 9.0
+        near(shelled(soft, ["block top"], 2.0, 19)?, area * 10.0 - (16.0 * 26.0 - (4.0 - PI)) * 8.0, T * 2.0 * PI * 38.0)
+        near(shelled(soft, ["block top"], 3.0, 15)?, area * 10.0 - 14.0 * 24.0 * 7.0, T * 2.0 * PI * 30.0)
+        near(shelled(soft, [], 4.0, 16)?, area * 10.0 - 12.0 * 22.0 * 2.0, T * 2.0 * PI * 30.0)
+    }
+}
+
+test "a ball, half a ball and cones" {
+    provide { std.tasks.PoolTasks } {
+        let ball = bw.solid.Sketch.start(0.0, -8.0).arc((8.0, 0.0), (0.0, 8.0)).revolve(name: "ball", tolerance: 0.08)?
+        near(shelled(ball, [], 2.0, 2, false, 0.08)?, 4.0 / 3.0 * PI * (512.0 - 216.0), 0.08 * 4.0 * PI * 100.0)
+        let half = bw.solid.Sketch.start(0.0, 0.0).line(8.0, 0.0, name: "flat").arc((8.0 * (0.5f64).sqrt(), 8.0 * (0.5f64).sqrt()), (0.0, 8.0)).revolve(name: "half", tolerance: 0.08)?
+        near(shelled(half, ["half flat"], 2.0, 3, false, 0.08)?, 2.0 / 3.0 * PI * (512.0 - 216.0), 0.08 * 2.0 * PI * 100.0)
+        near(shelled(half, [], 2.0, 4, false, 0.08)?, 2.0 / 3.0 * PI * 512.0 - PI * 16.0 * 14.0 / 3.0, 0.08 * 2.0 * PI * 100.0)
+        let cone = bw.solid.Solid.cone(base_radius: 10.0, height: 20.0, tolerance: T)?
+        let tall = 18.0 - 2.0 * (1.25f64).sqrt() / 0.5
+        near(shelled(cone, [], 2.0, 4)?, PI / 3.0 * (2000.0 - 0.25 * tall * tall * tall), T * PI * 20.0 * 25.0)
+        // Cut short, the cone still has a tip inside once the wall has swallowed its small end.
+        let stub = bw.solid.Solid.cone(base_radius: 10.0, top_radius: 1.0, height: 18.0, tolerance: T)?
+        near(shelled(stub, [], 2.0, 5)?, PI / 3.0 * (2000.0 - 2.0 - 0.25 * tall * tall * tall), T * PI * 20.0 * 25.0)
+        let wide = bw.solid.Solid.cone(base_radius: 10.0, top_radius: 5.0, height: 10.0, tolerance: T)?
+        let (low, high) = (10.0 - 1.0 - 2.0 * (1.25f64).sqrt(), 5.0 + 1.0 - 2.0 * (1.25f64).sqrt())
+        near(shelled(wide, [], 2.0, 6)?, PI / 3.0 * (10.0 * 175.0 - 6.0 * (low * low + low * high + high * high)), T * PI * 20.0 * 25.0)
+    }
+}
+
+test "bosses are hollow while there is room in them, and pockets are lined" {
+    provide { std.tasks.PoolTasks } {
+        let plate = bw.solid.Solid.block(width: 40.0, depth: 40.0, height: 5.0, name: "plate")?
+        let boss = plate.join(bw.solid.Solid.cylinder(radius: 8.0, height: 20.0, name: "boss", tolerance: T)?)?
+        near(shelled(boss, [], 1.5, 16)?, 8000.0 + 960.0 * PI - 37.0 * 37.0 * 2.0 - 42.25 * 15.0 * PI, T * PI * 32.0 * 20.0)
+        near(shelled(boss, ["plate base"], 1.5, 15)?, 8000.0 + 960.0 * PI - 37.0 * 37.0 * 3.5 - 42.25 * 15.0 * PI, T * PI * 32.0 * 20.0)
+        let pin = plate.join(bw.solid.Solid.cylinder(radius: 1.2, height: 20.0, name: "pin", tolerance: T)?)?
+        near(shelled(pin, ["plate base"], 1.5, 13)?, 8000.0 + 21.6 * PI - 37.0 * 37.0 * 3.5, T * PI * 4.0 * 20.0)
+        let tray = bw.solid.Solid.block(width: 40.0, depth: 30.0, height: 12.0, name: "tray")?
+            .cut(bw.solid.Solid.block(width: 20.0, depth: 10.0, height: 12.0, name: "pocket", at: v(0.0, 0.0, 6.0))?)?
+        near(shelled(tray, [], 1.5, 22)?, 14400.0 - 1200.0 - (37.0 * 27.0 * 9.0 - 23.0 * 13.0 * 6.0), 1e-6)
+        near(shelled(tray, ["tray base"], 1.5, 21)?, 14400.0 - 1200.0 - (37.0 * 27.0 * 10.5 - 23.0 * 13.0 * 6.0), 1e-6)
+    }
+}
+
+/// A round cushion: a rod whose upper edge has a radius of 2.
+fn puck(t: f64) -> bw.solid.Solid fails { bw.solid.Error } {
+    let d = 2.0 * (0.5f64).sqrt()
+    bw.solid.Sketch.start(0.0, 0.0).line(10.0, 0.0, name: "base").line(10.0, 8.0, name: "side").arc((8.0 + d, 8.0 + d), (8.0, 10.0), name: "edge").line(0.0, 10.0, name: "top").revolve(name: "puck", tolerance: t)?
+}
+
+/// Volume of the ring between a rod of radius `a` + r and a quarter circle of radius r on its rim.
+fn nook(a: f64, r: f64) -> f64 { PI * ((a + r) * (a + r) - a * a) * r - 2.0 * PI * (PI * r * r / 4.0 * (a + 4.0 * r / (3.0 * PI))) }
+
+test "a rounded rim, thinner and thicker than its radius, and open where it runs out smoothly" {
+    provide { std.tasks.PoolTasks } {
+        let t: f64 = 0.08
+        let whole = 1000.0 * PI - nook(8.0, 2.0)
+        near(shelled(puck(t)?, ["puck base"], 1.0, 7, false, t)?, whole - (81.0 * 9.0 * PI - nook(8.0, 1.0)), t * PI * 40.0 * 12.0)
+        near(shelled(puck(t)?, ["puck base"], 3.0, 6, false, t)?, whole - 49.0 * 7.0 * PI, t * PI * 40.0 * 12.0)
+        // The opening ends where the rounding starts, 8 mm from the middle, and the wall ends square to it.
+        near(shelled(puck(t)?, ["puck top"], 1.0, 7, false, t)?, whole - (81.0 * 8.0 * PI - nook(8.0, 1.0) + 64.0 * PI), t * PI * 40.0 * 12.0)
+    }
+}
+
+test "a bent pipe" {
+    provide { std.tasks.PoolTasks } {
+        let bent = bw.solid.Solid.pipe(path: [v(0.0, 0.0, 0.0), v(0.0, 0.0, 30.0), v(40.0, 0.0, 30.0)], radius: 4.0, bend: 10.0, tolerance: 0.1)?
+        let length = 50.0 + 5.0 * PI
+        near(shelled(bent, ["pipe start", "pipe end"], 1.0, 8, false, 0.1)?, 7.0 * PI * length, 0.1 * PI * 16.0 * length)
+    }
+}
+
+test "a swept bar whose side is a free patch" {
+    provide { std.tasks.PoolTasks } {
+        let smooth = bw.solid.Solid.pipe(path: [v(0.0, 0.0, 0.0), v(0.0, 0.0, 20.0), v(10.0, 5.0, 40.0)], radius: 4.0, tolerance: 0.1)?
+        let _ = shelled(smooth, ["pipe end"], 1.0, 5, false, 0.1)?
+    }
+}
+
+fn why(got: Result<bw.solid.Solid, bw.solid.Error>, part: str) {
+    let said = match got { .Ok(_) => "it was made", .Err(e) => "$e" }
+    if !said.contains(part) { let _ = dbg(said.clone()) }
+    assert(said.contains(part))
+}
+
+test "rounds that cross" {
+    provide { std.tasks.PoolTasks } {
+        let t: f64 = 0.05
+        let big = bw.solid.Solid.cylinder(radius: 6.0, height: 30.0, axis: bw.solid.V3.X, centred: true, name: "big", tolerance: t)?
+        let tee = big.join(bw.solid.Solid.cylinder(radius: 4.0, height: 15.0, axis: bw.solid.V3.Z, name: "small", tolerance: t)?)?
+        let _ = shelled(tee, ["big top", "big base", "small top"], 1.0, 7, false, t)?
+        // Outside, the small round moves far along the big one, past several corners of its border.
+        let _ = shelled(tee, [], 0.3, 10, true, t)?
+    }
+}
+
+test "a tapered stack with round corners" {
+    provide { std.tasks.PoolTasks } {
+        let t: f64 = 0.1
+        let foot = bw.solid.Solid.stack(sections: [
+            bw.solid.Solid.Section { height: 0.0, width: 40.0, depth: 30.0, corner: 5.0 }, bw.solid.Solid.Section { height: 15.0, width: 24.0, depth: 20.0, corner: 4.0 }
+        ], name: "foot")?
+        let _ = shelled(foot, ["foot top"], 0.8, 19, true, t)?
+        let _ = shelled(foot, ["foot base"], 1.5, 19, false, t)?
+    }
+}
+
+test "a wavy side reaches past its ends where the walls beside it need it" {
+    provide { std.tasks.PoolTasks } {
+        let t: f64 = 0.1
+        let wavy = bw.solid.Sketch.start(0.0, 0.0).line(40.0, 0.0).line(40.0, 15.0).curve([(30.0, 22.0), (18.0, 14.0), (0.0, 18.0)], name: "wave").line(0.0, 0.0).extrude(height: 10.0, name: "bar")?
+        let _ = shelled(wavy, ["bar top"], 1.5, 11, false, t)?
+        let _ = shelled(wavy, [], 4.3, 12, true, t)?
+    }
+}
+
+test "walls that do not fit are refused with the reason" {
+    provide { std.tasks.PoolTasks } {
+        why(try hollow(block()?, open: ["lid"], wall: 1.0), "no face \"lid\"")
+        why(try hollow(block()?, wall: 0.0), "wall must be")
+        why(try hollow(block()?, wall: 5.0), "block")
+        why(try hollow(block()?, wall: 6.0), "would meet")
+        why(try hollow(block()?, wall: 40.0), "is too narrow")
+        why(try hollow(bw.solid.Solid.cylinder(radius: 3.0, height: 20.0)?, wall: 4.0), "\"cylinder side\" is too narrow")
+        why(try hollow(puck(0.05)?, open: ["puck edge"], wall: 1.0), "is round and runs smoothly into")
+        why(try hollow(puck(0.05)?, open: ["puck base", "puck side", "puck edge", "puck top"], wall: 1.0), "every face is open")
+    }
+}

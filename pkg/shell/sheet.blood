@@ -1,0 +1,275 @@
+/// A closed net of triangles whose corners travel. Each corner knows where it is and where it is going; sides are turned,
+/// closed up and split on the way, so that the net stays whole while faces grow and shrink.
+namespace bw.shell
+
+struct Sheet {
+    /// Where every corner starts, and where it ends.
+    at: Vec<bw.solid.V3>
+    to: Vec<bw.solid.V3>
+    tris: Vec<bw.solid.Tri>
+    /// Side `3 * t + k` runs from corner k of triangle t to the next one. For each side, the same one as its neighbour runs it.
+    twin: Vec<u64>
+    /// The face each triangle belongs to.
+    label: Vec<u64>
+    /// Triangles that were closed up stay in the lists, but are no longer there.
+    live: Vec<bool>
+    /// A side that starts at each corner.
+    leaving: Vec<u64>
+    /// Corners that are still in use.
+    used: Vec<bool>
+}
+
+fn key(a: u64, b: u64) -> u64 { (a << 32) | b }
+fn ahead(h: u64) -> u64 { if h % 3 == 2 { h - 2 } else { h + 1 } }
+fn behind(h: u64) -> u64 { if h % 3 == 0 { h + 2 } else { h - 1 } }
+
+fn refused(move message: str) -> bw.solid.Error { bw.solid.Error.BadInput { message } }
+fn stuck(move message: str) -> bw.solid.Error { bw.solid.Error.Stuck { message } }
+
+fn place(p: bw.solid.V3) -> str {
+    let s = "("
+    s.push_f64_trimmed(p.x, 3)
+    s.push(", ")
+    s.push_f64_trimmed(p.y, 3)
+    s.push(", ")
+    s.push_f64_trimmed(p.z, 3)
+    s.push(")")
+    s
+}
+
+fn Sheet.of(s: bw.solid.Solid, brep: bw.step.Brep) -> Sheet fails { bw.solid.Error } {
+    let side: Map<u64, u64> = Map.new()
+    let leaving = Vec.filled<u64>(s.verts.len(), 0)
+    let used = Vec.filled<bool>(s.verts.len(), false)
+    for t in 0..s.tris.len() {
+        let c = s.tris[t]
+        for (k, a, b) in [(0u64, c.a, c.b), (1u64, c.b, c.c), (2u64, c.c, c.a)] {
+            side.insert(key(a, b), 3 * t + k)
+            leaving[a] = 3 * t + k
+            used[a] = true
+        }
+    }
+    let twin: Vec<u64> = []
+    for c in s.tris {
+        for (a, b) in [(c.a, c.b), (c.b, c.c), (c.c, c.a)] {
+            let .Some(h) = side.lookup(key(b, a)) else { fail refused("the solid is open near ${place(s.verts[a])}") }
+            twin.push(h)
+        }
+    }
+    let label = Vec.filled<u64>(s.tris.len(), 0)
+    for k in 0..brep.faces.len() { for t in brep.faces[k].facets { label[t] = k } }
+    Sheet { at: s.verts.clone(), to: s.verts.clone(), tris: s.tris.clone(), twin, label, live: Vec.filled<bool>(s.tris.len(), true), leaving, used }
+}
+
+fn Sheet.tail(k: Sheet, h: u64) -> u64 {
+    let t = k.tris[h / 3]
+    if h % 3 == 0 { t.a } else if h % 3 == 1 { t.b } else { t.c }
+}
+
+fn Sheet.head(k: Sheet, h: u64) -> u64 { k.tail(ahead(h)) }
+fn Sheet.is_border(k: Sheet, h: u64) -> bool { k.label[h / 3] != k.label[k.twin[h] / 3] }
+
+/// The sides that start at a corner, counter-clockwise.
+fn Sheet.fan(k: Sheet, v: u64) -> Vec<u64> {
+    let first = k.leaving[v]
+    let out: Vec<u64> = [first]
+    let h = k.twin[behind(first)]
+    while h != first {
+        out.push(h)
+        h = k.twin[behind(h)]
+    }
+    out
+}
+
+fn Sheet.side(k: Sheet, a: u64, b: u64) -> Option<u64> {
+    let first = k.leaving[a]
+    let h = first
+    loop {
+        if k.head(h) == b { return .Some(h) }
+        h = k.twin[behind(h)]
+        if h == first { return .None }
+    }
+}
+
+fn Sheet.add(mut k: Sheet, at: bw.solid.V3, to: bw.solid.V3) -> u64 {
+    k.at.push(at)
+    k.to.push(to)
+    k.leaving.push(0)
+    k.used.push(true)
+    k.at.len() - 1
+}
+
+fn Sheet.link(mut k: Sheet, h: u64, g: u64) {
+    k.twin[h] = g
+    k.twin[g] = h
+}
+
+fn Sheet.put(mut k: Sheet, t: u64, a: u64, b: u64, c: u64) {
+    k.tris[t] = bw.solid.Tri { a, b, c }
+    k.leaving[a] = 3 * t
+    k.leaving[b] = 3 * t + 1
+    k.leaving[c] = 3 * t + 2
+}
+
+/// Room for one more triangle on a face.
+fn Sheet.grow(mut k: Sheet, label: u64) -> u64 {
+    k.tris.push(bw.solid.Tri { a: 0, b: 0, c: 0 })
+    for _ in 0..3 { k.twin.push(0) }
+    k.label.push(label)
+    k.live.push(true)
+    k.tris.len() - 1
+}
+
+/// Turns the side between two triangles so that it joins their far corners. False when these are joined already.
+fn Sheet.turn(mut k: Sheet, h: u64) -> bool {
+    let g = k.twin[h]
+    let (t, s) = (h / 3, g / 3)
+    let (a, b, c, d) = (k.tail(h), k.tail(g), k.tail(behind(h)), k.tail(behind(g)))
+    if c == d || k.side(c, d) is .Some(_) { return false }
+    let (ad, db, bc, ca) = (k.twin[ahead(g)], k.twin[behind(g)], k.twin[ahead(h)], k.twin[behind(h)])
+    k.put(t, a, d, c)
+    k.put(s, d, b, c)
+    k.link(3 * t, ad)
+    k.link(3 * t + 2, ca)
+    k.link(3 * s, db)
+    k.link(3 * s + 1, bc)
+    k.link(3 * t + 1, 3 * s + 2)
+    true
+}
+
+/// Closes a side up: its first corner becomes one with its second. False when that would pinch the net.
+fn Sheet.close(mut k: Sheet, h: u64) -> bool {
+    let g = k.twin[h]
+    let (u, v, c, d) = (k.tail(h), k.head(h), k.tail(behind(h)), k.tail(behind(g)))
+    if c == d { return false }
+    let fan = k.fan(u)
+    let around: Set<u64> = Set.new()
+    for x in k.fan(v) { let _ = around.insert(k.head(x)) }
+    let shared: u64 = 0
+    for x in fan { if around.contains(k.head(x)) { shared += 1 } }
+    if shared != 2 { return false }
+    let (vc, cu, ud, dv) = (k.twin[ahead(h)], k.twin[behind(h)], k.twin[ahead(g)], k.twin[behind(g)])
+    for x in fan {
+        let t = k.tris[x / 3]
+        k.tris[x / 3] = if x % 3 == 0 { bw.solid.Tri { a: v, ..t } } else if x % 3 == 1 { bw.solid.Tri { b: v, ..t } } else { bw.solid.Tri { c: v, ..t } }
+    }
+    k.link(vc, cu)
+    k.link(ud, dv)
+    k.leaving[v] = cu
+    k.leaving[c] = vc
+    k.leaving[d] = ud
+    k.live[h / 3] = false
+    k.live[g / 3] = false
+    k.used[u] = false
+    true
+}
+
+/// Puts a corner on a side, which splits the triangles beside it.
+fn Sheet.split(mut k: Sheet, h: u64, p: bw.solid.V3) -> u64 {
+    let g = k.twin[h]
+    let (t, u) = (h / 3, g / 3)
+    let (a, b, c, d) = (k.tail(h), k.tail(g), k.tail(behind(h)), k.tail(behind(g)))
+    let (bc, ca, ad, db) = (k.twin[ahead(h)], k.twin[behind(h)], k.twin[ahead(g)], k.twin[behind(g)])
+    let v = k.add(p, p)
+    let (one, other) = (k.label[t], k.label[u])
+    let t2 = k.grow(one)
+    let u2 = k.grow(other)
+    k.put(t, a, v, c)
+    k.put(t2, v, b, c)
+    k.put(u, b, v, d)
+    k.put(u2, v, a, d)
+    k.link(3 * t, 3 * u2)
+    k.link(3 * t2, 3 * u)
+    k.link(3 * t + 1, 3 * t2 + 2)
+    k.link(3 * u + 1, 3 * u2 + 2)
+    k.link(3 * t2 + 1, bc)
+    k.link(3 * t + 2, ca)
+    k.link(3 * u2 + 1, ad)
+    k.link(3 * u + 2, db)
+    v
+}
+
+/// Parts the triangles of some faces, which lie side by side, from a corner. They get a corner of their own in the same place, and
+/// two triangles without width fill the slit. `strip` tells the face of such a triangle from the side it lies along and the face
+/// across.
+/// None when the faces come to the corner more than once.
+fn Sheet.part(mut k: Sheet, v: u64, faces: Vec<u64>, strip: (u64, u64) -> u64) -> Option<u64> {
+    let fan = k.fan(v)
+    let n = fan.len()
+    let first: Option<u64> = .None
+    let starts: u64 = 0
+    for i in 0..n {
+        if faces.contains(k.label[fan[i] / 3]) && !faces.contains(k.label[fan[(i + n - 1) % n] / 3]) {
+            first = .Some(i)
+            starts += 1
+        }
+    }
+    let .Some(i) = first else { return .None }
+    if starts != 1 { return .None }
+    let own: Vec<u64> = []
+    for m in 0..n {
+        let h = fan[(i + m) % n]
+        if !faces.contains(k.label[h / 3]) { break }
+        own.push(h)
+    }
+    let (from, last) = (own[0], behind(own[own.len() - 1]))
+    let (x, y) = (k.head(from), k.tail(last))
+    let (across, beyond) = (k.twin[from], k.twin[last])
+    let p = k.at[v]
+    let w = k.add(p, p)
+    for h in own {
+        let t = k.tris[h / 3]
+        k.tris[h / 3] = if h % 3 == 0 { bw.solid.Tri { a: w, ..t } } else if h % 3 == 1 { bw.solid.Tri { b: w, ..t } } else { bw.solid.Tri { c: w, ..t } }
+    }
+    let one = k.grow(strip(x, k.label[across / 3]))
+    let two = k.grow(strip(y, k.label[beyond / 3]))
+    k.put(one, v, x, w)
+    k.put(two, w, y, v)
+    k.link(3 * one, across)
+    k.link(3 * one + 1, from)
+    k.link(3 * two, last)
+    k.link(3 * two + 1, beyond)
+    k.link(3 * one + 2, 3 * two + 2)
+    .Some(w)
+}
+
+/// A border between two faces: the corners along it, with `left` on its left. A ring ends where it starts.
+struct Run { left: u64, right: u64, corners: Vec<u64>, smooth: bool = false }
+
+/// All borders, from one corner where more than two faces meet to the next.
+fn Sheet.runs(k: Sheet) -> Vec<Run> {
+    let ends = Vec.filled<u64>(k.at.len(), 0)
+    for h in 0..k.twin.len() { if k.live[h / 3] && k.is_border(h) { ends[k.tail(h)] += 1 } }
+    let done = Vec.filled<bool>(k.twin.len(), false)
+    let out: Vec<Run> = []
+    for ringed in [false, true] {
+        for h in 0..k.twin.len() {
+            if !k.live[h / 3] || done[h] || !k.is_border(h) { continue }
+            if !ringed && ends[k.tail(h)] == 2 { continue }
+            let run = Run { left: k.label[h / 3], right: k.label[k.twin[h] / 3], corners: [k.tail(h)] }
+            let x = h
+            loop {
+                done[x] = true
+                done[k.twin[x]] = true
+                let v = k.head(x)
+                run.corners.push(v)
+                if ends[v] != 2 || v == run.corners[0] { break }
+                x = ahead(x)
+                while !k.is_border(x) { x = ahead(k.twin[x]) }
+            }
+            out.push(run)
+        }
+    }
+    out
+}
+
+/// The faces around every corner.
+fn Sheet.around(k: Sheet) -> Vec<Vec<u64>> {
+    let out = Vec.filled<Vec<u64>>(k.at.len(), [])
+    for h in 0..k.twin.len() {
+        if !k.live[h / 3] { continue }
+        let v = k.tail(h)
+        if !out[v].contains(k.label[h / 3]) { out[v].push(k.label[h / 3]) }
+    }
+    out
+}
