@@ -16,8 +16,8 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 ## Layer Blueprint
 
 ### Layer 0 — Exact Math & Solvers (`pkg/math`, `bw.math`)
-- **Scope:** `Vec2`, `Vec3`, `Mat3`, `Mat4`, `Aabb`, adaptive exact predicates (`orient2d`, `orient3d`, expansion arithmetic via hardware FMA), dense Gaussian elimination with partial pivoting, symmetric positive-definite Conjugate Gradient (PCG).
-- **Next:** `Quat`, dual numbers (forward-mode autodiff), `incircle`/`insphere`, CSR sparse matrix + incomplete Cholesky preconditioner.
+- **Scope:** `Vec2`, `Vec3`, `Mat3`, `Mat4`, `Aabb`, adaptive exact predicates (`orient2d`, `orient3d`, expansion arithmetic via hardware FMA), dense Gaussian elimination with partial pivoting, symmetric positive-definite Conjugate Gradient (PCG), sparse symmetric matrices and eigenvectors of small ones.
+- **Next:** `Quat`, dual numbers (forward-mode autodiff), `incircle`/`insphere`, incomplete Cholesky preconditioner.
 - **Oracle:** Exact expansion identities on nearly-collinear/coplanar perturbations (`1e-15` offsets), linear solver residual `||Ax - b|| < 1e-11`, `Mat3 * Mat3.inv() == I`.
 
 ### Layer 1 — Analytic & NURBS Curves/Surfaces (`pkg/solid`, `pkg/step`)
@@ -57,8 +57,10 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### Layer 6 — Physics & Structural FEA (`pkg/fea`, `bw.fea`)
 - **Scope (v0 implemented):** Prefab engineering material library (PLA, PETG-CF, PA12-SLS, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V); multi-element Euler-Bernoulli beam FEM solver (`solve_cantilever_fem`) with global stiffness assembly, Dirichlet BCs, deflection, bending moment, peak bending stress, and safety factor; Roark's analytical verifier; mass, centre and inertia of any solid; beam sections measured on the solid.
-- **Next:** Watertight surface → Delaunay tetrahedral mesher, 3D linear-elastic 4-node/10-node tetrahedral FEM (Von Mises stress, principal stresses, modal frequencies, steady-state thermal).
-- **Oracle:** **Roark's & NAFEMS benchmarks** (cantilever beam tip deflection & root stress `< 1e-9` for beam FEM, `< 2%` for 3D tet FEM vs. NAFEMS LE1/LE10).
+- **3D stress (implemented):** `solve_stress` takes a `TetMesh`, with supports and loads by face name, and returns displacement, stress, reactions and largest values. Four or ten nodes per tetrahedron. It refuses a bad mesh and a part that can still move.
+- **Limits:** straight-edged tetrahedra, so round faces are flats. One even material, small displacements, no contact. At a sharp inner corner the peak grows with a finer mesh and the safety factor means little.
+- **Next:** curved tetrahedra, modal frequencies, steady-state thermal.
+- **Oracle:** **Roark's & NAFEMS benchmarks** (cantilever beam tip deflection & root stress `< 1e-9` for beam FEM, `< 2%` for 3D tet FEM vs. NAFEMS LE1/LE10). The LE10 result depends on how the mesh is graded: the test's mesh is within 1 %, others tried were still 2 to 3 % off at 34,000 unknowns.
 
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.

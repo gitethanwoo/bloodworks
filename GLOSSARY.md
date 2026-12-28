@@ -32,6 +32,11 @@
 - `Inertia` — Tensor entries in g·mm², the mixed ones with the minus sign
 - `BeamSection` — Area, second moment and furthest fibre of a cut through a beam
 - `TetMesh` — A solid filled with tetrahedra: what the mesher makes and the stress solver takes
+- `StressStudy` — What `solve_stress` is asked: a material, `Support`s and `Load`s on named faces, and the element `Order`
+- `StressResult` — Displacement, `Stress` and reactions at every node, with each largest value as a `Peak`
+- `Stress` — The six pulls and shears at a point; `Principal` has the three without shear
+- `Sparse` — Symmetric matrix that stores only what is not zero
+- `Eigen` — Eigenvalues and eigenvectors of a small symmetric matrix
 - `TopologyReport` — Corners, edges and faces of a `Brep`, and whether they close up; belongs to `bw`
 - `CantileverFemResult` — Multi-element Euler-Bernoulli FEM result cross-checked against Roark's beam theory
 

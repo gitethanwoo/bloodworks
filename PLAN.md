@@ -71,10 +71,10 @@ app/<next> (robotic actuator & hardware benchmarks)
 - [ ] **Exact mass properties & inertia tensor** on `bw.solid.Solid` (verified against SolidWorks mass properties `< 1e-5` on complex curved/hollow sconce parts).
 - [ ] **Watertight surface → 3D tetrahedral mesher** (constrained Delaunay / advancing-front tet mesh with quality/aspect-ratio guards, pure Blood `caps: []`).
 - [ ] **Sparse linear algebra (`bw.math`):** CSR sparse matrix storage + Jacobi / Incomplete Cholesky Preconditioned Conjugate Gradient (`PCG`) + sparse Cholesky for fast 10k–100k DOF solves.
-- [ ] **3D linear-elastic FEM solver (`bw.fea`):**
-  - [ ] 4-node (TET4) and 10-node quadratic (TET10) tetrahedral elements (essential to avoid shear locking in bending).
-  - [ ] Boundary conditions specified via **semantic surface selectors** (`Surface.name` — e.g. fixed on `"bracket.web_back"`, bearing/distributed load on `"bracket.flange_top"`).
-  - [ ] Outputs: nodal displacements, Cauchy stress tensor, Von Mises equivalent stress, principal stresses, safety factor, peak stress coordinates.
+- [x] **3D linear-elastic FEM solver (`bw.fea`):**
+  - [x] 4-node (TET4) and 10-node quadratic (TET10) tetrahedral elements (essential to avoid shear locking in bending).
+  - [x] Boundary conditions specified via **semantic surface selectors** (`Surface.name` — e.g. fixed on `"bracket.web_back"`, bearing/distributed load on `"bracket.flange_top"`).
+  - [x] Outputs: nodal displacements, Cauchy stress tensor, Von Mises equivalent stress, principal stresses, safety factor, peak stress coordinates.
 - [ ] **Stress heatmap overlay** in `bw.solid/draw/render.blood` (headless PNG diagnostic output for agents & humans).
 
 **Exit Gate (Objective Physics Oracles):**
