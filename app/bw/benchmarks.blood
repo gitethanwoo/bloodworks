@@ -1,0 +1,121 @@
+/// Published verification cases, solved from the boundary conditions on every run.
+namespace bw
+
+fn benchmark_spec() -> CommandSpec {
+    CommandSpec {
+        name: "fea-test", usage: "bw fea-test [--json]"
+        about: "Compare heat transfer, thermal stress and free vibration with published reference cases on two meshes."
+        flags: [JSON_FLAG], examples: ["bw fea-test", "bw fea-test --json"]
+        exits: "0 passed, 1 outside a limit, 2 called wrongly, 3 solver failure"
+    }
+}
+
+@derive(std.Json)
+struct Comparison {
+    quantity: str
+    unit: str
+    reference: f64
+    coarse: f64
+    fine: f64
+    error_percent: f64
+    limit_percent: f64
+    passed: bool
+}
+
+priv fn comparison(move quantity: str, move unit: str, reference: f64, coarse: f64, fine: f64, limit: f64) -> Comparison {
+    let error = (fine / reference - 1.0).abs() * 100.0
+    Comparison { quantity, unit, reference, coarse, fine, error_percent: error, limit_percent: limit, passed: error <= limit }
+}
+
+/// NAFEMS T4. A 20 mm slice with insulated ends, sampled through the thickness at (600, 200) mm.
+priv fn plate_temperature(n: u64) -> f64 fails { bw.fea.StressError } {
+    let mesh = bw.tet.TetMesh.block(bw.solid.v3(600.0, 1000.0, 20.0), (3*n, 5*n, 1))
+    let r = bw.fea.solve_heat(mesh, bw.fea.HeatStudy { conductivity_w_m_k: 52.0, boundaries: [
+        .Temperature { face: "front", celsius: 100.0 },
+        .Convection { face: "right", h_w_m2_k: 750.0, ambient_c: 0.0 },
+        .Convection { face: "rear", h_w_m2_k: 750.0, ambient_c: 0.0 }
+    ] })?
+    let values = [r.temperature_c[i] for i in 0..mesh.nodes.len() if (mesh.nodes[i].x - 600.0).abs() < 1e-9 && (mesh.nodes[i].y - 200.0).abs() < 1e-9]
+    if values.len() != 2 { fail bw.fea.StressError.BadMesh { message: "NAFEMS probe missing" } }
+    0.5 * (values[0] + values[1])
+}
+
+/// Nowacki, plane strain. Use an evenly spaced radial mesh and solve the heat equation before applying expansion.
+/// Read hoop and axial stress at the bore on the x axis. Integrate the supplied power over the quarter bore.
+priv fn hot_cylinder(n: u64) -> (f64, f64, f64) fails { bw.fea.StressError } {
+    let mesh = bw.tet.TetMesh.block(bw.solid.v3(1000.0, std.f64.HALF_PI, 100.0), (n, 3*n, 1))
+    for p in mut mesh.nodes {
+        let r = 1000.0 + p.x
+        p = bw.solid.v3(r*p.y.cos(), r*p.y.sin(), p.z)
+    }
+    let heat = bw.fea.solve_heat(mesh, bw.fea.HeatStudy { conductivity_w_m_k: 4.2, boundaries: [
+        .Temperature { face: "left", celsius: 100.0 }, .Temperature { face: "right", celsius: 0.0 }
+    ] })?
+    let power: f64 = 0.0
+    for i in 0..mesh.nodes.len() {
+        let p = mesh.nodes[i]
+        if (p.x*p.x + p.y*p.y - 1e6).abs() < 1e-6 { power += heat.supplied_w[i] }
+    }
+    let (k, g) = (48000.0f64, 28000.0f64)
+    let material = bw.fea.Material {
+        name: "Nowacki", youngs_modulus_mpa: 9.0*k*g/(3.0*k+g), poisson_ratio: (3.0*k-2.0*g)/(6.0*k+2.0*g)
+        density_kg_m3: 2000.0, ..bw.fea.Material.steel_304()
+    }
+    let r = bw.fea.solve_stress(mesh, bw.fea.StressStudy {
+        material, loads: [], thermal: .Some(bw.fea.Thermal { expansion_per_k: 5.4e-6, reference_c: 0.0, temperature_c: heat.temperature_c })
+        supports: [
+            .Along { face: "front", direction: bw.solid.V3.Y }, .Along { face: "rear", direction: bw.solid.V3.X },
+            .Along { face: "base", direction: bw.solid.V3.Z }, .Along { face: "top", direction: bw.solid.V3.Z }
+        ]
+    })?
+    (power, r.stress[0].yy, r.stress[0].zz)
+}
+
+/// Bleyer's clamped cantilever, SI inputs converted to mm and MPa.
+priv fn bending_modes(n: u64) -> (f64, f64) fails { bw.fea.StressError } {
+    let mesh = bw.tet.TetMesh.block(bw.solid.v3(20000.0, 500.0, 1000.0), (n, n / 16, n / 16))
+    let material = bw.fea.Material { youngs_modulus_mpa: 0.1, density_kg_m3: 0.001, poisson_ratio: 0.0, ..bw.fea.Material.steel_304() }
+    let r = bw.fea.solve_modes(mesh, bw.fea.ModalStudy { material, supports: [.Fixed { face: "left" }], count: 2 })?
+    (r.modes[0].frequency_hz, r.modes[1].frequency_hz)
+}
+
+priv fn references() -> Vec<Comparison> fails { bw.fea.StressError } {
+    let a = hot_cylinder(8)?
+    let b = hot_cylinder(16)?
+    let d = 2.0f64.ln()
+    let power = std.f64.HALF_PI * 0.1 * 4.2 * 100.0 / d
+    // Analytical bore solution with G = 28000 MPa, K = 48000 MPa.
+    let scale = -3.0f64 * 48000.0 * 5.4e-6 * 28000.0 * 100.0 / (48000.0 + 4.0 * 28000.0 / 3.0)
+    let nu = 88.0f64 / 344.0
+    let hoop = scale * (1.0 - 1.0/d + 5.0/3.0)
+    let axial = scale * (2.0 - nu/d + 2.0*nu/3.0)
+    let c = bending_modes(16)?
+    let f = bending_modes(32)?
+    [
+        comparison("NAFEMS T4 probe", "degC", 18.25, plate_temperature(10)?, plate_temperature(20)?, 0.1)
+        comparison("Quarter cylinder heat input", "W", power, a.0, b.0, 0.1)
+        comparison("Nowacki bore hoop stress", "MPa", hoop, a.1, b.1, 0.5)
+        comparison("Nowacki bore axial stress", "MPa", axial, a.2, b.2, 0.1)
+        comparison("Cantilever weak-axis bending", "Hz", 2.01925, c.0, f.0, 0.5)
+        comparison("Cantilever strong-axis bending", "Hz", 4.03850, c.1, f.1, 0.5)
+    ]
+}
+
+fn benchmark_command(words: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CommandError, std.sys.IoError } {
+    let c = benchmark_spec()
+    let args = c.read(words)?
+    let _ = args.operands_of(c, 0)?
+    let rows = references() catch { e => fail CommandError { message: "$e", next: "run the bw.fea tests to isolate the failed solve", exit: NOT_ALL_CHECKED } }
+    if args.has("--json") {
+        std.sys.Stdio.write_out("${std.json.encode(rows)}\n")?
+    } else {
+        std.sys.Stdio.write_out("      Quantity                            Coarse      Fine        Reference    Error     Limit\n")?
+        for r in rows {
+            let verdict = if r.passed { "pass" } else { "FAIL" }
+            let label = bw.report.column("${r.quantity} (${r.unit})", 36)
+            let values = std.text.join([bw.report.column(bw.report.fixed(x, 5), 12) for x in [r.coarse, r.fine, r.reference]], "")
+            std.sys.Stdio.write_out("$verdict  $label$values ${bw.report.fixed(r.error_percent, 3)}%    ${bw.report.fixed(r.limit_percent, 2)}%\n")?
+        }
+    }
+    if rows.any({ r => !r.passed }) { FOUND_FAULTS } else { 0 }
+}

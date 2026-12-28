@@ -66,6 +66,10 @@ blood build bw.main -o ./target/bw
 ./target/bw catalog "M4 screw"
 ```
 
+### Heat, thermal stress and vibration
+
+Run `./target/bw fea-test` (or add `--json`) for two mesh levels and the reference errors. Use [steady heat conduction](docs/heat.md) to calculate a temperature field, [thermal expansion](docs/thermal.md) to combine it with mechanical loads, and [modal analysis](docs/vibration.md) to find natural frequencies and mode shapes of a supported solid.
+
 ### Air and water
 
 Use `duct` for the volume flow through a straight passage, `channel` for flow between plates and `cavity` for recirculation under a moving lid. These models assume steady laminar flow at constant temperature. The [reference cases](docs/flow-references.md) cover analytical solutions, published cavity velocities, units and limits.
