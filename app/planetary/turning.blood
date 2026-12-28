@@ -1,0 +1,230 @@
+/// The full turn of the carrier: the gaps between all parts that move against each other, and the play of every mesh.
+namespace planetary
+
+/// The parts of one body that are alike, such as its three nuts, as one solid of several shells.
+pub struct Batch { pub name: str, pub body: Body, pub solid: bw.solid.Solid }
+
+/// "lid screw 3" is a "lid screw". The planets keep their number, because they are bodies of their own.
+fn Piece.sort_name(q: Piece) -> str {
+    if q.body is .Planet { .. } { return q.name.clone() }
+    let end = q.name.len()
+    while end > 0 && ((q.name.byte(end - 1) >= '0' && q.name.byte(end - 1) <= '9') || q.name.byte(end - 1) == ' ') { end -= 1 }
+    q.name[0..end].clone()
+}
+
+/// Lays the parts that are alike together. They stand apart from each other, so the result is as sound as they are.
+pub fn Stage.batches(s: Stage) -> Vec<Batch> {
+    laid_together([q.sort_name() for q in s.pieces], [q.body for q in s.pieces], [q.solid.clone() for q in s.pieces])
+}
+
+/// One solid for each name, of all solids that have it.
+fn laid_together(names: Vec<str>, bodies: Vec<Body>, solids: Vec<bw.solid.Solid>) -> Vec<Batch> {
+    let out: Vec<Batch> = []
+    for n in 0..names.len() {
+        let (name, part) = (names[n].clone(), solids[n].clone())
+        let at: Option<u64> = .None
+        for i in 0..out.len() { if out[i].name == name { at = .Some(i) } }
+        let .Some(i) = at else {
+            out.push(Batch { name, body: bodies[n], solid: part })
+            continue
+        }
+        let (verts, faces) = (out[i].solid.verts.len(), out[i].solid.faces.len())
+        for v in part.verts { out[i].solid.verts.push(v) }
+        for t in part.tris { out[i].solid.tris.push(bw.solid.Tri { a: t.a + verts, b: t.b + verts, c: t.c + verts }) }
+        for f in part.face { out[i].solid.face.push(f + faces) }
+        for f in part.faces { out[i].solid.faces.push(f.clone()) }
+    }
+    out
+}
+
+/// Pairs that touch or overlap on purpose while they turn, with the reason. A bearing is one solid here, so the part on its inner ring
+/// turns against it; in truth the balls do. What such a fit measures is checked at rest.
+pub fn turning_fit(a: str, b: str) -> Option<str> {
+    let ring = "inner ring, which turns with it"
+    for (x, y) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+        if x == "low main bearing" && y == "low plate" { return .Some(ring) }
+        if x == "high main bearing" && y == "high plate" { return .Some(ring) }
+        if (x == "low sun bearing" || x == "high sun bearing") && y == "sun" { return .Some(ring) }
+        if x.starts_with("planet") && x.contains(" bearing ") && (y == "axle" || y == "low bush" || y == "high bush") { return .Some(ring) }
+    }
+    .None
+}
+
+/// The least gap of one pair over all stretches of the turn.
+pub struct TurnPair {
+    pub a: str
+    pub b: str
+    pub mesh: bool
+    /// More than this much apart all the way, when no gap is given.
+    pub near: f64
+    pub gap: Option<bw.kin.PairGap>
+    /// The least floor of all stretches, and whether every stretch was settled.
+    pub floor: f64
+    pub settled: bool
+    pub fault: str
+}
+
+@derive(Copy)
+struct TurnJob { a: u64, b: u64, from: f64, to: f64, pair: u64 }
+
+struct TurnAnswer { pair: u64, gap: Option<bw.kin.PairGap>, fault: str }
+
+/// Carrier degrees after which the teeth of all gears stand to each other as before: one tooth of the ring. The sun turns against the carrier
+/// by ring / sun as much, which is one tooth of its own.
+pub fn Stage.tooth_cycle(s: Stage) -> f64 { 360.0 / s.layout.ring.teeth.to_f64() }
+
+fn is_wheel(name: str) -> bool { name.starts_with("planet") && !name.contains("bearing") }
+
+fn is_mesh(a: str, b: str) -> bool {
+    (is_wheel(a) && (b == "sun" || b == "housing")) || (is_wheel(b) && (a == "sun" || a == "housing"))
+}
+
+/// Drives the carrier from `from` to `to` degrees. The meshes are followed tooth by tooth, all other pairs in one go, and everything runs at
+/// the same time.
+pub fn Stage.turned(s: Stage, from: f64, to: f64) -> Vec<TurnPair> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let batches = s.batches()
+    let (pairs, jobs): (Vec<TurnPair>, Vec<TurnJob>) = ([], [])
+    let step = s.tooth_cycle()
+    for i in 0..batches.len() {
+        for k in (i + 1)..batches.len() {
+            let (a, b) = (batches[i].name.clone(), batches[k].name.clone())
+            if batches[i].body == batches[k].body || turning_fit(a, b).is_some() { continue }
+            let mesh = is_mesh(a, b)
+            let pair = pairs.len()
+            pairs.push(TurnPair { a, b, mesh, near: 2.0, gap: .None, floor: 2.0, settled: true, fault: "" })
+            let cuts: u64 = if mesh { ((to - from) / step - 1e-6).ceil().to_u64() } else { 1 }
+            for c in 0..cuts {
+                let (at, next) = (c.to_f64() / cuts.to_f64(), (c + 1).to_f64() / cuts.to_f64())
+                jobs.push(TurnJob { a: i, b: k, from: from + (to - from) * at, to: from + (to - from) * next, pair })
+            }
+        }
+    }
+    // The long ones first, so that none is left alone at the end.
+    jobs.sort_by { p, q => if pairs[q.pair].mesh == pairs[p.pair].mesh { p.pair.cmp(q.pair) } else if pairs[p.pair].mesh { .Less } else { .Greater } }
+    let linkage = s.linkage()?
+    let answers = std.tasks.par_map_dynamic(jobs, 1) { job => sweep_job(linkage, batches, job) }
+    for x in answers {
+        if !x.fault.is_empty() && pairs[x.pair].fault.is_empty() { pairs[x.pair].fault = x.fault.clone() }
+        let .Some(g) = x.gap.clone() else { continue }
+        pairs[x.pair].floor = pairs[x.pair].floor.min(g.floor)
+        if !g.settled { pairs[x.pair].settled = false }
+        let better = if pairs[x.pair].gap is .Some(old) { g.gap - g.depth < old.gap - old.depth } else { true }
+        if better { pairs[x.pair].gap = .Some(g) }
+    }
+    pairs
+}
+
+fn sweep_job(linkage: bw.kin.Assembly, batches: Vec<Batch>, job: TurnJob) -> TurnAnswer needs { std.tasks.Tasks } {
+    try {
+        let g = bw.solid.Group.new()
+        g.add(batches[job.a].body.name(), batches[job.a].solid)?
+        g.add(batches[job.b].body.name(), batches[job.b].solid)?
+        let r = linkage.sweep(g, DRIVE, job.from, job.to)?
+        TurnAnswer { pair: job.pair, gap: r.pair(batches[job.a].body.name(), batches[job.b].body.name()), fault: "" }
+    } catch {
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => TurnAnswer { pair: job.pair, gap: .None, fault: message }
+        bw.solid.Error.Empty => TurnAnswer { pair: job.pair, gap: .None, fault: "nothing is left" }
+        e => TurnAnswer { pair: job.pair, gap: .None, fault: "$e" }
+    }
+}
+
+/// The play of one mesh at one place of the carrier, as mm along the pitch circles, from stop to stop.
+pub struct MeshPlay { pub mesh: str, pub at: f64, pub play: Option<f64>, pub fault: str }
+
+@derive(Copy)
+struct PlayJob { k: u64, ring: bool, at: f64 }
+
+/// Turns one gear of each mesh against the other, held, until it touches on either side, at `count` places over one tooth cycle.
+pub fn Stage.plays(s: Stage, count: u64) -> Vec<MeshPlay> needs { std.tasks.Tasks } {
+    let jobs: Vec<PlayJob> = []
+    for k in 0..s.params.planets {
+        for ring in [false, true] {
+            for i in 0..count { jobs.push(PlayJob { k, ring, at: s.tooth_cycle() * i.to_f64() / count.to_f64() }) }
+        }
+    }
+    std.tasks.par_map_dynamic(jobs, 1) { job => s.play(job) }
+}
+
+fn Stage.play(s: Stage, job: PlayJob) -> MeshPlay needs { std.tasks.Tasks } {
+    let n = job.k + 1
+    let mesh = if job.ring { "planet $n to ring" } else { "sun to planet $n" }
+    try {
+        let t = s.standing(job.at)?
+        let g = bw.solid.Group.new()
+        let (wheel, other) = (s.find("planet $n")?, s.find(if job.ring { "housing" } else { "sun" })?)
+        g.add("planet $n", s.pieces[wheel].solid)?
+        g.add(if job.ring { "frame" } else { "sun" }, s.pieces[other].solid)?
+        let (part, about, radius) = if job.ring { ("planet $n", "planet $n: seat wall", s.layout.planet.pitch_diameter()?) } else { ("sun", "sun: input journal", s.layout.sun.pitch_diameter()?) }
+        let r = t.assembly.turn_play(g, part, about, most: 20.0)?
+        let play: Option<f64> = if r.total() is .Some(d) { .Some(d * PI / 180.0 * radius * 0.5) } else { .None }
+        MeshPlay { mesh, at: job.at, play, fault: "" }
+    } catch {
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => MeshPlay { mesh, at: job.at, play: .None, fault: message }
+        bw.solid.Error.Empty => MeshPlay { mesh, at: job.at, play: .None, fault: "nothing is left" }
+        e => MeshPlay { mesh, at: job.at, play: .None, fault: "$e" }
+    }
+}
+
+/// The play window of the plan, mm along the pitch circles.
+const PLAY: (f64, f64) = (0.08, 0.20)
+
+/// The two kinds of mesh by formula: do the teeth run together, and with how much play?
+pub fn Report.check_gears(mut r: Report, s: Stage) fails { bw.solid.Error } {
+    let l = s.layout.clone()
+    for (name, a, b) in [("sun and planet", l.sun.clone(), l.planet.clone()), ("planet and ring", l.planet.clone(), l.ring.clone())] {
+        let m = a.meshing(b, .Some(l.reach))?
+        r.note(Finding { check: "gears", what: "$name run together", measured: if m.runs() { "yes" } else { std.text.join(m.faults, "; ") }, limit: "yes", passed: m.runs() })
+        r.between("gears", "$name, play by formula", m.backlash, PLAY.0, PLAY.1)
+        r.at_least("gears", "$name, teeth that carry at once on average", m.contact_ratio, 1.2, 2)
+    }
+}
+
+/// The turn, driven from 0 degrees. The plan asks for 360, and less does not pass.
+pub fn Report.check_turn(mut r: Report, s: Stage, degrees: f64) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    r.at_least("turn", "degrees through which the carrier was turned", degrees, 360.0, 0)
+    let angle = (20.0f64 * PI / 180.0).cos()
+    let (clear, near): (u64, u64) = (0, 0)
+    let pairs = s.turned(-180.0, degrees - 180.0)?
+    for p in pairs {
+        let what = "${p.a} and ${p.b}"
+        if !p.fault.is_empty() {
+            r.note(Finding { check: "turn", what: what.clone(), measured: p.fault.clone(), limit: "measured", passed: false })
+            continue
+        }
+        let .Some(g) = p.gap else {
+            clear += 1
+            continue
+        }
+        if g.depth > 0.0 || p.floor <= 0.0 {
+            r.note(Finding { check: "turn", what: what.clone(), measured: g.text(DRIVE), limit: "never touch", passed: false })
+            continue
+        }
+        // The gears are driven with their teeth in the middle of the gaps, so the play is twice the gap across the flank.
+        if p.mesh {
+            r.between("turn", "$what, least play (gap ${fixed(g.gap, 4)} at ${fixed(g.position, 1)} degrees)", 2.0 * g.gap / angle, PLAY.0, PLAY.1)
+            r.at_least("turn", "$what, least play that is proven between the places looked at", 2.0 * p.floor / angle, PLAY.0)
+        } else {
+            near += 1
+            r.at_least("turn", "$what, least gap", g.gap, 0.3)
+        }
+    }
+    r.note(Finding { check: "turn", what: "pairs that never come within 2 mm", measured: "$clear of ${pairs.len()}", limit: "no limit", passed: true })
+    r.notes.push("turn: bearings are one solid each, so the part on an inner ring turns against it here. Those pairs are left out of the turn and measured at rest: they are the press and slip fits.")
+    r.notes.push("turn: relative to the carrier the ring moves by one tooth in ${fixed(s.tooth_cycle(), 2)} degrees, and the sun by one tooth of its own in the same time, so the gaps of a mesh repeat after that. The full turn is measured all the same, because facets need not repeat.")
+}
+
+/// The play measured by turning one gear until it touches, at places over one tooth cycle.
+pub fn Report.check_play(mut r: Report, s: Stage) needs { std.tasks.Tasks } {
+    let seen: Vec<(str, f64, f64)> = []
+    for p in s.plays(6) {
+        let .Some(play) = p.play else {
+            r.note(Finding { check: "play", what: "${p.mesh} at ${fixed(p.at, 1)} degrees", measured: if p.fault.is_empty() { "turns freely" } else { p.fault.clone() }, limit: "stops on both sides", passed: false })
+            continue
+        }
+        if seen.find_index({ q => q.0 == p.mesh }) is .Some(i) { seen[i] = (p.mesh.clone(), seen[i].1.min(play), seen[i].2.max(play)) } else { seen.push((p.mesh.clone(), play, play)) }
+    }
+    for (mesh, least, most) in seen {
+        r.between("play", "$mesh, least play from stop to stop", least, PLAY.0, PLAY.1)
+        r.between("play", "$mesh, most play from stop to stop", most, PLAY.0, PLAY.1)
+    }
+}
