@@ -1,0 +1,306 @@
+/// Parts put together by mates: say which surfaces belong together, and `solve` finds where every part stands.
+///
+/// A mate names a surface as "part: surface", with the surface names of the solids. Lengths in mm, angles in degrees. Every
+/// part starts at its `pose`, or where it was built, and moves no further than the mates ask. At least one part should be `fixed`.
+/// A mistake is reported by `solve`, and only the first one.
+///
+///     let a = Assembly.new()
+///     a.part("frame", frame, fixed: true)
+///     a.part("pin", pin)
+///     a.concentric("pin: pin side", "frame: plate bore")
+///     a.coincident("pin: pin base", "frame: plate top")
+///     let done = a.solve()?
+///     let placed = done.pose("pin")?.place(pin)?
+namespace bw.kin
+
+pub struct Assembly {
+    priv parts: Vec<Piece>
+    priv mates: Vec<Mate>
+    priv names: Vec<str>
+    priv fault: str
+}
+
+/// `middle` is the middle of the part's box, and `reach` how far the box goes from there.
+priv struct Piece { name: str, fixed: bool, pose: Pose, sides: Vec<Side>, middle: bw.solid.V3, reach: f64 }
+
+priv struct Side { name: str, shape: Shape }
+
+/// What a mate can use of a surface, in the coordinates of the part. `at` is the place nearest to the middle of the part.
+@derive(Copy)
+priv enum Shape {
+    Plane { at: bw.solid.V3, way: bw.solid.V3 }
+    Axis { at: bw.solid.V3, way: bw.solid.V3 }
+    Point { at: bw.solid.V3 }
+    Free
+}
+
+/// The surfaces of two parts and what holds between them. `about` is the axis for a turn that has a direction.
+priv struct Mate { a: u64, b: u64, one: Shape, two: Shape, about: Option<(u64, bw.solid.V3)>, bonds: Vec<Bond> }
+
+/// One simple relation from surface one (at p, direction u) to surface two (at q, direction v).
+@derive(Copy)
+priv enum Bond {
+    /// v = u times `sense`, which is 1 or -1.
+    Along { sense: f64 }
+    /// v is square to u.
+    Square
+    /// q is `far` above the plane one.
+    Above { far: f64 }
+    /// q is on the axis one.
+    OnAxis
+    /// q is `far` from the axis one.
+    OffAxis { far: f64 }
+    /// q is at p.
+    Same
+    /// q is `far` from p.
+    Apart { far: f64 }
+    /// The angle between u and v in radians.
+    Angle { turn: f64 }
+    /// The angle from u to v in radians, counter-clockwise about the axis of the mate.
+    Turn { turn: f64 }
+}
+
+/// How two planes meet: face to face, or looking the same way, like two tops at one height.
+@derive(Copy, Eq)
+pub enum Facing { Against, Flush }
+
+/// How a part enters an assembly. `pose` is where it starts, near where it should end up.
+@derive(Copy)
+pub struct Assembly.Place { pub fixed: bool = false, pub pose: Pose = Pose.STILL }
+
+pub struct Assembly.Label { pub name: str = "" }
+
+pub struct Assembly.Planes { pub facing: Facing = .Against, pub name: str = "" }
+
+/// With `about`, an axis, the angle runs all the way round: from the first surface to the second, counter-clockwise when that axis
+/// points at you.
+pub struct Assembly.Angle { pub about: str = "", pub name: str = "" }
+
+pub fn Assembly.new() -> Assembly { Assembly { parts: [], mates: [], names: [], fault: "" } }
+
+/// Adds a part. The solid is only looked at: place it with the solved pose.
+pub fn Assembly.part(mut a: Assembly, name: str, solid: bw.solid.Solid, o: Assembly.Place = Assembly.Place {}) {
+    if !a.fault.is_empty() { return }
+    if name.is_empty() { return a.blame("a part needs a name") }
+    if name.contains(": ") { return a.blame("part \"$name\": a part's name cannot have a colon and a space in it, they come before the surface") }
+    if a.parts.any({ p => p.name == name }) { return a.blame("two parts are called \"$name\"") }
+    if solid.verts.is_empty() { return a.blame("part \"$name\": the solid is empty") }
+    let (lo, hi) = solid.mesh().bounds()
+    let middle = lo.add(hi).scale(0.5)
+    let sides: Vec<Side> = [Side { name: f.name.clone(), shape: shape_of(f.kind, middle) } for f in solid.faces]
+    let pose = Pose { turn: quat_unit(o.pose.turn), shift: o.pose.shift }
+    a.parts.push(Piece { name: name.clone(), fixed: o.fixed, pose, sides, middle, reach: hi.sub(lo).length() * 0.5 })
+}
+
+priv fn shape_of(kind: bw.solid.SurfaceKind, middle: bw.solid.V3) -> Shape {
+    match kind {
+        .Plane { normal, offset } => .Plane { at: middle.sub(normal.scale(middle.dot(normal) - offset)), way: normal }
+        .Cylinder { origin, axis, .. } => axis_of(origin, axis, middle)
+        .Cone { apex, axis, .. } => axis_of(apex, axis, middle)
+        .Torus { centre, spin, .. } => axis_of(centre, spin, middle)
+        .Sphere { centre, .. } => .Point { at: centre }
+        .Free => .Free
+    }
+}
+
+priv fn axis_of(at: bw.solid.V3, along: bw.solid.V3, middle: bw.solid.V3) -> Shape {
+    let way = along.unit()
+    .Axis { at: at.add(way.scale(middle.sub(at).dot(way))), way }
+}
+
+// --------------------------------------------------------------------------------------------------------------- mates
+
+/// Two planes in one: face to face unless `facing: .Flush`.
+pub fn Assembly.coincident(mut a: Assembly, one: str, two: str, o: Assembly.Planes = Assembly.Planes {}) {
+    let what = mate_title("coincident $one, $two", o.name)
+    let .Some(m) = a.pair(what, one, two) else { return }
+    if m.one is .Plane { .. } && m.two is .Plane { .. } { return a.mate(what, m, [.Along { sense: sense_of(o.facing) }, .Above { far: 0.0 }]) }
+    a.blame("$what: both must be flat; for round surfaces use concentric")
+}
+
+/// One axis for both: a pin in its hole, a cone on a rod. The parts keep the way round in which they start. With balls their centres
+/// come together, or the centre of the ball comes onto the axis.
+pub fn Assembly.concentric(mut a: Assembly, one: str, two: str, o: Assembly.Label = Assembly.Label {}) {
+    let what = mate_title("concentric $one, $two", o.name)
+    let .Some(m) = a.pair(what, one, two) else { return }
+    match (m.one, m.two) {
+        (.Axis { .. }, .Axis { .. }) => {
+            let sense = a.drawn_sense(m)
+            a.mate(what, m, [.Along { sense }, .OnAxis])
+        }
+        (.Point { .. }, .Point { .. }) => a.mate(what, m, [.Same])
+        (.Axis { .. }, .Point { .. }) => a.mate(what, m, [.OnAxis])
+        (.Point { .. }, .Axis { .. }) => a.mate(what, swapped(m), [.OnAxis])
+        _ => a.blame("$what: a flat surface has no axis; give round surfaces")
+    }
+}
+
+/// Between two planes: the gap between the faces, or with `facing: .Flush` how far the second stands above the first; less than 0 is
+/// the other way. Between a plane and an axis: how far the axis lies in front of the plane. Between two axes or the centres of
+/// balls: their distance. Planes and axes become parallel.
+pub fn Assembly.distance(mut a: Assembly, one: str, two: str, mm: f64, o: Assembly.Planes = Assembly.Planes {}) {
+    let what = mate_title("distance $one, $two = ${plain(mm)}", o.name)
+    let .Some(m) = a.pair(what, one, two) else { return }
+    if !is_length(mm) { return a.blame("$what: that is no usable distance in mm") }
+    let flat = (m.one is .Plane { .. }) || (m.two is .Plane { .. })
+    if !flat && !is_size(mm) { return a.blame("$what: the distance must be more than 0 mm; for none use concentric") }
+    match (m.one, m.two) {
+        (.Plane { .. }, .Plane { .. }) => a.mate(what, m, [.Along { sense: sense_of(o.facing) }, .Above { far: mm }])
+        (.Plane { .. }, .Axis { .. }) => a.mate(what, m, [.Square, .Above { far: mm }])
+        (.Axis { .. }, .Plane { .. }) => a.mate(what, swapped(m), [.Square, .Above { far: mm }])
+        (.Plane { .. }, _) => a.mate(what, m, [.Above { far: mm }])
+        (_, .Plane { .. }) => a.mate(what, swapped(m), [.Above { far: mm }])
+        (.Axis { .. }, .Axis { .. }) => {
+            let sense = a.drawn_sense(m)
+            a.mate(what, m, [.Along { sense }, .OffAxis { far: mm }])
+        }
+        (.Axis { .. }, _) => a.mate(what, m, [.OffAxis { far: mm }])
+        (_, .Axis { .. }) => a.mate(what, swapped(m), [.OffAxis { far: mm }])
+        _ => a.mate(what, m, [.Apart { far: mm }])
+    }
+}
+
+/// Planes or axes that run the same way. A plane and an axis are parallel when the axis lies along the plane.
+pub fn Assembly.parallel(mut a: Assembly, one: str, two: str, o: Assembly.Label = Assembly.Label {}) {
+    let what = mate_title("parallel $one, $two", o.name)
+    let .Some(m) = a.pair(what, one, two) else { return }
+    match (m.one, m.two) {
+        (.Plane { .. }, .Plane { .. }) | (.Axis { .. }, .Axis { .. }) => {
+            let sense = a.drawn_sense(m)
+            a.mate(what, m, [.Along { sense }])
+        }
+        (.Plane { .. }, .Axis { .. }) | (.Axis { .. }, .Plane { .. }) => a.mate(what, m, [.Square])
+        _ => a.blame("$what: a ball has no direction; give flat or round surfaces")
+    }
+}
+
+/// The angle between two directions: a plane counts by the way it faces, a round surface by its axis. More than 0 and less than 180
+/// degrees, or any angle with `about`, which a crank needs to go all the way round.
+pub fn Assembly.angle(mut a: Assembly, one: str, two: str, degrees: f64, o: Assembly.Angle = Assembly.Angle {}) {
+    let what = mate_title("angle $one, $two = ${plain(degrees)}", o.name)
+    let .Some(m) = a.pair(what, one, two) else { return }
+    if m.one.way().is_none() || m.two.way().is_none() { return a.blame("$what: a ball has no direction; give flat or round surfaces") }
+    let turn = degrees * (std.f64.PI / 180.0)
+    if !o.about.is_empty() {
+        let .Some((part, side)) = a.side(what, o.about) else { return }
+        let .Axis { way, .. } = side else { return a.blame("$what: about \"${o.about}\" must be a round surface, for its axis") }
+        if !(degrees.abs() <= 36000.0) { return a.blame("$what: that is no usable angle") }
+        m.about = .Some((part, way))
+        return a.mate(what, m, [.Turn { turn }])
+    }
+    if !(degrees > 0.0 && degrees < 180.0) {
+        return a.blame("$what: the angle must be more than 0 and less than 180 degrees; use parallel, or give about: an axis to turn round")
+    }
+    a.mate(what, m, [.Angle { turn }])
+}
+
+/// Gives a distance or angle mate a new size, to step a mechanism through its motion: start from `done.assembly()` and solve again.
+pub fn Assembly.set(mut a: Assembly, mate: str, size: f64) {
+    if !a.fault.is_empty() { return }
+    let .Some(i) = a.names.find_index({ n => n == mate }) else { return a.blame("set: there is no mate \"$mate\"; there are ${quoted(a.names)}") }
+    let turn = size * (std.f64.PI / 180.0)
+    let done = false
+    for b in mut a.mates[i].bonds {
+        match b {
+            .Above { .. } => { b = .Above { far: size } }
+            .OffAxis { .. } if is_size(size) => { b = .OffAxis { far: size } }
+            .Apart { .. } if is_size(size) => { b = .Apart { far: size } }
+            .Angle { .. } if size > 0.0 && size < 180.0 => { b = .Angle { turn } }
+            .Turn { .. } => { b = .Turn { turn } }
+            _ => { continue }
+        }
+        done = true
+    }
+    if !done || !is_length(size) { a.blame("set: \"$mate\" cannot have the size ${plain(size)}") }
+}
+
+// ------------------------------------------------------------------------------------------------------ names and faults
+
+priv fn Assembly.blame(mut a: Assembly, move message: str) {
+    if a.fault.is_empty() { a.fault = message }
+}
+
+priv fn mate_title(move plain: str, name: str) -> str { if name.is_empty() { plain } else { name.clone() } }
+
+priv fn sense_of(f: Facing) -> f64 { if f == .Against { -1.0 } else { 1.0 } }
+
+priv fn Shape.way(s: Shape) -> Option<bw.solid.V3> {
+    match s {
+        .Plane { way, .. } | .Axis { way, .. } => .Some(way)
+        _ => .None
+    }
+}
+
+priv fn swapped(m: Mate) -> Mate { Mate { a: m.b, b: m.a, one: m.two, two: m.one, about: m.about, bonds: [] } }
+
+/// 1 when the two directions run more or less the same way as the parts start, else -1.
+priv fn Assembly.drawn_sense(a: Assembly, m: Mate) -> f64 {
+    let u = a.parts[m.a].pose.direction(m.one.way() ?? bw.solid.V3.Z)
+    let v = a.parts[m.b].pose.direction(m.two.way() ?? bw.solid.V3.Z)
+    if u.dot(v) < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// Finds a surface by "part: surface".
+priv fn Assembly.side(mut a: Assembly, what: str, full: str) -> Option<(u64, Shape)> {
+    if !a.fault.is_empty() { return .None }
+    let cut = full.find(": ") ?? full.len()
+    if cut == full.len() {
+        a.blame("$what: name the surface as \"part: surface\", got \"$full\"")
+        return .None
+    }
+    let part: view str = full[..cut]
+    let side: view str = full[cut + 2..]
+    let .Some(i) = a.parts.find_index({ p => p.name == part }) else {
+        let known: Vec<str> = [p.name.clone() for p in a.parts]
+        a.blame(if known.is_empty() { "$what: there are no parts yet; start with part" } else { "$what: there is no part \"$part\"; there are ${quoted(known)}" })
+        return .None
+    }
+    let found: Option<Shape> = .None
+    for s in a.parts[i].sides {
+        if s.name != side { continue }
+        if found is .Some(before) {
+            if !same_shape(before, s.shape) {
+                a.fault = "$what: part \"$part\" has several surfaces called \"$side\"; give them names of their own"
+                return .None
+            }
+        }
+        found = .Some(s.shape)
+    }
+    let .Some(shape) = found else {
+        let known: Vec<str> = [s.name.clone() for s in a.parts[i].sides]
+        a.blame("$what: part \"$part\" has no surface \"$side\"; it has ${quoted(known)}")
+        return .None
+    }
+    if shape is .Free {
+        a.blame("$what: \"$side\" is a free form, without a plane, axis or centre to hold on to")
+        return .None
+    }
+    .Some((i, shape))
+}
+
+/// Pieces of one surface may come back under one name after a cut.
+priv fn same_shape(a: Shape, b: Shape) -> bool {
+    match (a, b) {
+        (.Plane { at: p, way: u }, .Plane { at: q, way: v }) => p.sub(q).length() < 1e-6 && u.sub(v).length() < 1e-9
+        (.Axis { at: p, way: u }, .Axis { at: q, way: v }) => p.sub(q).length() < 1e-6 && u.cross(v).length() < 1e-9
+        (.Point { at: p }, .Point { at: q }) => p.sub(q).length() < 1e-6
+        _ => false
+    }
+}
+
+priv fn Assembly.pair(mut a: Assembly, what: str, one: str, two: str) -> Option<Mate> {
+    let .Some((i, first)) = a.side(what, one) else { return .None }
+    let .Some((k, second)) = a.side(what, two) else { return .None }
+    if i == k {
+        a.blame("$what: both surfaces are on part \"${a.parts[i].name}\"; a mate joins two parts")
+        return .None
+    }
+    .Some(Mate { a: i, b: k, one: first, two: second, about: .None, bonds: [] })
+}
+
+priv fn Assembly.mate(mut a: Assembly, what: str, m: Mate, bonds: Vec<Bond>) {
+    if !a.fault.is_empty() { return }
+    if a.names.contains(what) { return a.blame("the mate \"$what\" is there twice; if both are meant, give one another name:") }
+    a.mates.push(Mate { a: m.a, b: m.b, one: m.one, two: m.two, about: m.about, bonds: bonds.clone() })
+    a.names.push(what.clone())
+}
