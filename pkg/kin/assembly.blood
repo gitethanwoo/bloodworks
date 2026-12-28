@@ -21,15 +21,23 @@ pub struct Assembly {
     priv gauges: Vec<Mate>
     priv gauge_names: Vec<str>
     priv limits: Vec<Limit>
+    /// The pairs that may touch, from `may_touch`.
+    priv leaves: Vec<Leave>
     priv fault: str
     /// The fault is a wish outside of a limit, and this says which.
     priv refusal: Option<Error>
 }
 
 /// `middle` is the middle of the part's box, and `reach` how far the box goes from there.
-priv struct Piece { name: str, fixed: bool, pose: Pose, sides: Vec<Side>, middle: bw.solid.V3, reach: f64 }
+///
+/// Parts that are fastened together are one body, and `body` is the number of its first part, for a part alone its own. The turn of a
+/// part is `twist` and then the turn of the body. `heart` is the middle of the body as this part sees it, and `room` how far the body
+/// goes from there.
+priv struct Piece { name: str, fixed: bool, pose: Pose, sides: Vec<Side>, middle: bw.solid.V3, reach: f64, body: u64, twist: Quat, heart: bw.solid.V3, room: f64 }
 
-priv struct Side { name: str, shape: Shape }
+/// `out` is 1 when the direction of a flat face points out of the metal and -1 when it points into it, as a cutter can leave it.
+/// 0 for what is not flat.
+priv struct Side { name: str, shape: Shape, out: f64 }
 
 /// What a mate can use of a surface, in the coordinates of the part. `at` is the place nearest to the middle of the part.
 @derive(Copy)
@@ -41,8 +49,9 @@ priv enum Shape {
 }
 
 /// The surfaces of two parts and what holds between them. `about` is the axis for a turn that has a direction. `marks` are
-/// directions square to the axes of both, one fixed to each part, from which gears and threads count their turns.
-priv struct Mate { a: u64, b: u64, one: Shape, two: Shape, about: Option<(u64, bw.solid.V3)>, bonds: Vec<Bond>, marks: Option<(bw.solid.V3, bw.solid.V3)> = .None }
+/// directions square to the axes of both, one fixed to each part, from which gears and threads count their turns. `face_a`
+/// and `face_b` are the surfaces by name. `turned`: `toward` has turned plane one round, so the face itself looks the other way.
+priv struct Mate { a: u64, b: u64, one: Shape, two: Shape, about: Option<(u64, bw.solid.V3)>, bonds: Vec<Bond>, marks: Option<(bw.solid.V3, bw.solid.V3)> = .None, face_a: str = "", face_b: str = "", turned: bool = false }
 
 /// One simple relation from surface one (at p, direction u) to surface two (at q, direction v).
 @derive(Copy)
@@ -76,19 +85,26 @@ priv enum Bond {
 @derive(Copy, Eq)
 pub enum Facing { Against, Flush }
 
+/// Which way a flat face counts as looking. `Drawn` is the way that its surface was drawn with: a face left by a cutter keeps the
+/// direction of the cutter and may look into the metal. `Metal` is out of the metal, whatever has made the face.
+@derive(Copy, Eq)
+pub enum Looks { Drawn, Metal }
+
 /// How a part enters an assembly. `pose` is where it starts, near where it should end up.
 @derive(Copy)
 pub struct Assembly.Place { pub fixed: bool = false, pub pose: Pose = Pose.STILL }
 
 pub struct Assembly.Label { pub name: str = "" }
 
-pub struct Assembly.Planes { pub facing: Facing = .Against, pub name: str = "" }
+/// `looks` says which way flat faces count as looking, for `facing` and for the distance. With `toward`, a direction in the coordinates
+/// of the part with the first plane, the distance is counted that way, whichever way the face looks: 30 with `toward: V3.Z` is 30 up.
+pub struct Assembly.Planes { pub facing: Facing = .Against, pub name: str = "", pub looks: Looks = .Drawn, pub toward: Option<bw.solid.V3> = .None }
 
 /// With `about`, an axis, the angle runs all the way round: from the first surface to the second, counter-clockwise when that axis
-/// points at you.
-pub struct Assembly.Angle { pub about: str = "", pub name: str = "" }
+/// points at you. `toward`, in the coordinates of the part with the axis, says which way the axis points.
+pub struct Assembly.Angle { pub about: str = "", pub name: str = "", pub looks: Looks = .Drawn, pub toward: Option<bw.solid.V3> = .None }
 
-pub fn Assembly.new() -> Assembly { Assembly { parts: [], mates: [], names: [], gauges: [], gauge_names: [], limits: [], fault: "", refusal: .None } }
+pub fn Assembly.new() -> Assembly { Assembly { parts: [], mates: [], names: [], gauges: [], gauge_names: [], limits: [], leaves: [], fault: "", refusal: .None } }
 
 /// Adds a part. The solid is only looked at: place it with the solved pose.
 pub fn Assembly.part(mut a: Assembly, name: str, solid: bw.solid.Solid, o: Assembly.Place = Assembly.Place {}) {
@@ -99,9 +115,11 @@ pub fn Assembly.part(mut a: Assembly, name: str, solid: bw.solid.Solid, o: Assem
     if solid.verts.is_empty() { return a.blame("part \"$name\": the solid is empty") }
     let (lo, hi) = solid.mesh().bounds()
     let middle = lo.add(hi).scale(0.5)
-    let sides: Vec<Side> = [Side { name: f.name.clone(), shape: shape_of(f.kind, middle) } for f in solid.faces]
+    let outs = metal_sides(solid)
+    let sides: Vec<Side> = [Side { name: solid.faces[i].name.clone(), shape: shape_of(solid.faces[i].kind, middle), out: outs[i] } for i in 0..solid.faces.len()]
     let pose = Pose { turn: quat_unit(o.pose.turn), shift: o.pose.shift }
-    a.parts.push(Piece { name: name.clone(), fixed: o.fixed, pose, sides, middle, reach: hi.sub(lo).length() * 0.5 })
+    let reach = hi.sub(lo).length() * 0.5
+    a.parts.push(Piece { name: name.clone(), fixed: o.fixed, pose, sides, middle, reach, body: a.parts.len(), twist: Pose.STILL.turn, heart: middle, room: reach })
 }
 
 priv fn shape_of(kind: bw.solid.SurfaceKind, middle: bw.solid.V3) -> Shape {
@@ -126,7 +144,8 @@ priv fn axis_of(at: bw.solid.V3, along: bw.solid.V3, middle: bw.solid.V3) -> Sha
 pub fn Assembly.coincident(mut a: Assembly, one: str, two: str, o: Assembly.Planes = Assembly.Planes {}) {
     let what = mate_title("coincident $one, $two", o.name)
     let .Some(m) = a.pair(what, one, two) else { return }
-    if m.one is .Plane { .. } && m.two is .Plane { .. } { return a.mate(what, m, [.Along { sense: sense_of(o.facing) }, .Above { far: 0.0 }]) }
+    let sense = directed(mut a, what, mut m, o) * sense_of(o.facing)
+    if m.one is .Plane { .. } && m.two is .Plane { .. } { return a.mate(what, m, [.Along { sense }, .Above { far: 0.0 }]) }
     a.blame("$what: both must be flat; for round surfaces use concentric")
 }
 
@@ -147,17 +166,19 @@ pub fn Assembly.concentric(mut a: Assembly, one: str, two: str, o: Assembly.Labe
     }
 }
 
-/// Between two planes: the gap between the faces, or with `facing: .Flush` how far the second stands above the first; less than 0 is
-/// the other way. Between a plane and an axis: how far the axis lies in front of the plane. Between two axes or the centres of
-/// balls: their distance. Planes and axes become parallel.
+/// Between two planes: how far the second lies in front of the first, whichever way that one looks; less than 0 is behind it. So 30 from
+/// a base that looks down is 30 below. `toward:` says it in a direction instead, and `ways` tells afterwards how it was taken. Between a
+/// plane and an axis: how far the axis lies in front of the plane. Between two axes or the centres of balls: their distance. Planes and
+/// axes become parallel.
 pub fn Assembly.distance(mut a: Assembly, one: str, two: str, mm: f64, o: Assembly.Planes = Assembly.Planes {}) {
     let what = mate_title("distance $one, $two = ${plain(mm)}", o.name)
     let .Some(m) = a.pair(what, one, two) else { return }
     if !is_length(mm) { return a.blame("$what: that is no usable distance in mm") }
     let flat = (m.one is .Plane { .. }) || (m.two is .Plane { .. })
     if !flat && !is_size(mm) { return a.blame("$what: the distance must be more than 0 mm; for none use concentric") }
+    let sense = directed(mut a, what, mut m, o) * sense_of(o.facing)
     match (m.one, m.two) {
-        (.Plane { .. }, .Plane { .. }) => a.mate(what, m, [.Along { sense: sense_of(o.facing) }, .Above { far: mm }])
+        (.Plane { .. }, .Plane { .. }) => a.mate(what, m, [.Along { sense }, .Above { far: mm }])
         (.Plane { .. }, .Axis { .. }) => a.mate(what, m, [.Square, .Above { far: mm }])
         (.Axis { .. }, .Plane { .. }) => a.mate(what, swapped(m), [.Square, .Above { far: mm }])
         (.Plane { .. }, _) => a.mate(what, m, [.Above { far: mm }])
@@ -192,14 +213,24 @@ pub fn Assembly.angle(mut a: Assembly, one: str, two: str, degrees: f64, o: Asse
     let what = mate_title("angle $one, $two = ${plain(degrees)}", o.name)
     let .Some(m) = a.pair(what, one, two) else { return }
     if m.one.way().is_none() || m.two.way().is_none() { return a.blame("$what: a ball has no direction; give flat or round surfaces") }
+    if o.looks == .Metal {
+        outward(mut a, what, mut m)
+        if !a.fault.is_empty() { return }
+    }
     let turn = degrees * (std.f64.PI / 180.0)
     if !o.about.is_empty() {
         let .Some((part, side)) = a.side(what, o.about) else { return }
         let .Axis { way, .. } = side else { return a.blame("$what: about \"${o.about}\" must be a round surface, for its axis") }
         if !(degrees.abs() <= 36000.0) { return a.blame("$what: that is no usable angle") }
+        if o.toward is .Some(to) {
+            let along = way.dot(to)
+            if !(along.abs() > 1e-6 * to.length()) { return a.blame("$what: toward is square to the axis, so it does not say which way that points") }
+            if along < 0.0 { way = way.scale(-1.0) }
+        }
         m.about = .Some((part, way))
         return a.mate(what, m, [.Turn { turn }])
     }
+    if o.toward.is_some() { return a.blame("$what: toward is the way of an axis; give about: as well") }
     if !(degrees > 0.0 && degrees < 180.0) {
         return a.blame("$what: the angle must be more than 0 and less than 180 degrees; use parallel, or give about: an axis to turn round")
     }
@@ -246,7 +277,7 @@ priv fn Shape.way(s: Shape) -> Option<bw.solid.V3> {
     }
 }
 
-priv fn swapped(m: Mate) -> Mate { Mate { a: m.b, b: m.a, one: m.two, two: m.one, about: m.about, bonds: [] } }
+priv fn swapped(m: Mate) -> Mate { Mate { a: m.b, b: m.a, one: m.two, two: m.one, about: m.about, bonds: [], face_a: m.face_b.clone(), face_b: m.face_a.clone(), turned: m.turned } }
 
 /// 1 when the two directions run more or less the same way as the parts start, else -1.
 priv fn Assembly.drawn_sense(a: Assembly, m: Mate) -> f64 {
@@ -310,13 +341,17 @@ priv fn Assembly.pair(mut a: Assembly, what: str, one: str, two: str) -> Option<
         a.blame("$what: both surfaces are on part \"${a.parts[i].name}\"; a mate joins two parts")
         return .None
     }
-    .Some(Mate { a: i, b: k, one: first, two: second, about: .None, bonds: [] })
+    if a.parts[i].body == a.parts[k].body {
+        a.blame("$what: \"${a.parts[i].name}\" and \"${a.parts[k].name}\" are fastened together already; a mate joins two bodies")
+        return .None
+    }
+    .Some(Mate { a: i, b: k, one: first, two: second, about: .None, bonds: [], face_a: one.clone(), face_b: two.clone() })
 }
 
 priv fn Assembly.mate(mut a: Assembly, what: str, m: Mate, bonds: Vec<Bond>) {
     if !a.fault.is_empty() { return }
     if a.names.contains(what) { return a.blame("the mate \"$what\" is there twice; if both are meant, give one another name:") }
-    a.mates.push(Mate { a: m.a, b: m.b, one: m.one, two: m.two, about: m.about, bonds: bonds.clone(), marks: m.marks })
+    a.mates.push(Mate { a: m.a, b: m.b, one: m.one, two: m.two, about: m.about, bonds: bonds.clone(), marks: m.marks, face_a: m.face_a.clone(), face_b: m.face_b.clone(), turned: m.turned })
     a.names.push(what.clone())
 }
 

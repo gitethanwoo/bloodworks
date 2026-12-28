@@ -13,9 +13,10 @@ pub struct SweepOptions {
     pub accuracy: f64 = 0.01
     /// Pairs that never come nearer than this are only listed, in mm.
     pub near: f64 = 2.0
-    /// Pairs to leave out, such as a press fit or a screw in its thread, which overlap on purpose.
+    /// Pairs to leave out altogether. For parts that touch on purpose `may_touch` is better: it still sees when they go too deep.
     pub skip: Vec<(str, str)> = []
-    /// The most positions to measure for one pair.
+    /// The most positions to measure for one pair at a stretch. A long way that needs more is cut into stretches with as many each,
+    /// up to 64 times as many in all, but only when the progress so far says that this will settle it.
     pub checks: u64 = 5000
 }
 
@@ -33,26 +34,34 @@ impl std.Ord for Open {
 /// Checks spent on a rounder answer once the promised accuracy is there.
 priv const FINISH: u64 = 50
 
+/// After this many checks it shows whether a way is too long to settle in one stretch.
+priv const EARLY: u64 = 800
+
+/// How often a pair may use up its checks before it is given up as not settled.
+priv const MOST_ROUNDS: f64 = 64.0
+
 /// One measured position. `low` is the gap, or less than 0 for the most that the parts may overlap.
 priv struct Look { at: f64, low: f64, c: bw.solid.Clearance }
 
-/// Drives `joint`, an angle or distance mate by its name, from one size to another, in degrees or mm, and looks at the `parts` on the way.
-/// They are the solids of the assembly under the same names, as they were given to `part`; a group with fewer looks only at those. An
-/// angle that goes all the way round needs `about`, and may go on for several turns. It starts within half a turn of where the parts stand:
-/// with a thread, 380 degrees is then the same start as 20.
-pub fn Assembly.sweep(a: Assembly, parts: bw.solid.Group, joint: str, from: f64, to: f64, o: SweepOptions = SweepOptions {}) -> SweepReport needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+/// What is known of a pair over a stretch: the worst position, the proven floor, whether that is near enough, and in how many stretches.
+priv struct Survey { best: Look, floor: f64, settled: bool, checks: u64, stretches: u64 }
+
+/// Two parts of the group, by their numbers there and in the assembly, the still one first.
+@derive(Copy)
+priv struct PairJob { x: u64, y: u64, a: u64, b: u64, pair: (u64, u64) }
+
+priv enum PairAnswer { Near { gap: PairGap }, Clear, Expected { touch: TouchGap, gap: Option<PairGap> } }
+
+/// A joint about to be driven: the solved assembly at its start, the way from there, and how many units of `Knot.at` a degree or mm is.
+priv struct Drive { there: Assembly, t: Track, unit: f64, loose: Vec<str> }
+
+priv fn drive_of(a: Assembly, what: str, joint: str, from: f64, to: f64, accuracy: f64) -> Drive fails { Error } {
     if a.refusal.clone() is .Some(e) { fail e }
     if !a.fault.is_empty() { fail Error.BadInput { message: a.fault.clone() } }
-    let .Some(mate) = a.names.find_index({ n => n == joint }) else { fail Error.BadInput { message: "sweep: there is no mate \"$joint\"; there are ${quoted(a.names)}" } }
-    let .Some(_) = asked_size(a.mates[mate]) else { fail Error.BadInput { message: "sweep: \"$joint\" has no size to drive; use an angle or a distance" } }
-    if !(o.accuracy >= 1e-4) || !(o.near > o.accuracy) || o.checks < 16 { fail Error.BadInput { message: "sweep: accuracy must be at least 0.0001 mm, near more than that, and checks at least 16" } }
-    if !is_length(from) || !is_length(to) || (to - from).abs() < 1e-6 { fail Error.BadInput { message: "sweep: \"$joint\" cannot go from ${plain(from)} to ${plain(to)}" } }
+    let .Some(mate) = a.names.find_index({ n => n == joint }) else { fail Error.BadInput { message: "$what: there is no mate \"$joint\"; there are ${quoted(a.names)}" } }
+    let .Some(_) = asked_size(a.mates[mate]) else { fail Error.BadInput { message: "$what: \"$joint\" has no size to drive; use an angle or a distance" } }
+    if !is_length(from) || !is_length(to) || (to - from).abs() < 1e-6 { fail Error.BadInput { message: "$what: \"$joint\" cannot go from ${plain(from)} to ${plain(to)}" } }
     for size in [from, to] { if outside_limit(a, joint, size) is .Some(e) { fail e } }
-    let known: Vec<str> = [p.name.clone() for p in a.parts]
-    for name in parts.names { if !known.contains(name) { fail Error.BadInput { message: "sweep: there is no part \"$name\" in the assembly; there are ${quoted(known)}" } } }
-    for pair in o.skip {
-        for name in [pair.0.clone(), pair.1.clone()] { if !known.contains(name) { fail Error.BadInput { message: "sweep: skip names a part \"$name\" that is not in the assembly; there are ${quoted(known)}" } } }
-    }
     let start = a.clone()
     // Beyond its limits a gauge is a finding here and no refusal.
     start.limits = []
@@ -63,31 +72,68 @@ pub fn Assembly.sweep(a: Assembly, parts: bw.solid.Group, joint: str, from: f64,
     let turned = there.mates[mate].bonds.any({ b => (b is .Angle { .. }) || (b is .Turn { .. }) })
     let unit = if turned { std.f64.PI / 180.0 } else { 1.0 / linkage_of_parts(there).size }
     let size = linkage_of_parts(there).size
-    let t = try { tracked(there, mate, from * unit, to * unit, 0.1 * o.accuracy / size)? } catch { Stopped { at } => fail Error.DeadCentre { name: joint.clone(), at: at / unit } }
+    let t = try { tracked(there, mate, from * unit, to * unit, 0.1 * accuracy / size)? } catch { Stopped { at } => fail Error.DeadCentre { name: joint.clone(), at: at / unit } }
+    Drive { there, t, unit, loose: solved.report.loose.clone() }
+}
+
+/// Drives `joint`, an angle or distance mate by its name, from one size to another, in degrees or mm, and looks at the `parts` on the way.
+/// They are the solids of the assembly under the same names, as they were given to `part`; a group with fewer looks only at those. Parts
+/// that are fastened together are not measured against each other, all others are, whatever body they belong to. An
+/// angle that goes all the way round needs `about`, and may go on for several turns. It starts within half a turn of where the parts stand:
+/// with a thread, 380 degrees is then the same start as 20.
+pub fn Assembly.sweep(a: Assembly, parts: bw.solid.Group, joint: str, from: f64, to: f64, o: SweepOptions = SweepOptions {}) -> SweepReport needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    if !(o.accuracy >= 1e-4) || !(o.near > o.accuracy) || o.checks < 16 { fail Error.BadInput { message: "sweep: accuracy must be at least 0.0001 mm, near more than that, and checks at least 16" } }
+    let known: Vec<str> = [p.name.clone() for p in a.parts]
+    for name in parts.names { if !known.contains(name) { fail Error.BadInput { message: "sweep: there is no part \"$name\" in the assembly; there are ${quoted(known)}" } } }
+    for pair in o.skip {
+        for name in [pair.0.clone(), pair.1.clone()] { if !known.contains(name) { fail Error.BadInput { message: "sweep: skip names a part \"$name\" that is not in the assembly; there are ${quoted(known)}" } } }
+    }
+    let d = drive_of(a, "sweep", joint, from, to, o.accuracy)?
+    let (there, t, unit) = (d.there.clone(), d.t.clone(), d.unit)
     let report = SweepReport {
-        joint: joint.clone(), from, to, pairs: [], clear: [], skipped: [], near: o.near, accuracy: o.accuracy,
-        gauges: [], breaks: [], loose: solved.report.loose.clone(), knots: t.knots.len(),
+        joint: joint.clone(), from, to, pairs: [], clear: [], skipped: [], touching: [], bodies: [], near: o.near, accuracy: o.accuracy,
+        gauges: [], breaks: [], loose: d.loose.clone(), knots: t.knots.len(),
     }
     read_gauges(mut report, mut t, there, unit)
-    let cells: Vec<Vec<Cell>> = [cells_of(p) for p in parts.parts]
-    let slides: Vec<Vec<Slide>> = [slides_of(p) for p in parts.parts]
-    for i in 0..parts.names.len() {
-        for k in (i + 1)..parts.names.len() {
+    let numbers: Vec<u64> = [known.find_index({ n => n == name }) ?? 0 for name in parts.names]
+    for i in 0..numbers.len() {
+        let body = a.parts[numbers[i]].body
+        if numbers[0..i].any({ n => a.parts[n].body == body }) { continue }
+        let members: Vec<str> = [parts.names[k].clone() for k in i..numbers.len() if a.parts[numbers[k]].body == body]
+        if members.len() > 1 { report.bodies.push(members) }
+    }
+    let jobs: Vec<PairJob> = []
+    for i in 0..numbers.len() {
+        for k in (i + 1)..numbers.len() {
             let (one, two) = (parts.names[i].clone(), parts.names[k].clone())
+            if a.parts[numbers[i]].body == a.parts[numbers[k]].body { continue }
             if o.skip.any({ s => (s.0 == one && s.1 == two) || (s.0 == two && s.1 == one) }) {
                 report.skipped.push((one, two))
                 continue
             }
             // Seen from the one that stands still.
-            let (x, y) = if t.s.slots[known.find_index({ n => n == two }) ?? 0].is_none() { (k, i) } else { (i, k) }
-            let p = Pairing {
-                a: known.find_index({ n => n == parts.names[x] }) ?? 0, b: known.find_index({ n => n == parts.names[y] }) ?? 0
-                solid_a: parts.parts[x].to_owned(), solid_b: parts.parts[y].to_owned(), moved: parts.parts[y].to_owned()
-                cells_a: cells[x].clone(), cells_b: cells[y].clone(), slides_a: slides[x].clone(), slides_b: slides[y].clone()
-            }
-            match sweep_pair(mut t, there, mut p, o, unit)? {
-                .Some(gap) => report.pairs.push(gap)
-                .None => report.clear.push((one, two))
+            let (x, y) = if t.s.slots[numbers[k]].is_none() { (k, i) } else { (i, k) }
+            jobs.push(PairJob { x, y, a: numbers[x], b: numbers[y], pair: (i, k) })
+        }
+    }
+    // Every pair by itself, so the answers are the same whatever runs at the same time.
+    let cells: Vec<Vec<Cell>> = std.tasks.par_map_dynamic(parts.parts, 1) { p => cells_of(p) }
+    let slides: Vec<Vec<Slide>> = [slides_of(p) for p in parts.parts]
+    let answers = std.tasks.par_map_dynamic(jobs, 1) { job =>
+        let p = Pairing {
+            a: job.a, b: job.b
+            solid_a: parts.parts[job.x].to_owned(), solid_b: parts.parts[job.y].to_owned(), moved: parts.parts[job.y].to_owned()
+            cells_a: cells[job.x].clone(), cells_b: cells[job.y].clone(), slides_a: slides[job.x].clone(), slides_b: slides[job.y].clone()
+        }
+        try answer_pair(mut t.clone(), there, mut p, o, unit)
+    }
+    for i in 0..jobs.len() {
+        match answers[i].clone()? {
+            .Near { gap } => report.pairs.push(gap)
+            .Clear => report.clear.push((parts.names[jobs[i].pair.0].clone(), parts.names[jobs[i].pair.1].clone()))
+            .Expected { touch, gap } => {
+                report.touching.push(touch)
+                if gap is .Some(g) { report.pairs.push(g) }
             }
         }
     }
@@ -118,15 +164,59 @@ priv fn look_at(mut t: Track, a: Assembly, mut p: Pairing, at: f64) -> Look need
     Look { at, low, c }
 }
 
-/// The least gap of one pair, or None when it stays more than `near` apart.
-priv fn sweep_pair(mut t: Track, a: Assembly, mut p: Pairing, o: SweepOptions, unit: f64) -> Option<PairGap> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+priv fn answer_pair(mut t: Track, a: Assembly, mut p: Pairing, o: SweepOptions, unit: f64) -> PairAnswer needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let .Some(leave) = leave_of(a, p.a, p.b) else {
+        return match sweep_pair(mut t, a, mut p, o, unit)? {
+            .Some(gap) => .Near { gap }
+            .None => .Clear
+        }
+    }
+    let touch = touch_pair(mut t, a, mut p, leave, o, unit)?
+    // Too deep: a collision like any other, with all that is known of one.
+    let gap: Option<PairGap> = if touch.depth > touch.deep { sweep_pair(mut t, a, mut p, o, unit)? } else { .None }
+    .Expected { touch, gap }
+}
+
+/// Proves that two parts that may touch are nowhere deeper in each other than they may be, or finds where they are.
+priv fn touch_pair(mut t: Track, a: Assembly, mut p: Pairing, leave: Leave, o: SweepOptions, unit: f64) -> TouchGap needs { std.tasks.Tasks } fails { bw.solid.Error } {
     let (from, to) = (t.knots[0].at, t.end)
+    let goal = 0.0 - leave.deep
+    let worst = look_at(mut t, a, mut p, from)?
+    let checks: u64 = 1
+    let floor = std.f64.INFINITY
+    let todo: Vec<Span> = [Span { from, to }]
+    while worst.c.depth <= leave.deep && checks < o.checks && (try todo.pop()).ok() is .Some(span) {
+        let look = look_at(mut t, a, mut p, middle_of(t, span))?
+        checks += 1
+        if look.c.gap - look.c.depth < worst.c.gap - worst.c.depth { worst = look.clone() }
+        let kept = span_floor(mut t, a, p, span, look.at, .Some(look.low), goal)
+        if kept >= goal || span.to - span.from < 1e-9 * (to - from) {
+            floor = floor.min(kept)
+            continue
+        }
+        todo.push(Span { from: look.at, to: span.to })
+        todo.push(Span { from: span.from, to: look.at })
+    }
+    let back = if t.down { -1.0 } else { 1.0 }
+    let held = todo.is_empty() && worst.c.depth <= leave.deep && floor >= goal
+    TouchGap { a: a.parts[p.a].name.clone(), b: a.parts[p.b].name.clone(), why: leave.why.clone(), deep: leave.deep, held, gap: worst.c.gap, depth: worst.c.depth, position: worst.at * back / unit, checks }
+}
+
+/// Finds the least gap over a stretch and proves the floor. `known` is the worst that is known from elsewhere. While `cuts` is more than 0,
+/// a stretch that its checks will not settle is cut into shorter ones, which run at the same time.
+priv fn surveyed(mut t: Track, a: Assembly, mut p: Pairing, o: SweepOptions, all: Span, known: Option<Look>, cuts: u64) -> Survey needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let (from, to) = (all.from, all.to)
     // One part could lie wholly inside the other. Boxes far from each other show only that the surfaces do not meet, so the start is measured
     // in any case: clear there, the parts cannot get into each other without the surfaces meeting.
     let start = look_at(mut t, a, mut p, from)?
     let boxes = start.c.state != .Overlapping
     let floor = start.low
-    let best: Option<Look> = .Some(start)
+    let best = start.clone()
+    if known is .Some(k) {
+        // With an overlap for a goal, a stretch may be passed over in which the parts get into each other.
+        if k.c.state == .Overlapping { boxes = false }
+        if k.low <= best.low { best = k.clone() }
+    }
     let checks: u64 = 1
     let open: std.BinaryHeap<Open> = std.BinaryHeap.new()
     let next: Vec<Span> = [Span { from: to, to }]
@@ -134,6 +224,7 @@ priv fn sweep_pair(mut t: Track, a: Assembly, mut p: Pairing, o: SweepOptions, u
     for span in whole { next.push(span) }
     let (settled, again) = (true, false)
     let done: Option<u64> = .None
+    let early = cuts > 0
     loop {
         for span in next {
             let middle = middle_of(t, span)
@@ -154,12 +245,10 @@ priv fn sweep_pair(mut t: Track, a: Assembly, mut p: Pairing, o: SweepOptions, u
                 floor = std.f64.INFINITY
                 open = std.BinaryHeap.new()
                 again = true
-                best = .Some(look)
+                best = look.clone()
                 break
             }
-            let low = look.low
-            let better = if best is .Some(b) { low < b.low } else { true }
-            if better { best = .Some(look.clone()) }
+            if look.low < best.low { best = look.clone() }
             let kept = kept_over(mut t, a, p, span, look, pair_goal(best, o, 0.1 * o.accuracy))
             open.push(Open { floor: kept, span })
         }
@@ -172,7 +261,15 @@ priv fn sweep_pair(mut t: Track, a: Assembly, mut p: Pairing, o: SweepOptions, u
         let .Some(first) = open.pop() else { break }
         // Near enough. A few more checks still make the answer rounder.
         if done is .None && first.floor >= pair_goal(best, o, o.accuracy) { done = .Some(checks) }
-        if first.floor >= pair_goal(best, o, 0.1 * o.accuracy) || checks >= (done ?? o.checks) + (if done is .None { 0 } else { FINISH }) {
+        let spent = checks >= (done ?? o.checks) + (if done is .None { 0 } else { FINISH })
+        if done is .None && cuts > 0 && (spent || (early && checks >= EARLY)) {
+            early = false
+            // The floor nears the gap in step with the checks: twice as many, half as far off.
+            let (goal, top) = (pair_goal(best, o, o.accuracy), best.low)
+            let rounds = checks.to_f64() / o.checks.to_f64() * (top - first.floor) / (top - goal)
+            if rounds > (if spent { 0.0 } else { 1.5 }) && rounds <= MOST_ROUNDS { return cut_up(t, a, p, o, all, best, checks, (3.0 * rounds).ceil().to_u64() + 1, cuts)? }
+        }
+        if first.floor >= pair_goal(best, o, 0.1 * o.accuracy) || spent {
             settled = first.floor >= pair_goal(best, o, o.accuracy)
             floor = floor.min(first.floor)
             break
@@ -181,15 +278,39 @@ priv fn sweep_pair(mut t: Track, a: Assembly, mut p: Pairing, o: SweepOptions, u
         next.push(Span { from: first.span.from, to: middle })
         next.push(Span { from: middle, to: first.span.to })
     }
-    let .Some(worst) = best else { return .None }
-    if worst.low > o.near { return .None }
+    Survey { best: best.clone(), floor: floor.min(best.low), settled, checks, stretches: 1 }
+}
+
+/// Settles a long stretch in `count` parts, each with checks of its own.
+priv fn cut_up(t: Track, a: Assembly, p: Pairing, o: SweepOptions, all: Span, best: Look, checks: u64, count: u64, cuts: u64) -> Survey needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let step = (all.to - all.from) / count.to_f64()
+    let spans: Vec<Span> = [Span { from: all.from + step * k.to_f64(), to: if k + 1 == count { all.to } else { all.from + step * (k + 1).to_f64() } } for k in 0..count]
+    let found = std.tasks.par_map_dynamic(spans, 1) { s => try surveyed(mut t.clone(), a, mut p.clone(), o, s, .Some(best.clone()), cuts - 1) }
+    let out = Survey { best: best.clone(), floor: best.low, settled: true, checks, stretches: 0 }
+    for f in found {
+        let part = f.clone()?
+        out.floor = out.floor.min(part.floor)
+        out.settled = out.settled && part.settled
+        out.checks += part.checks
+        out.stretches += part.stretches
+        if part.best.low < out.best.low { out.best = part.best.clone() }
+    }
+    out
+}
+
+/// The least gap of one pair, or None when it is proven to stay more than `near` apart.
+priv fn sweep_pair(mut t: Track, a: Assembly, mut p: Pairing, o: SweepOptions, unit: f64) -> Option<PairGap> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let all = Span { from: t.knots[0].at, to: t.end }
+    let found = surveyed(mut t, a, mut p, o, all, .None, 2)?
+    let (worst, checks) = (found.best.clone(), found.checks)
+    if found.floor >= o.near { return .None }
     let first_hit: Option<f64> = .None
     if worst.c.state == .Overlapping {
         let limit = 0.0 - bw.solid.TOUCH - o.accuracy
-        if worst.low < limit { first_hit = first_overlap(mut t, a, mut p, Span { from, to }, limit, o.checks, mut checks)? } else { first_hit = .Some(worst.at) }
+        if worst.low < limit { first_hit = first_overlap(mut t, a, mut p, all, limit, o.checks * found.stretches, mut checks)? } else { first_hit = .Some(worst.at) }
     }
     if worst.c.state != .Touching {
-        worst = polished(mut t, a, mut p, worst, (to - from) / 1024.0)?
+        worst = polished(mut t, a, mut p, worst, (all.to - all.from) / (1024.0 * found.stretches.to_f64()))?
     }
     let there = track_at(mut t, worst.at)
     let home = pose_in(t, a, there, p.a)
@@ -202,7 +323,7 @@ priv fn sweep_pair(mut t: Track, a: Assembly, mut p: Pairing, o: SweepOptions, u
         position: worst.at * back / unit
         face_a, face_b
         at_a: home.point(worst.c.on_a.at), at_b: home.point(worst.c.on_b.at)
-        floor: floor.min(worst.low), settled, first_hit: if first_hit is .Some(at) { .Some(at * back / unit) } else { .None }, checks
+        floor: found.floor.min(worst.low), settled: found.settled, first_hit: if first_hit is .Some(at) { .Some(at * back / unit) } else { .None }, checks
     })
 }
 
@@ -212,11 +333,9 @@ priv fn kept_over(mut t: Track, a: Assembly, p: Pairing, span: Span, look: Look,
     span_floor(mut t, a, p, span, look.at, .Some(look.low), if look.c.state == .Overlapping { std.f64.NEG_INFINITY } else { goal })
 }
 
-/// A stretch whose floor is above this holds nothing worse than what has been found. For a deep overlap a fiftieth of it is near enough.
-priv fn pair_goal(best: Option<Look>, o: SweepOptions, slack: f64) -> f64 {
-    let .Some(b) = best else { return o.near }
-    if b.low >= o.near { o.near } else { b.low - slack.max(0.02 * (0.0 - b.low)) }
-}
+/// A stretch whose floor is above this holds nothing worse than what has been found, or stays further apart than `near`. For a deep overlap
+/// a fiftieth of it is near enough.
+priv fn pair_goal(b: Look, o: SweepOptions, slack: f64) -> f64 { o.near.min(b.low - slack.max(0.02 * (0.0 - b.low))) }
 
 /// The first position at which the parts overlap by more than `limit` says, from the start on: stretches that cannot hold one are passed over,
 /// the others halved, the earlier half first.

@@ -6,7 +6,7 @@ SolidWorks and traditional desktop CAD were built around a single human clicking
 
 ## Workspace Layout (Strict Compile-Time DAG)
 
-`bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.io, bw, sconce }`
+`bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.mass, bw.io, bw, sconce }`
 
 `{ bw.math, bw.solid }` → `{ bw.dfm, bw.tet }`, `bw.solid` → `bw.kin`, `{ bw.math, bw.solid, bw.tet }` → `bw.fea`
 
@@ -16,7 +16,7 @@ Parts are Blood programs in `app/` that call the engine.
 
 | Package | Path | Capabilities | Role |
 | --- | --- | --- | --- |
-| `bw.math` | `pkg/math` | `caps: []` | Layer 0: `Vec2`/`Vec3`/`Mat3`/`Aabb`, Shewchuk adaptive exact predicates (`orient2d`, `orient3d`), dense & SPD CG linear solvers |
+| `bw.math` | `pkg/math` | `caps: []` | Layer 0: `Vec2`/`Vec3`/`Mat3`/`Aabb`, Shewchuk adaptive exact predicates (`orient2d`, `orient3d`), dense, SPD CG and layered parallel linear solvers |
 | `bw.solid` | `pkg/solid` | `caps: []` | Solids that remember their true surfaces: `shape/` builds them, `cut/` joins, cuts and intersects them, `check/` measures walls, clearance, passages, insertion and sections, `draw/` renders them |
 | `bw.step` | `pkg/step` | `caps: []` | Turns the facets of a `bw.solid` solid back into true faces and curves, writes parts and coloured assemblies as STEP AP214, and reads STEP files |
 | `bw.blend` | `pkg/blend` | `caps: []` | Rolling-ball fillets, and chamfers, on edges named by their two faces |
@@ -29,6 +29,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `bw.io` | `pkg/io` | `caps: []` | Layer 7: 3MF 1.2.3 writer, text STL writer, and audits of 3MF, binary STL and STEP files |
 | `sconce` | `app/sconce` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A brass wall sconce of 26 parts with its acceptance checks, drawings, and STL and STEP files |
 | `enclosure` | `app/enclosure` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A two-piece bolted box for a circuit board, printed or milled from one source, that checks its fit, tolerances, making and strength |
+| `planetary` | `app/planetary` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A printed planetary gear stage of 46 parts on bought bearings, that checks its fits, order of assembly, full turn and tooth strength |
 | `bw` | `app/bw` | `.Fs`, `.Env`, `.Stdio`, `.Process`, `.Scheduler` | Native CLI with `--params --json`, live `--set KEY=VALUE` sweeps without recompiling, and `bw oracle` (including `--live` SolidWorks/Parasolid differential verification) |
 
 ## Quickstart
@@ -58,6 +59,13 @@ Build the enclosure, printed or milled, and check it. `--params` lists the sizes
 blood build enclosure.main --release -o ./target/enclosure
 ./target/enclosure print ./output/enclosure-print
 ./target/enclosure mill ./output/enclosure-mill
+```
+
+Build the planetary stage and turn it through 360 degrees, which takes some minutes. A shorter `--turn` is quicker, but the report then fails on purpose:
+
+```sh
+blood build planetary.main --release -o ./target/planetary-stage
+./target/planetary-stage ./output/planetary
 ```
 
 Build the sconce, check it and draw it:

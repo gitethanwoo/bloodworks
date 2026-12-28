@@ -48,7 +48,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 **Goal:** Eliminate the split between the early v0 prototype (`pkg/geom`, `pkg/io`) and the real kernel (`pkg/solid`, `pkg/step`), lock in version control, and resolve the open `bw.solid` findings discovered by `app/sconce`.
 
 - [x] **Git baseline:** Create clean initial commit on `main`/`master` capturing the verified `238/238` green state.
-- [ ] **Resolve open items #4–#7 in [app/sconce/ENGINE_NOTES.md](app/sconce/ENGINE_NOTES.md):**
+- [x] **Resolve open items #4–#7 in [app/sconce/ENGINE_NOTES.md](app/sconce/ENGINE_NOTES.md):**
   - [x] `#4`: Add straight vs. curved groove fade mode and allow fading across multi-segment outlines.
   - [x] `#5`: Switch smooth sweep spline parameterization to chord-length spacing so uneven point intervals do not overshoot or spuriously refuse valid paths.
   - [x] `#6`: Add a direct blind-hole full-depth seating query alongside `passage`.
@@ -70,7 +70,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 
 - [ ] **Exact mass properties & inertia tensor** on `bw.solid.Solid` (verified against SolidWorks mass properties `< 1e-5` on complex curved/hollow sconce parts).
 - [x] **Watertight surface → 3D tetrahedral mesher** (constrained Delaunay / advancing-front tet mesh with quality/aspect-ratio guards, pure Blood `caps: []`).
-- [ ] **Sparse linear algebra (`bw.math`):** CSR sparse matrix storage + Jacobi / Incomplete Cholesky Preconditioned Conjugate Gradient (`PCG`) + sparse Cholesky for fast 10k–100k DOF solves.
+- [x] **Sparse linear algebra (`bw.math`):** sparse matrices and conjugate gradients guided by coarser layers of the same problem. 1.8 million unknowns take 31 steps, so incomplete and sparse Cholesky were not needed.
 - [x] **3D linear-elastic FEM solver (`bw.fea`):**
   - [x] 4-node (TET4) and 10-node quadratic (TET10) tetrahedral elements (essential to avoid shear locking in bending).
   - [x] Boundary conditions specified via **semantic surface selectors** (`Surface.name` — e.g. fixed on `"bracket.web_back"`, bearing/distributed load on `"bracket.flange_top"`).
@@ -88,7 +88,8 @@ app/<next> (robotic actuator & hardware benchmarks)
 **Goal:** Close the remaining day-to-day SolidWorks modeling gaps needed for real CNC, 3D-printed, and sheet-metal hardware.
 
 - [x] **True rolling-ball fillets & chamfers** on `bw.solid` edges (preserving `Torus`/`Cylinder`/`Free` analytic surface provenance in `bw.step`).
-- [ ] **Variable-radius fillets, variable chamfers,** and corners where outer and inner edges meet.
+- [x] **Variable-radius fillets, variable chamfers,** and corners where outer and inner edges meet (`fillet_sized`, `chamfer_sized`).
+- [ ] **Fillet corners of four or more edges,** and setbacks.
 - [x] **Shell / offset-solid** operation (constant-thickness hollowing of arbitrary solids with open faces).
 - [x] **2D Geometric Constraint Solver (`bw.kin` / `bw.solid`):** Levenberg-Marquardt / L-BFGS-B solver for coincident, tangent, concentric, parallel, perpendicular, distance, and angle constraints (with under/over-constrained diagnostics).
 - [x] **Multi-process DFM rulebooks (`bw.dfm`):**
@@ -100,7 +101,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 **Exit Gate (M2 Artifact — Two-Piece Bolted Clamping Enclosure):**
 - Multi-part enclosure with alignment lip, heat-set inserts, PCB standoffs, counterbored bolts, and fillets — compiled for **both** FDM (`PETG-CF`) and 3-axis CNC (`6061-T6`) from one Blood source.
 - Zero interference across worst-case `±0.15 mm` tolerance stack, all DFM checks `CLEAN`, STEP passes SolidWorks `Import Diagnostics` with `0` faults.
-- **Status:** built as `app/enclosure`, and both versions pass their own checks. Open CASCADE 8 reads the STEP files as valid solids and finds only the overlaps that are meant: inserts, threads and the clamped cable. Still open: the SolidWorks import. The peak stress of the printed lid lies at a sharp seat edge and does not settle (safety factor 3.8, then 2.7 on a finer mesh); away from the screws it does (13).
+- **Status:** built as `app/enclosure`, and both versions pass their own checks. Open CASCADE 8 reads the STEP files as valid solids and finds only the overlaps that are meant: inserts, threads and the clamped cable. Still open: the SolidWorks import. The peak stress of the printed lid lies at a sharp seat edge and does not settle (safety factor 4.0, then 3.0 on a finer mesh, and 2.8 to 3.6 on others); away from the screws it does (13).
 
 ---
 
@@ -116,6 +117,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 - Sun, planet, ring gears + carrier + bearing seats (`608` / `6806`) generated 100% in Blood.
 - **Digital Oracle:** Zero collision & valid backlash (`0.08–0.20 mm`) across full 360° kinematic sweep; tooth-root bending stress FEA safety factor `≥ 2.5`; STEP passes SolidWorks differential check.
 - **Physical Reality Oracle:** Export 3MF/STL → 3D print → press in real bearings → spins smoothly by hand with zero binding or post-processing.
+- **Status:** built as `app/planetary`, and it passes its own checks. Over the full turn nothing collides and the play is never below 0.151 mm. It is proven never to exceed 0.189 mm in a tooth cycle, which repeats. The teeth have a safety factor of 7.8 or more at 2.5 N m input; the printed input shaft, by hand formula, is the weakest part at 2.9. Open CASCADE 8 reads all parts as valid solids and finds no overlap but press fits and inserts. Still open: the SolidWorks check and a real print. The worst case binds once surfaces are off by about 0.022 mm, so print a test gear and a test bearing seat first and correct the sizes.
 
 ---
 

@@ -45,6 +45,7 @@
 - `Inertia` — Tensor entries in g·mm², the mixed ones with the minus sign
 - `BeamSection` — Area, second moment and furthest fibre of a cut through a beam
 - `TetMesh` — A solid filled with tetrahedra: what the mesher makes and the stress solver takes
+- `Field` — How long the edges of a mesh may be at each place
 - `TetMesh.Quality` — How well shaped the tetrahedra of a mesh are: their least and greatest angle and worst aspect ratio
 - `Middle` — The point halfway along a curved edge of a tetrahedron, on the true surface
 - `openness` — How far a tetrahedron is from folding: 1 when straight, 0 or less when it folds
@@ -52,6 +53,7 @@
 - `Finding` — One fault a manufacturing check found: its rule, faces, place, value, limit and what to do
 - `hollow` — Leaves only a `wall` of a solid; an `open` face has none, and a `rim` is where the wall ends beside a smooth one
 - `Settled` — A solid with its corners moved onto its true surfaces; `LeftCorner` is one that stayed, and why
+- `Sized` — The size of a rounding or flat between two faces: one for the whole edge, or several at stated places
 - `Metric` — An ISO metric thread size, and the parts and holes that go with it
 - `Limits` — The least and greatest deviation of a size, in mm
 - `Fit` — How a bearing sits in its seat: press, slip or an ISO zone
@@ -61,6 +63,9 @@
 - `CycloidDisc` — The lobed disc of a cycloidal drive
 - `SweepReport` — Least gaps and collisions of an assembly while one joint moves through its range
 - `PairGap` — The least gap between two parts over a motion, and where it is
+- `Touch` — A named pair that is meant to touch, and how deep at most
+- `MateWay` — The direction in which a mate was taken
+- `PlayRange` — The least and most play over a range, with the proven `ceiling` that it never exceeds
 - `PlayReport` — How far a part moves both ways before it touches, and what stops it
 - `Stack` — Dimensions with limits, and a result that depends on them; `StackReport` has its worst case and spread
 - `gauge` — Watches a distance or angle of an assembly without holding it; `limit` says how far it may go
@@ -68,6 +73,8 @@
 - `StressResult` — Displacement, `Stress` and reactions at every node, with each largest value as a `Peak`
 - `Stress` — The six pulls and shears at a point; `Principal` has the three without shear
 - `Sparse` — Symmetric matrix that stores only what is not zero
+- `BlockMatrix` — A `Sparse` matrix in blocks of three by three, one for each pair of nodes
+- `LayerPlan` — How the unknowns of a stiffness matrix hang together, for making its coarser layers
 - `Eigen` — Eigenvalues and eigenvectors of a small symmetric matrix
 - `TopologyReport` — Corners, edges and faces of a `Brep`, and whether they close up; belongs to `bw`
 - `CantileverFemResult` — Multi-element Euler-Bernoulli FEM result cross-checked against Roark's beam theory

@@ -24,21 +24,36 @@ pub struct Chamfer {
 pub fn chamfer(s: bw.solid.Solid, o: Chamfer) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
     if !(o.width >= 0.01 && o.width <= 1e5) { fail refused("${o.name}: width must be from 0.01 to 100000 mm") }
     if !(o.tolerance >= 1e-4 && o.tolerance <= 10.0) { fail refused("${o.name}: tolerance must be from 0.0001 to 10 mm") }
-    match try cut_flats(s, o) {
+    let edges: Vec<Sized> = [Sized { between: (e.0.clone(), e.1.clone()), sizes: [(bw.solid.ORIGIN, o.width)] } for e in o.edges]
+    cut_flats(s, Wish { edges, all: if o.all { .Some(o.width) } else { .None }, flat: true, name: o.name.clone(), tolerance: o.tolerance })?
+}
+
+/// Flats whose width differs from edge to edge, or changes along an edge. Where it changes, the flat is a surface that is straight
+/// across the edge.
+pub struct SizedChamfer {
+    pub edges: Vec<Sized>
+    pub name: str = "chamfer"
+    /// How far the facets may stray from the true shape, in mm.
+    pub tolerance: f64 = 0.01
+}
+
+pub fn chamfer_sized(s: bw.solid.Solid, o: SizedChamfer) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    check_sizes(o.edges, o.name, "width")?
+    if !(o.tolerance >= 1e-4 && o.tolerance <= 10.0) { fail refused("${o.name}: tolerance must be from 0.0001 to 10 mm") }
+    cut_flats(s, Wish { edges: o.edges.clone(), flat: true, name: o.name.clone(), tolerance: o.tolerance })?
+}
+
+/// The same job as for roundings, with refusals that speak of flats.
+fn cut_flats(s: bw.solid.Solid, o: Wish) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    match try rounded(s, o) {
         .Ok(out) => out
         .Err(bw.solid.Error.BadInput { message }) => fail refused(message.replace("smaller radius", "smaller width").replace("the roundings", "the flats").replace("the rounding", "the flat"))
         .Err(e) => fail e
     }
 }
 
-fn cut_flats(s: bw.solid.Solid, o: Chamfer) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
-    let w = Work.new(s, o.name, o.width, o.tolerance, .Some(o.width))?
-    w.choose(o.edges, o.all)?
-    w.finish(s)?
-}
-
 /// Sets beside an edge the ball that touches both faces `wide` away from it.
-fn Work.take_flat(mut w: Work, edge: u64, wide: f64) fails { bw.solid.Error } {
+fn Work.take_flat(mut w: Work, edge: u64, wide: f64, sizes: Option<Sizes>) fails { bw.solid.Error } {
     let seam = w.seams[edge].clone()
     let what = "${w.name} between \"${w.title(seam.left)}\" and \"${w.title(seam.right)}\""
     let e = w.brep.edges[edge].clone()
@@ -53,29 +68,31 @@ fn Work.take_flat(mut w: Work, edge: u64, wide: f64) fails { bw.solid.Error } {
     let off = if seam.convex { 0.0 - radius } else { radius }
     let roll = Roll {
         left: w.skin.on[seam.left].clone(), right: w.skin.on[seam.right].clone(), off_left: off * w.skin.hand[seam.left]
-        off_right: off * w.skin.hand[seam.right], radius, convex: seam.convex, edge: e, from, to, length, flat: true
+        off_right: off * w.skin.hand[seam.right], radius, convex: seam.convex, edge: e, from, to, length, flat: true, sizes: if sizes is .Some(z) { .Some(z.scaled(radius / wide)) } else { .None }
     }
     for k in 0..17 {
         let s = k.to_f64() / 16.0
         let near = roll.base(s).0
-        let .Some(b) = roll.at(s) else { fail refused("$what: ${wide} mm does not fit on both faces near ${place(near)}; use a smaller width") }
+        let here = roll.size(s) * (wide / radius)
+        let .Some(b) = roll.at(s) else { fail refused("$what: ${here} mm does not fit on both faces near ${place(near)}; use a smaller width") }
         for side in [b.left, b.right] {
-            if (b.centre.add(side.scale(radius)).sub(near).length() - wide).abs() > CLOSE {
+            if (b.centre.add(side.scale(b.size)).sub(near).length() - here).abs() > CLOSE {
                 fail refused("$what: the faces do not meet at one angle all along, or curve across the edge, near ${place(near)}; only a rounding is supported there")
             }
         }
     }
-    if roll.flat_surface(what, 0.0, 1.0) is .None { fail refused("$what: the edge is neither straight nor a circle; only a rounding is supported there") }
+    if roll.stilled(radius).flat_surface(what, 0.0, 1.0) is .None { fail refused("$what: the edge is neither straight nor a circle; only a rounding is supported there") }
     w.bend_of.insert(edge, w.bends.len())
     w.bends.push(Bend { edge, what, roll })
 }
 
 /// The true surface between the two lines of contact: a plane along a straight edge, and a cone, a round or a plane along a circle.
 fn Roll.flat_surface(r: Roll, name: str, lo: f64, hi: f64) -> Option<bw.solid.Surface> {
+    if r.sizes is .Some(z) && !z.is_still(z.stretch(z.stretch_at((lo + hi) * 0.5).0)) { return .Some(bw.solid.Surface { name: name.clone(), kind: .Free, patch: .Some(r.patch(lo, hi, false)?) }) }
     let at = [r.at(lo + (hi - lo) * k.to_f64() / 7.0)? for k in 0..7]
-    let (p, q) = (at[0].centre.add(at[0].left.scale(r.radius)), at[0].centre.add(at[0].right.scale(r.radius)))
+    let (p, q) = (at[0].centre.add(at[0].left.scale(at[0].size)), at[0].centre.add(at[0].right.scale(at[0].size)))
     let kind: bw.solid.SurfaceKind = match r.edge.curve {
-        .Line => flat_through(p, q, at[6].centre.add(at[6].left.scale(r.radius)), at[0], r.convex)
+        .Line => flat_through(p, q, at[6].centre.add(at[6].left.scale(at[6].size)), at[0], r.convex)
         .Circle { centre, axis, .. } => {
             let (h, k) = (p.sub(centre).dot(axis), q.sub(centre).dot(axis))
             let (a, b) = (p.sub(centre).sub(axis.scale(h)).length(), q.sub(centre).sub(axis.scale(k)).length())
@@ -94,7 +111,7 @@ fn Roll.flat_surface(r: Roll, name: str, lo: f64, hi: f64) -> Option<bw.solid.Su
         _ => return .None
     }
     let out = bw.solid.Surface { name: name.clone(), kind }
-    for b in at { for side in [b.left, b.right] { if bw.step.reading(out, b.centre.add(side.scale(r.radius))).off.abs() > CLOSE { return .None } } }
+    for b in at { for side in [b.left, b.right] { if bw.step.reading(out, b.centre.add(side.scale(b.size))).off.abs() > CLOSE { return .None } } }
     .Some(out)
 }
 

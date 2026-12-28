@@ -1,13 +1,14 @@
 /// The equations of an assembly, with exact slopes. The unknowns of a part that is not fixed are its quaternion and its middle.
 namespace bw.kin
 
-/// An assembly in units of its own `size`. `slots[i]` is the number of the first unknown of part i, or none when it is fixed.
+/// An assembly in units of its own `size`. `slots[i]` is the number of the first unknown of part i, or none when it is fixed. The parts of a
+/// body share their unknowns: `Stand` is where the body stands.
 priv struct AssemblyLinkage {
     slots: Vec<Option<u64>>
     /// Turn and middle of every part as it starts, for the fixed ones.
     turns: Vec<Quat>
     middles: Vec<bw.solid.V3>
-    /// Surfaces are seen from the middle of their part.
+    /// Surfaces are seen from the middle of their body, in the directions of its first part.
     mates: Vec<Mate>
     start: Vec<f64>
     size: f64
@@ -19,7 +20,7 @@ priv struct Stand { turn: Quat, middle: bw.solid.V3 }
 
 priv fn linkage_of_parts(a: Assembly) -> AssemblyLinkage {
     let size: f64 = 1e-3
-    for p in a.parts { size = size.max(p.reach).max(p.pose.point(p.middle).length()) }
+    for p in a.parts { size = size.max(p.room).max(p.pose.point(p.heart).length()) }
     for m in a.mates {
         for b in m.bonds {
             if b is .Above { far } | .OffAxis { far } | .Apart { far } { size = size.max(far.abs()) }
@@ -27,8 +28,18 @@ priv fn linkage_of_parts(a: Assembly) -> AssemblyLinkage {
         }
     }
     let s = AssemblyLinkage { slots: [], turns: [], middles: [], mates: [], start: [], size }
-    for p in a.parts {
-        let middle = p.pose.point(p.middle).scale(1.0 / size)
+    for i in 0..a.parts.len() {
+        // The first part of a body stands for the others too.
+        let first = a.parts[i].body
+        if first < i {
+            let (turn, middle, slot) = (s.turns[first], s.middles[first], s.slots[first])
+            s.turns.push(turn)
+            s.middles.push(middle)
+            s.slots.push(slot)
+            continue
+        }
+        let p = a.parts[i]
+        let middle = p.pose.point(p.heart).scale(1.0 / size)
         s.turns.push(p.pose.turn)
         s.middles.push(middle)
         s.slots.push(if p.fixed { .None } else { .Some(s.start.len()) })
@@ -40,7 +51,7 @@ priv fn linkage_of_parts(a: Assembly) -> AssemblyLinkage {
     s
 }
 
-/// A mate in units of `size`, its surfaces seen from the middles of the parts.
+/// A mate in units of `size`, its surfaces seen from the middles of the bodies.
 priv fn scaled_mate(a: Assembly, m: Mate, size: f64) -> Mate {
     let bonds: Vec<Bond> = []
     for b in m.bonds {
@@ -52,14 +63,18 @@ priv fn scaled_mate(a: Assembly, m: Mate, size: f64) -> Mate {
             other => other
         })
     }
-    Mate { a: m.a, b: m.b, one: seen_from(m.one, a.parts[m.a].middle, size), two: seen_from(m.two, a.parts[m.b].middle, size), about: m.about, bonds, marks: m.marks }
+    let one = a.parts[m.a]
+    let two = a.parts[m.b]
+    let about: Option<(u64, bw.solid.V3)> = if m.about is .Some((part, way)) { .Some((part, a.parts[part].twist.apply(way))) } else { .None }
+    let marks: Option<(bw.solid.V3, bw.solid.V3)> = if m.marks is .Some((r, t)) { .Some((one.twist.apply(r), two.twist.apply(t))) } else { .None }
+    Mate { a: m.a, b: m.b, one: seen_from(m.one, one, size), two: seen_from(m.two, two, size), about, bonds, marks }
 }
 
-priv fn seen_from(s: Shape, middle: bw.solid.V3, size: f64) -> Shape {
+priv fn seen_from(s: Shape, p: Piece, size: f64) -> Shape {
     match s {
-        .Plane { at, way } => .Plane { at: at.sub(middle).scale(1.0 / size), way }
-        .Axis { at, way } => .Axis { at: at.sub(middle).scale(1.0 / size), way }
-        .Point { at } => .Point { at: at.sub(middle).scale(1.0 / size) }
+        .Plane { at, way } => .Plane { at: p.twist.apply(at.sub(p.heart)).scale(1.0 / size), way: p.twist.apply(way) }
+        .Axis { at, way } => .Axis { at: p.twist.apply(at.sub(p.heart)).scale(1.0 / size), way: p.twist.apply(way) }
+        .Point { at } => .Point { at: p.twist.apply(at.sub(p.heart)).scale(1.0 / size) }
         .Free => .Free
     }
 }
@@ -67,6 +82,12 @@ priv fn seen_from(s: Shape, middle: bw.solid.V3, size: f64) -> Shape {
 priv fn stand_of(s: AssemblyLinkage, x: [f64], part: u64) -> Stand {
     let .Some(k) = s.slots[part] else { return Stand { turn: s.turns[part], middle: s.middles[part] } }
     Stand { turn: Quat { w: x[k], x: x[k + 1], y: x[k + 2], z: x[k + 3] }, middle: bw.solid.v3(x[k + 4], x[k + 5], x[k + 6]) }
+}
+
+/// Where a part stands with its body, in mm.
+priv fn pose_on(p: Piece, on: Stand, size: f64) -> Pose {
+    let turn = quat_unit(quat_times(on.turn, p.twist))
+    Pose { turn, shift: on.middle.scale(size).sub(turn.apply(p.heart)) }
 }
 
 /// The turning speeds that the four numbers of a quaternion give when each grows by 1.
@@ -243,8 +264,8 @@ priv fn open_bond(mut e: Equations, s: AssemblyLinkage, x: [f64], owner: Option<
 impl Linkage for AssemblyLinkage {
     fn equations(s: AssemblyLinkage, keep: [bool], x: [f64]) -> Equations {
         let e = no_equations(s.start.len())
-        for slot in s.slots {
-            let .Some(k) = slot else { continue }
+        for n in 0..(x.len() / 7) {
+            let k = n * 7
             open_row(mut e, .None, (dot(x[k..k + 4], x[k..k + 4]) - 1.0) * 0.5)
             for i in 0..4 { add_slope(mut e, k + i, x[k + i]) }
         }

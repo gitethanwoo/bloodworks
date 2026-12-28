@@ -2,7 +2,8 @@
 ///
 /// The part goes from where it stands in both directions, by steps no larger than the exact gap that is left allows: what has the gap g and
 /// moves on an arm r cannot touch before g / r. Surfaces that keep their distance from the axis, or their height, never meet by turning,
-/// so a hub in its bore or a wheel on its table does not count. The mates do not matter here, only the solids.
+/// so a hub in its bore or a wheel on its table does not count. The mates do not matter here, only the solids. What is fastened to the part
+/// goes with it, as far as it is in the group.
 namespace bw.kin
 
 /// `held` are the parts that stay where they are; without it, all others of the group. `most` is as far as it is followed, in degrees.
@@ -21,7 +22,8 @@ pub struct PlayStop {
     pub settled: bool
 }
 
-pub struct PlayContact { pub part: str, pub face: str, pub own_face: str, pub at: bw.solid.V3 }
+/// `own_part` is the part that moved, or one that is fastened to it.
+pub struct PlayContact { pub part: str, pub face: str, pub own_part: str, pub own_face: str, pub at: bw.solid.V3 }
 
 pub struct PlayReport {
     pub part: str
@@ -31,6 +33,8 @@ pub struct PlayReport {
     /// Counter-clockwise when the axis points at you, or along the direction of the surface.
     pub forward: PlayStop
     pub back: PlayStop
+    /// Pairs that `may_touch`. They are not looked at, because they stop nothing.
+    pub left_out: Vec<(str, str)>
 }
 
 /// The whole play from stop to stop, in degrees or mm. None when it is open on a side.
@@ -43,11 +47,12 @@ pub fn PlayReport.text(r: PlayReport) -> str {
     for (name, s) in [("forward", r.forward.clone()), ("back", r.back.clone())] {
         out.push("\n$name: ${plain(s.free)} $unit")
         if s.by.clone() is .Some(c) {
-            out.push(", then \"${c.own_face}\" touches \"${c.face}\" of \"${c.part}\" at ${place_text(c.at)}")
+            out.push(", then \"${c.own_face}\"${if c.own_part == r.part { "" } else { " of \"${c.own_part}\"" }} touches \"${c.face}\" of \"${c.part}\" at ${place_text(c.at)}")
         } else {
             out.push(if s.settled { ", and nothing is in the way" } else { " at least; the checks ran out there" })
         }
     }
+    if !r.left_out.is_empty() { out.push("\nnot looked at, because they may touch: ${pair_names(r.left_out)}") }
     out
 }
 
@@ -106,61 +111,100 @@ priv struct Mover { name: str, solid: bw.solid.Solid, cells: Vec<Cell>, arms: Ve
 /// A held part, and for each cell of the mover the cells that it can ever meet.
 priv struct Holder { name: str, solid: bw.solid.Solid, cells: Vec<Cell>, meets: Vec<Vec<u64>> }
 
-priv fn play_of(a: Assembly, parts: bw.solid.Group, what: str, part: str, about: str, held: Option<Vec<str>>, travel: Travel, most: f64) -> PlayReport needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
-    let names = held.clone() ?? [n.clone() for n in parts.names if n != part]
-    if names.is_empty() { fail Error.BadInput { message: "$what: no part is held; name some in held:" } }
-    if names.contains(part) { fail Error.BadInput { message: "$what: \"$part\" cannot be moved and held at once" } }
-    let numbers: Vec<(u64, u64)> = []
-    let all: Vec<str> = [part.clone()]
-    for n in names { all.push(n.clone()) }
-    for n in all {
+/// The parts of a play by their numbers in the group and in the assembly: those that move, those that are held, and what is left out.
+priv struct PlayCast { movers: Vec<(u64, u64)>, holders: Vec<(u64, u64)>, left_out: Vec<(str, str)> }
+
+priv fn play_cast(a: Assembly, parts: bw.solid.Group, what: str, part: str, held: Option<Vec<str>>) -> PlayCast fails { Error } {
+    let all: Vec<(u64, u64)> = []
+    let wanted: Vec<str> = [part.clone()]
+    for n in held.clone() ?? [n.clone() for n in parts.names if n != part] { wanted.push(n.clone()) }
+    for n in wanted {
         let .Some(solid) = parts.names.find_index({ p => p == n }) else { fail Error.BadInput { message: "$what: the group has no part \"$n\"; it has ${quoted([p.clone() for p in parts.names])}" } }
         let .Some(piece) = a.parts.find_index({ p => p.name == n }) else { fail Error.BadInput { message: "$what: there is no part \"$n\" in the assembly; there are ${quoted([p.name.clone() for p in a.parts])}" } }
-        numbers.push((solid, piece))
+        all.push((solid, piece))
     }
-    let solids: Vec<bw.solid.Solid> = [stood(parts.parts[n.0], a.parts[n.1].pose) for n in numbers]
+    let body = a.parts[all[0].1].body
+    let movers: Vec<(u64, u64)> = [all[0]]
+    for i in 0..parts.names.len() {
+        if parts.names[i] == part { continue }
+        let .Some(piece) = a.parts.find_index({ p => p.name == parts.names[i] }) else { continue }
+        if a.parts[piece].body == body { movers.push((i, piece)) }
+    }
+    let holders: Vec<(u64, u64)> = []
+    for n in 1..all.len() {
+        if a.parts[all[n].1].body != body { holders.push(all[n]) } else if held.is_some() {
+            fail Error.BadInput { message: "$what: \"${wanted[n]}\" cannot be moved and held at once" }
+        }
+    }
+    if holders.is_empty() { fail Error.BadInput { message: "$what: no part is held; name some in held:" } }
+    let left_out: Vec<(str, str)> = []
+    for m in movers {
+        for h in holders { if leave_of(a, m.1, h.1).is_some() { left_out.push((parts.names[m.0].clone(), parts.names[h.0].clone())) } }
+    }
+    PlayCast { movers, holders, left_out }
+}
+
+priv fn play_of(a: Assembly, parts: bw.solid.Group, what: str, part: str, about: str, held: Option<Vec<str>>, travel: Travel, most: f64) -> PlayReport needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    let cast = play_cast(a, parts, what, part, held)?
+    let (forward, back) = play_stops(a, parts, cast, travel, most)?
+    let turns = travel is .Turning { .. }
+    let unit = if turns { 180.0 / std.f64.PI } else { 1.0 }
+    forward.free *= unit
+    back.free *= unit
+    PlayReport { part: part.clone(), about: about.clone(), turns, forward, back, left_out: cast.left_out.clone() }
+}
+
+/// The nearest stops on both sides, in radians or mm.
+priv fn play_stops(a: Assembly, parts: bw.solid.Group, cast: PlayCast, travel: Travel, most: f64) -> (PlayStop, PlayStop) needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
     // What keeps its value while the part moves: the distance from the axis and the height along it, or the height over a face it slides along.
     let kept: Vec<Slide> = match travel {
         .Turning { at, way } => [.Round { at, way }, .Level { way }]
         .Sliding { .. } => []
     }
     if travel is .Sliding { way } {
-        for n in numbers {
+        let all = cast.movers.clone()
+        for n in cast.holders { all.push(n) }
+        for n in all {
             for f in slides_of(parts.parts[n.0]) {
                 let s = slide_at(f, a.parts[n.1].pose)
                 if (s is .Level { way: over }) && over.dot(way).abs() < 1e-9 && !kept.any({ k => same_slide(k, s) }) { kept.push(s) }
             }
         }
     }
-    let cells = cells_of(solids[0])
-    let arms: Vec<f64> = [match travel { .Turning { .. } => slide_range(kept[0], solids[0], c, Pose.STILL).1, .Sliding { .. } => 1.0 } for c in cells]
-    let mover = Mover { name: part.clone(), solid: solids[0].clone(), cells, arms, travel }
-    let own: Vec<Vec<(f64, f64)>> = [[slide_range(k, mover.solid, c, Pose.STILL) for k in kept] for c in mover.cells]
-    let holders: Vec<Holder> = []
-    for i in 1..solids.len() {
-        let theirs = cells_of(solids[i])
-        let ranges: Vec<Vec<(f64, f64)>> = [[slide_range(k, solids[i], c, Pose.STILL) for k in kept] for c in theirs]
-        let meets: Vec<Vec<u64>> = []
-        for j in 0..mover.cells.len() {
-            let some: Vec<u64> = []
-            for k in 0..theirs.len() {
-                let apart = false
-                for n in 0..kept.len() {
-                    if (own[j][n].0 - ranges[k][n].1).max(ranges[k][n].0 - own[j][n].1) >= 0.0 - 1e-9 { apart = true }
+    let forward = PlayStop { free: most, by: .None, settled: true }
+    let back = forward.clone()
+    for n in cast.movers {
+        let solid = stood(parts.parts[n.0], a.parts[n.1].pose)
+        let cells = cells_of(solid)
+        let arms: Vec<f64> = [match travel { .Turning { .. } => slide_range(kept[0], solid, c, Pose.STILL).1, .Sliding { .. } => 1.0 } for c in cells]
+        let mover = Mover { name: a.parts[n.1].name.clone(), solid, cells, arms, travel }
+        let own: Vec<Vec<(f64, f64)>> = [[slide_range(k, mover.solid, c, Pose.STILL) for k in kept] for c in mover.cells]
+        let holders: Vec<Holder> = []
+        for h in cast.holders {
+            if leave_of(a, n.1, h.1).is_some() { continue }
+            let other = stood(parts.parts[h.0], a.parts[h.1].pose)
+            let theirs = cells_of(other)
+            let ranges: Vec<Vec<(f64, f64)>> = [[slide_range(k, other, c, Pose.STILL) for k in kept] for c in theirs]
+            let meets: Vec<Vec<u64>> = []
+            for j in 0..mover.cells.len() {
+                let some: Vec<u64> = []
+                for k in 0..theirs.len() {
+                    let apart = false
+                    for i in 0..kept.len() {
+                        if (own[j][i].0 - ranges[k][i].1).max(ranges[k][i].0 - own[j][i].1) >= 0.0 - 1e-9 { apart = true }
+                    }
+                    if !apart { some.push(k) }
                 }
-                if !apart { some.push(k) }
+                meets.push(some)
             }
-            meets.push(some)
+            holders.push(Holder { name: a.parts[h.1].name.clone(), solid: other, cells: theirs, meets })
         }
-        holders.push(Holder { name: all[i].clone(), solid: solids[i].clone(), cells: theirs, meets })
+        let one = first_stop(mover, holders, 1.0, forward.free)?
+        if one.free < forward.free || !one.settled { forward = one }
+        let two = first_stop(mover, holders, -1.0, back.free)?
+        if two.free < back.free || !two.settled { back = two }
     }
-    let forward = first_stop(mover, holders, 1.0, most)?
-    let back = first_stop(mover, holders, -1.0, most)?
-    let turns = travel is .Turning { .. }
-    let unit = if turns { 180.0 / std.f64.PI } else { 1.0 }
-    forward.free *= unit
-    back.free *= unit
-    PlayReport { part: part.clone(), about: about.clone(), turns, forward, back }
+    (forward, back)
 }
 
 /// The nearest of the stops that the held parts make.
@@ -173,8 +217,10 @@ priv fn first_stop(m: Mover, holders: Vec<Holder>, sign: f64, most: f64) -> Play
     best
 }
 
-priv fn travelled(m: Mover, by: f64) -> Pose {
-    match m.travel {
+priv fn travelled(m: Mover, by: f64) -> Pose { travelled_by(m.travel, by) }
+
+priv fn travelled_by(travel: Travel, by: f64) -> Pose {
+    match travel {
         .Turning { at, way } => Pose.turned(degrees: by * (180.0 / std.f64.PI), axis: way, about: at)
         .Sliding { way } => Pose.moved(way.scale(by))
     }
@@ -214,7 +260,7 @@ priv fn stop_at(m: Mover, h: Holder, sign: f64, most: f64) -> PlayStop needs { s
                 }
             }
             let (face, own_face) = meeting_faces(h.solid, look.on_a.at, stood(m.solid, travelled(m, sign * low)), look.on_b.at)
-            let contact = PlayContact { part: h.name.clone(), face, own_face, at: look.on_a.at }
+            let contact = PlayContact { part: h.name.clone(), face, own_part: m.name.clone(), own_face, at: look.on_a.at }
             return PlayStop { free: low, by: .Some(contact), settled: true }
         }
         at = next

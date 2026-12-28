@@ -248,9 +248,7 @@ priv fn cell_gap(a: Cell, middle: bw.solid.V3, half: bw.solid.V3) -> f64 {
 /// Where a part stands, in mm.
 priv fn pose_in(t: Track, a: Assembly, x: [f64], part: u64) -> Pose {
     if t.s.slots[part].is_none() { return a.parts[part].pose }
-    let on = stand_of(t.s, x, part)
-    let turn = quat_unit(on.turn)
-    Pose { turn, shift: on.middle.scale(t.s.size).sub(turn.apply(a.parts[part].middle)) }
+    pose_on(a.parts[part], stand_of(t.s, x, part), t.s.size)
 }
 
 /// The pose of the second part of a pair as seen from the first.
@@ -266,15 +264,7 @@ priv fn seen_pose(t: Track, a: Assembly, x: [f64], p: Pairing) -> Pose { pose_in
 priv fn span_floor(mut t: Track, a: Assembly, p: Pairing, span: Span, middle: f64, now: Option<f64>, goal: f64) -> f64 {
     let half = track_at(mut t, middle)
     let at = seen_pose(t, a, half, p)
-    // Solved positions in the span, and between which knots they are.
-    let times: Vec<f64> = [span.from]
-    let first = knot_before(t, span.from)
-    let k = first + 1
-    while k < t.knots.len() && t.knots[k].at < span.to {
-        if t.knots[k].at > span.from { times.push(t.knots[k].at) }
-        k += 1
-    }
-    times.push(span.to)
+    let times = span_times(t, span)
     let poses: Vec<Pose> = []
     for v in times {
         let x = track_at(mut t, v)
@@ -298,7 +288,7 @@ priv fn span_floor(mut t: Track, a: Assembly, p: Pairing, span: Span, middle: f6
     let near_kept = std.f64.INFINITY
     for j in 0..p.cells_b.len() {
         let c = p.cells_b[j]
-        let w = way_of(t, a, p, c, at, changes, steps, times)
+        let w = way_of(t, a, p.a, p.b, c, at, changes, steps, times)
         ways.push(w)
         let kept = if now is .Some(g) { g - w.way - w.stray } else { std.f64.NEG_INFINITY }
         if kept < 0.0 { kept *= deeper }
@@ -356,7 +346,88 @@ priv fn span_floor(mut t: Track, a: Assembly, p: Pairing, span: Span, middle: f6
             if best >= goal { break }
         }
     }
+    if best < goal && (now ?? goal - 1.0) >= goal { best = best.max(shoulder_floor(p, near, slides, ways, at, poses, goal)) }
     floor.min(best)
+}
+
+/// Bounds how deep two parts can be in each other when they turn on a round face and lie on a flat one square to its axis at once, like a
+/// bearing against the shoulder of a shaft. `near` are the pieces that may meet. Negative infinity when there are no two such faces.
+///
+/// Every piece of either part is looked at for itself, with those pieces of the other that it may meet. When one level lies between it and
+/// all of them, that bounds how deep its points get, as in `span_floor`. It may also sit in the corner of a round and a flat level, with each
+/// of the others beyond at least one of the two. Then a point that is past both by `o` is still no deeper than o times the root of 2.
+priv fn shoulder_floor(p: Pairing, near: Vec<(u64, u64)>, slides: Vec<Slide>, ways: Vec<CellWay>, at: Pose, poses: [Pose], goal: f64) -> f64 {
+    let worst = std.f64.NEG_INFINITY
+    for round in slides {
+        let .Round { way: axis, .. } = round else { continue }
+        for flat in slides {
+            let .Level { way } = flat else { continue }
+            if way.cross(axis).length() > 1e-9 { continue }
+            let first: Vec<Seat> = [Seat { round: slide_range(round, p.solid_a, c, Pose.STILL), flat: slide_range(flat, p.solid_a, c, Pose.STILL) } for c in p.cells_a]
+            let second: Vec<Seat> = [seat_over(round, flat, p.solid_b, p.cells_b[j], at, ways[j], poses) for j in 0..p.cells_b.len()]
+            let (in_a, in_b) = (Vec.filled<Corner>(second.len(), CLEAN), Vec.filled<Corner>(first.len(), CLEAN))
+            for (i, j) in near {
+                in_a[j] = in_a[j].met(second[j], first[i])
+                in_b[i] = in_b[i].met(first[i], second[j])
+            }
+            let deepest: f64 = 0.0
+            for c in in_a { deepest = deepest.max(c.depth()) }
+            for c in in_b { deepest = deepest.max(c.depth()) }
+            worst = worst.max(0.0 - deepest)
+            if worst >= goal { return worst }
+        }
+    }
+    worst
+}
+
+/// The least and greatest value of a piece on a round and on a flat level.
+@derive(Copy)
+priv struct Seat { round: (f64, f64), flat: (f64, f64) }
+
+/// Over a whole span, for a piece of the part that moves.
+priv fn seat_over(round: Slide, flat: Slide, s: bw.solid.Solid, c: Cell, at: Pose, w: CellWay, poses: [Pose]) -> Seat {
+    let (r, f) = (slide_range(round, s, c, at), slide_range(flat, s, c, at))
+    let (turn, lift) = (slide_most(round, at, poses, c), slide_most(flat, at, poses, c))
+    // The dip brings the piece nearer to the axis, never further away.
+    Seat { round: (r.0 - turn - w.stray - w.dip(round, r.0, r.0, turn), r.1 + turn + w.stray), flat: (f.0 - lift - w.stray, f.1 + lift + w.stray) }
+}
+
+/// How far a piece can get past the pieces of the other part that it may meet. `one` is past a single level: over all of them by the round
+/// level, under all, and the same by the flat one. `two` is past the nearer of a round and a flat level, for the four ways to pair these.
+@derive(Copy)
+priv struct Corner { one: [f64; 4], two: [f64; 4] }
+
+priv const CLEAN: Corner = Corner { one: [0.0, 0.0, 0.0, 0.0], two: [0.0, 0.0, 0.0, 0.0] }
+
+/// With one more piece of surface.
+priv fn Corner.met(move c: Corner, piece: Seat, surface: Seat) -> Corner {
+    let past: [f64; 4] = [surface.round.1 - piece.round.0, piece.round.1 - surface.round.0, surface.flat.1 - piece.flat.0, piece.flat.1 - surface.flat.0]
+    for n in 0..4 {
+        c.one[n] = c.one[n].max(past[n])
+        c.two[n] = c.two[n].max(past[n / 2].min(past[2 + n % 2]))
+    }
+    c
+}
+
+priv fn Corner.depth(c: Corner) -> f64 {
+    let (one, two) = (std.f64.INFINITY, std.f64.INFINITY)
+    for n in 0..4 {
+        one = one.min(c.one[n])
+        two = two.min(c.two[n])
+    }
+    one.min(2.0f64.sqrt() * two)
+}
+
+/// Solved positions in a span: its ends and the knots between them.
+priv fn span_times(t: Track, span: Span) -> Vec<f64> {
+    let times: Vec<f64> = [span.from]
+    let k = knot_before(t, span.from) + 1
+    while k < t.knots.len() && t.knots[k].at < span.to {
+        if t.knots[k].at > span.from { times.push(t.knots[k].at) }
+        k += 1
+    }
+    times.push(span.to)
+    times
 }
 
 /// How far the points of a cell go from the middle of a span at most, how far they can be off the straight ways between the solved
@@ -364,21 +435,22 @@ priv fn span_floor(mut t: Track, a: Assembly, p: Pairing, span: Span, middle: f6
 @derive(Copy)
 priv struct CellWay { way: f64, stray: f64, run: f64 }
 
-priv fn way_of(t: Track, a: Assembly, p: Pairing, c: Cell, at: Pose, changes: [Change], steps: [Change], times: [f64]) -> CellWay {
+/// The cell belongs to the part with number `two` and is seen from part `one`.
+priv fn way_of(t: Track, a: Assembly, one: u64, two: u64, c: Cell, at: Pose, changes: [Change], steps: [Change], times: [f64]) -> CellWay {
     let size = t.s.size
     let out = c.half.length()
-    let far = (c.middle.sub(a.parts[p.b].middle).length() + out) / size
+    let far = (c.middle.sub(a.parts[two].heart).length() + out) / size
     let way: f64 = 0.0
     for d in changes { way = way.max(cell_way(d, c)) }
-    let apart = (at.point(c.middle).sub(a.parts[p.a].middle).length() + out + way) / size
+    let apart = (at.point(c.middle).sub(a.parts[one].heart).length() + out + way) / size
     let (stray, run) = (0.0f64, 0.0f64)
     for n in 0..(times.len() - 1) {
         let knot = t.knots[knot_before(t, times[n])]
         let step = times[n + 1] - times[n]
-        let (one, two) = (knot.paces[p.a], knot.paces[p.b])
-        let speed = two.shift + two.turn * far + one.shift
+        let (own, other) = (knot.paces[one], knot.paces[two])
+        let speed = other.shift + other.turn * far + own.shift
         // Seen from part a: its own turning bends the way of a point, and more so the further away and the faster that is.
-        let bend = (knot.bends[p.a].turn + 1.5 * one.turn * one.turn) * (apart + speed * step) + 2.0 * one.turn * speed + point_bend(knot, p.b, far) + knot.bends[p.a].shift
+        let bend = (knot.bends[one].turn + 1.5 * own.turn * own.turn) * (apart + speed * step) + 2.0 * own.turn * speed + point_bend(knot, two, far) + knot.bends[one].shift
         stray = stray.max(0.125 * step * step * bend * size)
         run = run.max(cell_way(steps[n], c))
     }
