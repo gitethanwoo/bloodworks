@@ -50,7 +50,7 @@ fn spot(p: bw.solid.V3) -> str {
 
 /// `slack` is the furthest a corner may move, in mm. Facets are off by up to twice the tolerance they were made with, and more
 /// where surfaces meet at a flat angle.
-pub fn trace(s: bw.solid.Solid, slack: f64 = 0.2) -> Brep fails { bw.solid.Error } {
+pub fn trace(s: bw.solid.Solid, slack: f64 = 0.2) -> Brep needs { std.tasks.Tasks } fails { bw.solid.Error } {
     let net = Net.of(s)?
     net.absorb()
     // As the facets have it, where that is sound. Only where it is not, or a corner is a little off, faces touch.
@@ -63,7 +63,7 @@ pub fn trace(s: bw.solid.Solid, slack: f64 = 0.2) -> Brep fails { bw.solid.Error
 }
 
 /// The solid once it is put right where faces touch.
-fn Net.untangled(n: Net, slack: f64) -> Brep fails { bw.solid.Error } {
+fn Net.untangled(n: Net, slack: f64) -> Brep needs { std.tasks.Tasks } fails { bw.solid.Error } {
     let net = n.clone()
     // What a sliver kept apart may be one surface.
     net.unite()
@@ -76,7 +76,7 @@ fn Net.untangled(n: Net, slack: f64) -> Brep fails { bw.solid.Error } {
 
 /// The faces, edges and corners one for one as the facets have them, and whether no touch is beside the corner that stands for it. None
 /// where that is not sound.
-fn Net.plain(n: Net, slack: f64) -> Option<(Brep, bool)> {
+fn Net.plain(n: Net, slack: f64) -> Option<(Brep, bool)> needs { std.tasks.Tasks } {
     let .Ok(w) = try n.weave(slack) else { return .None }
     let is_exact = true
     for k in 0..w.knots.len() {
@@ -87,6 +87,14 @@ fn Net.plain(n: Net, slack: f64) -> Option<(Brep, bool)> {
     let .Ok(b) = try w.brep() else { return .None }
     if b.flaw(n) is .None { .Some((b, is_exact)) } else { .None }
 }
+
+/// Edges are looked for by reading the same patches many thousand times.
+fn guided(s: bw.solid.Surface) -> bw.solid.Surface {
+    if s.patch is .Some(p) { bw.solid.Surface { patch: .Some(p.guided()), ..s.clone() } } else { s.clone() }
+}
+
+/// As it was before that.
+fn unguided(p: bw.solid.Patch) -> bw.solid.Patch { bw.solid.Patch { rows: [], blocks: [], ..p.clone() } }
 
 fn Net.of(s: bw.solid.Solid) -> Net fails { bw.solid.Error } {
     let side: Map<u64, u64> = Map.new()
@@ -107,7 +115,7 @@ fn Net.of(s: bw.solid.Solid) -> Net fails { bw.solid.Error } {
         }
     }
     // Every triangle lies on a surface: the one it names, or its own plane when that one is not known.
-    let all: Vec<bw.solid.Surface> = [tidied(f) for f in s.faces]
+    let all: Vec<bw.solid.Surface> = [guided(tidied(f)) for f in s.faces]
     let rough = Vec.filled<bool>(all.len(), false)
     let lies: Vec<u64> = []
     for t in 0..s.tris.len() {
@@ -171,8 +179,8 @@ fn Net.next_border(n: Net, h: u64) -> u64 {
 
 /// Where to start a ring that has no corner: where the surfaces themselves start, so that programs that cut every round face
 /// along one line find a corner there. Of two that are as near, the one that comes first in the solid, whichever way the ring
-/// is walked: both sides of it have to agree.
-fn Net.ring_start(n: Net, h: u64) -> u64 {
+/// is walked: both sides of it have to agree. Marks what it walked.
+fn Net.ring_start(n: Net, h: u64, mut walked: Vec<bool>) -> u64 {
     let on: [u64; 2] = [n.skin[h / 3], n.skin[n.twin[h] / 3]]
     let best = n.tail(h)
     let most: f64 = -1e300
@@ -184,6 +192,7 @@ fn Net.ring_start(n: Net, h: u64) -> u64 {
             most = score.max(most)
             best = n.tail(k)
         }
+        walked[k] = true
         k = n.next_border(k)
         if k == h { break }
     }
@@ -259,8 +268,8 @@ fn Net.settled(n: Net, v: u64, on: Vec<u64>, slack: f64) -> (bw.solid.V3, f64) f
 }
 
 /// The furthest that any corner of a facet is off the surface it names. More than `slack` means that the surface is wrong.
-fn Net.strayed(n: Net, slack: f64) -> f64 fails { bw.solid.Error } {
-    let worst: f64 = 0.0
+fn Net.strayed(n: Net, slack: f64) -> f64 needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let places: Vec<(u64, u64)> = []
     let seen: Set<u64> = Set.new()
     for t in 0..n.solid.tris.len() {
         let k = n.solid.face[t]
@@ -268,11 +277,15 @@ fn Net.strayed(n: Net, slack: f64) -> f64 fails { bw.solid.Error } {
         if n.all[k].kind is .Free && n.all[k].patch is .None { continue }
         let c = n.solid.tris[t]
         for v in [c.a, c.b, c.c] {
-            if !seen.insert((k << 32) | v) { continue }
-            let far = reading(n.all[k], n.solid.verts[v]).off.abs()
-            if !(far <= slack) { fail stuck("a facet of \"${n.all[k].name}\" is not on that surface near ${spot(n.solid.verts[v])}") }
-            worst = worst.max(far)
+            if seen.insert((k << 32) | v) { places.push((k, v)) }
         }
+    }
+    let off = std.tasks.par_map_dynamic(places, 256, { q => reading(n.all[q.0], n.solid.verts[q.1]).off.abs() })
+    let worst: f64 = 0.0
+    for i in 0..places.len() {
+        let (k, v) = places[i]
+        if !(off[i] <= slack) { fail stuck("a facet of \"${n.all[k].name}\" is not on that surface near ${spot(n.solid.verts[v])}") }
+        worst = worst.max(off[i])
     }
     worst
 }

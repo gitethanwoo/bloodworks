@@ -16,7 +16,7 @@ pub const FIT: f64 = 1e-5
 
 /// The curve in which surfaces `on` meet, through a row of points on both. With `ring` it closes, and the last point is the
 /// first again. None when no curve fits.
-fn curve_between(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>, ring: bool) -> Option<Curve> {
+fn curve_between(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>, ring: bool) -> Option<Curve> needs { std.tasks.Tasks } {
     if !ring && is_line(all, on, pts) { return .Some(.Line) }
     if ring_axis(all[on[0]].kind, all[on[1]].kind) is .Some((origin, axis)) {
         if circle_about(all, on, pts, origin, axis) is .Some(c) { return .Some(c) }
@@ -118,8 +118,7 @@ pub fn Edge.spot(e: Edge, from: bw.solid.V3, to: bw.solid.V3, f: f64) -> (bw.sol
         }
         .Spline { at, net } => {
             let x = at[0] + (at[at.len() - 1] - at[0]) * f
-            let k: u64 = 0
-            while k + 2 < at.len() && x > at[k + 1] { k += 1 }
+            let k = piece_before(at, x)
             let t = (x - at[k]) / (at[k + 1] - at[k])
             let g = 1.0 - t
             let (a, b, c, d) = (net[3 * k], net[3 * k + 1], net[3 * k + 2], net[3 * k + 3])
@@ -128,6 +127,16 @@ pub fn Edge.spot(e: Edge, from: bw.solid.V3, to: bw.solid.V3, f: f64) -> (bw.sol
             (p, way.unit())
         }
     }
+}
+
+/// The piece between two of these rising places that holds `x`. A joint belongs to the piece before it.
+fn piece_before(at: Vec<f64>, x: f64) -> u64 {
+    let (lo, hi) = (0u64, at.len() - 2)
+    while lo < hi {
+        let k = (lo + hi) / 2
+        if x > at[k + 1] { lo = k + 1 } else { hi = k }
+    }
+    lo
 }
 
 /// How far one direction turns counter-clockwise about the axis to reach another. A ring turns all the way.
@@ -172,14 +181,18 @@ fn Curve.fits(c: Curve, all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.so
 /// Cubic pieces through the points of the seam, twice as many until they lie on both surfaces. First of even length. Where
 /// the bend changes at once, as in a sweep at the points of its path, no even piece ends just there, and then the pieces end
 /// at the facets' corners, which do.
-fn spline_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>, ring: bool) -> Option<Curve> {
+fn spline_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>, ring: bool) -> Option<Curve> needs { std.tasks.Tasks } {
     let run: Vec<f64> = [0.0]
     for k in 1..pts.len() { run.push(run[k - 1] + pts[k].sub(pts[k - 1]).length()) }
     let pieces: u64 = if ring { 12 } else { 2 }
+    let before: Vec<bw.solid.V3> = []
     while pieces <= 1024 {
-        let ends: Vec<f64> = [run[run.len() - 1] * k.to_f64() / pieces.to_f64() for k in 0..pieces + 1]
-        let c = spline_of(all, on, pts, run, ends, ring)
+        // Every second joint is one of the last round, at the very same distance.
+        let places: Vec<u64> = [k for k in 0..pieces + 1]
+        let joints = std.tasks.par_map_dynamic(places, 4, { k => if k % 2 == 0 && !before.is_empty() { before[k / 2] } else { joint_at(all, on, pts, run, run[run.len() - 1] * k.to_f64() / pieces.to_f64(), k, pieces) } })
+        let c = spline_of(all, on, joints, ring)
         if spline_fits(c, all, on) { return .Some(c) }
+        before = joints
         pieces *= 2
     }
     for split in [1u64, 2, 4, 8] {
@@ -189,7 +202,7 @@ fn spline_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3
             for m in 1..split + 1 { ends.push(run[k - 1] + (run[k] - run[k - 1]) * m.to_f64() / split.to_f64()) }
         }
         if ends.len() < 2 { break }
-        let c = spline_of(all, on, pts, run, ends, ring)
+        let c = spline_of(all, on, [joint_at(all, on, pts, run, ends[k], k, ends.len() - 1) for k in 0..ends.len()], ring)
         if spline_fits(c, all, on) { return .Some(c) }
     }
     .None
@@ -197,31 +210,29 @@ fn spline_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3
 
 /// The place on the seam at this distance along the facets.
 fn along_run(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>, run: Vec<f64>, far: f64) -> bw.solid.V3 {
-    let k: u64 = 0
-    while k + 2 < run.len() && far > run[k + 1] { k += 1 }
+    let k = piece_before(run, far)
     let part = (far - run[k]) / (run[k + 1] - run[k]).max(1e-300)
     let (p, _) = settle(all, on, pts[k].add(pts[k + 1].sub(pts[k]).scale(part)))
     p
 }
 
-/// Cubic pieces that end at these distances along the seam.
-fn spline_of(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>, run: Vec<f64>, ends: Vec<f64>, ring: bool) -> Curve {
-    let pieces = ends.len() - 1
-    let joints: Vec<bw.solid.V3> = []
-    for k in 0..pieces + 1 {
-        joints.push(
-            if k == 0 { pts[0] } else if k == pieces { pts[pts.len() - 1] } else { along_run(all, on, pts, run, ends[k]) }
-        )
-    }
+/// Joint `k` of so many pieces, at this distance along the facets. The first and the last are the ends of the seam.
+fn joint_at(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>, run: Vec<f64>, far: f64, k: u64, pieces: u64) -> bw.solid.V3 {
+    if k == 0 { pts[0] } else if k == pieces { pts[pts.len() - 1] } else { along_run(all, on, pts, run, far) }
+}
+
+/// Cubic pieces that end at these places on the seam.
+fn spline_of(all: Vec<bw.solid.Surface>, on: Vec<u64>, joints: Vec<bw.solid.V3>, ring: bool) -> Curve needs { std.tasks.Tasks } {
+    let pieces = joints.len() - 1
     // Which way the seam runs at each joint: along both surfaces, or where they only touch, towards its neighbours.
-    let ways: Vec<bw.solid.V3> = []
-    for k in 0..pieces + 1 {
+    let places: Vec<u64> = [k for k in 0..pieces + 1]
+    let ways = std.tasks.par_map_dynamic(places, 8) { k => {
         let before = if k > 0 { joints[k - 1] } else if ring { joints[pieces - 1] } else { joints[0] }
         let after = if k < pieces { joints[k + 1] } else if ring { joints[1] } else { joints[pieces] }
         let chord = after.sub(before).unit()
         let both = reading(all[on[0]], joints[k]).way.cross(reading(all[on[1]], joints[k]).way)
-        ways.push(if both.length() < 3e-4 { chord } else { both.unit().scale(if both.dot(chord) < 0.0 { -1.0 } else { 1.0 }) })
-    }
+        if both.length() < 3e-4 { chord } else { both.unit().scale(if both.dot(chord) < 0.0 { -1.0 } else { 1.0 }) }
+    } }
     if ring { ways[pieces] = ways[0] }
     let at: Vec<f64> = [0.0]
     let net: Vec<bw.solid.V3> = [joints[0]]
@@ -255,7 +266,10 @@ fn Curve.samples(c: Curve) -> Vec<bw.solid.V3> {
     out
 }
 
-fn spline_fits(c: Curve, all: Vec<bw.solid.Surface>, on: Vec<u64>) -> bool {
-    for p in c.samples() { if stray(all, on, p) > FIT { return false } }
+fn spline_fits(c: Curve, all: Vec<bw.solid.Surface>, on: Vec<u64>) -> bool needs { std.tasks.Tasks } {
+    let ps = c.samples()
+    // One that does not fit mostly shows it in its first pieces.
+    for k in 0..bw.solid.least(ps.len(), 6) { if stray(all, on, ps[k]) > FIT { return false } }
+    for far in std.tasks.par_map_dynamic(ps, 16, { p => stray(all, on, p) }) { if far > FIT { return false } }
     true
 }

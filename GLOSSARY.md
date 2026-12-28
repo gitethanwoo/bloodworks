@@ -18,6 +18,7 @@
 - `Surface` — Named plane, cylinder, cone, ball, ring or free form that triangles lie on
 - `Patch` — Smooth surface of cubic pieces that a free form follows
 - `Brep` — A solid as its true faces, edges and corners, without facets; made by `bw.step.trace`
+- `PatchRow` — A ball round some joints of a patch, by which a search passes over what is too far away
 - `PatchEdge` — One edge of a patch, as the cubic pieces that the patch itself has there
 - `Import` — What a STEP file holds: its parts in their places, and notes on what was left out; made by `bw.step.read`
 - `Curve` — Line, circle, ellipse or spline in which two faces of a `Brep` meet
