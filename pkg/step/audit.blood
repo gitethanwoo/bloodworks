@@ -1,0 +1,560 @@
+/// Holds a traced solid against what a valid one must be. Facets can be sound where the true faces are not, because the faces touch
+/// where the facets are a little apart or overlap.
+namespace bw.step
+
+/// Edges closer than this are in one place, in mm.
+const ONE_LINE: f64 = 1e-5
+
+/// How near a shared corner two edges may run side by side, in mm. They may leave it the same way.
+const LEAVING: f64 = 0.02
+
+/// What is wrong with a solid, or nothing.
+fn Brep.flaw(b: Brep, n: Net) -> Option<str> {
+    let lines: Vec<Vec<bw.solid.V3>> = [b.points_along(e) for e in b.edges]
+    for k in 0..b.edges.len() {
+        if b.edges[k].strays(lines[k], n, b.moved) { return .Some("the edge near ${spot(lines[k][lines[k].len() / 2])} does not follow the facets") }
+    }
+    let beside = b.faces_beside()
+    for e in 0..beside.len() {
+        let two = beside[e].clone()
+        // Noise between two halves of one surface is no edge. A circle or a line may be drawn on it.
+        if two.len() == 2 && b.edges[e].curve is .Spline { .. } && are_one(b.faces[two[0]].surface, b.faces[two[1]].surface) { return .Some("\"${b.faces[two[0]].surface.name}\" meets itself near ${spot(lines[e][0])}") }
+    }
+    if b.point_flaw(lines) is .Some(why) { return .Some(why) }
+    for f in b.faces {
+        if b.loop_flaw(f, lines, n) is .Some(why) { return .Some(why) }
+        if b.edge_flaw(f, lines) is .Some(why) { return .Some(why) }
+    }
+    if b.outline_flaw(n) is .Some(why) { return .Some(why) }
+    if b.corner_flaw() is .Some(why) { return .Some(why) }
+    b.wall_flaw(lines, n)
+}
+
+/// Faces whose facets have far more of an outline than their loops go along: part of it had no true place.
+fn Brep.outline_flaw(b: Brep, n: Net) -> Option<str> {
+    let owner = Vec.filled<u64>(n.skin.len(), 0)
+    for f in 0..b.faces.len() { for t in b.faces[f].facets { owner[t] = f } }
+    let long = Vec.filled<f64>(b.faces.len(), 0.0)
+    for h in 0..n.twin.len() { if owner[h / 3] != owner[n.twin[h] / 3] { long[owner[h / 3]] += n.solid.verts[n.tail(h)].sub(n.solid.verts[n.tail(after(h))]).length() } }
+    for f in 0..b.faces.len() {
+        let known: f64 = 0.0
+        for l in b.faces[f].loops { known += b.raw_length(l, n) }
+        if !b.faces[f].loops.is_empty() && known < 0.5 * long[f] { return .Some("part of \"${b.faces[f].surface.name}\" near ${spot(n.solid.verts[n.tail(3 * b.faces[f].facets[0])])} has no true outline") }
+    }
+    .None
+}
+
+/// Corners where the metal does not hang together round the corner, but only in it.
+fn Brep.corner_flaw(b: Brep) -> Option<str> {
+    // Every place where a loop passes a corner: the face, the use that leaves, and the one that came, turned back.
+    let passes: Vec<Vec<(u64, Use, Use)>> = [[] for _ in b.corners]
+    for f in 0..b.faces.len() {
+        for l in b.faces[f].loops {
+            for k in 0..l.len() {
+                let c = if l[k].forward { b.edges[l[k].edge].from } else { b.edges[l[k].edge].to }
+                passes[c].push((f, l[k], turned_back(l[(k + l.len() - 1) % l.len()])))
+            }
+        }
+    }
+    for c in 0..passes.len() {
+        let all = passes[c].clone()
+        let root: Vec<u64> = [k for k in 0..all.len()]
+        for i in 0..all.len() {
+            for j in 0..all.len() {
+                if i == j { continue }
+                let ((f, out, back), (g, on, home)) = (all[i], all[j])
+                let one = back.edge == on.edge && back.forward == on.forward
+                if !one && (f != g || j < i) { continue }
+                if !one {
+                    // Two loops of one face: it runs from one to the other when each lies in what the other leaves of it.
+                    let (mine, other) = (b.sector(f, c, out, back, [on, home]), b.sector(f, c, on, home, [out, back]))
+                    if mine == 1 || other == 1 { return .Some("two edges of \"${b.faces[f].surface.name}\" cross near ${spot(b.corners[c])}") }
+                    if mine == 0 || other == 0 { continue }
+                }
+                let (x, y) = (root_of(root, i), root_of(root, j))
+                root[bw.solid.most(x, y)] = bw.solid.least(x, y)
+            }
+        }
+        for k in 0..root.len() { if root_of(root, k) != 0 { return .Some("the solid hangs together by a single point near ${spot(b.corners[c])}") } }
+    }
+    .None
+}
+
+/// How many of two edges leave corner c within the part of face f between `out` and, to the left of it, `back`.
+fn Brep.sector(b: Brep, f: u64, c: u64, out: Use, back: Use, two: [Use; 2]) -> u64 {
+    let p = b.corners[c]
+    let way = reading(b.faces[f].surface, p).way.unit()
+    let up = if b.faces[f].flipped { way.scale(-1.0) } else { way }
+    // They may all leave the same way, so they are compared a little further on, all as far.
+    let far: f64 = 0.5
+    for u in [out, back, two[0], two[1]] { far = far.min(b.reach_of(u) * 0.4) }
+    let from = b.leaving(out, far).sub(p)
+    let whole = turn_about(up, from, b.leaving(back, far).sub(p))
+    let n: u64 = 0
+    for u in two { if turn_about(up, from, b.leaving(u, far).sub(p)) < whole { n += 1 } }
+    n
+}
+
+/// How far it is from one direction round to another, counter-clockwise about `up`: from 0 to a whole turn.
+fn turn_about(up: bw.solid.V3, from: bw.solid.V3, to: bw.solid.V3) -> f64 {
+    let t = up.dot(from.cross(to)).atan2(from.dot(to) - up.dot(from) * up.dot(to))
+    if t < 0.0 { t + std.f64.TAU } else { t }
+}
+
+/// How far an edge gets from its start.
+fn Brep.reach_of(b: Brep, u: Use) -> f64 {
+    let e = b.edges[u.edge].clone()
+    let (from, to) = (b.corners[e.from], b.corners[e.to])
+    let p = if u.forward { from } else { to }
+    let far: f64 = 0.0
+    for k in 1..9 { far = far.max(e.spot(from, to, k.to_f64() / 8.0).0.sub(p).length()) }
+    far
+}
+
+/// The first place on an edge, from the start of this use of it, that is this far away.
+fn Brep.leaving(b: Brep, u: Use, far: f64) -> bw.solid.V3 {
+    let e = b.edges[u.edge].clone()
+    let (from, to) = (b.corners[e.from], b.corners[e.to])
+    let p = if u.forward { from } else { to }
+    let (lo, hi) = (0.0f64, 1.0f64)
+    for k in 1..65 {
+        hi = k.to_f64() / 64.0
+        if e.spot(from, to, if u.forward { hi } else { 1.0 - hi }).0.sub(p).length() >= far { break }
+        lo = hi
+    }
+    for _ in 0..40 {
+        let mid = (lo + hi) * 0.5
+        if e.spot(from, to, if u.forward { mid } else { 1.0 - mid }).0.sub(p).length() < far { lo = mid } else { hi = mid }
+    }
+    e.spot(from, to, if u.forward { hi } else { 1.0 - hi }).0
+}
+
+fn Brep.points_along(b: Brep, e: Edge) -> Vec<bw.solid.V3> {
+    let pieces = bw.solid.least(bw.solid.most(2 * e.sides.len(), 8), 96)
+    [e.spot(b.corners[e.from], b.corners[e.to], k.to_f64() / pieces.to_f64()).0 for k in 0..pieces + 1]
+}
+
+/// Whether an edge leaves the facets that stand for it, takes the long way round, or turns back.
+fn Edge.strays(e: Edge, line: Vec<bw.solid.V3>, n: Net, moved: f64) -> bool {
+    for p in line {
+        let near = std.f64.INFINITY
+        for h in e.sides { near = near.min(p.sub(n.nearest(h, p)).length()) }
+        if near > 0.5 { return true }
+    }
+    let (long, raw) = (0.0f64, 0.0f64)
+    for k in 1..line.len() { long += line[k].sub(line[k - 1]).length() }
+    for h in e.sides { raw += n.solid.verts[n.tail(h)].sub(n.solid.verts[n.tail(after(h))]).length() }
+    if long > 1.3 * raw + 2.0 * moved { return true }
+    if e.curve is .Spline { net, .. } {
+        for k in 2..(net.len() - 1) / 3 + 1 { if net[3 * k].sub(net[3 * k - 3]).dot(net[3 * k - 3].sub(net[3 * k - 6])) < 0.0 { return true } }
+    }
+    for k in 2..line.len() { if line[k].sub(line[k - 1]).dot(line[k - 1].sub(line[k - 2])) < 0.0 { return true } }
+    false
+}
+
+/// Loops that pass one corner twice, and faces that are turned inside out.
+fn Brep.loop_flaw(b: Brep, f: Face, lines: Vec<Vec<bw.solid.V3>>, n: Net) -> Option<str> {
+    let name = f.surface.name.clone()
+    if f.loops.is_empty() {
+        let whole: f64 = match f.surface.kind {
+            .Sphere { radius, .. } => 2.0 * std.f64.TAU * radius * radius
+            .Torus { spin, radius, .. } => std.f64.TAU * std.f64.TAU * spin.length() * radius
+            _ => if f.surface.patch is .Some(_) { 0.0 } else { std.f64.INFINITY }
+        }
+        let thick = n.volume(f.facets) / n.area(f.facets).max(1e-300)
+        return if n.area(f.facets) > 0.8 * whole && thick > (if whole == 0.0 { 2.0 * THIN } else { 0.0 }) { .None } else { .Some("nothing is left of \"$name\" near ${spot(n.solid.verts[n.tail(3 * f.facets[0])])}, where it only touches") }
+    }
+    for l in f.loops {
+        let seen: Set<u64> = Set.new()
+        for u in l {
+            let c = if u.forward { b.edges[u.edge].from } else { b.edges[u.edge].to }
+            if seen.insert(c) { continue }
+            if f.surface.kind is .Cone { apex, .. } && apex.sub(b.corners[c]).length() < ONE_LINE { continue }
+            return .Some("\"$name\" is pinched to a point near ${spot(b.corners[c])}")
+        }
+    }
+    // Two loops may share one corner. By a second one the face is cut in two.
+    let root: Vec<u64> = [k for k in 0..f.loops.len()]
+    let first: Map<u64, u64> = Map.new()
+    for k in 0..f.loops.len() {
+        for u in f.loops[k] {
+            let c = if u.forward { b.edges[u.edge].from } else { b.edges[u.edge].to }
+            if first.lookup(c) is .Some(m) && m != k {
+                let (x, y) = (root_of(root, m), root_of(root, k))
+                if x == y { return .Some("\"$name\" is cut in two near ${spot(b.corners[c])}") }
+                root[bw.solid.most(x, y)] = bw.solid.least(x, y)
+            } else { first.insert(c, k) }
+        }
+    }
+    // Only a strip can turn over by as little as facets are off.
+    for l in f.loops { if b.is_turned(l, lines, n, f.loops.len() == 1 && n.area(f.facets) < 0.1 * b.raw_length(l, n)) { return .Some("\"$name\" has no width near ${spot(b.corners[b.edges[l[0].edge].from])}") } }
+    .None
+}
+
+fn Brep.raw_length(b: Brep, l: Vec<Use>, n: Net) -> f64 {
+    let sum: f64 = 0.0
+    for u in l { for h in b.edges[u.edge].sides { sum += n.solid.verts[n.tail(h)].sub(n.solid.verts[n.tail(after(h))]).length() } }
+    sum
+}
+
+/// Whether a loop goes round the other way than its facets do. That says nothing of one that is wide, but not flat, unless it is `thin`.
+fn Brep.is_turned(b: Brep, l: Vec<Use>, lines: Vec<Vec<bw.solid.V3>>, n: Net, thin: bool) -> bool {
+    let (true_, raw) = (bw.solid.ORIGIN, bw.solid.ORIGIN)
+    let from = b.corners[b.edges[l[0].edge].from]
+    for u in l {
+        let way = if u.forward { 1.0 } else { -1.0 }
+        let line = lines[u.edge].clone()
+        for k in 1..line.len() { true_ = true_.add(line[k - 1].sub(from).cross(line[k].sub(from)).scale(way)) }
+        for h in b.edges[u.edge].sides {
+            let (p, q) = (n.solid.verts[n.tail(h)], n.solid.verts[n.tail(after(h))])
+            raw = raw.add(p.sub(from).cross(q.sub(from)).scale(way))
+        }
+    }
+    (thin || l.len() < 5 && raw.length() < 0.1 * b.raw_length(l, n)) && true_.dot(raw) <= 0.0
+}
+
+/// Whether the true shape of a surface is known.
+fn is_known(s: bw.solid.Surface) -> bool { !(s.kind is .Free) || s.patch is .Some(_) }
+
+/// Whether two faces lie on one surface.
+fn are_one(a: bw.solid.Surface, b: bw.solid.Surface) -> bool { is_same(a.kind, b.kind) || (a.kind is .Free && b.kind is .Free && a.name == b.name) }
+
+/// Edges between surfaces that share only one point there. The facets overlap around it, and rounding hides that nothing else is left.
+fn Brep.point_flaw(b: Brep, lines: Vec<Vec<bw.solid.V3>>) -> Option<str> {
+    let beside = b.faces_beside()
+    for e in 0..b.edges.len() {
+        if beside[e].len() != 2 { continue }
+        let all: Vec<bw.solid.Surface> = [b.faces[f].surface.clone() for f in beside[e]]
+        if !is_known(all[0]) || !is_known(all[1]) { continue }
+        let line = lines[e].clone()
+        for p in [line[line.len() / 4], line[line.len() / 2]] {
+            let lean = lean_of(all, 0, 1, p).length()
+            // Surfaces that face the same way right here go on touching along the edge, as a rounding does.
+            if lean > 0.02 || lean < (if exact(all, [0, 1]) > 1e-6 { 3e-5 } else { 1e-6 }) { continue }
+            let .Some(c) = contact_near(all, 0, 1, p) else { continue }
+            if c.gap.abs() > TOUCH || !stays_close(all, [0, 1], p, c.at) { continue }
+            if c.row {
+                // A sliver has a second edge behind the line. Smooth neighbours have one, somewhere beside it.
+                if c.at.sub(p).length() > ONE_LINE && b.has_twin(e, p, c.at, beside, all, lines) { return .Some("\"${all[0].name}\" and \"${all[1].name}\" share only a line near ${spot(c.at)}") }
+                continue
+            }
+            let ends = for k in [b.edges[e].from, b.edges[e].to] { if b.corners[k].sub(c.at).length() < ONE_LINE { break true } } else { false }
+            if !ends || b.edges[e].from == b.edges[e].to { return .Some("\"${all[0].name}\" and \"${all[1].name}\" share only one point near ${spot(c.at)}") }
+        }
+    }
+    .None
+}
+
+/// Whether the two surfaces at an edge have another one across from place p on it, beyond the line `at` along which they touch.
+fn Brep.has_twin(b: Brep, e: u64, p: bw.solid.V3, at: bw.solid.V3, beside: Vec<Vec<u64>>, all: Vec<bw.solid.Surface>, lines: Vec<Vec<bw.solid.V3>>) -> bool {
+    let across = at.sub(p).unit()
+    for k in 0..b.edges.len() {
+        if k == e || beside[k].len() != 2 { continue }
+        // The line may have cut one of them in two.
+        let (x, y) = (b.faces[beside[k][0]].surface.clone(), b.faces[beside[k][1]].surface.clone())
+        if !(are_one(x, all[0]) && are_one(y, all[1])) && !(are_one(x, all[1]) && are_one(y, all[0])) { continue }
+        let line = lines[k].clone()
+        let q = line[0]
+        for m in 1..line.len() {
+            let x = closest(line[m - 1], line[m], p, p).0
+            if x.sub(p).length() < q.sub(p).length() { q = x }
+        }
+        if q.sub(p).dot(across) > 0.7 * q.sub(p).length() && stays_close(all, [0, 1], q, at) { return true }
+    }
+    false
+}
+
+/// The volume within facets that close, whichever way they face.
+fn Net.volume(n: Net, facets: Vec<u64>) -> f64 {
+    let sum: f64 = 0.0
+    let o = n.solid.verts[n.tail(3 * facets[0])]
+    for t in facets {
+        let c = n.solid.tris[t]
+        sum += n.solid.verts[c.a].sub(o).dot(n.solid.verts[c.b].sub(o).cross(n.solid.verts[c.c].sub(o))) / 6.0
+    }
+    sum.abs()
+}
+
+fn Net.area(n: Net, facets: Vec<u64>) -> f64 {
+    let sum: f64 = 0.0
+    for t in facets {
+        let c = n.solid.tris[t]
+        let a = n.solid.verts[c.a]
+        sum += n.solid.verts[c.b].sub(a).cross(n.solid.verts[c.c].sub(a)).length() * 0.5
+    }
+    sum
+}
+
+/// Two edges of a face that meet anywhere but in a corner of both.
+fn Brep.edge_flaw(b: Brep, f: Face, lines: Vec<Vec<bw.solid.V3>>) -> Option<str> {
+    let edges: Vec<u64> = []
+    for l in f.loops { for u in l { if !edges.contains(u.edge) { edges.push(u.edge) } } }
+    let boxes: Vec<(bw.solid.V3, bw.solid.V3)> = [box_around(lines[e]) for e in edges]
+    for i in 0..edges.len() {
+        for j in i..edges.len() {
+            if i != j && !are_near(boxes[i], boxes[j]) { continue }
+            if b.edges_meet(edges[i], edges[j], lines) is .Some(p) { return .Some("two edges of \"${f.surface.name}\" run into each other near ${spot(p)}") }
+        }
+    }
+    for i in 0..edges.len() {
+        for x in [b.edges[edges[i]].from, b.edges[edges[i]].to] {
+            for j in i + 1..edges.len() {
+                for y in [b.edges[edges[j]].from, b.edges[edges[j]].to] {
+                    if x != y && b.corners[x].sub(b.corners[y]).length() < 2.0 * ONE_LINE { return .Some("two corners of \"${f.surface.name}\" are in one place near ${spot(b.corners[x])}") }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn box_around(pts: Vec<bw.solid.V3>) -> (bw.solid.V3, bw.solid.V3) {
+    let (lo, hi) = (pts[0], pts[0])
+    for p in pts {
+        lo = bw.solid.v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z))
+        hi = bw.solid.v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z))
+    }
+    (lo, hi)
+}
+
+/// A place where two edges meet that is no corner of both. An edge is also held against itself.
+fn Brep.edges_meet(b: Brep, one: u64, other: u64, lines: Vec<Vec<bw.solid.V3>>) -> Option<bw.solid.V3> {
+    let (e, g) = (b.edges[one].clone(), b.edges[other].clone())
+    if one == other && !(e.curve is .Spline { .. }) { return .None }
+    let shared: Vec<bw.solid.V3> = [b.corners[c] for c in [e.from, e.to] if c == g.from || c == g.to]
+    let (p, q) = (lines[one].clone(), lines[other].clone())
+    let gaps: Vec<f64> = []
+    let spots: Vec<(f64, f64)> = []
+    for k in 1..p.len() {
+        let near = std.f64.INFINITY
+        let at = (0.0f64, 0.0f64)
+        for m in 1..q.len() {
+            if one == other && (m <= k + 2 || (e.from == e.to && k + p.len() <= m + 3)) { continue }
+            let (x, y) = closest(p[k - 1], p[k], q[m - 1], q[m])
+            let gap = x.sub(y).length()
+            // Where they start from one corner they are close, and that says nothing.
+            if gap >= near || is_leaving(shared, x) { continue }
+            near = gap
+            at = ((k.to_f64() - 1.0 + share(p[k - 1], p[k], x)) / (p.len() - 1).to_f64(), (m.to_f64() - 1.0 + share(q[m - 1], q[m], y)) / (q.len() - 1).to_f64())
+        }
+        gaps.push(near)
+        spots.push(at)
+    }
+    for k in 0..gaps.len() {
+        if gaps[k] > NEAR || (k > 0 && gaps[k - 1] < gaps[k]) || (k + 1 < gaps.len() && gaps[k + 1] < gaps[k]) { continue }
+        let (x, gap, between) = b.nearest_pair(e, g, spots[k])
+        // Beside itself an edge is where it is.
+        if one == other && between < 0.05 { continue }
+        if gap < ONE_LINE && !is_leaving(shared, x) { return .Some(x) }
+    }
+    .None
+}
+
+fn is_leaving(shared: Vec<bw.solid.V3>, p: bw.solid.V3) -> bool {
+    for c in shared { if c.sub(p).length() < LEAVING { return true } }
+    false
+}
+
+/// How far along a stretch a point on it is.
+fn share(a: bw.solid.V3, b: bw.solid.V3, p: bw.solid.V3) -> f64 { p.sub(a).length() / b.sub(a).length().max(1e-300) }
+
+/// Where two edges come nearest to each other, from a place where they are near: the place, the gap, and how much further along one of
+/// them that is than along the other.
+fn Brep.nearest_pair(b: Brep, e: Edge, g: Edge, from: (f64, f64)) -> (bw.solid.V3, f64, f64) {
+    let (s, t) = from
+    let (a, c, d, f) = (b.corners[e.from], b.corners[e.to], b.corners[g.from], b.corners[g.to])
+    let best = (a, std.f64.INFINITY, 0.0f64)
+    for _ in 0..40 {
+        let ((p, along), (q, beside)) = (e.spot(a, c, s), g.spot(d, f, t))
+        let gap = p.sub(q)
+        if gap.length() < best.1 { best = (p, gap.length(), (s - t).abs()) }
+        let (fast, quick) = (e.speed(a, c, s), g.speed(d, f, t))
+        let (k, x, y) = (along.dot(beside), along.dot(gap), beside.dot(gap))
+        let det = (1.0 - k * k).max(1e-9)
+        // Side by side, only one of them has to move.
+        let (u, v): (f64, f64) = if det > 1e-6 { ((k * y - x) / det, (y - k * x) / det) } else { (0.0 - x, 0.0) }
+        let (next, turn) = ((s + u.clamp(-0.2, 0.2) / fast).clamp(0.0, 1.0), (t + v.clamp(-0.2, 0.2) / quick).clamp(0.0, 1.0))
+        if (next - s).abs() + (turn - t).abs() < 1e-14 { break }
+        s = next
+        t = turn
+    }
+    best
+}
+
+/// How far an edge gets per whole of its fraction.
+fn Edge.speed(e: Edge, from: bw.solid.V3, to: bw.solid.V3, f: f64) -> f64 {
+    let (a, b) = ((f - 1e-4).max(0.0), (f + 1e-4).min(1.0))
+    (e.spot(from, to, b).0.sub(e.spot(from, to, a).0).length() / (b - a)).max(1e-9)
+}
+
+// ------------------------------------------------------------------------------------------------- faces that touch midway
+
+/// Faces of one piece that touch, or pass through each other, where neither has an edge: the wall or the gap between them has no
+/// thickness, and the facets do not show it.
+fn Brep.wall_flaw(b: Brep, lines: Vec<Vec<bw.solid.V3>>, n: Net) -> Option<str> {
+    let boxes: Vec<(bw.solid.V3, bw.solid.V3)> = [n.box_of_facets(f.facets) for f in b.faces]
+    let corners: Vec<Vec<u64>> = [n.corners_of(f.facets) for f in b.faces]
+    let sets: Vec<Set<u64>> = [set_of(c) for c in corners]
+    let skins: Vec<bw.solid.Surface> = [f.surface.clone() for f in b.faces]
+    // Faces on one surface have one number.
+    let same: Vec<u64> = []
+    for i in 0..skins.len() { same.push(for k in 0..i { if same[k] == k && are_one(skins[k], skins[i]) { break k } } else { i }) }
+    let is_true: Vec<bool> = [is_known(s) for s in skins]
+    let beside = b.faces_beside()
+    let spans: Vec<(bw.solid.V3, bw.solid.V3)> = [box_around(l) for l in lines]
+    for l in b.lumps {
+        let mine = l.outer.clone()
+        for h in l.hollows { for f in h { mine.push(f) } }
+        for i in mine { if b.poke_flaw(i, mine, skins, same, beside, boxes[i], lines, spans, n) is .Some(why) { return .Some(why) } }
+        for i in mine {
+            for j in mine {
+                if same[i] == same[j] || !is_true[i] || !is_true[j] || !are_near(boxes[i], boxes[j]) || (skins[i].kind is .Plane { .. } && skins[j].kind is .Plane { .. }) { continue }
+                let close: Vec<bw.solid.V3> = []
+                for v in corners[i] {
+                    // Where the facets of both have a corner, there is an edge.
+                    if sets[j].contains(v) { continue }
+                    let p = n.solid.verts[v]
+                    if are_near((p, p), boxes[j]) && reading(skins[j], p).off.abs() <= THIN { close.push(p) }
+                }
+                if close.is_empty() { continue }
+                let all: Vec<bw.solid.Surface> = [skins[i].clone(), skins[j].clone()]
+                let shared: Vec<u64> = [e for e in 0..beside.len() if beside[e].contains(i) && beside[e].contains(j)]
+                let known: Vec<bw.solid.V3> = []
+                for p in close {
+                    let lean = lean_of(all, 0, 1, p)
+                    // Smooth neighbours come together at their edge, and that is quicker told than found.
+                    let far = 2.0 * reading(all[1], p).off / lean.dot(lean).max(1e-18)
+                    let there = p.sub(lean.scale(far))
+                    let near = LEAVING + (0.2 * there.sub(p).length()).min(NEAR)
+                    if (for e in shared { if gap_to(lines[e], there) < near { break true } } else { false }) || lean.length() > 0.7 { continue }
+                    let .Some(c) = contact_near(all, 0, 1, p, true) else { continue }
+                    if (for q in known { if q.sub(c.at).length() < 1e-3 { break true } } else { false }) { continue }
+                    known.push(c.at)
+                    let through = c.gap.abs() > TOUCH && c.gap * c.bend < 0.0 && (c.lone || c.row) && do_cross(all, c)
+                    if (c.gap.abs() > TOUCH && !through) || c.gap.abs() > THIN || !stays_close(all, [0, 1], p, c.at) { continue }
+                    if b.share_edge(i, j, c.at, lines, // Smooth neighbours touch all along their edge, and nothing says exactly where across.
+                        if through || c.row { .Some(all.clone()) } else { .None }) || !n.is_on(b.faces[i].facets, c.at) || !n.is_on(b.faces[j].facets, c.at) { continue }
+                    let how = if c.gap.abs() > TOUCH { "pass through each other by less than the facets show" } else { "only touch" }
+                    return .Some("\"${all[0].name}\" and \"${all[1].name}\" $how near ${spot(c.at)}")
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether two surfaces that bend towards each other beside a near miss do reach each other there. One rod around another never does.
+fn do_cross(all: Vec<bw.solid.Surface>, c: Contact) -> bool {
+    let far = (2.0 * c.gap.abs() / c.bend.abs().max(1e-12)).sqrt()
+    let up = reading(all[0], c.at).way.unit()
+    let side = sideways(up)
+    for way in [side, side.scale(-1.0), up.cross(side), side.cross(up)] {
+        let (p, off) = settle(all, [0, 1], c.at.add(way.scale(far)))
+        if off <= MEET && p.sub(c.at).length() < 3.0 * far { return true }
+    }
+    false
+}
+
+/// The two faces at every edge.
+fn Brep.faces_beside(b: Brep) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in b.edges]
+    for f in 0..b.faces.len() { for l in b.faces[f].loops { for u in l { out[u.edge].push(f) } } }
+    out
+}
+
+/// An edge or corner of other faces that touches or passes face f where that has no edge.
+fn Brep.poke_flaw(b: Brep, f: u64, mine: Vec<u64>, skins: Vec<bw.solid.Surface>, same: Vec<u64>, beside: Vec<Vec<u64>>, room: (bw.solid.V3, bw.solid.V3), lines: Vec<Vec<bw.solid.V3>>, spans: Vec<(bw.solid.V3, bw.solid.V3)>, n: Net) -> Option<str> {
+    if !is_known(skins[f]) { return .None }
+    let own: Set<u64> = Set.new()
+    for g in mine {
+        // Another piece of the same surface may have the corner.
+        if same[g] != same[f] { continue }
+        for l in b.faces[g].loops { for u in l { for c in [b.edges[u.edge].from, b.edges[u.edge].to] { let _ = own.insert(c) } } }
+    }
+    for e in 0..b.edges.len() {
+        if beside[e].len() != 2 || !are_near(spans[e], room) || same[beside[e][0]] == same[f] || same[beside[e][1]] == same[f] || !mine.contains(beside[e][0]) { continue }
+        let ends: [u64; 2] = [b.edges[e].from, b.edges[e].to]
+        for c in ends {
+            let p = b.corners[c]
+            if own.contains(c) || reading(skins[f], p).off.abs() > ONE_LINE || !n.is_on(b.faces[f].facets, p) { continue }
+            return .Some("a corner of \"${skins[beside[e][0]].name}\" and \"${skins[beside[e][1]].name}\" touches \"${skins[f].name}\" near ${spot(p)}")
+        }
+        if !is_known(skins[beside[e][0]]) || !is_known(skins[beside[e][1]]) { continue }
+        let line = lines[e].clone()
+        let gaps: Vec<f64> = [if are_near((p, p), room) { reading(skins[f], p).off } else { std.f64.INFINITY } for p in line]
+        let walked = false
+        for k in 1..line.len() - 1 {
+            // One walk covers all of a stretch where they are close.
+            if gaps[k].abs() > THIN { walked = false }
+            if walked || gaps[k].abs() > THIN || !are_near(box_around([line[k - 1], line[k], line[k + 1]]), room) || gaps[k].abs() > gaps[k - 1].abs() || gaps[k].abs() > gaps[k + 1].abs() { continue }
+            // Between two places it can only come nearer by what it changes from one to the next.
+            if gaps[k].abs() > TOUCH + ONE_LINE + (gaps[k - 1] - gaps[k]).abs().max((gaps[k + 1] - gaps[k]).abs()) { continue }
+            walked = true
+            for m in meetings(skins, beside[e][0], beside[e][1], f, line[k]) {
+                if m.gap is .Some(g) && g.abs() > TOUCH { continue }
+                if (for c in ends { if own.contains(c) && b.corners[c].sub(m.at).length() < LEAVING { break true } } else { false }) || !n.is_on(b.faces[f].facets, m.at) { continue }
+                if !(for q in 1..line.len() { if closest(line[q - 1], line[q], m.at, m.at).0.sub(m.at).length() < 0.01 { break true } } else { false }) { continue }
+                return .Some("the edge of \"${skins[beside[e][0]].name}\" and \"${skins[beside[e][1]].name}\" touches \"${skins[f].name}\" near ${spot(m.at)}")
+            }
+        }
+    }
+    .None
+}
+
+/// How far a place is from a line.
+fn gap_to(line: Vec<bw.solid.V3>, p: bw.solid.V3) -> f64 {
+    let near = std.f64.INFINITY
+    for k in 1..line.len() { near = near.min(closest(line[k - 1], line[k], p, p).0.sub(p).length()) }
+    near
+}
+
+fn set_of(all: Vec<u64>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for x in all { let _ = out.insert(x) }
+    out
+}
+
+fn Net.corners_of(n: Net, facets: Vec<u64>) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for t in facets { for k in 0..3 { let v = n.tail(3 * t + k); if seen.insert(v) { out.push(v) } } }
+    out
+}
+
+fn Net.box_of_facets(n: Net, facets: Vec<u64>) -> (bw.solid.V3, bw.solid.V3) { box_around([n.solid.verts[v] for v in n.corners_of(facets)]) }
+
+/// Whether two faces have an edge or a corner in common at a place, or, given their surfaces, one around it.
+fn Brep.share_edge(b: Brep, one: u64, other: u64, p: bw.solid.V3, lines: Vec<Vec<bw.solid.V3>>, around: Option<Vec<bw.solid.Surface>>) -> bool {
+    let mine: Set<u64> = Set.new()
+    let ends: Set<u64> = Set.new()
+    for l in b.faces[one].loops {
+        for u in l {
+            let _ = mine.insert(u.edge)
+            for c in [b.edges[u.edge].from, b.edges[u.edge].to] { let _ = ends.insert(c) }
+        }
+    }
+    for l in b.faces[other].loops {
+        for u in l {
+            for c in [b.edges[u.edge].from, b.edges[u.edge].to] { if ends.contains(c) && b.corners[c].sub(p).length() < LEAVING { return true } }
+            if !mine.contains(u.edge) { continue }
+            let line = lines[u.edge].clone()
+            if around is .Some(all) { for q in line { if stays_close(all, [0, 1], q, p) { return true } } }
+            for k in 1..line.len() { if closest(line[k - 1], line[k], p, p).0.sub(p).length() < LEAVING { return true } }
+        }
+    }
+    false
+}
+
+/// Whether a place on the true surface lies over one of these facets.
+fn Net.is_on(n: Net, facets: Vec<u64>, p: bw.solid.V3) -> bool {
+    for t in facets {
+        let c = n.solid.tris[t]
+        let (a, b, d) = (n.solid.verts[c.a], n.solid.verts[c.b], n.solid.verts[c.c])
+        let way = b.sub(a).cross(d.sub(a)).unit()
+        if p.sub(a).dot(way).abs() > THIN { continue }
+        let least: f64 = 0.0
+        for (x, y) in [(a, b), (b, d), (d, a)] { least = least.min(way.cross(y.sub(x).unit()).dot(p.sub(x))) }
+        if least > -1e-4 { return true }
+    }
+    false
+}
