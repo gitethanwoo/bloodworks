@@ -1,4 +1,128 @@
-/// The robot actuator of milestone M4.
+/// Builds the robot actuator of milestone M4, checks it, and writes everything a workshop needs.
 namespace actuator
 
-pub fn main() {}
+const USAGE: str = "usage: actuator OUT_DIR [--set KEY=VALUE]... [--quick] [--calculation] [--only CHECK]...\n       actuator --params [--json] [--set KEY=VALUE]...\n  Builds every part of the actuator, checks it, and writes files, drawings, a parts list and a report.\n  --set          changes a parameter, such as motor=bldc5010 or housing=al_6061_t6\n  --params       lists every parameter with its value and meaning, and writes nothing\n  --quick        leaves out the slow checks and the drawings; the report names them\n  --calculation  only the loads by formula, before anything is built; the report names what is left out\n  --only         makes this check and leaves out the others; may be given again\n  Ends with 0 when every check that was made passed, 1 when one failed, 2 when the choice cannot be built.\n"
+
+@derive(Copy, Eq)
+enum Extent { Whole, Quick, Calculation }
+
+struct Job { out: str, params: Params, extent: Extent, only: Vec<str>, listing: bool, json: bool }
+
+@derive(std.Json)
+struct Listed { key: str, value: str, meaning: str }
+
+fn read_job(args: Vec<str>) -> Job fails { bw.solid.Error } {
+    let job = Job { out: "", params: Params {}, extent: .Whole, only: [], listing: false, json: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        match arg {
+            "--params" => { job.listing = true }
+            "--json" => { job.json = true }
+            "--quick" => { job.extent = .Quick }
+            "--calculation" => { job.extent = .Calculation }
+            "--only" => {
+                if i == args.len() || !CHECKS.any({ c => c == args[i] }) { fail refusal("--only wants one of ${std.text.join([c.clone() for c in CHECKS], ", ")}") }
+                job.only.push(args[i].clone())
+                i += 1
+            }
+            "--set" => {
+                if i == args.len() { fail refusal("--set wants KEY=VALUE") }
+                let given = args[i].clone()
+                i += 1
+                let at = given.find("=") catch { std.NotFound { .. } => fail refusal("--set wants KEY=VALUE, got $given") }
+                job.params.set(given[0..at].clone(), given[at + 1..given.len()].clone())?
+            }
+            _ => {
+                if arg.starts_with("-") || !job.out.is_empty() { fail refusal(USAGE.clone()) }
+                job.out = arg
+            }
+        }
+    }
+    if job.listing != job.out.is_empty() || (job.json && !job.listing) { fail refusal(USAGE.clone()) }
+    job
+}
+
+fn list(job: Job) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    let all: Vec<Listed> = []
+    let texts = job.params.texts()
+    for i in 0..KEYS.len() { all.push(Listed { key: KEYS[i].clone(), value: texts[i].1.clone(), meaning: MEANINGS[i].clone() }) }
+    if job.json { return std.sys.Stdio.write_out("${std.json.format_pretty(std.json.encode(all))?}\n")? }
+    for a in all { std.sys.Stdio.write_out("${padded(a.key, 16)}${padded(a.value, 12)}${a.meaning}\n")? }
+}
+
+/// Whether a check is to be made. One that is not is named in the report.
+fn Job.wants(job: Job, mut r: Report, check: str) -> bool needs { std.sys.Stdio } {
+    let slow = check == "strength" || check == "play" || check == "turn"
+    if !job.only.is_empty() && !job.only.contains(check) { r.leave_out(check, "--only") }
+    else if job.extent is .Quick && slow { r.leave_out(check, "slow, and --quick was given") }
+    else {
+        std.sys.Stdio.eprintln("checking $check")
+        return true
+    }
+    false
+}
+
+/// Builds the parts and looks at them, the quick checks first.
+fn Job.make_checks(job: Job, p: Params, mut r: Report) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error, std.sys.IoError, std.json.Bad } {
+    let s = p.build()?
+    let solids = s.placed(s.standing(0.0)?)?
+    if job.wants(mut r, "solids") { r.check_solids(s) }
+    if job.wants(mut r, "gears") { r.check_gears(s)? }
+    if job.wants(mut r, "fits") { r.check_fits(s, solids)? }
+    if job.wants(mut r, "walls") { r.check_walls(s)? }
+    if job.wants(mut r, "order") { r.check_order(s, solids) }
+    if job.wants(mut r, "tools") { r.check_tools(s, solids)? }
+    if job.wants(mut r, "threads") { r.check_threads(s, solids)? }
+    if job.wants(mut r, "cable") { r.check_cable(s, solids)? }
+    if job.wants(mut r, "making") { r.check_making(s)? }
+    if job.wants(mut r, "tolerances") { r.check_tolerances(s)? }
+    if job.wants(mut r, "files") {
+        r.write_files(s, solids, job.out)?
+        r.write_parts_list(s, job.out)?
+    }
+    if job.only.is_empty() && !(job.extent is .Quick) { s.write_pictures(solids, job.out)? }
+    if job.wants(mut r, "strength") { r.check_strength(s, job.out)? }
+    if job.wants(mut r, "play") { r.check_play(s) }
+    if job.wants(mut r, "turn") { r.check_turn(s)? }
+}
+
+/// Does everything, and gives the number to end with.
+fn run(job: Job) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error, std.sys.IoError, std.json.Bad } {
+    if job.listing {
+        list(job)?
+        return 0
+    }
+    let p = Params { ..job.params.clone() }
+    let l = p.layout()?
+    let r = Report { to_buy: p.buyers_list() }
+    for (name, text) in p.texts() { r.parameters.push(Named { name: name.clone(), text: text.clone() }) }
+    std.sys.Fs.make_dir_all(job.out)?
+    if job.wants(mut r, "calculation") { r.check_calculation(p, l)? }
+    if job.extent is .Calculation {
+        for c in CHECKS { if c != "calculation" { r.leave_out(c, "only the calculation was asked for") } }
+    } else { job.make_checks(p, mut r)? }
+    r.close()
+    std.sys.Fs.write("${job.out}/report.txt", std.bytes.of_str(r.text()))?
+    std.sys.Fs.write("${job.out}/report.json", std.bytes.of_str(std.json.format_pretty(std.json.encode(r))?))?
+    std.sys.Stdio.write_out(r.text())?
+    r.exit_code()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    provide { std.tasks.PoolTasks } {
+        try { run(read_job(std.os.args())?)? } catch {
+            std.sys.IoError { path, .. } => stopped("cannot read or write $path")
+            bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => stopped(message)
+            std.json.Bad { .. } => stopped("the report cannot be written as JSON")
+            bw.solid.Error.Empty => stopped("nothing is left of a part")
+            e => stopped("$e")
+        }
+    }
+}
+
+fn stopped(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    2
+}

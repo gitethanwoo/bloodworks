@@ -1,0 +1,248 @@
+/// The full turn of the output: the gaps between all parts that move against each other, and the play of every mesh.
+namespace actuator
+
+/// Degrees of a carrier after which the teeth of its stage stand to each other as before: it has gone on by one tooth of the ring.
+fn Actuator.tooth_cycle(s: Actuator) -> f64 { 360.0 / s.params.ring_teeth.to_f64() }
+
+/// The stage of a mesh, driven by its carrier.
+fn driven(second: bool) -> Driven { if second { .Second } else { .First } }
+
+/// The gears of a stage that mesh, by their names: sun and planets, planets and ring.
+fn meshes(second: bool) -> Vec<(str, str)> {
+    let name = if second { "second" } else { "first" }
+    let out: Vec<(str, str)> = []
+    for n in 1..(PLANETS + 1) {
+        out.push(("$name sun", "$name planet $n"))
+        out.push(("$name planet $n", "ring gear"))
+    }
+    out
+}
+
+/// The parts under their names, as they were built. `only` some of them, or all.
+fn Actuator.group(s: view Actuator, only: Vec<str> = []) -> bw.solid.Group from { s } fails { bw.solid.Error } {
+    let g = bw.solid.Group.new()
+    for i in 0..s.pieces.len() { if only.is_empty() || only.contains(s.pieces[i].name) { g.add(s.pieces[i].name, s.pieces[i].solid)? } }
+    g
+}
+
+/// How much play a mesh must have and may have, mm along the pitch circles: what was asked for, less and more a third. The hollow flanks of
+/// the ring are cut straight between their corners, which takes a little away.
+fn Params.play_window(p: Params, second: bool) -> (f64, f64) {
+    let asked = if second { p.second_backlash } else { p.first_backlash }
+    (asked * 2.0 / 3.0, asked * 4.0 / 3.0)
+}
+
+/// The kinds of mesh by formula: do the teeth run together, and with how much play?
+pub fn Report.check_gears(mut r: Report, s: Actuator) fails { bw.solid.Error } {
+    for (stage, g) in [("first", s.layout.first.clone()), ("second", s.layout.second.clone())] {
+        for (name, a, b) in [("$stage sun and planet", g.sun.clone(), g.planet.clone()), ("$stage planet and ring", g.planet.clone(), g.ring.clone())] {
+            let m = a.meshing(b, .Some(g.reach))?
+            r.yes("gears", "$name run together", m.runs(), if m.runs() { "yes" } else { std.text.join(m.faults, "; ") }, "yes")
+            let (low, high) = s.params.play_window(stage == "second")
+            r.between("gears", "$name, play by formula", m.backlash, low, high)
+            r.at_least("gears", "$name, teeth that carry at once on average", m.contact_ratio, 1.2, 2)
+        }
+    }
+}
+
+/// The least gap that parts which pass each other must keep.
+const PASSING: f64 = 0.1
+
+/// A pair that is proven to stay further apart than this is only counted. More would take many times as long, and nothing depends on it.
+const APART: f64 = 0.15
+
+/// Every pair that a sweep looked at. Meshes are judged by their play, all others by their gap.
+fn Report.read_sweep(mut r: Report, seen: bw.kin.SweepReport, mesh: Option<(f64, f64)>) {
+    let angle = (20.0f64 * PI / 180.0).cos()
+    for g in seen.pairs {
+        let what = "${g.a} and ${g.b}"
+        if g.depth > 0.0 || g.floor <= 0.0 { r.yes("turn", what, false, g.text(DRIVE), "never touch") }
+        else if mesh is .Some(play) {
+            // The gears are driven with their teeth in the middle of the gaps, so the play is twice the gap across the flank.
+            r.between("turn", "$what, least play (gap ${fixed(g.gap, 4)} at ${fixed(g.position, 2)} degrees)", 2.0 * g.gap / angle, play.0, play.1)
+            r.at_least("turn", "$what, least play that is proven between the places looked at", 2.0 * g.floor / angle, play.0)
+        } else { r.at_least("turn", "$what, least gap", g.floor, PASSING) }
+    }
+    for t in seen.touching { r.yes("turn", "${t.a} in ${t.b}, ${t.why}", t.held, if t.held { "never deeper" } else { t.text(DRIVE) }, "${fixed(t.deep, 3)} deep at most") }
+}
+
+/// One of the four kinds of mesh: the stage at the output or at the motor, and its planets with the ring or with the sun.
+@derive(Copy)
+struct Pair { second: bool, ring: bool }
+const PAIRS: [Pair; 4] = [Pair { second: false, ring: false }, Pair { second: false, ring: true }, Pair { second: true, ring: false }, Pair { second: true, ring: true }]
+
+/// The parts of one mesh of planet 1, with only the teeth that can meet in one tooth cycle: all others take most of the time and never come
+/// near. The other planets need no look of their own, because they go through the same positions a third of a turn later.
+struct Mesh { name: str, part: str, about: str, other: str, gear: bw.parts.Gear, second: bool, parts: Actuator }
+
+fn Actuator.mesh(s: Actuator, of: Pair) -> Mesh fails { bw.solid.Error } {
+    let Pair { second, ring } = of
+    let (name, g) = if second { ("second", s.layout.second.clone()) } else { ("first", s.layout.first.clone()) }
+    let (planet, wide) = (s.find("$name planet 1")?, 0.5 * g.planet.pitch_diameter()?)
+    let (parts, m) = (Actuator { params: Params { ..s.params.clone() }, layout: s.layout.clone(), pieces: s.pieces.clone() }, s.params.module)
+    let out = if ring {
+        let (at, reach) = (s.find("ring gear")?, g.reach + wide)
+        parts.pieces[at].solid = s.pieces[at].solid.common(bw.solid.Solid.block(width: 16.0 * m, depth: 36.0 * m, height: 200.0, at: point(reach, 0.0, -100.0), name: "window")?)?
+        parts.pieces[planet].solid = s.pieces[planet].solid.common(bw.solid.Solid.block(width: wide + 5.0 * m, depth: 36.0 * m, height: 200.0, at: point(0.5 * wide + 1.5 * m, 0.0, -100.0), name: "window")?)?
+        Mesh { name: "$name planet to ring", part: "$name planet 1", about: "$name planet 1: bush hole side", other: "ring gear", gear: g.planet.clone(), second, parts }
+    } else {
+        parts.pieces[planet].solid = s.pieces[planet].solid.common(bw.solid.Solid.block(width: wide + 5.0 * m, depth: 24.0 * m, height: 200.0, at: point(0.0 - 0.5 * wide - 1.5 * m, 0.0, -100.0), name: "window")?)?
+        Mesh { name: "$name sun to planet", part: "$name sun", about: if second { "second sun: shank shank" } else { "first sun: hub side" }, other: "$name planet 1", gear: g.sun.clone(), second, parts }
+    }
+    out
+}
+
+fn Mesh.turned(m: Mesh) -> bw.kin.SweepReport needs { std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error } {
+    m.parts.linkage_of(driven(m.second))?.sweep(m.parts.group([m.part.clone(), m.other.clone()])?, DRIVE, 0.0, m.parts.tooth_cycle(), accuracy: 0.004)?
+}
+
+/// The same with every gap between teeth filled up to the tips. A gear that turns about its own axis takes up all of that room, so what keeps
+/// clear of this keeps clear of the teeth, and it takes far fewer looks.
+fn Actuator.filled(s: Actuator) -> Actuator fails { bw.solid.Error } {
+    let (l, pieces) = (s.layout.clone(), s.pieces.clone())
+    for (name, g) in [("first", l.first.clone()), ("second", l.second.clone())] {
+        for q in mut pieces {
+            let (gear, wheel) = if q.kind == "$name planet" { (g.planet.clone(), true) } else if q.kind == "$name sun" { (g.sun.clone(), false) } else { continue }
+            // The teeth of a planet are as high as it is. Those of a sun end where its hub or shank begins.
+            let (lo, hi) = q.solid.mesh().bounds()
+            let (low, high) = if wheel { (lo.z, hi.z) } else if name == "first" { (l.z.first_sun, hi.z) } else { (l.z.first_top, l.z.second_plate - 0.3) }
+            let inner = if wheel { 0.5 * BUSH + 0.5 } else { gear.root_diameter()? * 0.5 - 0.3 }
+            q.solid = q.solid.join(bw.solid.Solid.tube(outer_radius: gear.tip_diameter()? * 0.5, inner_radius: inner, height: high - low, at: on_axis(low), name: "$name tips", facets: .Over)?)?
+        }
+    }
+    Actuator { params: Params { ..s.params.clone() }, layout: l, pieces }
+}
+
+/// The room that a part takes up in all its turns: a ring around the axis of the actuator, from one radius to another and one height to another.
+@derive(Copy)
+struct Room { near: f64, far: f64, low: f64, high: f64 }
+
+/// How near a flat facet comes to the axis, seen along it.
+fn axis_distance(a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3) -> f64 {
+    let (least, inside, outside) = (std.f64.INFINITY, true, true)
+    for (p, q) in [(a, b), (b, c), (c, a)] {
+        let (dx, dy) = (q.x - p.x, q.y - p.y)
+        let along = if dx * dx + dy * dy > 1e-18 { (0.0 - (p.x * dx + p.y * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0) } else { 0.0 }
+        least = least.min(across(bw.solid.v3(p.x + along * dx, p.y + along * dy, 0.0)))
+        let side = p.x * q.y - p.y * q.x
+        if side > 0.0 { outside = false } else { inside = false }
+    }
+    if inside || outside { 0.0 } else { least }
+}
+
+fn Actuator.room(s: Actuator, q: Piece) -> Room {
+    let (lo, hi) = q.solid.mesh().bounds()
+    let (near, far) = (std.f64.INFINITY, 0.0f64)
+    for t in q.solid.tris {
+        let (a, b, c) = (q.solid.verts[t.a], q.solid.verts[t.b], q.solid.verts[t.c])
+        near = near.min(axis_distance(a, b, c))
+        far = far.max(across(a)).max(across(b)).max(across(c))
+    }
+    // A planet is drawn on the axis. It turns there, and goes round at its reach.
+    if q.body is .Planet { second, .. } {
+        let reach = if second { s.layout.second.reach } else { s.layout.first.reach }
+        return Room { near: reach - far, far: reach + far, low: lo.z, high: hi.z }
+    }
+    Room { near, far, low: lo.z, high: hi.z }
+}
+
+/// Whether two parts keep apart however they turn, because their rings do.
+fn Room.is_clear(a: Room, b: Room) -> bool {
+    a.near > b.far + APART || b.near > a.far + APART || a.low > b.high + APART || b.low > a.high + APART
+}
+
+/// One stage through a stretch of the turn of its carrier, with all that stands around it, but for the meshes.
+pub fn Actuator.turned(s: Actuator, d: Driven, from: f64, to: f64) -> bw.kin.SweepReport needs { std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error } {
+    let skip: Vec<(str, str)> = []
+    for second in [false, true] { if d.has(.Planet { second, k: 0 }) { for m in meshes(second) { skip.push(m.clone()) } } }
+    let here: Vec<Piece> = s.pieces.filter({ q => d.has(q.body) })
+    let rooms: Vec<Room> = [s.room(q) for q in here]
+    for i in 0..here.len() { for k in (i + 1)..here.len() {
+        if here[i].body != here[k].body && rooms[i].is_clear(rooms[k]) { skip.push((here[i].name.clone(), here[k].name.clone())) }
+    } }
+    let names: Vec<str> = [q.name.clone() for q in here]
+    s.linkage_of(d)?.sweep(s.group(names)?, DRIVE, from, to, skip: skip, near: APART, accuracy: 0.05)?
+}
+
+/// A full turn in twelve parts at the same time. The linkage cannot be followed all the way in one go, so each part starts anew from the drawn
+/// position.
+fn Actuator.turned_round(s: Actuator, d: Driven) -> bw.kin.SweepReport needs { std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error } {
+    let filled = s.filled()?
+    let starts: Vec<f64> = [-180.0 + 30.0 * k.to_f64() for k in 0..12]
+    let parts = std.tasks.par_map_dynamic(starts, 1) { a =>
+        let got: Option<bw.kin.SweepReport> = try filled.turned(d, a, a + 30.0)
+        got
+    }
+    // One that failed is asked again, for its reason.
+    let whole: Vec<bw.kin.SweepReport> = [parts[k].clone() ?? filled.turned(d, starts[k], starts[k] + 30.0)? for k in 0..parts.len()]
+    let out = whole[0].clone()
+    for part in whole { widen(mut out, part) }
+    out
+}
+
+/// Takes the worse of two stretches for every pair.
+fn widen(mut r: bw.kin.SweepReport, other: bw.kin.SweepReport) {
+    for g in other.pairs {
+        match r.pairs.find_index({ x => x.a == g.a && x.b == g.b }) {
+            .Some(i) => { if g.depth > r.pairs[i].depth || (r.pairs[i].depth <= 0.0 && g.floor < r.pairs[i].floor) { r.pairs[i] = g.clone() } }
+            .None => { r.pairs.push(g.clone()) }
+        }
+    }
+    for t in other.touching {
+        match r.touching.find_index({ x => x.a == t.a && x.b == t.b }) {
+            .Some(i) => { if r.touching[i].held && !t.held { r.touching[i] = t.clone() } }
+            .None => { r.touching.push(t.clone()) }
+        }
+    }
+    r.clear = r.clear.filter({ c => other.clear.any({ x => x.0 == c.0 && x.1 == c.1 }) })
+}
+
+/// The meshes through one tooth cycle, the output through its full turn, and the first carrier through one of its own with all that the motor
+/// drives.
+pub fn Report.check_turn(mut r: Report, s: Actuator) needs { std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error } {
+    for of in PAIRS { r.read_sweep(s.mesh(of)?.turned()?, .Some(s.params.play_window(of.second))) }
+    for (what, d) in [("a full turn of the output", Driven.Second), ("a full turn of the first carrier, ${fixed(s.layout.first.teeth.ratio(), 0)} of the motor", .First)] {
+        let seen = s.turned_round(d)?
+        r.read_sweep(seen, .None)
+        r.yes("turn", "$what: pairs proven to stay more than ${fixed(seen.near, 2)} mm apart", true, "${seen.clear.len()}, and ${seen.skipped.len() - 2 * PLANETS} by their radii", "no limit")
+    }
+}
+
+/// The play of one mesh while the output turns, as mm along the pitch circles, from stop to stop. `ceiling` is what it is proven to be
+/// nowhere more than.
+pub struct MeshPlay { pub mesh: str, pub least: f64, pub most: Option<f64>, pub ceiling: Option<f64>, pub fault: str }
+
+/// Turns one gear of a mesh against the other, held, until it touches on either side, all through one tooth cycle.
+fn Actuator.play(s: Actuator, of: Pair) -> MeshPlay needs { std.tasks.Tasks } {
+    let out = MeshPlay { mesh: "a mesh", least: 0.0, most: .None, ceiling: .None, fault: "" }
+    try {
+        let m = s.mesh(of)?
+        out.mesh = m.name.clone()
+        let mm = PI / 180.0 * m.gear.pitch_diameter()? * 0.5
+        let r = m.parts.linkage_of(driven(m.second))?.turn_play_over(m.parts.group([m.part.clone(), m.other.clone()])?, m.part, m.about, DRIVE, 0.0, s.tooth_cycle(), most: 10.0, accuracy: 0.015 / mm)?
+        out.least = (r.least ?? 0.0) * mm
+        if r.most is .Some(d) { out.most = .Some(d * mm) }
+        if r.ceiling is .Some(d) { out.ceiling = .Some(d * mm) }
+        out
+    } catch {
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => MeshPlay { fault: message, ..out }
+        bw.solid.Error.Empty => MeshPlay { fault: "nothing is left", ..out }
+        e => MeshPlay { fault: "$e", ..out }
+    }
+}
+
+/// The play measured by turning one gear until it touches, and proven for one whole tooth cycle.
+pub fn Report.check_play(mut r: Report, s: Actuator) needs { std.tasks.Tasks } {
+    let jobs: Vec<Pair> = [m for m in PAIRS]
+    let plays = std.tasks.par_map_dynamic(jobs, 1) { j => s.play(j) }
+    for p in plays {
+        let (.Some(most), .Some(ceiling)) = (p.most, p.ceiling) else {
+            r.yes("play", p.mesh, false, if !p.fault.is_empty() { p.fault.clone() } else if p.most.is_none() { "turns freely" } else { "nothing is proven" }, "stops on both sides")
+            continue
+        }
+        let (low, high) = s.params.play_window(p.mesh.starts_with("second"))
+        r.between("play", "${p.mesh}, least play from stop to stop", p.least, low, high)
+        r.between("play", "${p.mesh}, most play from stop to stop", most, low, high)
+        r.yes("play", "${p.mesh}, proven to be nowhere more in a tooth cycle", ceiling <= high, fixed(ceiling, 3), "at most ${fixed(high, 3)}")
+    }
+}
