@@ -15,6 +15,7 @@ from mathutils import Matrix, Vector
 FOLDER, DESIGN = Path(sys.argv[-2]), sys.argv[-1]
 PARENT = os.getppid()
 MM = .001
+LIBRARY = FOLDER.parent / 'view-room'  # what scripts/get-view-room.sh fetched
 LENS = 32  # degrees from top to bottom, as in the page
 GLOW = 1.8  # watts of the lamp
 # Samples of a picture taken while the view turns, which is half as large, of the first one after that and of the last.
@@ -108,25 +109,6 @@ def paint(name, colour, rough, brushed):
     return g.m
 
 
-def wood(name, colour, way):
-    """Oiled, with the grain along `way`."""
-    g = Mat(name, colour, .42)
-    long = [.05 if k == way else 1 for k in range(3)]
-    ring, pore = g.noise(48, 7, g.along(long), .5), g.noise(620, 2, g.along([.03 if k == way else 1 for k in range(3)]))
-    g.put(g.p, 'Base Color', g.ramp(g.sum('ADD', g.sum('MULTIPLY', ring, .8), g.sum('MULTIPLY', pore, .2)), [(at, tuple(c * k for c in colour)) for at, k in ((.3, .42), (.45, .85), (.55, 1.1), (.7, 1.7))]))
-    g.put(g.p, 'Roughness', g.span(pore, .3, .7, .5, .33)); g.put(g.p, 'Normal', g.bump(pore, .0001, .5))
-    return g.m
-
-
-def leaf():
-    """Waxy above, and the light comes through."""
-    g = Mat('Leaf', (.03, .1, .028), .3)
-    tint = g.ramp(g.noise(9, 3), [(.3, (.014, .058, .018)), (.55, (.034, .115, .03)), (.75, (.085, .19, .045))])
-    g.put(g.p, 'Base Color', tint); through = g.node('BsdfTranslucent'); g.put(through, 'Color', (.16, .36, .05))
-    g.put(g.p, 'Normal', g.bump(g.noise(70, 2), .0006, .35)); g.put(g.out, 0, g.blend(g.p.outputs[0], through.outputs[0], .22))
-    return g.m
-
-
 FINISHES = {
     'satin': lambda: brass('Brass, drawn', False), 'brass': lambda: brass('Brass, turned', True), 'glass': glass, 'lamp': lit,
     'white': lambda: Mat('Porcelain', (.79, .75, .66), .2).m, 'rubber': lambda: Mat('Rubber', (.02, .02, .02), .6).m,
@@ -192,81 +174,180 @@ def leaves(towards, material):
     o.visible_camera = o.visible_glossy = o.visible_transmission = False
 
 
-def turned(name, at, outline, material, around=48):
-    """A shape from the lathe: `outline` is (radius, height) from the bottom to the top."""
-    points = [(q * cos(k * tau / around), q * sin(k * tau / around), z) for q, z in outline for k in range(around)]
-    m = mesh(name, points, [(n * around + k, n * around + (k + 1) % around, (n + 1) * around + (k + 1) % around, (n + 1) * around + k) for n in range(len(outline) - 1) for k in range(around)])
-    m.polygons.foreach_set('use_smooth', np.ones(len(m.polygons), bool)); m.set_sharp_from_angle(angle=radians(35))
-    o = thing(name, m, material); o.location = at
+# ---- what stands in it, from the library. Metres, and the front of a thing looks along +y.
+FLOOR, TOP = -1.44, -.491  # the console's top is .949 above the floor
+
+
+def photo(name, dull=None, tint=None):
+    """A material from photographs, laid out by a mesh's own UVs in metres."""
+    g = Mat(name, (.5, .5, .5)); wide = {'green_rough_planks': 1.5, 'wood_floor_worn': 2.}.get(name, .284); uv = g.node('TexCoord').outputs['UV']
+    at = g.with_(g.node('VectorMath', operation='SCALE'), uv); at.node.inputs['Scale'].default_value = 1 / wide
+    def picture(kind, colour=False):
+        file = next((LIBRARY / name / 'textures').glob(f'{name}_{kind}_2k.jpg'), None)
+        if not file: return None
+        n = g.node('TexImage', image=bpy.data.images.load(str(file.absolute()))); n.image.colorspace_settings.name = 'sRGB' if colour else 'Non-Color'
+        g.put(n, 'Vector', at); return n.outputs[0]
+    colour = picture('diff', True)
+    for how, by in (('DARKEN', dull), ('MULTIPLY', tint)):
+        if by: n = g.node('MixRGB', blend_type=how); g.put(n, 0, .93); g.put(n, 1, colour); g.put(n, 2, by); colour = n.outputs[0]
+    g.put(g.p, 'Base Color', colour); arm = picture('arm')
+    if arm: n = g.node('SeparateColor'); g.put(n, 0, arm); g.put(g.p, 'Roughness', n.outputs[1])
+    else: g.put(g.p, 'Roughness', picture('rough'))
+    n = g.node('NormalMap'); g.put(n, 'Color', picture('nor_gl')); g.put(g.p, 'Normal', n.outputs[0])
+    return g.m
+
+
+def flat(name, corners, uvs, material):
+    m = mesh(name, corners, [(0, 1, 2, 3)]); layer = m.uv_layers.new()
+    for k, at in enumerate(uvs): layer.data[k].uv = at
+    return thing(name, m, material)
+
+
+def fetch(name):
+    """The pieces of one item, each by the end of its name."""
+    first = set(bpy.data.objects); bpy.ops.import_scene.gltf(filepath=str((LIBRARY / name / f'{name}_2k.gltf').absolute()))
+    found = sorted(set(bpy.data.objects) - first, key=lambda o: o.name); bpy.context.view_layer.update()
+    for o in found:
+        o['at'] = [x for row in o.matrix_world for x in row]
+        for m in o.data.materials:
+            # Leaves are cut out, not blended: that is quicker, and they hide each other rightly.
+            m.surface_render_method = 'DITHERED'
+            if m.get('seen'): continue
+            m['seen'] = True; t = m.node_tree; p, out = t.nodes['Principled BSDF'], t.nodes['Material Output']; colour = p.inputs['Base Color'].links[0].from_node
+            mask = LIBRARY / name / 'textures' / f'{name}_mask_2k.png'
+            if mask.exists():
+                # The masks of the leaves come apart from the model. Light goes through a leaf.
+                n = t.nodes.new('ShaderNodeTexImage'); n.image = bpy.data.images.load(str(mask.absolute())); n.image.colorspace_settings.name = 'Non-Color'
+                t.links.new(n.outputs[0], p.inputs['Alpha']); p.inputs['Specular IOR Level'].default_value = .3
+            if 'flame' in m.name:
+                # What is dark in the picture of a flame is air.
+                glow, air, both, bright = (t.nodes.new('ShaderNode' + k) for k in ('Emission', 'BsdfTransparent', 'MixShader', 'MapRange'))
+                glow.inputs[1].default_value = 9; bright.inputs[2].default_value = .25; t.links.new(colour.outputs[0], glow.inputs[0]); t.links.new(colour.outputs[0], bright.inputs[0])
+                for a, b in ((bright, 0), (air, 1), (glow, 2)): t.links.new(a.outputs[0], both.inputs[b])
+                t.links.new(both.outputs[0], out.inputs[0])
+    return found
+
+
+def put(o, at, turn=0., lean=(0, 0), size=1., foot=None, again=False):
+    """Stands a piece at a place. `foot` is the point of it that comes there, `lean` tips it over, in degrees."""
+    kept = o['at']; own = Matrix([kept[k * 4:k * 4 + 4] for k in range(4)])
+    if again: o = o.copy(); bpy.context.scene.collection.objects.link(o)
+    o.matrix_world = Matrix.Translation(at) @ Matrix.Rotation(radians(lean[0]), 4, 'X') @ Matrix.Rotation(radians(lean[1]), 4, 'Y') @ Matrix.Rotation(radians(turn), 4, 'Z') @ Matrix.Scale(size, 4) @ Matrix.Translation(-Vector(foot or (0, 0, 0))) @ own
     return o
 
 
-TOP, FLOOR = -.47, -1.22  # the desk stands right under the rail
+def foot_of(o):
+    kept = o['at']; own = Matrix([kept[k * 4:k * 4 + 4] for k in range(4)]); c = [own @ Vector(b) for b in o.bound_box]
+    return Vector([(min(p[i] for p in c) + max(p[i] for p in c)) / 2 for i in (0, 1)] + [min(p.z for p in c)])
 
 
-def desk():
-    along, up = wood('Walnut', (.098, .052, .029), 0), wood('Walnut, upright', (.088, .046, .026), 2)
-    slab('Desk top', (0, .335, TOP - .014), (1.36, .6, .028), along, .004)
-    slab('Desk frame', (0, .335, TOP - .088), (1.22, .5, .12), along, .002)
-    knob = brass('Brass, knobs', True)
-    for side in (-1, 1):
-        slab('Drawer', (side * .3, .589, TOP - .088), (.56, .012, .096), along, .002)
-        o = turned('Knob', (side * .3, .595, TOP - .088), [(0, 0), (.006, 0), (.005, .01), (.011, .016), (.012, .021), (.008, .026), (0, .027)], knob, 32); o.rotation_euler.x = -pi / 2
-        for y in (.095, .575):
-            # A leg gets thinner towards the floor.
-            a, b, high = .024, .014, TOP - .028
-            thing('Leg', mesh('Leg', [(side * .605 + i * w, y + j * w, z) for w, z in ((b, FLOOR), (a, high)) for i, j in ((-1, -1), (1, -1), (1, 1), (-1, 1))], [(3, 2, 1, 0), (4, 5, 6, 7), *((k, (k + 1) % 4, (k + 1) % 4 + 4, k + 4) for k in range(4))]), up)
+def cloth(name, material, size, at, turn, over, held=0., step=.011):
+    """Lets a cloth fall on what it lies over, once. Things that stand on it hold its first `held` metres. The folds are kept beside the library."""
+    nx, ny = (round(q / step) for q in size); kept = LIBRARY / f'{name}.npy'
+    grid = [((i / nx - .5) * size[0], (j / ny - .5) * size[1], 0) for j in range(ny + 1) for i in range(nx + 1)]
+    faces = [(j * (nx + 1) + i, j * (nx + 1) + i + 1, (j + 1) * (nx + 1) + i + 1, (j + 1) * (nx + 1) + i) for j in range(ny) for i in range(nx)]
+    o = thing(name, mesh(name, grid, faces), material); m = o.data; layer = m.uv_layers.new()
+    for l in m.loops: layer.data[l.index].uv = grid[l.vertex_index][:2]
+    if not kept.exists():
+        o.matrix_world = Matrix.Translation(at) @ Matrix.Rotation(radians(turn), 4, 'Z'); s = bpy.context.scene
+        for b in over: b.modifiers.new('Hit', 'COLLISION'); b.collision.thickness_outer = .004; b.collision.cloth_friction = 25
+        c = o.modifiers.new('Cloth', 'CLOTH'); c.settings.quality = 8; c.settings.mass = .25; c.settings.tension_stiffness = c.settings.compression_stiffness = 25
+        c.settings.bending_stiffness = .12; c.settings.air_damping = 2; c.collision_settings.use_self_collision = True; c.collision_settings.distance_min = .003; c.collision_settings.self_distance_min = .003
+        c.point_cache.frame_end = 110
+        if held: o.vertex_groups.new(name='Held').add([k for k, q in enumerate(grid) if q[1] < held - size[1] / 2], 1, 'REPLACE'); c.settings.vertex_group_mass = 'Held'
+        for k in range(1, 111): s.frame_set(k)
+        done = o.evaluated_get(bpy.context.evaluated_depsgraph_get()); np.save(kept, np.array([done.matrix_world @ v.co for v in done.data.vertices], 'f4'))
+        o.modifiers.clear(); s.frame_set(1)
+        for b in over: b.modifiers.clear()
+        o.matrix_world = Matrix()
+    m.vertices.foreach_set('co', np.load(kept).ravel()); m.polygons.foreach_set('use_smooth', np.ones(len(m.polygons), bool)); m.update()
+    return o
 
 
-def plant(at):
-    """A rubber plant in a glazed pot: three stems, with leaves that go round them."""
-    r = random.Random(12); pot = Mat('Glaze', (.62, .57, .48), .28)
-    pot.put(pot.p, 'Base Color', pot.ramp(pot.noise(60, 4), [(.3, (.42, .37, .29)), (.55, (.66, .61, .52)), (.8, (.74, .7, .62))]))
-    turned('Pot', at, [(0, 0), (.058, 0), (.063, .004), (.074, .05), (.083, .11), (.088, .15), (.092, .152), (.0925, .163), (.088, .166), (.081, .164), (.079, .14), (0, .14)], pot.m)
-    turned('Soil', at + Vector((0, 0, .001)), [(.0805, .147), (.05, .152), (0, .154)], Mat('Soil', (.022, .014, .009), .95).m)
-    points, faces, stem, tubes = [], [], [], []
-    for s in range(3):
-        turn = s * tau / 3 + .5; foot = at + Vector((.022 * cos(turn), .022 * sin(turn), .148)); lean = Vector((cos(turn), sin(turn), 0)) * (.09 + .03 * s); high = (.36, .3, .24)[s]
-        line = lambda t: foot + lean * t * t + Vector((0, 0, high * t))
-        first = len(stem)
-        for k in range(9): stem += [line(k / 8) + Vector((cos(q * tau / 8), sin(q * tau / 8), 0)) * (.0048 - .0028 * k / 8) for q in range(8)]
-        tubes += [(first + k * 8 + q, first + k * 8 + (q + 1) % 8, first + k * 8 + 8 + (q + 1) % 8, first + k * 8 + 8 + q) for k in range(8) for q in range(8)]
-        count = (17, 14, 12)[s]
-        for n in range(count):
-            t = .2 + .8 * n / (count - 1); way = turn + n * 2.4 + r.uniform(-.25, .25); long = (.18 - .06 * t) * r.uniform(.88, 1.12); wide = long * .28
-            out, across = Vector((cos(way), sin(way), 0)), Vector((-sin(way), cos(way), 0)); rise = .45 + .75 * t + r.uniform(-.12, .12); p = line(t); k0 = len(points)
-            # From the stem to the tip it bends down, and its two halves stand up from the middle.
-            for k in range(13):
-                u = k / 12; half = wide * max(0, sin(pi * min(1, max(0, (u - .14) / .86)) ** .82)) if u > .14 else .0012
-                bend = rise - 1.25 * u; p = p + (out * cos(bend) + Vector((0, 0, sin(bend)))) * long / 12
-                over = Vector((0, 0, cos(bend))) - out * sin(bend)
-                points += [p + across * half * q + over * abs(q) ** 1.4 * half * .3 for q in (-1, -.5, 0, .5, 1)]
-            faces += [(k0 + k * 5 + q, k0 + k * 5 + q + 1, k0 + k * 5 + q + 6, k0 + k * 5 + q + 5) for k in range(12) for q in range(4)]
-    for name, m, material in (('Stems', mesh('Stems', stem, tubes), Mat('Stem', (.07, .06, .025), .6).m), ('Foliage', mesh('Foliage', points, faces), leaf())):
-        m.polygons.foreach_set('use_smooth', np.ones(len(m.polygons), bool)); thing(name, m, material)
+def fewer(o, part):
+    """Every picture sends all faces to the graphics card again, so there are no more of them than one sees."""
+    q = o.modifiers.new('Fewer', 'DECIMATE'); q.ratio = part; m = bpy.data.meshes.new_from_object(o.evaluated_get(bpy.context.evaluated_depsgraph_get())); o.modifiers.clear(); o.data = m
+
+
+def flame(at):
+    d = bpy.data.lights.new('Flame', 'POINT'); d.energy = .55; d.color = (1, .46, .16); d.shadow_soft_size = .012; thing('Flame', d).location = at
+
+
+def furnished():
+    """A country house: boards in green, dark carved wood, brass and branches that are too big for their vase."""
+    r = random.Random(7); green = photo('green_rough_planks', (.062, .078, .036), (.95, .86, .7))
+    flat('Boards', [(-6, 0, FLOOR), (6, 0, FLOOR), (6, 0, 3), (-6, 0, 3)], [(FLOOR, .1), (FLOOR, 12.1), (3, 12.1), (3, .1)], green)
+    flat('Floor', [(-6, 0, FLOOR), (-6, 9, FLOOR), (6, 9, FLOOR), (6, 0, FLOOR)], [(0, 0), (0, 9), (12, 9), (12, 0)], photo('wood_floor_worn', None, (.62, .5, .4)))
+    slab('Skirting', (0, .012, FLOOR + .085), (12, .024, .17), paint('Skirting', (.034, .04, .018), .4, True), .004)
+    console, = fetch('ClassicConsole_01'); put(console, (0, .36, FLOOR), 180)
+    chair, = fetch('painted_wooden_chair_02'); put(chair, (1.2, .52, FLOOR), 205)
+    cloth('red cloth', photo('quatrefoil_jacquard_fabric', None, (.3, .22, .26)), (.56, .98), (.36, .59, TOP + .005), 5, [console], .3)
+    cloth('checked cloth', photo('gingham_check'), (.62, .72), (1.2, .56, FLOOR + .62), -20, [chair])
+    # On the console, from the left as one stands before it (+x) to the right.
+    vase, = fetch('antique_ceramic_vase_01'); here = Vector((-.52, .27, TOP)); put(vase, here, 40)
+    shrubs = {o.name.split('_')[2]: o for o in fetch('searsia_lucida')}
+    for k in range(14):
+        way = k * 137.5 + r.uniform(-15, 15); out = 10 + 4.6 * k if k else 4
+        tip = (-out * sin(radians(way)) * .8 - 8, out * cos(radians(way)))
+        if tip[1] > 22: tip = (tip[0] - 14, -tip[1] * .6)  # not before the lamp
+        o = shrubs['fg'[k % 2]]; put(o, here + Vector((0, 0, .33)), way, tip, r.uniform(.85, 1.2), foot_of(o), True)
+    for o in shrubs.values(): bpy.data.objects.remove(o)
+    for k, o in enumerate(fetch('periwinkle_plant')[:4]): put(o, here + Vector((0, 0, .36)), k * 95, (-34 + 7 * k, -40 + 27 * k), 1.05, foot_of(o))
+    candles = fetch('brass_candleholders'); one, three, five = candles; bpy.data.objects.remove(five)
+    put(three, (.38, .2, TOP + .008), 14, foot=foot_of(three)); put(one, (.17, .3, TOP + .008), 0, foot=foot_of(one))
+    books = fetch('book_encyclopedia_set_01'); up = TOP
+    for k, turn in ((0, 84), (12, 97), (15, 79)):
+        o = books[k]; f = foot_of(o); thick = o.dimensions.x; flatly = Matrix.Rotation(pi / 2, 4, 'Y')
+        put(o, (0, 0, 0), foot=f + Vector((0, 0, .118))); o.matrix_world = Matrix.Translation((-.14, .33, up + thick / 2 + .001)) @ Matrix.Rotation(radians(turn), 4, 'Z') @ flatly @ o.matrix_world; up += thick + .001; books[k] = None
+    for o in books:
+        if o: bpy.data.objects.remove(o)
+    shell, = fetch('lambis_shell'); put(shell, (-.14, .33, up), 30, size=1.15)
+    fruit, = fetch('food_pomegranate_01'); put(fruit, (.2, .46, TOP + .008), 20, foot=foot_of(fruit), size=.9)
+    for o in fetch('food_pears_asian_01'): put(o, (.4, .43, TOP + .042), 50)
+    ewer, = fetch('brass_vase_02'); put(ewer, (.585, .2, TOP + .008), 60, size=.8)
+    branches = fetch('dry_branches_medium_01'); f = foot_of(branches[0]); put(branches[0], (.93, .17, FLOOR + .64), 0, (84, 0), foot=f + Vector((0, 0, .17)))
+    for o in branches[1:]: bpy.data.objects.remove(o)
+    frame, canvas = fetch('fancy_picture_frame_02'); fewer(frame, .35)
+    for o in (frame, canvas): put(o, (.62, .002, .42), 180)
+    mirror, = fetch('ornate_mirror_01'); put(mirror, (-.62, .002, .52), 180); mirror.name = 'Mirror'
+    bpy.context.view_layer.update()
+    for o in (one, three):
+        # The wicks: the highest points of each candle's flame.
+        tops = [o.matrix_world @ o.data.vertices[v].co for f in o.data.polygons if 'flame' in o.data.materials[f.material_index].name for v in f.vertices]
+        while tops:
+            top = max(tops, key=lambda q: q.z); flame(top - Vector((0, 0, .014))); tops = [q for q in tops if (q - top).xy.length > .03]
 
 
 def room():
     """Everything hangs on one empty thing, so that the wall can step back."""
     first = set(bpy.data.objects)
-    wall, trim, ridge = paint('Wall', (.041, .071, .067), .69, False), paint('Trim', (.025, .049, .051), .38, True), paint('Ridges', (.035, .062, .062), .34, True)
-    slab('Wall', (0, -.045, .12), (60, .09, 40), wall)
-    moulding('Panel', 0, .3, .62, 1.3, ridge)
-    for side in (-1, 1):
-        slab('Stile', (side * .365, .006, .3), (.056, .012, 1.42), trim, .001); moulding('Panel', side * .76, .3, .68, 1.3, trim)
-    slab('Rail', (0, .01, -.42), (60, .021, .07), trim, .002); slab('Cap', (0, .021, -.385), (60, .042, .013), ridge, .002)
-    slab('Floor', (0, 10, FLOOR - .02), (60, 20.2, .04), wood('Floor', (.13, .078, .045), 0)); slab('Skirting', (0, .011, FLOOR + .07), (60, .022, .14), trim, .004)
-    desk(); plant(Vector((-.45, .3, TOP)))
+    trim = paint('Trim', (.025, .049, .051), .38, True)
+    if (LIBRARY / 'photo_studio_loft_hall').exists(): furnished()
+    else:
+        wall, ridge = paint('Wall', (.041, .071, .067), .69, False), paint('Ridges', (.035, .062, .062), .34, True)
+        slab('Wall', (0, -.045, .12), (60, .09, 40), wall)
+        moulding('Panel', 0, .3, .62, 1.3, ridge)
+        for side in (-1, 1):
+            slab('Stile', (side * .365, .006, .3), (.056, .012, 1.42), trim, .001); moulding('Panel', side * .76, .3, .68, 1.3, trim)
+        slab('Rail', (0, .01, -.42), (60, .021, .07), trim, .002); slab('Cap', (0, .021, -.385), (60, .042, .013), ridge, .002)
     sun = Vector((1, .7, .36))
-    light('SUN', sun, (0, 0, 0), 8, (1, .68, .37))
+    light('SUN', sun, (0, 0, 0), 6, (1, .68, .37))
     leaves(sun, trim)
     # Two tall windows of six panes, seen in what shines.
     for side, energy, colour in ((1, 26, (.6, .8, 1)), (-1, 34, (.73, .87, 1))):
         at = Vector((side * 1.7, 1.1, .3)); way = (Vector((0, .2, .2)) - at).normalized(); right = way.cross(Vector((0, 0, 1))).normalized(); up = right.cross(way)
         for i in (-.375, .375):
             for k in (-.66, 0, .66): pane = at + right * i + up * k; light('AREA', pane, pane + way, energy / 6, colour, (.71, .62))
+    if 'Mirror' in bpy.data.objects:
+        # The panes are lights without a window round them: a mirror is not to show that.
+        blind = bpy.data.collections.new('Blind'); blind.objects.link(bpy.data.objects['Mirror']); blind.collection_objects[0].light_linking.link_state = 'EXCLUDE'
+        for o in bpy.data.objects:
+            if o.type == 'LIGHT' and o.data.type == 'AREA': o.light_linking.receiver_collection = blind
     world = bpy.context.scene.world = bpy.data.worlds.new('Sky'); world.use_nodes = True
     sky = world.node_tree.nodes['Background']; sky.inputs[0].default_value = (.45, .62, .8, 1); sky.inputs[1].default_value = .55
+    file = LIBRARY / 'photo_studio_loft_hall' / 'photo_studio_loft_hall.hdr'
+    if file.exists():
+        n = world.node_tree.nodes.new('ShaderNodeTexEnvironment'); n.image = bpy.data.images.load(str(file.absolute())); world.node_tree.links.new(n.outputs[0], sky.inputs[0]); sky.inputs[1].default_value = .4
     hook = thing('Room', None)
     for o in set(bpy.data.objects) - first - {hook}: o.parent = hook
 
@@ -356,6 +437,9 @@ def main():
         try:
             for samples in (QUICK,) if ask.get('quick') else (DRAFT, FINE):
                 read(); aim(ask); s.eevee.taa_render_samples = samples
+                # The soft shadows of the panes and flames cost half of a quick picture and are hardly missed in it.
+                for d in bpy.data.lights:
+                    if d.type == 'AREA' or d.name.startswith('Flame'): d.use_shadow = not ask.get('quick')
                 s.render.filepath = str((FOLDER / 'render.new.jpg').absolute()); bpy.ops.render.render(write_still=True)
                 os.replace(FOLDER / 'render.new.jpg', FOLDER / 'render.jpg')
                 say(id=done, fine=samples == FINE or bool(ask.get('quick')), ms=round((time.monotonic() - began) * 1000), trouble='')
