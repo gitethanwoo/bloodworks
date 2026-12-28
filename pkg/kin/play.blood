@@ -1,0 +1,224 @@
+/// Play: how far one part can turn or slide while its partners are held, before they touch.
+///
+/// The part goes from where it stands in both directions, by steps no larger than the exact gap that is left allows: what has the gap g and
+/// moves on an arm r cannot touch before g / r. Surfaces that keep their distance from the axis, or their height, never meet by turning,
+/// so a hub in its bore or a wheel on its table does not count. The mates do not matter here, only the solids.
+namespace bw.kin
+
+/// `held` are the parts that stay where they are; without it, all others of the group. `most` is as far as it is followed, in degrees.
+pub struct TurnPlay { pub held: Option<Vec<str>> = .None, pub most: f64 = 360.0 }
+
+/// `held` as for turning. `most` in mm.
+pub struct SlidePlay { pub held: Option<Vec<str>> = .None, pub most: f64 = 100.0 }
+
+/// Where a part is stopped.
+pub struct PlayStop {
+    /// How far it can go, in degrees or mm. Before that no part is entered by more than 0.001 mm.
+    pub free: f64
+    /// What stops it: the held part, a face of each, and the place. None when nothing does within `most`.
+    pub by: Option<PlayContact>
+    /// False when the checks ran out before anything was touched. `free` is still safe, but there may be more.
+    pub settled: bool
+}
+
+pub struct PlayContact { pub part: str, pub face: str, pub own_face: str, pub at: bw.solid.V3 }
+
+pub struct PlayReport {
+    pub part: str
+    /// The surface that gives the axis or the direction.
+    pub about: str
+    pub turns: bool
+    /// Counter-clockwise when the axis points at you, or along the direction of the surface.
+    pub forward: PlayStop
+    pub back: PlayStop
+}
+
+/// The whole play from stop to stop, in degrees or mm. None when it is open on a side.
+pub fn PlayReport.total(r: PlayReport) -> Option<f64> { if r.forward.by.is_some() && r.back.by.is_some() { .Some(r.forward.free + r.back.free) } else { .None } }
+
+pub fn PlayReport.text(r: PlayReport) -> str {
+    let unit = if r.turns { "degrees" } else { "mm" }
+    let out = "\"${r.part}\" can ${if r.turns { "turn about" } else { "slide along" }} \"${r.about}\""
+    if r.total() is .Some(sum) { out.push(" by ${plain(sum)} $unit in all") }
+    for (name, s) in [("forward", r.forward.clone()), ("back", r.back.clone())] {
+        out.push("\n$name: ${plain(s.free)} $unit")
+        if s.by.clone() is .Some(c) {
+            out.push(", then \"${c.own_face}\" touches \"${c.face}\" of \"${c.part}\" at ${place_text(c.at)}")
+        } else {
+            out.push(if s.settled { ", and nothing is in the way" } else { " at least; the checks ran out there" })
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv enum Travel {
+    Turning { at: bw.solid.V3, way: bw.solid.V3 }
+    Sliding { way: bw.solid.V3 }
+}
+
+/// Surfaces are taken to touch within this, in mm.
+priv const PLAY_SKIN: f64 = 1e-5
+
+/// The least step, in mm. Parts that touch from the start are moved by this to see whether they part.
+priv const PLAY_CREEP: f64 = 1e-3
+
+priv const PLAY_CHECKS: u64 = 4000
+
+/// How far a part can turn about the axis of a surface, "part: surface" of any part, from where it stands in the assembly. Take
+/// `solved.assembly()`. The `parts` are its solids, as for `sweep`.
+pub fn Assembly.turn_play(a: Assembly, parts: bw.solid.Group, part: str, about: str, o: TurnPlay = TurnPlay {}) -> PlayReport needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    let (number, shape) = play_surface(a, "turn_play", about)?
+    let .Axis { at, way } = shape else { fail Error.BadInput { message: "turn_play: \"$about\" has no axis; use a cylinder, a cone or a torus" } }
+    if !(o.most > 0.0 && o.most <= 360.0) { fail Error.BadInput { message: "turn_play: most must be more than 0 and at most 360 degrees" } }
+    let pose = a.parts[number].pose
+    play_of(a, parts, "turn_play", part, about, o.held, .Turning { at: pose.point(at), way: pose.direction(way) }, o.most * (std.f64.PI / 180.0))?
+}
+
+/// How far a part can slide along the direction of a surface: the axis of a round one, or straight out of a flat one.
+pub fn Assembly.slide_play(a: Assembly, parts: bw.solid.Group, part: str, along: str, o: SlidePlay = SlidePlay {}) -> PlayReport needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    let (number, shape) = play_surface(a, "slide_play", along)?
+    let .Some(way) = shape_way(shape) else { fail Error.BadInput { message: "slide_play: \"$along\" has no direction; use a flat or a round surface" } }
+    if !(o.most > 0.0 && is_length(o.most)) { fail Error.BadInput { message: "slide_play: most must be more than 0 mm" } }
+    play_of(a, parts, "slide_play", part, along, o.held, .Sliding { way: a.parts[number].pose.direction(way) }, o.most)?
+}
+
+priv fn play_surface(a: Assembly, what: str, full: str) -> (u64, Shape) fails { Error } {
+    if a.refusal.clone() is .Some(e) { fail e }
+    let b = a.clone()
+    let found = side_of(mut b, what, full)
+    if !b.fault.is_empty() { fail Error.BadInput { message: b.fault.clone() } }
+    let .Some(side) = found else { fail Error.BadInput { message: "$what: there is no surface \"$full\"" } }
+    side
+}
+
+/// A solid where its part stands.
+priv fn stood(s: bw.solid.Solid, p: Pose) -> bw.solid.Solid {
+    let out = s.clone()
+    for i in 0..s.verts.len() { out.verts[i] = p.point(s.verts[i]) }
+    out
+}
+
+/// The part that moves, cut into cells, and how far a unit of travel takes each of them at most.
+priv struct Mover { name: str, solid: bw.solid.Solid, cells: Vec<Cell>, arms: Vec<f64>, travel: Travel }
+
+/// A held part, and for each cell of the mover the cells that it can ever meet.
+priv struct Holder { name: str, solid: bw.solid.Solid, cells: Vec<Cell>, meets: Vec<Vec<u64>> }
+
+priv fn play_of(a: Assembly, parts: bw.solid.Group, what: str, part: str, about: str, held: Option<Vec<str>>, travel: Travel, most: f64) -> PlayReport needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    let names = held.clone() ?? [n.clone() for n in parts.names if n != part]
+    if names.is_empty() { fail Error.BadInput { message: "$what: no part is held; name some in held:" } }
+    if names.contains(part) { fail Error.BadInput { message: "$what: \"$part\" cannot be moved and held at once" } }
+    let numbers: Vec<(u64, u64)> = []
+    let all: Vec<str> = [part.clone()]
+    for n in names { all.push(n.clone()) }
+    for n in all {
+        let .Some(solid) = parts.names.find_index({ p => p == n }) else { fail Error.BadInput { message: "$what: the group has no part \"$n\"; it has ${quoted([p.clone() for p in parts.names])}" } }
+        let .Some(piece) = a.parts.find_index({ p => p.name == n }) else { fail Error.BadInput { message: "$what: there is no part \"$n\" in the assembly; there are ${quoted([p.name.clone() for p in a.parts])}" } }
+        numbers.push((solid, piece))
+    }
+    let solids: Vec<bw.solid.Solid> = [stood(parts.parts[n.0], a.parts[n.1].pose) for n in numbers]
+    // What keeps its value while the part moves: the distance from the axis and the height along it, or the height over a face it slides along.
+    let kept: Vec<Slide> = match travel {
+        .Turning { at, way } => [.Round { at, way }, .Level { way }]
+        .Sliding { .. } => []
+    }
+    if travel is .Sliding { way } {
+        for n in numbers {
+            for f in slides_of(parts.parts[n.0]) {
+                let s = slide_at(f, a.parts[n.1].pose)
+                if (s is .Level { way: over }) && over.dot(way).abs() < 1e-9 && !kept.any({ k => same_slide(k, s) }) { kept.push(s) }
+            }
+        }
+    }
+    let cells = cells_of(solids[0])
+    let arms: Vec<f64> = [match travel { .Turning { .. } => slide_range(kept[0], solids[0], c, Pose.STILL).1, .Sliding { .. } => 1.0 } for c in cells]
+    let mover = Mover { name: part.clone(), solid: solids[0].clone(), cells, arms, travel }
+    let own: Vec<Vec<(f64, f64)>> = [[slide_range(k, mover.solid, c, Pose.STILL) for k in kept] for c in mover.cells]
+    let holders: Vec<Holder> = []
+    for i in 1..solids.len() {
+        let theirs = cells_of(solids[i])
+        let ranges: Vec<Vec<(f64, f64)>> = [[slide_range(k, solids[i], c, Pose.STILL) for k in kept] for c in theirs]
+        let meets: Vec<Vec<u64>> = []
+        for j in 0..mover.cells.len() {
+            let some: Vec<u64> = []
+            for k in 0..theirs.len() {
+                let apart = false
+                for n in 0..kept.len() {
+                    if (own[j][n].0 - ranges[k][n].1).max(ranges[k][n].0 - own[j][n].1) >= 0.0 - 1e-9 { apart = true }
+                }
+                if !apart { some.push(k) }
+            }
+            meets.push(some)
+        }
+        holders.push(Holder { name: all[i].clone(), solid: solids[i].clone(), cells: theirs, meets })
+    }
+    let forward = first_stop(mover, holders, 1.0, most)?
+    let back = first_stop(mover, holders, -1.0, most)?
+    let turns = travel is .Turning { .. }
+    let unit = if turns { 180.0 / std.f64.PI } else { 1.0 }
+    forward.free *= unit
+    back.free *= unit
+    PlayReport { part: part.clone(), about: about.clone(), turns, forward, back }
+}
+
+/// The nearest of the stops that the held parts make.
+priv fn first_stop(m: Mover, holders: Vec<Holder>, sign: f64, most: f64) -> PlayStop needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    let best = PlayStop { free: most, by: .None, settled: true }
+    for h in holders {
+        let stop = stop_at(m, h, sign, best.free)?
+        if stop.free < best.free { best = stop }
+    }
+    best
+}
+
+priv fn travelled(m: Mover, by: f64) -> Pose {
+    match m.travel {
+        .Turning { at, way } => Pose.turned(degrees: by * (180.0 / std.f64.PI), axis: way, about: at)
+        .Sliding { way } => Pose.moved(way.scale(by))
+    }
+}
+
+priv fn stop_at(m: Mover, h: Holder, sign: f64, most: f64) -> PlayStop needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    let start = h.solid.clearance(m.solid, PLAY_SKIN)?
+    if start.state == .Overlapping { fail Error.StartsInside { part: m.name.clone(), other: h.name.clone(), depth: start.depth } }
+    let arm = largest(m.arms)
+    let (at, look) = (0.0f64, start)
+    for _ in 0..PLAY_CHECKS {
+        let pose = travelled(m, sign * at)
+        // Every piece can go as far as the gap, or the way to the boxes that it can meet, allows.
+        let step = std.f64.INFINITY
+        for j in 0..m.cells.len() {
+            if h.meets[j].is_empty() { continue }
+            let (mid, half) = (pose.point(m.cells[j].middle), turned_half(pose, m.cells[j].half))
+            let near = std.f64.INFINITY
+            for k in h.meets[j] {
+                near = near.min(cell_gap(h.cells[k], mid, half))
+                if near <= look.gap { break }
+            }
+            step = step.min(near.max(look.gap) / m.arms[j].max(1e-9))
+        }
+        let next = at + step.max(PLAY_CREEP / arm)
+        if next >= most { next = most }
+        let there = h.solid.clearance(stood(m.solid, travelled(m, sign * next)), PLAY_SKIN)?
+        if there.state == .Overlapping {
+            // Between the last free position and this one.
+            let (low, high) = (at, next)
+            while (high - low) * arm > 1e-7 {
+                let middle = 0.5 * (low + high)
+                let c = h.solid.clearance(stood(m.solid, travelled(m, sign * middle)), PLAY_SKIN)?
+                if c.state == .Overlapping { high = middle } else {
+                    low = middle
+                    look = c
+                }
+            }
+            let (face, own_face) = meeting_faces(h.solid, look.on_a.at, stood(m.solid, travelled(m, sign * low)), look.on_b.at)
+            let contact = PlayContact { part: h.name.clone(), face, own_face, at: look.on_a.at }
+            return PlayStop { free: low, by: .Some(contact), settled: true }
+        }
+        at = next
+        look = there
+        if at >= most { return PlayStop { free: most, by: .None, settled: true } }
+    }
+    PlayStop { free: at, by: .None, settled: false }
+}
