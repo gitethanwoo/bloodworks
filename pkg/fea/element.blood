@@ -1,0 +1,236 @@
+/// Tetrahedra of four and ten nodes: their mesh, stiffness and stress.
+namespace bw.fea
+
+/// How the displacement varies inside a tetrahedron.
+@derive(Copy, Eq)
+pub enum Order {
+    /// Four nodes. The stress is constant in each, so it is far too stiff in bending: for quick looks only.
+    Linear
+    /// Ten nodes, one more on the middle of each edge. The edges stay straight, so a round face is still made of flats.
+    Quadratic
+}
+
+/// The corners' own edges, in the order of the nodes on their middles.
+const EDGES: [(u64, u64); 6] = [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)]
+
+/// The mesh the solver works on. The first nodes are those of the `TetMesh`; the middles of edges follow.
+priv struct ElementMesh {
+    nodes: Vec<bw.solid.V3>
+    /// Nodes per tetrahedron, 4 or 10, and the nodes of each in turn: corners first.
+    per: u64
+    elems: Vec<u64>
+    /// Nodes per skin triangle, 3 or 6, the nodes of each in turn, and the face each belongs to.
+    skin_per: u64
+    skin: Vec<u64>
+    face: Vec<u64>
+    faces: Vec<str>
+    /// Which connected piece each node is in, and how many there are.
+    piece: Vec<u64>
+    pieces: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Side { lo: u64, mid: u64, hi: u64 }
+
+/// `turn` is true when the three nodes, as given, run the same way round as in rising order.
+@derive(Copy)
+priv struct SideUse { tet: u64, turn: bool, shared: bool }
+
+priv fn side_of(a: u64, b: u64, c: u64) -> (Side, bool) {
+    // Start from the lowest: that does not change the way round.
+    let (x, y, z) = if a < b && a < c { (a, b, c) } else if b < c && b < a { (b, c, a) } else { (c, a, b) }
+    if y < z { (Side { lo: x, mid: y, hi: z }, true) } else { (Side { lo: x, mid: z, hi: y }, false) }
+}
+
+priv fn root_of(mut parent: Vec<u64>, start: u64) -> u64 {
+    let i = start
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+/// Checks everything `TetMesh` promises, because a bad mesh gives wrong stresses without any other sign.
+priv fn element_mesh(m: bw.tet.TetMesh, order: Order) -> ElementMesh fails { StressError } {
+    let n = m.nodes.len()
+    if m.tets.is_empty() { fail StressError.BadMesh { message: "it has no tetrahedra" } }
+    if n >= 1_000_000_000 { fail StressError.BadMesh { message: "it is too large" } }
+    for i in 0..n {
+        let p = m.nodes[i]
+        if !(p.x + p.y + p.z).is_finite() { fail StressError.BadMesh { message: "node $i has no proper place" } }
+    }
+    let sides: Map<Side, SideUse> = Map.new()
+    let used = Vec.filled<bool>(n, false)
+    let parent: Vec<u64> = [t for t in 0..m.tets.len()]
+    let open: u64 = 0
+    for t in 0..m.tets.len() {
+        let e = m.tets[t]
+        for k in [e.a, e.b, e.c, e.d] {
+            if k >= n { fail StressError.BadMesh { message: "tetrahedron $t names node $k, which does not exist" } }
+            used[k] = true
+        }
+        if !(m.six_volumes(e) > 0.0) { fail StressError.BadMesh { message: "tetrahedron $t is flat or inside out" } }
+        for (a, b, c) in [(e.a, e.c, e.b), (e.a, e.b, e.d), (e.b, e.c, e.d), (e.a, e.d, e.c)] {
+            let (key, turn) = side_of(a, b, c)
+            match sides.lookup(key) {
+                .None => {
+                    sides.insert(key, SideUse { tet: t, turn, shared: false })
+                    open += 1
+                }
+                .Some(other) => {
+                    if other.shared || other.turn == turn { fail StressError.BadMesh { message: "tetrahedra ${other.tet} and $t overlap" } }
+                    sides.insert(key, SideUse { tet: t, turn, shared: true })
+                    open -= 1
+                    let (p, q) = (root_of(mut parent, other.tet), root_of(mut parent, t))
+                    parent[p] = q
+                }
+            }
+        }
+    }
+    for i in 0..n { if !used[i] { fail StressError.BadMesh { message: "node $i belongs to no tetrahedron" } } }
+    if m.skin.len() != open { fail StressError.BadMesh { message: "$open sides are on the outside, but the skin has ${m.skin.len()} triangles" } }
+    for i in 0..m.skin.len() {
+        let s = m.skin[i]
+        if s.face >= m.faces.len() { fail StressError.BadMesh { message: "skin triangle $i names no face" } }
+        let (key, turn) = side_of(s.a, s.b, s.c)
+        let good = if sides.lookup(key) is .Some(u) { !u.shared && u.turn == turn } else { false }
+        if !good { fail StressError.BadMesh { message: "skin triangle $i is not an outer side, or faces inwards, or is there twice" } }
+        // Mark it as taken, so that a second copy is found.
+        sides.insert(key, SideUse { tet: 0, turn, shared: true })
+    }
+
+    let quadratic = order == .Quadratic
+    let out = ElementMesh {
+        nodes: m.nodes.clone(), per: if quadratic { 10 } else { 4 }, elems: []
+        skin_per: if quadratic { 6 } else { 3 }, skin: [], face: [], faces: m.faces.clone(), piece: [], pieces: 0
+    }
+    // Number the pieces. Two that share a node but no side would hang together by a point or a hinge.
+    let number: Map<u64, u64> = Map.new()
+    let piece: Vec<Option<u64>> = Vec.filled(n, .None)
+    for t in 0..m.tets.len() {
+        let root = root_of(mut parent, t)
+        let p = number.lookup(root) ?? number.len()
+        number.insert(root, p)
+        let e = m.tets[t]
+        for k in [e.a, e.b, e.c, e.d] {
+            if piece[k] is .Some(q) && q != p { fail StressError.BadMesh { message: "two pieces meet only at an edge or a corner, at node $k" } }
+            piece[k] = .Some(p)
+        }
+    }
+    for p in piece { out.piece.push(p ?? 0) }
+    out.pieces = number.len()
+
+    let middle: Map<u64, u64> = Map.new()
+    for e in m.tets {
+        let c = [e.a, e.b, e.c, e.d]
+        for k in c { out.elems.push(k) }
+        if !quadratic { continue }
+        for (i, j) in EDGES {
+            let (p, q) = if c[i] < c[j] { (c[i], c[j]) } else { (c[j], c[i]) }
+            let key = (p << 32) | q
+            let k = if middle.lookup(key) is .Some(k) { k } else {
+                let k = out.nodes.len()
+                out.nodes.push(m.nodes[p].add(m.nodes[q]).scale(0.5))
+                out.piece.push(out.piece[p])
+                middle.insert(key, k)
+                k
+            }
+            out.elems.push(k)
+        }
+    }
+    for s in m.skin {
+        let c = [s.a, s.b, s.c]
+        for k in c { out.skin.push(k) }
+        out.face.push(s.face)
+        if !quadratic { continue }
+        for (i, j) in [(0u64, 1u64), (1u64, 2u64), (2u64, 0u64)] {
+            let key = if c[i] < c[j] { (c[i] << 32) | c[j] } else { (c[j] << 32) | c[i] }
+            let .Some(k) = middle.lookup(key) else { fail StressError.BadMesh { message: "a skin triangle has an edge that no tetrahedron has" } }
+            out.skin.push(k)
+        }
+    }
+    out
+}
+
+/// The volume of a tetrahedron, and how fast each corner's share rises along x, y and z.
+priv struct Slopes { volume: f64, of: [bw.solid.V3; 4] }
+
+priv fn slopes_of(a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3, d: bw.solid.V3) -> Slopes {
+    let (ab, ac, ad) = (b.sub(a), c.sub(a), d.sub(a))
+    let six = ab.cross(ac).dot(ad)
+    let gb = ac.cross(ad).scale(1.0 / six)
+    let gc = ad.cross(ab).scale(1.0 / six)
+    let gd = ab.cross(ac).scale(1.0 / six)
+    Slopes { volume: six / 6.0, of: [gb.add(gc).add(gd).scale(-1.0), gb, gc, gd] }
+}
+
+/// How fast each node's weight rises along x, y and z, at the place where the corners have the shares `at`.
+priv fn weights_rise(s: Slopes, quadratic: bool, at: [f64], mut out: Vec<bw.solid.V3>) -> () {
+    out.clear()
+    for i in 0..4u64 { out.push(if quadratic { s.of[i].scale(4.0 * at[i] - 1.0) } else { s.of[i] }) }
+    if !quadratic { return }
+    for (i, j) in EDGES { out.push(s.of[j].scale(4.0 * at[i]).add(s.of[i].scale(4.0 * at[j]))) }
+}
+
+/// Where to sample a tetrahedron so that anything quadratic is added up exactly. With straight edges that is all there is.
+const NEAR: f64 = 0.585410196624968454
+const FAR: f64 = 0.138196601125010515
+const SAMPLES: [[f64; 4]; 4] = [[NEAR, FAR, FAR, FAR], [FAR, NEAR, FAR, FAR], [FAR, FAR, NEAR, FAR], [FAR, FAR, FAR, NEAR]]
+const MIDDLE: [f64; 4] = [0.25, 0.25, 0.25, 0.25]
+
+priv fn element_slopes(m: ElementMesh, e: u64) -> Slopes {
+    let at = e * m.per
+    slopes_of(m.nodes[m.elems[at]], m.nodes[m.elems[at + 1]], m.nodes[m.elems[at + 2]], m.nodes[m.elems[at + 3]])
+}
+
+/// Adds one sample's part of the stiffness, three rows and columns to a node.
+priv fn add_stiffness(rise: Vec<bw.solid.V3>, lambda: f64, mu: f64, volume: f64, mut local: Vec<f64>) -> () {
+    let n = rise.len()
+    let side = 3 * n
+    let (l, u) = (lambda * volume, mu * volume)
+    for i in 0..n {
+        let a = rise[i]
+        for j in 0..n {
+            let b = rise[j]
+            let dot = u * a.dot(b)
+            let at = 3 * i * side + 3 * j
+            local[at] += l * a.x * b.x + u * b.x * a.x + dot
+            local[at + 1] += l * a.x * b.y + u * b.x * a.y
+            local[at + 2] += l * a.x * b.z + u * b.x * a.z
+            local[at + side] += l * a.y * b.x + u * b.y * a.x
+            local[at + side + 1] += l * a.y * b.y + u * b.y * a.y + dot
+            local[at + side + 2] += l * a.y * b.z + u * b.y * a.z
+            local[at + 2 * side] += l * a.z * b.x + u * b.z * a.x
+            local[at + 2 * side + 1] += l * a.z * b.y + u * b.z * a.y
+            local[at + 2 * side + 2] += l * a.z * b.z + u * b.z * a.z + dot
+        }
+    }
+}
+
+priv fn element_stiffness(m: ElementMesh, e: u64, lambda: f64, mu: f64, mut rise: Vec<bw.solid.V3>, mut local: Vec<f64>) -> () {
+    let s = element_slopes(m, e)
+    local.clear()
+    for _ in 0..9 * m.per * m.per { local.push(0.0) }
+    if m.per == 4 {
+        weights_rise(s, false, MIDDLE, mut rise)
+        add_stiffness(rise, lambda, mu, s.volume, mut local)
+        return
+    }
+    for at in SAMPLES {
+        weights_rise(s, true, at, mut rise)
+        add_stiffness(rise, lambda, mu, 0.25 * s.volume, mut local)
+    }
+}
+
+/// Stress inside tetrahedron `e` at the place `rise` was worked out for.
+priv fn element_stress(m: ElementMesh, e: u64, lambda: f64, mu: f64, rise: Vec<bw.solid.V3>, moved: Vec<bw.solid.V3>) -> Stress {
+    let (x, y, z) = (bw.solid.ORIGIN, bw.solid.ORIGIN, bw.solid.ORIGIN)
+    for i in 0..m.per {
+        let u = moved[m.elems[e * m.per + i]]
+        x = x.add(u.scale(rise[i].x))
+        y = y.add(u.scale(rise[i].y))
+        z = z.add(u.scale(rise[i].z))
+    }
+    hooke(lambda, mu, x, y, z)
+}
