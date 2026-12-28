@@ -1,0 +1,111 @@
+/// `pick` against closed formulas and against the engine's own answers at random points.
+namespace bw
+
+priv fn args_of(words: Vec<str>) -> Args fails { CommandError } { pick_spec().read(words)? }
+
+priv fn as_file(parts: Vec<(str, bw.solid.Solid)>) -> PartFile {
+    let out: Vec<NamedPart> = []
+    for (name, s) in parts {
+        let (lo, hi) = s.mesh().bounds()
+        out.push(NamedPart { name: name.clone(), solid: s.clone(), lo, hi, colour: .None })
+    }
+    PartFile { file: "made here", schema: "", parts: out, left_out: [], notes: [] }
+}
+
+/// A tube standing on z = 0, 10 mm outside radius, 6 inside, 40 high, and a ball of 5 beside it at x = 25, z = 20.
+priv fn tube_and_ball() -> PartFile fails { bw.solid.Error } {
+    let tube = bw.solid.Solid.cylinder(radius: 10.0, height: 40.0, name: "tube")?.cut(bw.solid.Solid.cylinder(radius: 6.0, height: 60.0, at: bw.solid.v3(0.0, 0.0, -10.0), name: "bore")?)?
+    let ball = bw.solid.Sketch.start(0.0, -5.0).arc((5.0, 0.0), (0.0, 5.0)).revolve(name: "ball")?.moved(bw.solid.v3(25.0, 0.0, 20.0))?
+    as_file([("tube", tube), ("ball", ball)])
+}
+
+test "picks around a tube and a ball are those of their formulas" {
+    provide { std.tasks.PoolTasks } {
+        let m = tube_and_ball()?
+        let rng = std.rand.seeded(11)
+        let none = args_of([])?
+        for _ in 0..60 {
+            let p = bw.solid.v3(rng.range_f64(-14.0, 34.0), rng.range_f64(-14.0, 14.0), rng.range_f64(6.0, 34.0))
+            let r = hyp(p.x, p.y)
+            // More than 6 mm from both ends, so that no end is nearer than a round.
+            let tube = (r - 10.0).max(6.0 - r)
+            let ball = p.sub(bw.solid.v3(25.0, 0.0, 20.0)).length() - 5.0
+            let got = pick(m, p, none)?
+            let want = tube.min(ball)
+            if (got.distance_mm - want).abs() > 2e-6 || got.part != (if tube < ball { "tube" } else { "ball" }) { std.test.fail_msg("at ${said_at(p)}: ${got.distance_mm} to ${got.part} instead of $want") }
+            assert got.side == (if want < 0.0 { "inside" } else { "outside" })
+            if tube < ball {
+                let bore = 6.0 - r > r - 10.0
+                assert got.face.hollow == .Some(bore) && got.face.diameter == .Some(if bore { 12.0 } else { 20.0 })
+                let way = if bore { -1.0 } else { 1.0 }
+                assert (got.normal[0] - way * p.x / r).abs() < 1e-5 && (got.normal[1] - way * p.y / r).abs() < 1e-5
+                let wall = got.wall ?? WallThere { thickness_mm: 0.0, to_face: "", to: [] }
+                assert (wall.thickness_mm - 4.0).abs() < 1e-5
+                // From the place on the tube to the ball.
+                let at = bw.solid.v3(got.at[0], got.at[1], got.at[2])
+                let other = got.nearest_other ?? OtherPart { part: "", face: "", distance_mm: 0.0, at: [] }
+                assert other.part == "ball" && (other.distance_mm - (at.sub(bw.solid.v3(25.0, 0.0, 20.0)).length() - 5.0)).abs() < 2e-6
+            } else { assert ((got.wall ?? WallThere { thickness_mm: 0.0, to_face: "", to: [] }).thickness_mm - 10.0).abs() < 1e-5 }
+        }
+    }
+}
+
+priv fn hyp(x: f64, y: f64) -> f64 { (x * x + y * y).sqrt() }
+
+test "random picks on a bracket of many faces agree with the engine's clearance" {
+    provide { std.tasks.PoolTasks } {
+        let s = LBracketSpec.default().build()?.cut(bw.solid.Solid.cylinder(radius: 3.0, height: 100.0, at: bw.solid.v3(0.0, 40.0, -20.0), name: "hole")?)?
+        let m = as_file([("bracket", s.clone())])
+        let (lo, hi) = s.mesh().bounds()
+        let rng = std.rand.seeded(5)
+        let none = args_of([])?
+        let inside: u64 = 0
+        for _ in 0..40 {
+            let p = bw.solid.v3(rng.range_f64(lo.x - 5.0, hi.x + 5.0), rng.range_f64(lo.y - 5.0, hi.y + 5.0), rng.range_f64(lo.z - 5.0, hi.z + 5.0))
+            let got = pick(m, p, none)?
+            // A speck around the point: clear of the part, or in it.
+            let speck = 1e-3
+            let c = bw.solid.Solid.block(width: speck, depth: speck, height: speck, at: p.sub(bw.solid.v3(0.0, 0.0, speck * 0.5)))?.clearance(s, 1e-5)?
+            if c.state == .Overlapping {
+                inside += 1
+                assert got.side == "inside"
+            } else if (got.distance_mm - c.gap).abs() > 0.012 || got.side != "outside" { std.test.fail_msg("at ${said_at(p)}: ${got.distance_mm} and ${c.gap}") }
+        }
+        assert inside > 3
+    }
+}
+
+test "a place on an edge names both faces, and one in two parts says so" {
+    provide { std.tasks.PoolTasks } {
+        let a = bw.solid.Solid.block(width: 10.0, depth: 10.0, height: 10.0)?
+        let m = as_file([("a", a.clone()), ("b", a.moved(bw.solid.v3(8.0, 0.0, 0.0))?)])
+        let r = pick(m, bw.solid.v3(-5.0, -5.0, 4.0), args_of([])?)?
+        assert r.side == "surface" && r.edge_with.len() == 1 && r.distance_mm == 0.0
+        let r = pick(m, bw.solid.v3(4.0, 0.0, 5.0), args_of([])?)?
+        assert r.side == "inside" && r.also_inside.len() == 1
+        assert r.nearest_other is .Some(o) && o.distance_mm < 0.0
+    }
+}
+
+test "the stress in a pulled bar is force over area, and nothing without a load" {
+    provide { std.tasks.PoolTasks } {
+        // 10 x 10 x 60, held at the foot, 1000 N along it: 10 MPa in the middle, and 10 / E times the way from the foot.
+        let bar = bw.solid.Solid.block(width: 10.0, depth: 10.0, height: 60.0, name: "bar")?
+        let m = as_file([("bar", bar)])
+        let ends: Vec<str> = []
+        for f in m.parts[0].solid.faces { if f.kind is .Plane { normal, .. } && normal.z.abs() > 0.5 { ends.push(if normal.z > 0.0 { "--push" } else { "--hold" })
+            ends.push(if normal.z > 0.0 { "${f.name}=0,0,1000" } else { f.name.clone() }) } }
+        ends.push("--material")
+        ends.push("al6061_t6")
+        let r = pick(m, bw.solid.v3(1.0, 1.0, 30.0), args_of(ends)?)?
+        let s = r.stress ?? StressThere { material: "", von_mises_mpa: 0.0, safety: .None, moved_mm: [], peak_mpa: 0.0, peak_at: [], peak_safety: .None, mesh_mm: 0.0, tetrahedra: 0 }
+        assert (s.von_mises_mpa - 10.0).abs() < 0.1 && ((s.safety ?? 0.0) - 27.6).abs() < 0.3 && (s.moved_mm[2] - 10.0 / 68900.0 * 30.0).abs() < 2e-4
+        // Away from the ends the bar stretches evenly, so two places move apart by 10 / E of their distance.
+        let places: Vec<(f64, f64, f64)> = [(-3.3, 2.1, 21.7), (4.1, -4.4, 26.2), (0.3, 3.9, 38.9)]
+        for (x, y, z) in places {
+            let t = pick(m, bw.solid.v3(x, y, z), args_of(ends)?)?.stress ?? s
+            if (t.moved_mm[2] - s.moved_mm[2] - 10.0 / 68900.0 * (z - 30.0)).abs() > 1.5e-5 { std.test.fail_msg("at $z it moves ${t.moved_mm[2]}") }
+        }
+        assert pick(m, bw.solid.v3(1.0, 1.0, 30.0), args_of([])?)?.stress is .None
+    }
+}

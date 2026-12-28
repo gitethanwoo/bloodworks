@@ -1,0 +1,233 @@
+/// The commands as they are called: words in, an exit code and JSON out, with files in memory. Every fault is one that was put there.
+namespace bw
+
+@derive(std.Json)
+struct ErrorSeen { command: str, error: ErrorBody }
+
+/// Runs one command and gives its exit code and what it wrote on standard output.
+priv fn ran(line: str, more: Vec<str> = []) -> (u8, str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    std.sys.Stdio.Capture.clear_stdout()
+    let words = line.split(" ")
+    let rest: Vec<str> = [words[k].clone() for k in 1..words.len()]
+    for m in more { rest.push(m.clone()) }
+    let code = answer(words[0], rest)?
+    (code, std.sys.Stdio.Capture.stdout_text()?)
+}
+
+priv fn verified(line: str, more: Vec<str> = []) -> (u8, VerifyReport)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let (code, text) = ran("verify $line --json", more)?
+    (code, std.json.decode<VerifyReport>(text)?)
+}
+
+/// A block with one corner at (x, y, z).
+priv fn block_at(x: f64, y: f64, z: f64, w: f64, d: f64, h: f64) -> bw.solid.Solid fails { bw.solid.Error } {
+    bw.solid.Solid.block(width: w, depth: d, height: h, at: bw.solid.v3(x + w * 0.5, y + d * 0.5, z))?
+}
+
+priv fn save(path: str, parts: Vec<(str, bw.solid.Solid)>) needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error } {
+    let items: Vec<bw.step.Item> = []
+    for (name, s) in parts { items.push(bw.step.Item { name: name.clone(), solid: bw.step.trace(s)?, colour: .Some((0.5, 0.5, 0.5)) }) }
+    std.sys.write_text(path, if items.len() == 1 { items[0].solid.step(items[0].name) } else { bw.step.assembly("all", items) })?
+}
+
+/// An open box 40 x 30 x 20 outside, with walls of `wall` at its +x side and 2 elsewhere.
+priv fn tray(wall: f64) -> bw.solid.Solid fails { bw.solid.Error } {
+    block_at(0.0, 0.0, 0.0, 40.0, 30.0, 20.0)?.cut(block_at(2.0, 2.0, 2.0, 38.0 - wall, 26.0, 30.0)?)?
+}
+
+test "a good part is CLEAN, and a wall of 0.5 mm is found where it is" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save("good.step", [("tray", tray(2.0)?)])?
+        save("thin.step", [("tray", tray(0.5)?)])?
+        let (code, r) = verified("good.step")?
+        assert code == 0 && r.verdict == "CLEAN" && r.findings.is_empty() && r.not_checked.is_empty()
+        for process in ["fdm", "sls"] { assert verified("good.step --process $process")?.0 == 0 }
+        // Milled from above, its four upright inner corners are sharp, and an endmill of 6 mm leaves 3.
+        let (code, r) = verified("good.step --process cnc --setup +z --setup -z")?
+        assert code == 1 && r.finding_count > 0 && r.findings.all({ f => f.rule == "inner_corner" && f.value == 0.0 && f.limit == 3.0 })
+        for more in ["", " --process fdm", " --process sls"] {
+            let (code, r) = verified("thin.step$more")?
+            assert code == 1 && r.verdict == "FAULTS" && r.finding_count == 1
+            let f = r.findings[0].clone()
+            assert f.rule == "thin_wall" && f.part == "tray" && f.unit == "mm" && (f.value - 0.5).abs() < 1e-6 && f.limit == 0.8
+            assert f.at[0] > 39.4 && f.at[0] < 40.1 && f.faces == ["block +x side"] && f.fix.contains("0.3 mm")
+        }
+        // The limit is the one that was asked for.
+        assert verified("thin.step --rule min_wall_mm=0.4")?.0 == 0
+        assert verified("good.step --rule min_wall_mm=2.1")?.0 == 1
+    }
+}
+
+test "a pocket that the mill cannot reach is trapped, and is reached from the side" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        // A groove along x under a roof, open to -y and at both ends.
+        save("groove.step", [("part", block_at(0.0, 0.0, 0.0, 60.0, 40.0, 30.0)?.cut(block_at(-5.0, -5.0, 10.0, 70.0, 15.0, 10.0)?)?)])?
+        let (code, r) = verified("groove.step --process cnc --setup +z --setup -z")?
+        assert code == 1 && r.findings[0].rule == "undercut"
+        // All that lies in the shade of the roof: the floor or the roof of the groove at least, 60 x 10 each.
+        assert r.findings[0].value > 599.0
+        let (code, r) = verified("groove.step --process cnc --setup +z --setup -z --setup -y")?
+        assert code == 0 && r.verdict == "CLEAN" && r.assumed.any({ a => a.contains("(0, -1, 0)") })
+        // A hollow without a way out: powder stays in it.
+        save("hollow.step", [("part", block_at(0.0, 0.0, 0.0, 20.0, 20.0, 20.0)?.cut(block_at(5.0, 5.0, 5.0, 10.0, 10.0, 10.0)?)?)])?
+        let (code, r) = verified("hollow.step --process sls")?
+        assert code == 1 && r.findings.any({ f => f.rule == "trapped" && (f.value - 1000.0).abs() < 1.0 && f.unit == "mm3" })
+    }
+}
+
+test "parts in each other's way are found, unless that is meant" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let base = block_at(0.0, 0.0, 0.0, 30.0, 30.0, 10.0)?
+        save("apart.step", [("base", base.clone()), ("lid", block_at(0.0, 0.0, 10.0, 30.0, 30.0, 5.0)?)])?
+        save("clash.step", [("base", base.clone()), ("pin", block_at(10.0, 10.0, 9.6, 4.0, 5.0, 10.0)?), ("far", block_at(90.0, 0.0, 0.0, 5.0, 5.0, 5.0)?)])?
+        assert verified("apart.step")?.0 == 0
+        let (code, r) = verified("clash.step")?
+        assert code == 1 && r.finding_count == 1
+        let f = r.findings[0].clone()
+        assert f.rule == "overlap" && f.part.contains("base") && f.part.contains("pin") && (f.value - 0.4).abs() < 0.005 && f.text.contains("8 mm3")
+        assert verified("clash.step", ["--allow", "pin:ba*=0.5"])?.0 == 0
+        // Deeper than was meant is a fault still.
+        let (code, r) = verified("clash.step", ["--allow", "pin:base=0.3"])?
+        assert code == 1 && r.findings[0].limit == 0.3
+        // One part of two pieces is no part.
+        save("loose.step", [("one", bw.solid.Solid.row(block_at(0.0, 0.0, 0.0, 5.0, 5.0, 5.0)?, count: 2, step: bw.solid.v3(9.0, 0.0, 0.0))?)])?
+        let (code, r) = verified("loose.step")?
+        assert code == 1 && r.parts == 1 && r.findings[0].rule == "loose_body" && r.findings[0].value == 2.0
+        assert verified("loose.step --bodies 2")?.0 == 0
+    }
+}
+
+test "a solid with a hole in its skin is unsound, and what could not be checked on it is said" {
+    provide { std.tasks.PoolTasks } {
+        // The reader refuses such a file, so this goes straight to the checks.
+        let s = block_at(0.0, 0.0, 0.0, 10.0, 10.0, 10.0)?
+        s.tris.truncate(11)
+        s.face.truncate(11)
+        let m = PartFile { file: "made here", schema: "", parts: [NamedPart { name: "a", solid: s, lo: bw.solid.ORIGIN, hi: bw.solid.v3(10.0, 10.0, 10.0), colour: .None }], left_out: [], notes: [] }
+        let r = verify(m, VerifyJob.of(verify_spec().read(["--process", "cnc"])?)?)
+        assert r.close() == 1 && r.verdict == "FAULTS" && r.findings.any({ f => f.rule == "unsound" }) && r.not_checked.len() == 1
+        // With no fault found, a check that did not run still keeps it from being clean.
+        r.findings.clear()
+        assert r.close() == 3 && r.verdict == "INCOMPLETE"
+    }
+}
+
+test "damaged, empty and open files are never CLEAN, and say what to do" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save("good.step", [("tray", tray(2.0)?)])?
+        let good = std.sys.Fs.read_text("good.step")?
+        // Leaving one face out of the shell opens it.
+        let at = good.find("CLOSED_SHELL('',(")?
+        let end = good.find_from(",", at + 17)?
+        std.sys.write_text("open.step", "${good[0..at + 17]}${good[end + 1..good.len()]}")?
+        std.sys.write_text("empty.step", "")?
+        std.sys.write_text("text.step", "solid part\nendsolid part\n")?
+        std.sys.write_text("half.step", good[0..good.len() / 2])?
+        std.sys.Fs.write("binary.step", [0xffu8, 0xfe, 0x00, 0x80, 0x41])?
+        for (file, why) in [("open.step", "one side only"), ("empty.step", "is empty"), ("text.step", "not a STEP file"), ("half.step", "line"), ("binary.step", "not a STEP file")] {
+            let (code, r) = verified(file)?
+            assert code == 4 && r.verdict == "UNREADABLE" && r.findings[0].rule == "unreadable" && r.not_checked.len() == 3
+            if !r.findings[0].text.contains(why) { std.test.fail_msg("$file: ${r.findings[0].text}") }
+            assert !r.findings[0].fix.is_empty()
+            for command in ["inspect $file", "pick $file 0,0,0", "compare good.step $file", "draw $file out.png"] {
+                let (code, text) = ran("$command --json")?
+                let e = std.json.decode<ErrorSeen>(text)?
+                assert code == 4 && e.error.message.contains(why) && !e.error.next.is_empty()
+            }
+        }
+    }
+}
+
+test "wrong calls end with 2 and name what is right" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save("good.step", [("tray", tray(2.0)?)])?
+        for (line, why) in [
+            ("verify", "takes 1 operands"), ("verify none.step", "cannot read none.step"), ("verify good.step --proces fdm", "does not know --proces"), ("verify good.step --process", "needs a value")
+            ("verify good.step --process cast", "no process"), ("verify good.step --process fdm --material al6061_t6", "is a metal"), ("verify good.step --up -z", "--up is for a printer")
+            ("verify good.step --part lid", "no part \"lid\""), ("verify good.step --process fdm --rule wall=1", "no limit is called \"wall\""), ("verify good.step --material wood", "no material"), ("pick good.step 1,2", "is not a place")
+            ("pick good.step 1,2,x", "is not a number"), ("pick good.step 1,2,3 --hold floor", "needs a load"), ("draw good.step out.jpg", "does not end with .png"), ("draw good.step out.png --cut 12", "is not a plane"), ("weld good.step", "no command")
+        ] {
+            let (code, text) = ran("$line --json")?
+            let e = std.json.decode<ErrorSeen>(text)?
+            if code != 2 || !e.error.message.contains(why) || e.error.next.is_empty() { std.test.fail_msg("$line: $code ${e.error.message}") }
+        }
+        // A kind alone lists all of it, a name all of one thing, and words the best few.
+        let listed_ = std.json.decode<CatalogReport>(ran("catalog materials --json")?.1)?
+        assert listed_.entries.len() == all_materials().len() && listed_.entries.all({ e => e.kind == "material" })
+        let one = std.json.decode<CatalogReport>(ran("catalog Solid.Block --json")?.1)?
+        assert one.entries.any({ e => e.members.any({ m => m.starts_with("width: f64") }) })
+        assert ran("catalog bearing --most 3 --json")?.0 == 0 && ran("catalog xyzzy")?.0 == 1
+        for c in command_specs() {
+            let (code, text) = ran("${c.name} --help")?
+            assert code == 0 && text.contains("examples:\n  bw ${c.name}")
+        }
+    }
+}
+
+test "sizes, mass and faces of a drilled plate are those of its formulas" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let hole = bw.solid.Solid.cylinder(radius: 4.0, height: 20.0, at: bw.solid.v3(10.0, 10.0, -5.0), name: "hole")?
+        save("plate.step", [("plate", block_at(0.0, 0.0, 0.0, 50.0, 30.0, 6.0)?.cut(hole)?)])?
+        let (code, text) = ran("inspect plate.step --material al6061_t6 --faces --walls --json")?
+        let p = std.json.decode<InspectReport>(text)?.parts[0].clone()
+        let volume = 50.0 * 30.0 * 6.0 - std.f64.PI * 16.0 * 6.0
+        assert code == 0 && p.size_mm == [50.0, 30.0, 6.0] && (p.volume_mm3 - volume).abs() < 0.01 * 150.0 && p.volume_mm3 >= volume - 1e-6
+        assert ((p.mass_g ?? 0.0) - p.volume_mm3 * 2.7e-3).abs() < 1e-5 && p.through_holes == .Some(1) && p.bodies == 1
+        assert p.faces.lookup("plane") == .Some(6) && p.faces.lookup("cylinder") == .Some(1)
+        let round = p.face_list[p.face_list.find_index({ f => f.kind == "cylinder" }) ?? 0].clone()
+        assert round.hollow == .Some(true) && round.diameter == .Some(8.0) && round.length == .Some(6.0)
+        assert ((p.thinnest_mm ?? 0.0) - 6.0).abs() < 0.03
+    }
+}
+
+priv fn hole_of(r: f64) -> bw.solid.Solid fails { bw.solid.Error } {
+    bw.solid.Solid.cylinder(radius: r, height: 20.0, at: bw.solid.v3(10.0, 10.0, -5.0), name: "hole")?
+}
+
+priv fn compared(file: str) -> CompareReport
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    std.json.decode<CompareReport>(ran("compare a.step $file --json")?.1)?
+}
+
+test "compare finds what was added, taken away, moved and made wider" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let body = block_at(0.0, 0.0, 0.0, 50.0, 30.0, 6.0)?
+        save("a.step", [("plate", body.cut(hole_of(4.0))?)])?
+        save("same.step", [("other name", body.cut(hole_of(4.0))?)])?
+        save("wide.step", [("plate", body.cut(hole_of(5.0))?)])?
+        save("tall.step", [("plate", block_at(0.0, 0.0, 0.0, 50.0, 30.0, 8.0)?.cut(hole_of(4.0))?)])?
+        save("shifted.step", [("plate", body.cut(hole_of(4.0))?.moved(bw.solid.v3(3.0, 0.0, 0.0))?)])?
+        assert ran("compare a.step a.step")?.0 == 0 && ran("compare a.step same.step")?.0 == 0 && ran("compare a.step wide.step")?.0 == 1
+        let p = compared("wide.step")?.parts[0].clone()
+        assert ((p.removed_mm3 ?? 0.0) - std.f64.PI * 9.0 * 6.0).abs() < 1.5 && (p.added_mm3 ?? 1.0) < 0.01 && ((p.largest_mm ?? 0.0) - 1.0).abs() < 0.03
+        assert p.faces.any({ f => f.change == "resized" && f.text.contains("8 to 10") })
+        let p = compared("tall.step")?.parts[0].clone()
+        assert ((p.added_mm3 ?? 0.0) - (1500.0 - std.f64.PI * 16.0) * 2.0).abs() < 1.5 && ((p.largest_mm ?? 0.0) - 2.0).abs() < 1e-3
+        assert p.faces.any({ f => f.change == "moved" && f.text.contains("2 mm along (0, 0, 1)") })
+        assert p.faces.any({ f => f.face.starts_with("hole") && f.text.contains("from 6 to 8 long") })
+        let p = compared("shifted.step")?.parts[0].clone()
+        assert p.change == "moved" && (p.moved_by[0] - 3.0).abs() < 1e-6
+    }
+}
+
+test "a picture is written, and a plane beside the part is refused" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save("two.step", [("a", block_at(0.0, 0.0, 0.0, 10.0, 10.0, 10.0)?), ("b", block_at(0.0, 0.0, 10.0, 10.0, 10.0, 10.0)?)])?
+        for flags in ["", " --cut +y@5", " --section -x@5", " --explode 1 --from top"] {
+            let (code, text) = ran("draw two.step out.png --size 320x240$flags --json")?
+            let r = std.json.decode<DrawReport>(text)?
+            assert code == 0 && r.width == 320 && r.height == 240
+            let png = std.sys.Fs.read("out.png")?
+            assert png.len() > 200 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+        }
+        assert ran("draw two.step out.png --section +y@50 --json")?.0 == 2
+    }
+}
