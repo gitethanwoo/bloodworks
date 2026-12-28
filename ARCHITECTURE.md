@@ -21,6 +21,7 @@ Packages only use what stands to their left; `blood map --deps` shows it as it i
 - `bw.math`, `bw.solid` → `bw.dfm`, `bw.tet`
 - `bw.solid` → `bw.kin`, `bw.report`, `bw.show`
 - `bw.show` → the `show` program of a design (`app/sconce/show`), which `app/view` compiles and runs at every save
+- `app/library` (parts by name in one SQLite file, by Blood's own `sql.sqlite`) → `app/view`, which writes the parts placed in a design to `DESIGN.placed`; `bw.show.filled` seats them on the true faces
 - `bw.report` → `bw.mass`, `bw.dfm`, `bw.teeth`, and the programs
 - `bw.parts`, `bw.tet`, `bw.fea` → `bw.teeth`
 - `bw.math`, `bw.solid`, `bw.tet` → `bw.fea`

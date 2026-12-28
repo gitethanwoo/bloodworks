@@ -21,6 +21,7 @@ blood build bw.main -o ./target/bw
 ./target/bw verify part.step --process fdm --json   # CLEAN, or every fault and what would mend it (not strength)
 ./target/bw pick part.step 25,15,2.5                # what is at a point
 ./target/bw compare before.step after.step          # what changed
+blood run library.main --release -- find m4 cap 12  # the parts library: the Blood that makes each part; also get, add, delete
 blood run view.main --release -- sconce.show        # the design in the browser, new at every save
 scripts/build-view-sidebar.sh PATH_TO_BLOOD        # the parts tree of the viewer; needs a checkout of Blood v0.0.25
 scripts/get-view-room.sh                            # the furniture of the photograph's room, 177 MB; without it the room is plain
