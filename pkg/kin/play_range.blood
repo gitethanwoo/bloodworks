@@ -1,0 +1,212 @@
+/// The play of a part over the whole way of a joint, with a proven upper limit: nowhere on the way is there more.
+///
+/// What is guaranteed, and how: at a measured position the part is turned a little further than its stop, until a point of one part lies some
+/// depth inside the other. While the joint moves on, that point leaves the other part only when it has gone as far as it is deep, and the
+/// way of every point is bounded as in `sweep`. So for a whole stretch of the joint the part is stopped before it gets there. Stretches are
+/// cut until none can hide more than `accuracy` over the most that was found. Not counted: facets, as in `sweep`. The least play is only the
+/// least that was found; what is proven about it is the least gap of a `sweep`.
+namespace bw.kin
+
+/// `held` are the parts that stay with the joint, without it all others of the group. `most` is as far as the part is followed on each side,
+/// and `accuracy` how much the proven limit may be over the most that was found, both in degrees, or mm for a part that slides. `checks` is
+/// the most positions of the joint to measure.
+pub struct PlayOptions { pub held: Option<Vec<str>> = .None, pub most: f64 = 30.0, pub accuracy: f64 = 0.05, pub checks: u64 = 4000 }
+
+/// The whole play from stop to stop, over the way of a joint. In degrees, or mm for a part that slides.
+pub struct PlayRange {
+    pub part: str
+    pub about: str
+    pub turns: bool
+    pub joint: str
+    pub from: f64
+    pub to: f64
+    /// The most and the least play at the positions that were measured, and where. None when somewhere nothing stops the part, and then
+    /// `most_at` says where.
+    pub most: Option<f64>
+    pub most_at: f64
+    pub least: Option<f64>
+    pub least_at: f64
+    /// Proven for the whole way, between the measured positions as well: the play is nowhere more than this. None when nothing is proven.
+    pub ceiling: Option<f64>
+    /// False when the checks ran out before the ceiling came within `accuracy` of the most play. The ceiling holds all the same.
+    pub settled: bool
+    /// How many positions of the joint were measured.
+    pub checks: u64
+    /// Pairs that `may_touch`. They are not looked at.
+    pub left_out: Vec<(str, str)>
+}
+
+/// How much a part can turn from stop to stop about the axis of a surface of its own, "part: surface", while `joint` goes from one size to
+/// another. At each position the parts stand as the mates put them, the held ones stay there, and the part turns by itself.
+pub fn Assembly.turn_play_over(a: Assembly, parts: bw.solid.Group, part: str, about: str, joint: str, from: f64, to: f64, o: PlayOptions = PlayOptions {}) -> PlayRange needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    let (number, shape) = play_surface(a, "turn_play_over", about)?
+    let .Axis { .. } = shape else { fail Error.BadInput { message: "turn_play_over: \"$about\" has no axis; use a cylinder, a cone or a torus" } }
+    if !(o.most > 0.0 && o.most <= 180.0) { fail Error.BadInput { message: "turn_play_over: most must be more than 0 and at most 180 degrees" } }
+    play_over(a, parts, "turn_play_over", part, about, PlayAbout { part: number, shape, turns: true }, joint, from, to, o)?
+}
+
+/// How much a part can slide from stop to stop along the direction of a surface of its own, as `turn_play_over`.
+pub fn Assembly.slide_play_over(a: Assembly, parts: bw.solid.Group, part: str, along: str, joint: str, from: f64, to: f64, o: PlayOptions = PlayOptions {}) -> PlayRange needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    let (number, shape) = play_surface(a, "slide_play_over", along)?
+    if shape_way(shape).is_none() { fail Error.BadInput { message: "slide_play_over: \"$along\" has no direction; use a flat or a round surface" } }
+    if !(o.most > 0.0 && is_length(o.most)) { fail Error.BadInput { message: "slide_play_over: most must be more than 0 mm" } }
+    play_over(a, parts, "slide_play_over", part, along, PlayAbout { part: number, shape, turns: false }, joint, from, to, o)?
+}
+
+priv struct PlayAbout { part: u64, shape: Shape, turns: bool }
+
+priv fn PlayAbout.travel(p: PlayAbout, a: Assembly) -> Travel {
+    let pose = a.parts[p.part].pose
+    let way = pose.direction(shape_way(p.shape) ?? bw.solid.V3.Z)
+    if p.turns { .Turning { at: pose.point(shape_place(p.shape)), way } } else { .Sliding { way } }
+}
+
+/// The play measured in the middle of a stretch, in radians or mm, with the most that is proven for the stretch. `open` when nothing stops
+/// the part.
+@derive(Copy)
+priv struct PlaySpan { span: Span, at: f64, play: f64, ceiling: f64, open: bool }
+
+/// One failure has to carry both kinds out of a task.
+priv enum PlayFault { Kin { e: Error }, Solid { e: bw.solid.Error } }
+
+/// All that stays the same while a play is followed.
+priv struct PlayCase { d: Drive, cast: PlayCast, about: PlayAbout, most: f64, slack: f64 }
+
+priv fn play_over(a: Assembly, parts: bw.solid.Group, what: str, part: str, about: str, on: PlayAbout, joint: str, from: f64, to: f64, o: PlayOptions) -> PlayRange needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    if !(o.accuracy > 0.0 && o.accuracy <= o.most) || o.checks < 16 { fail Error.BadInput { message: "$what: accuracy must be more than 0 and no more than most, and checks at least 16" } }
+    let cast = play_cast(a, parts, what, part, o.held)?
+    if a.parts[on.part].body != a.parts[cast.movers[0].1].body { fail Error.BadInput { message: "$what: \"$about\" is not a surface of \"$part\" or of what is fastened to it" } }
+    let d = drive_of(a, what, joint, from, to, 0.01)?
+    let unit = if on.turns { std.f64.PI / 180.0 } else { 1.0 }
+    let (start, end) = (d.t.knots[0].at, d.t.end)
+    let by: f64 = if d.t.down { -1.0 / d.unit } else { 1.0 / d.unit }
+    let case = PlayCase { d, cast, about: on.clone(), most: o.most * unit, slack: o.accuracy * unit }
+    let out = PlayRange {
+        part: part.clone(), about: about.clone(), turns: on.turns, joint: joint.clone(), from, to, most: .None, most_at: from, least: .None, least_at: from
+        ceiling: .None, settled: false, checks: 0, left_out: case.cast.left_out.clone()
+    }
+    let (most, least, ceiling) = (0.0f64, std.f64.INFINITY, 0.0f64)
+    let next = cut_span(Span { from: start, to: end }, 16)
+    while !next.is_empty() {
+        let known = most
+        let found = std.tasks.par_map_dynamic(next, 1) { s => try play_answer(case, parts, s, known) }
+        let again: Vec<PlaySpan> = []
+        for f in found {
+            let s = f.clone() catch {
+                PlayFault.Kin { e } => fail e.clone()
+                PlayFault.Solid { e } => fail e.clone()
+            }
+            out.checks += 1
+            if s.open {
+                out.most_at = s.at * by
+                return out
+            }
+            if s.play > most {
+                most = s.play
+                out.most_at = s.at * by
+            }
+            if s.play < least {
+                least = s.play
+                out.least_at = s.at * by
+            }
+            again.push(s)
+        }
+        next.clear()
+        // The worst first, as many as there are checks left for.
+        again.sort_by { p, q => if p.ceiling > q.ceiling { Ordering.Less } else if p.ceiling < q.ceiling { Ordering.Greater } else { Ordering.Equal } }
+        let left = o.checks - bw.solid.least(o.checks, out.checks)
+        for s in again {
+            if s.ceiling > most + case.slack && next.len() + 3 <= left { for cut in cut_span(s.span, 3) { next.push(cut) } } else { ceiling = ceiling.max(s.ceiling) }
+        }
+    }
+    out.most = .Some(most / unit)
+    out.least = .Some(least / unit)
+    if ceiling < std.f64.INFINITY { out.ceiling = .Some(ceiling.max(most) / unit) }
+    out.settled = ceiling <= most + case.slack * (1.0 + 1e-9)
+    out
+}
+
+priv fn cut_span(s: Span, count: u64) -> Vec<Span> {
+    let step = (s.to - s.from) / count.to_f64()
+    [Span { from: s.from + step * k.to_f64(), to: if k + 1 == count { s.to } else { s.from + step * (k + 1).to_f64() } } for k in 0..count]
+}
+
+priv fn play_answer(case: PlayCase, parts: bw.solid.Group, span: Span, known: f64) -> PlaySpan needs { std.tasks.Tasks } fails { PlayFault } {
+    try { play_span(case, parts, span, known)? } catch {
+        Error.BadInput { message } => fail PlayFault.Kin { e: Error.BadInput { message } }
+        Error.StartsInside { part, other, depth } => fail PlayFault.Kin { e: Error.StartsInside { part, other, depth } }
+        Error.OutOfRange { name, .. } | Error.DeadCentre { name, .. } | Error.Collapsed { name } | Error.NotConverged { worst: name } => fail PlayFault.Kin { e: Error.NotConverged { worst: name } }
+        Error.Conflict { names } => fail PlayFault.Kin { e: Error.Conflict { names } }
+        bw.solid.Error.BadInput { message } => fail PlayFault.Solid { e: bw.solid.Error.BadInput { message } }
+        bw.solid.Error.Stuck { message } => fail PlayFault.Solid { e: bw.solid.Error.Stuck { message } }
+        bw.solid.Error.Empty => fail PlayFault.Solid { e: bw.solid.Error.Empty }
+    }
+}
+
+/// Measures the play in the middle of a stretch and looks for a proof that it is not much more anywhere in it. `known` is the most play that
+/// has been found elsewhere.
+priv fn play_span(case: PlayCase, parts: bw.solid.Group, span: Span, known: f64) -> PlaySpan needs { std.tasks.Tasks } fails { Error, bw.solid.Error } {
+    let t = case.d.t.clone()
+    let at = middle_of(t, span)
+    let x = track_at(mut t, at)
+    let there = case.d.there.clone()
+    for i in 0..there.parts.len() { there.parts[i].pose = pose_in(t, case.d.there, x, i) }
+    let travel = case.about.travel(there)
+    let (forward, back) = play_stops(there, parts, case.cast, travel, case.most)?
+    let out = PlaySpan { span, at, play: forward.free + back.free, ceiling: std.f64.INFINITY, open: forward.by.is_none() || back.by.is_none() }
+    if out.open { return out }
+    // Where there is less play than elsewhere, the proof may be coarser. When none is near enough, one further off still bounds the play.
+    let room = 0.5 * (known.max(out.play) + case.slack - out.play)
+    for more in [room, 4.0 * room, 16.0 * room, 64.0 * room] {
+        if stop_holds(mut t, there, parts, case.cast, travel, forward, 1.0, more, span, at)? && stop_holds(mut t, there, parts, case.cast, travel, back, -1.0, more, span, at)? {
+            out.ceiling = out.play + 2.0 * more
+            break
+        }
+    }
+    out
+}
+
+/// Whether the part is stopped no later than `more` after its stop over the whole stretch.
+priv fn stop_holds(mut t: Track, there: Assembly, parts: bw.solid.Group, cast: PlayCast, travel: Travel, stop: PlayStop, sign: f64, more: f64, span: Span, middle: f64) -> bool needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let .Some(by) = stop.by.clone() else { return false }
+    let .Some(mover) = cast.movers.find({ n => there.parts[n.1].name == by.own_part }) else { return false }
+    let .Some(holder) = cast.holders.find({ n => there.parts[n.1].name == by.part }) else { return false }
+    let own = there.parts[mover.1].pose
+    let moved = stood(stood(parts.parts[mover.0], own), travelled_by(travel, sign * (stop.free + more)))
+    let c = stood(parts.parts[holder.0], there.parts[holder.1].pose).clearance(moved, PLAY_SKIN)?
+    // The deepest point lies on one part, `depth` inside the other. Without such a point there is nothing to follow.
+    if c.state != .Overlapping || (c.on_a.at.sub(c.on_b.at).length() - c.depth).abs() > 1e-6 || c.depth_limit > 1.1 * c.depth + 1e-6 { return false }
+    let times = span_times(t, span)
+    let home = there.parts[holder.1].pose.inverse()
+    let at = own.then(home)
+    let poses: Vec<Pose> = []
+    for v in times {
+        let x = track_at(mut t, v)
+        poses.push(pose_in(t, there, x, mover.1).then(pose_in(t, there, x, holder.1).inverse()))
+    }
+    let changes: Vec<Change> = [change_between(at, q) for q in poses]
+    let steps: Vec<Change> = [change_between(poses[k], poses[k + 1]) for k in 0..(poses.len() - 1)]
+    let way: f64 = 0.0
+    // It is not said which of the two is the deep one, so follow both. They are points of the moving part after its turn.
+    for p in [c.on_a.at, c.on_b.at] {
+        let w = way_of(t, there, holder.1, mover.1, Cell { middle: own.inverse().point(p), half: bw.solid.ORIGIN, tris: [] }, at, changes, steps, times)
+        way = way.max(w.way + w.stray)
+    }
+    // `turn_play` goes on by steps of a thousandth, so what is less deep than that need not stop it.
+    c.depth > way + PLAY_CREEP
+}
+
+/// "sun" can turn about "sun: bore" by 0.35 degrees at most ...
+pub fn PlayRange.text(r: PlayRange) -> str {
+    let unit = if r.turns { "degrees" } else { "mm" }
+    let out = "\"${r.part}\" about \"${r.about}\", with \"${r.joint}\" from ${plain(r.from)} to ${plain(r.to)}: "
+    let .Some(most) = r.most else {
+        out.push("nothing stops it at ${r.joint} = ${plain(r.most_at)}")
+        return out
+    }
+    out.push("most play found ${plain(most)} $unit at ${r.joint} = ${plain(r.most_at)}, least found ${plain(r.least ?? 0.0)} at ${plain(r.least_at)}")
+    out.push(if r.ceiling is .Some(c) { "; proven to be nowhere more than ${plain(c)} $unit" } else { "; nothing is proven about the places between" })
+    if !r.settled { out.push("; the checks ran out before the proof was as near as asked") }
+    if !r.left_out.is_empty() { out.push("\nnot looked at, because they may touch: ${pair_names(r.left_out)}") }
+    out
+}

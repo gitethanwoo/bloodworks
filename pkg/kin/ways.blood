@@ -1,0 +1,134 @@
+/// Which way every mate was taken. A mate that is solved upside down holds as well as any other, so look here after a first solve.
+namespace bw.kin
+
+/// How a mate was taken, where the parts stand now.
+pub struct MateWay {
+    pub mate: str
+    /// Its surfaces, as "part: surface".
+    pub one: str
+    pub two: str
+    /// The way each looks: a flat face as it was drawn, or out of the metal for `looks: .Metal`, and a round one along its axis. None for a ball.
+    pub way_one: Option<bw.solid.V3>
+    pub way_two: Option<bw.solid.V3>
+    /// How far surface two lies in front of plane one, in mm; less than 0 is behind it. None when surface one is not flat.
+    pub ahead: Option<f64>
+    /// The flat faces that the mate counts as looking into their metal, as a cutter can leave them.
+    pub into_metal: Vec<str>
+}
+
+/// How every mate was taken, in the order of the mates.
+pub fn AssemblyResult.ways(r: AssemblyResult) -> Vec<MateWay> { mate_ways(r.assembly()) }
+
+priv fn mate_ways(a: Assembly) -> Vec<MateWay> {
+    let out: Vec<MateWay> = []
+    for i in 0..a.mates.len() {
+        let m = a.mates[i]
+        let p = a.parts[m.a]
+        let q = a.parts[m.b]
+        // `toward` counts from the other side of the plane. What is told here is how the face itself looks.
+        let first: Shape = if m.one is .Plane { at, way } && m.turned { .Plane { at, way: way.scale(-1.0) } } else { m.one }
+        let into: Vec<str> = []
+        for (part, shape, full) in [(m.a, first, m.face_a.clone()), (m.b, m.two, m.face_b.clone())] {
+            if !(shape is .Plane { .. }) { continue }
+            if (metal_way(a, part, full) ?? bw.solid.ORIGIN).dot(shape_way(shape) ?? bw.solid.ORIGIN) < 0.0 { into.push(full.clone()) }
+        }
+        let ahead: Option<f64> = if first is .Plane { at, way } { .Some(q.pose.point(shape_place(m.two)).sub(p.pose.point(at)).dot(p.pose.direction(way))) } else { .None }
+        out.push(MateWay {
+            mate: a.names[i].clone(), one: m.face_a.clone(), two: m.face_b.clone()
+            way_one: if shape_way(first) is .Some(u) { .Some(p.pose.direction(u)) } else { .None }
+            way_two: if shape_way(m.two) is .Some(v) { .Some(q.pose.direction(v)) } else { .None }
+            ahead, into_metal: into
+        })
+    }
+    out
+}
+
+priv fn shape_place(s: Shape) -> bw.solid.V3 {
+    match s {
+        .Plane { at, .. } | .Axis { at, .. } | .Point { at } => at
+        .Free => bw.solid.ORIGIN
+    }
+}
+
+/// "h": "post: base" lies 30 mm from "plate: base" towards (0, 0, 1); both look towards (0, 0, 1)
+pub fn MateWay.text(w: MateWay) -> str {
+    let out = "\"${w.mate}\": \"${w.two}\""
+    if w.ahead is .Some(mm) {
+        let way = w.way_one ?? bw.solid.V3.Z
+        if mm.abs() < 5e-7 { out.push(" lies level with \"${w.one}\"") } else {
+            out.push(" lies ${plain(mm.abs())} mm from \"${w.one}\" towards ${place_text(if mm < 0.0 { way.scale(-1.0) } else { way })}")
+        }
+    } else { out.push(" on \"${w.one}\"") }
+    if w.way_one is .Some(u) && w.way_two is .Some(v) {
+        if u.dot(v) > 1.0 - 1e-6 { out.push("; both look towards ${place_text(u)}") } else { out.push("; \"${w.one}\" looks towards ${place_text(u)} and \"${w.two}\" towards ${place_text(v)}") }
+    }
+    if !w.into_metal.is_empty() { out.push("; into the metal: ${quoted(w.into_metal)}") }
+    out
+}
+
+/// One line for each mate.
+pub fn AssemblyResult.ways_text(r: AssemblyResult) -> str { std.text.join([w.text() for w in r.ways()], "\n") }
+
+// ---------------------------------------------------------------------------------------------------- the ways of flat faces
+
+/// For every face of a solid, whether the direction of its surface points out of the metal (1) or into it (-1); 0 for one that is not flat.
+priv fn metal_sides(s: bw.solid.Solid) -> Vec<f64> {
+    let sums = Vec.filled<f64>(s.faces.len(), 0.0)
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        if s.faces[s.face[i]].kind is .Plane { normal, .. } {
+            sums[s.face[i]] += s.verts[t.b].sub(s.verts[t.a]).cross(s.verts[t.c].sub(s.verts[t.a])).dot(normal)
+        }
+    }
+    [if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 } for v in sums]
+}
+
+/// The way out of the metal at a flat face, in the coordinates of its part. None when it is not flat, or when pieces of it under one name
+/// look both ways.
+priv fn metal_way(a: Assembly, part: u64, full: str) -> Option<bw.solid.V3> {
+    let found: Option<bw.solid.V3> = .None
+    let name: view str = full[(full.find(": ") ?? 0) + 2..]
+    for s in a.parts[part].sides {
+        if s.name != name || s.out == 0.0 { continue }
+        let .Plane { way, .. } = s.shape else { continue }
+        let out = way.scale(s.out)
+        if found is .Some(before) { if before.dot(out) < 0.0 { return .None } }
+        found = .Some(out)
+    }
+    found
+}
+
+/// Turns the flat faces of a mate so that they look out of the metal.
+priv fn outward(mut a: Assembly, what: str, mut m: Mate) {
+    if m.one is .Plane { at, .. } {
+        let .Some(way) = metal_way(a, m.a, m.face_a) else { return add_blame(mut a, "$what: \"${m.face_a}\" has metal on both sides, so nothing says which way it looks") }
+        m.one = .Plane { at, way }
+    }
+    if m.two is .Plane { at, .. } {
+        let .Some(way) = metal_way(a, m.b, m.face_b) else { return add_blame(mut a, "$what: \"${m.face_b}\" has metal on both sides, so nothing says which way it looks") }
+        m.two = .Plane { at, way }
+    }
+}
+
+/// Gives the flat faces of a mate the ways that its options ask for. Returns -1 when that has turned the first plane round, so that `facing`
+/// still means what it said, else 1.
+priv fn directed(mut a: Assembly, what: str, mut m: Mate, o: Assembly.Planes) -> f64 {
+    if o.looks == .Metal { outward(mut a, what, mut m) }
+    let .Some(to) = o.toward else { return 1.0 }
+    let first = m.one is .Plane { .. }
+    let .Plane { at, way } = (if first { m.one } else { m.two }) else {
+        add_blame(mut a, "$what: toward is for a distance from a plane")
+        return 1.0
+    }
+    let along = way.dot(to)
+    if !(along.abs() > 1e-6 * to.length()) {
+        add_blame(mut a, "$what: toward runs along the plane, so it does not say which side of it")
+        return 1.0
+    }
+    if along > 0.0 { return 1.0 }
+    let turned: Shape = .Plane { at, way: way.scale(-1.0) }
+    // A plane that is second here comes first before the mate is made.
+    if first { m.one = turned } else { m.two = turned }
+    m.turned = true
+    -1.0
+}
