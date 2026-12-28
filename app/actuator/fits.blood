@@ -1,0 +1,93 @@
+/// The parts at rest: each sound, each fit as tight as it was meant, and nothing else overlapping.
+namespace actuator
+
+/// A fit that is meant to overlap when it is drawn, and how deep, in mm from the surface. Parts are named by their kind.
+struct MeantFit { a: str, b: str, what: str, least: f64, most: f64 }
+
+/// The least and the greatest overlap on the radius that a zone gives. What is put in is taken at its nominal size, as it is drawn.
+fn zone_fit(nominal: f64, zone: str, in_hole: bool) -> (f64, f64) fails { bw.solid.Error } {
+    let z = bw.parts.limits(nominal, zone)?
+    if in_hole { (0.0 - z.high * 0.5, 0.0 - z.low * 0.5) } else { (z.low * 0.5, z.high * 0.5) }
+}
+
+/// How deep an insert sits in the plastic around it.
+fn melted(m: bw.parts.Metric) -> f64 fails { bw.solid.Error } { (insert_for(m)?.outside - insert_for(m)?.hole) * 0.5 }
+
+fn Actuator.meant_fits(s: Actuator) -> Vec<MeantFit> fails { bw.solid.Error } {
+    let l = s.layout.clone()
+    let hub = zone_fit(l.output_bearing.bore, "k6", false)?
+    let pin = zone_fit(PIN, "P7", true)?
+    let out: Vec<MeantFit> = [
+        MeantFit { a: "output bearing", b: "second carrier", what: "press fit k6", least: hub.0, most: hub.1 }
+        MeantFit { a: "first carrier", b: "first pin", what: "press fit P7", least: pin.0, most: pin.1 }
+        MeantFit { a: "second carrier", b: "second pin", what: "press fit P7", least: pin.0, most: pin.1 }
+    ]
+    // Drawn as plain rods and holes, a thread overlaps by half its pitch.
+    let threads: Vec<(str, str, bw.parts.Metric)> = [("motor screw", "motor", .M3), ("set screw", "first sun", .M3), ("flange screw", "second carrier", .M4)]
+    if !l.process.printed() { for t in [("retainer screw", "front housing", bw.parts.Metric.M3), ("cap screw", "rear housing", .M3), ("board screw", "encoder cap", .M3), ("housing screw", "front housing", .M4)] { threads.push((t.0.clone(), t.1.clone(), t.2)) } }
+    for (a, b, m) in threads {
+        let deep = 0.5 * m.sizes().pitch
+        out.push(MeantFit { a: a.clone(), b: b.clone(), what: "thread", least: deep - 0.02, most: deep + 0.02 })
+    }
+    if l.process.printed() { for (a, b, m) in [("insert M3 (retainer)", "front housing", bw.parts.Metric.M3), ("insert M3 (cap)", "rear housing", .M3), ("insert M3 (board)", "encoder cap", .M3), ("insert M4", "front housing", .M4)] {
+        out.push(MeantFit { a: a.clone(), b: b.clone(), what: "melted in", least: melted(m)? - 0.05, most: melted(m)? + 0.05 })
+    } }
+    out
+}
+
+/// Every part: sound, one body, no hollow inside.
+pub fn Report.check_solids(mut r: Report, s: Actuator) needs { std.tasks.Tasks } {
+    let seen = std.tasks.par_map_dynamic(s.pieces, 1) { q => q.solid.inspect() }
+    for i in s.kinds() {
+        let h = seen[i]
+        let state = if h.sound { "sound" } else { "not sound" }
+        r.yes("solids", s.pieces[i].kind, h.sound && h.bodies == 1 && h.voids == 0, "$state, ${h.bodies} body, ${h.voids} voids, ${fixed(h.volume / 1000.0, 2)} cm3", "sound, 1 body, 0 voids")
+    }
+    r.yes("solids", "all parts, every copy", seen.all({ h => h.sound }), "${seen.filter({ h => h.sound }).len()} sound", "${seen.len()}")
+}
+
+fn boxes_meet(a: (bw.solid.V3, bw.solid.V3), b: (bw.solid.V3, bw.solid.V3)) -> bool {
+    let (low, high) = (a.0.sub(b.1), b.0.sub(a.1))
+    low.x.max(low.y).max(low.z).max(high.x.max(high.y).max(high.z)) <= 0.01
+}
+
+/// Every pair of parts at rest. The fits in the list must be as deep as they say, and no other pair may overlap.
+pub fn Report.check_fits(mut r: Report, s: Actuator, solids: Vec<bw.solid.Solid>) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let fits = s.meant_fits()?
+    // Boxes that stand apart need no closer look.
+    let boxes = [q.mesh().bounds() for q in solids]
+    let pairs: Vec<(u64, u64)> = []
+    let (clear, touching): (u64, u64) = (0, 0)
+    for i in 0..solids.len() { for k in (i + 1)..solids.len() { if boxes_meet(boxes[i], boxes[k]) { pairs.push((i, k)) } else { clear += 1 } } }
+    let seen = std.tasks.par_map_dynamic(pairs, 8) { p => { let c: Option<bw.solid.Clearance> = try solids[p.0].clearance(solids[p.1])
+        c } }
+    // Fits of like parts are told together, by the worst of them.
+    let met = Vec.filled<Option<(f64, f64, u64)>>(fits.len(), .None)
+    for n in 0..pairs.len() {
+        let (i, k) = pairs[n]
+        let (one, other) = (s.pieces[i].kind.clone(), s.pieces[k].kind.clone())
+        let what = "${s.pieces[i].name} and ${s.pieces[k].name}"
+        let .Some(c) = seen[n].clone() else {
+            r.yes("fits", what, false, "not measured", "a clearance")
+            continue
+        }
+        let depth = if c.state == .Overlapping { c.depth } else { 0.0 - c.gap }
+        let meant = fits.find_index({ f => (f.a == one && f.b == other) || (f.a == other && f.b == one) })
+        if meant is .Some(at) {
+            let so_far = met[at] ?? (depth, depth, 0)
+            met[at] = .Some((so_far.0.min(depth), so_far.1.max(depth), so_far.2 + 1))
+        } else if c.state == .Overlapping {
+            r.yes("fits", what, false, "overlap ${fixed(c.depth, 4)}", "no overlap")
+        } else if c.state == .Touching { touching += 1 } else { clear += 1 }
+    }
+    for i in 0..fits.len() {
+        let f = fits[i].clone()
+        let .Some(got) = met[i] else {
+            r.yes("fits", "${f.a} in ${f.b}, ${f.what}", false, "they do not meet", "${fixed(f.least, 4)} to ${fixed(f.most, 4)}")
+            continue
+        }
+        r.yes("fits", "${f.a} in ${f.b}, ${f.what}, ${got.2} times: overlap", got.0 >= f.least && got.1 <= f.most, if got.1 - got.0 < 5e-5 { fixed(got.0, 4) } else { "${fixed(got.0, 4)} to ${fixed(got.1, 4)}" }, "${fixed(f.least, 4)} to ${fixed(f.most, 4)}")
+    }
+    r.yes("fits", "all other pairs at rest", true, "$clear apart, $touching touching", "no overlap")
+    r.notes.push("fits: bearings slide into the housing (H7) and sit tight on the hub (k6), because the load stands still and the hub turns. Pins are drawn at 6 mm and are m6 in truth. The seats of a printed housing must be reamed or bored to size: no FDM printer holds H7.")
+}
