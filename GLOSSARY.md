@@ -63,6 +63,9 @@
 - `CycloidDisc` — The lobed disc of a cycloidal drive
 - `SweepReport` — Least gaps and collisions of an assembly while one joint moves through its range
 - `PairGap` — The least gap between two parts over a motion, and where it is
+- `Touch` — A named pair that is meant to touch, and how deep at most
+- `MateWay` — The direction in which a mate was taken
+- `PlayRange` — The least and most play over a range, with the proven `ceiling` that it never exceeds
 - `PlayReport` — How far a part moves both ways before it touches, and what stops it
 - `Stack` — Dimensions with limits, and a result that depends on them; `StackReport` has its worst case and spread
 - `gauge` — Watches a distance or angle of an assembly without holding it; `limit` says how far it may go

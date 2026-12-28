@@ -117,7 +117,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 - Sun, planet, ring gears + carrier + bearing seats (`608` / `6806`) generated 100% in Blood.
 - **Digital Oracle:** Zero collision & valid backlash (`0.08–0.20 mm`) across full 360° kinematic sweep; tooth-root bending stress FEA safety factor `≥ 2.5`; STEP passes SolidWorks differential check.
 - **Physical Reality Oracle:** Export 3MF/STL → 3D print → press in real bearings → spins smoothly by hand with zero binding or post-processing.
-- **Status:** built as `app/planetary`, and it passes its own checks. Over the full turn nothing collides and the play is never below 0.151 mm. The upper limit is measured over one tooth cycle, which repeats. The teeth have a safety factor of 7.8 or more at 2.5 N m input; the printed input shaft, by hand formula, is the weakest part at 2.9. Open CASCADE 8 reads all parts as valid solids and finds no overlap but press fits and inserts. Still open: the SolidWorks check and a real print. The worst case binds once surfaces are off by about 0.022 mm, so print a test gear and a test bearing seat first and correct the sizes.
+- **Status:** built as `app/planetary`, and it passes its own checks. Over the full turn nothing collides and the play is never below 0.151 mm. It is proven never to exceed 0.189 mm in a tooth cycle, which repeats. The teeth have a safety factor of 7.8 or more at 2.5 N m input; the printed input shaft, by hand formula, is the weakest part at 2.9. Open CASCADE 8 reads all parts as valid solids and finds no overlap but press fits and inserts. Still open: the SolidWorks check and a real print. The worst case binds once surfaces are off by about 0.022 mm, so print a test gear and a test bearing seat first and correct the sizes.
 
 ---
 
