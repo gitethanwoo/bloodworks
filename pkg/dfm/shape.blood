@@ -6,8 +6,13 @@ struct Shape {
     tris: Vec<bw.solid.Tri>
     face: Vec<u64>
     on: Vec<bw.solid.Surface>
-    /// Of the facet. Zero for a sliver, which has none.
+    /// Square to the facet, which can lean far off the true surface when it is narrow. Only for where a line goes through it.
+    /// Zero for a sliver, which has none.
+    facet: Vec<bw.solid.V3>
+    /// The way out of the material square to the true surface, at the middle of each triangle and at each corner. For corner k
+    /// of triangle t, number 3t + k. A free form without a patch has only its facets.
     normal: Vec<bw.solid.V3>
+    corner: Vec<bw.solid.V3>
     size: Vec<f64>
     /// For side k of triangle t, number 3t + k: the same side as its neighbour counts it.
     mates: Vec<u64>
@@ -16,6 +21,8 @@ struct Shape {
     /// Which connected piece of a face each triangle belongs to. One face can lie in several places.
     piece: Vec<u64>
     pieces: u64
+    /// 1 if a piece faces the way its surface is measured in, out of a round one, and -1 if the other way.
+    hand: Vec<f64>
     /// How far the facets stray from the true surfaces, mm. Anything that small may be an effect of the facets.
     slack: f64
 }
@@ -25,7 +32,7 @@ fn corners(t: bw.solid.Tri) -> [u64; 3] { [t.a, t.b, t.c] }
 /// Only for a sound solid.
 fn Shape.of(s: bw.solid.Solid) -> Shape {
     let n = s.tris.len()
-    let normal: Vec<bw.solid.V3> = Vec.with_capacity(n)
+    let facet: Vec<bw.solid.V3> = Vec.with_capacity(n)
     let size: Vec<f64> = Vec.with_capacity(n)
     let sides: Map<u64, u64> = Map.new()
     for i in 0..n {
@@ -34,7 +41,7 @@ fn Shape.of(s: bw.solid.Solid) -> Shape {
         let twice = b.sub(a).cross(d.sub(a))
         let long = b.sub(a).length().max(d.sub(b).length()).max(a.sub(d).length())
         size.push(0.5 * twice.length())
-        normal.push(if twice.length() <= 1e-6 * long { bw.solid.ORIGIN } else { twice.unit() })
+        facet.push(if twice.length() <= 1e-6 * long { bw.solid.ORIGIN } else { twice.unit() })
         for k in 0..3 { sides.insert((c[k] << 32) | c[(k + 1) % 3], 3 * i + k) }
     }
     let mates: Vec<u64> = Vec.with_capacity(3 * n)
@@ -47,7 +54,7 @@ fn Shape.of(s: bw.solid.Solid) -> Shape {
         let to = m
         for _ in 0..32 {
             let t = to / 3
-            if normal[t].dot(normal[t]) > 0.0 { break }
+            if facet[t].dot(facet[t]) > 0.0 { break }
             // Leave a sliver by the longer of its other two sides.
             let c = corners(s.tris[t])
             let (j, k) = ((to % 3 + 1) % 3, (to % 3 + 2) % 3)
@@ -57,13 +64,59 @@ fn Shape.of(s: bw.solid.Solid) -> Shape {
         across.push(to / 3)
     }
     let out = Shape {
-        verts: s.verts.clone(), tris: s.tris.clone(), face: s.face.clone(), on: s.faces.clone(), normal, size, mates, across
-        piece: [], pieces: 0, slack: s.facet_error() ?? 0.0
+        verts: s.verts.clone(), tris: s.tris.clone(), face: s.face.clone(), on: s.faces.clone(), normal: facet.clone(), facet, corner: [], size, mates, across
+        piece: [], pieces: 0, hand: [], slack: s.facet_error() ?? 0.0
     }
     let (piece, pieces) = out.linked({ i, j => out.face[i] == out.face[j] })
     out.piece = piece
     out.pieces = pieces
+    out.face_true()
     out
+}
+
+/// Fills in `normal` and `corner`, and how far the facets of free forms stray.
+fn Shape.face_true(mut s: Shape) {
+    // To which side of its surface each piece faces, by most of its area. A single narrow facet may tell it wrong.
+    let hand: Vec<f64> = Vec.filled<f64>(s.pieces, 0.0)
+    let mids: Vec<Option<bw.solid.V3>> = []
+    let known: Map<u64, bw.solid.V3> = Map.new()
+    let near: Vec<Option<(f64, f64)>> = Vec.filled<Option<(f64, f64)>>(s.on.len(), .None)
+    let ends: Vec<Option<bw.solid.V3>> = []
+    for i in 0..s.tris.len() {
+        let f = s.face[i]
+        let kind = s.kind(i)
+        for c in corners(s.tris[i]) {
+            if s.on[f].patch is .Some(form) && kind is .Free {
+                let key = (f << 32) | c
+                let d = known.lookup(key)
+                if d is .None { d = square_to(form, s.verts[c], mut near[f]) }
+                if d is .Some(x) { known.insert(key, x) }
+                ends.push(d)
+            } else { ends.push(if reading(kind, s.verts[c]) is .Some(x) { .Some(x.1) } else { .None }) }
+        }
+        let mid: Option<bw.solid.V3> = if kind is .Free { blended(ends[3 * i], ends[3 * i + 1], ends[3 * i + 2]) } else if reading(kind, s.centre(i)) is .Some(x) { .Some(x.1) } else { .None }
+        if mid is .Some(d) { hand[s.piece[i]] += s.size[i] * d.dot(s.facet[i]) }
+        mids.push(mid)
+    }
+    s.hand = [if x < 0.0 { -1.0 } else { 1.0 } for x in hand]
+    for i in 0..s.tris.len() {
+        let turn = s.hand[s.piece[i]]
+        if mids[i] is .Some(d) && !s.is_sliver(i) { s.normal[i] = d.scale(turn) }
+        for k in 0..3 { s.corner.push(if ends[3 * i + k] is .Some(d) && mids[i] is .Some(_) { d.scale(turn) } else { s.normal[i] }) }
+        if s.kind(i) is .Free {
+            // A smooth curve strays from its chord by an eighth of its length times how far it turns.
+            for k in 0..3 {
+                let c = corners(s.tris[i])
+                let m = (k + 1) % 3
+                s.slack = s.slack.max(s.corner[3 * i + m].sub(s.corner[3 * i + k]).dot(s.verts[c[m]].sub(s.verts[c[k]])).abs() / 8.0)
+            }
+        }
+    }
+}
+
+fn blended(a: Option<bw.solid.V3>, b: Option<bw.solid.V3>, c: Option<bw.solid.V3>) -> Option<bw.solid.V3> {
+    let sum = a?.add(b?).add(c?)
+    if sum.length() < 1e-3 { .None } else { .Some(sum.unit()) }
 }
 
 /// Numbers the triangles so that neighbours which belong together share a number. Also how many numbers there are.
@@ -91,7 +144,7 @@ fn Shape.linked(s: Shape, together: (u64, u64) -> bool) -> (Vec<u64>, u64) {
     ([x ?? 0 for x in out], count)
 }
 
-fn Shape.is_sliver(s: Shape, i: u64) -> bool { s.normal[i].dot(s.normal[i]) == 0.0 }
+fn Shape.is_sliver(s: Shape, i: u64) -> bool { s.facet[i].dot(s.facet[i]) == 0.0 }
 fn Shape.name(s: Shape, i: u64) -> str { s.on[s.face[i]].name.clone() }
 fn Shape.kind(s: Shape, i: u64) -> bw.solid.SurfaceKind { s.on[s.face[i]].kind }
 
@@ -100,10 +153,19 @@ fn Shape.centre(s: Shape, i: u64) -> bw.solid.V3 {
     s.verts[t.a].add(s.verts[t.b]).add(s.verts[t.c]).scale(1.0 / 3.0)
 }
 
-/// The way out of the material at a point of a triangle, square to the true surface. A free form has only its facets.
+/// The way out of the material at a point of a triangle, square to the true surface.
 fn Shape.out_at(s: Shape, i: u64, p: bw.solid.V3) -> bw.solid.V3 {
-    let .Some((_, d)) = reading(s.kind(i), p) else { return s.normal[i] }
-    if d.dot(s.normal[i]) < 0.0 { d.scale(-1.0) } else { d }
+    if reading(s.kind(i), p) is .Some((_, d)) { return d.scale(s.hand[s.piece[i]]) }
+    // On a free form it changes evenly between the corners.
+    let c = corners(s.tris[i])
+    let (a, b, d) = (s.verts[c[0]], s.verts[c[1]], s.verts[c[2]])
+    let n = b.sub(a).cross(d.sub(a))
+    let whole = n.dot(n)
+    if whole == 0.0 { return s.normal[i] }
+    let x = [n.dot(d.sub(b).cross(p.sub(b))) / whole, n.dot(a.sub(d).cross(p.sub(d))) / whole, n.dot(b.sub(a).cross(p.sub(a))) / whole]
+    let sum = bw.solid.ORIGIN
+    for k in 0..3 { sum = sum.add(s.corner[3 * i + k].scale(x[k].clamp(0.0, 1.0))) }
+    if sum.length() < 1e-3 { s.normal[i] } else { sum.unit() }
 }
 
 /// How far a point is from a true surface, with a sign, and the direction in which that grows. Nothing for a free form, and
@@ -169,11 +231,11 @@ fn Shape.is_open(s: Shape, p: bw.solid.V3, d: bw.solid.V3) -> bool { s.first_hit
 fn Shape.first_hit(s: Shape, p: bw.solid.V3, d: bw.solid.V3) -> Option<f64> {
     let best: Option<f64> = .None
     for i in 0..s.tris.len() {
-        let lean = s.normal[i].dot(d)
+        let lean = s.facet[i].dot(d)
         if lean > -1e-9 { continue }
         let t = s.tris[i]
         let (a, b, c) = (s.verts[t.a].sub(p), s.verts[t.b].sub(p), s.verts[t.c].sub(p))
-        let far = a.dot(s.normal[i]) / lean
+        let far = a.dot(s.facet[i]) / lean
         if far <= 1e-9 || far >= (best ?? 1e300) { continue }
         if d.dot(b.cross(a)) >= -1e-12 && d.dot(c.cross(b)) >= -1e-12 && d.dot(a.cross(c)) >= -1e-12 { best = .Some(far) }
     }
@@ -195,3 +257,14 @@ fn Shape.reach(s: Shape, piece: u64, d: bw.solid.V3) -> (f64, f64) {
 
 /// Adds a name unless it is there already.
 fn note(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }
+
+/// The faces that some triangles belong to, the one with the most area first.
+fn Shape.by_share(s: Shape, tris: Vec<u64>) -> Vec<str> {
+    let share: Map<u64, f64> = Map.new()
+    for i in tris { share.insert(s.face[i], (share.lookup(s.face[i]) ?? 0.0) + s.size[i]) }
+    let order = share.entries()
+    order.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
+    let out: Vec<str> = []
+    for e in order { note(mut out, s.on[e.0].name) }
+    out
+}

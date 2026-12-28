@@ -25,6 +25,8 @@ struct Region {
     rims: Vec<Rim>
     /// Where a point or a line of a round face rests on the bed.
     rests: Vec<bw.math.Vec2>
+    /// Which way the round undersides in it run. The rim follows that only roughly, as its facets allow.
+    runs: Vec<bw.math.Vec2>
 }
 
 /// What a region needs and does not have.
@@ -48,7 +50,7 @@ fn Shape.on_bed(s: Shape, i: u64, bed: Bed) -> bool {
 /// The stretches of the line p-q, as parts of it, along which the surface of triangle `i` hangs.
 fn Shape.hangs_along(s: Shape, i: u64, p: bw.solid.V3, q: bw.solid.V3, bed: Bed) -> Vec<(f64, f64)> {
     if s.is_sliver(i) || s.on_bed(i, bed) { return [] }
-    if s.kind(i) is .Plane { .. } | .Free { return if s.hangs_at(i, p, bed) { [(0.0, 1.0)] } else { [] } }
+    if s.is_flat(i) { return if s.hangs_at(i, p, bed) { [(0.0, 1.0)] } else { [] } }
     let out: Vec<(f64, f64)> = []
     let steps: u64 = 8
     let from: Option<f64> = if s.hangs_at(i, p, bed) { .Some(0.0) } else { .None }
@@ -66,6 +68,9 @@ fn Shape.hangs_along(s: Shape, i: u64, p: bw.solid.V3, q: bw.solid.V3, bed: Bed)
     if from is .Some(x) { out.push((x, 1.0)) }
     out
 }
+
+/// Faces one way all over: a plane, or a free form that is only known by its facets.
+fn Shape.is_flat(s: Shape, i: u64) -> bool { (s.kind(i) is .Plane { .. }) || (s.kind(i) is .Free) && s.on[s.face[i]].patch is .None }
 
 fn Shape.hangs_at(s: Shape, i: u64, p: bw.solid.V3, bed: Bed) -> bool { 0.0 - s.out_at(i, p).dot(bed.up) > bed.sine + 1e-7 }
 
@@ -93,11 +98,15 @@ fn Shape.regions(s: Shape, bed: Bed) -> Vec<Region> {
         let r = which[group[i]] ?? out.len()
         if r == out.len() {
             which[group[i]] = .Some(r)
-            out.push(Region { tris: [], rims: [], rests: [] })
+            out.push(Region { tris: [], rims: [], rests: [], runs: [] })
         }
         out[r].tris.push(i)
         for c in corners(s.tris[i]) { if s.verts[c].dot(bed.up) - bed.level <= ON_BED { out[r].rests.push(bed.flat(s.verts[c])) } }
         s.rims(i, spans, bed, mut out[r].rims)
+        if s.kind(i) is .Cylinder { axis, .. } {
+            let way = bed.flat(axis)
+            if way.norm() > 1e-6 && !out[r].runs.any({ x => x.cross(way).abs() < 1e-9 }) { out[r].runs.push(way) }
+        }
     }
     out
 }
@@ -110,7 +119,7 @@ fn Shape.rims(s: Shape, i: u64, spans: Vec<Vec<(f64, f64)>>, bed: Bed, mut out: 
         let (p, q, turned) = s.side(i, k)
         let mine = spans[3 * i + k].clone()
         let j = s.across[3 * i + k]
-        let held = s.holds(i, j, if turned { p.sub(q) } else { q.sub(p) }, bed)
+        let held = s.holds(i, j, p.add(q).scale(0.5), if turned { p.sub(q) } else { q.sub(p) }, bed)
         for x in apart(mine, s.hangs_along(j, p, q, bed)) {
             let (a, b) = (p.add(q.sub(p).scale(x.0)), p.add(q.sub(p).scale(x.1)))
             out.push(Rim { a: bed.flat(a), b: bed.flat(b), held })
@@ -121,19 +130,37 @@ fn Shape.rims(s: Shape, i: u64, spans: Vec<Vec<(f64, f64)>>, bed: Bed, mut out: 
             round.push(if turned { (b, a) } else { (a, b) })
         }
     }
-    // And the lines across it that join them.
+    // And the lines across it that join them. What is beyond such a line holds it if the surface goes down that way.
+    let beyond = s.steeper_side(i, bed)
     for k in 0..round.len() {
         let (a, b) = (round[k].1, round[(k + 1) % round.len()].0)
         let way = b.sub(a)
         if way.length() < 1e-9 { continue }
-        out.push(Rim { a: bed.flat(a), b: bed.flat(b), held: way.cross(s.normal[i]).dot(bed.up) < 0.0 })
+        out.push(Rim { a: bed.flat(a), b: bed.flat(b), held: if beyond is .Some(d) { d } else { way.cross(s.normal[i]).dot(bed.up) < 0.0 } })
     }
 }
 
+/// Whether a triangle that hangs only in part gets lower towards the corners that do not hang. Nothing if its corners are all
+/// alike. The corners tell it more surely than the line between them, which may run any way in a narrow facet.
+fn Shape.steeper_side(s: Shape, i: u64, bed: Bed) -> Option<bool> {
+    let c = corners(s.tris[i])
+    let (hung, steep) = (bw.solid.ORIGIN, bw.solid.ORIGIN)
+    let count: f64 = 0.0
+    for k in c {
+        if s.hangs_at(i, s.verts[k], bed) {
+            hung = hung.add(s.verts[k])
+            count += 1.0
+        } else { steep = steep.add(s.verts[k]) }
+    }
+    if count == 0.0 || count == 3.0 { return .None }
+    // An underside gets lower against the way that it faces, seen from above.
+    .Some(steep.scale(1.0 / (3.0 - count)).sub(hung.scale(1.0 / count)).dot(off_axis(s.normal[i], bed.up)) < 0.0)
+}
+
 /// Whether the part goes on down across a side of triangle `i` that runs along `way`, so that `i` rests on it there.
-fn Shape.holds(s: Shape, i: u64, j: u64, way: bw.solid.V3, bed: Bed) -> bool {
+fn Shape.holds(s: Shape, i: u64, j: u64, at: bw.solid.V3, way: bw.solid.V3, bed: Bed) -> bool {
     if s.on_bed(j, bed) { return true }
-    let (a, b) = (s.normal[i], s.normal[j])
+    let (a, b) = (s.out_at(i, at), s.out_at(j, at))
     let turn = a.cross(b).dot(way.unit()).atan2(a.dot(b))
     if turn.abs() > 0.0017 { turn < 0.0 } else { way.cross(b).dot(bed.up) < 0.0 }
 }
@@ -191,7 +218,7 @@ fn Region.best_span(r: Region, max_ledge: f64, all_held: bool) -> Option<(f64, b
     best
 }
 
-/// Along and across the longest stretches of the rim, and evenly round from the first of them.
+/// Along and across its rounds and the longest stretches of the rim, and evenly round from the first of them.
 fn Region.directions(r: Region) -> Vec<bw.math.Vec2> {
     let order = [k for k in 0..r.rims.len()]
     order.sort_by { a, b =>
@@ -199,8 +226,10 @@ fn Region.directions(r: Region) -> Vec<bw.math.Vec2> {
         if x > y { .Less } else if x < y { .Greater } else { a.cmp(b) }
     }
     let out: Vec<bw.math.Vec2> = []
-    for k in order {
-        let way = r.rims[k].b.sub(r.rims[k].a)
+    let all = r.runs.clone()
+    for k in order { all.push(r.rims[k].b.sub(r.rims[k].a)) }
+    for x in all {
+        let way = x
         if way.norm() < 1e-6 || out.len() >= 16 { break }
         way = way.scale(1.0 / way.norm())
         if out.any({ d => d.cross(way).abs() < 0.01 || d.dot(way).abs() < 0.01 }) { continue }
@@ -285,7 +314,7 @@ fn Shape.lean(s: Shape, i: u64, up: bw.solid.V3) -> f64 {
     // Between those points a round face may still go through its very lowest line.
     if s.kind(i) is .Cylinder { origin, axis, .. } {
         let low = off_axis(up.scale(-1.0), axis.unit()).unit()
-        let hand = if off_axis(p[0].sub(origin), axis.unit()).dot(s.normal[i]) < 0.0 { -1.0 } else { 1.0 }
+        let hand = s.hand[s.piece[i]]
         let sides = [off_axis(q.sub(origin), axis.unit()).scale(hand).cross(low).dot(axis) for q in p]
         let ahead = s.normal[i].dot(low) > 0.0
         if ahead && sides[0].min(sides[1]).min(sides[2]) <= 0.0 && sides[0].max(sides[1]).max(sides[2]) >= 0.0 { least = least.min(low.dot(up)) }

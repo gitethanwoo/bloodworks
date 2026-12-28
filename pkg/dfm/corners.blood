@@ -42,7 +42,7 @@ fn Shape.hollowed(s: Shape) -> Vec<Hollowed> {
         let first = members[k][0]
         let .Cylinder { origin, axis, radius } = s.kind(first) else { continue }
         let w = axis.unit()
-        if off_axis(s.centre(first).sub(origin), w).dot(s.normal[first]) > 0.0 { continue }
+        if s.hand[k] > 0.0 { continue }
         let (u, v) = beside(w)
         let (lo, hi) = (1e300f64, -1e300f64)
         let spans: Vec<(f64, f64)> = []
@@ -142,45 +142,94 @@ fn depth_from(from: Vec<bw.solid.V3>, whole: f64) -> f64 {
     whole
 }
 
-/// A sharp inner edge, and the two pieces of face beside it.
-struct Crease { a: u64, b: u64, i: u64, j: u64, at: bw.solid.V3, way: bw.solid.V3, lo: f64, hi: f64 }
+/// One side of a facet on a sharp inner edge, from `p` to `q`, and the two pieces of face beside it.
+struct Crease { a: u64, b: u64, i: u64, j: u64, p: bw.solid.V3, q: bw.solid.V3, way: bw.solid.V3 }
 
-fn Shape.sharp_corners(s: Shape, setups: Vec<bw.solid.V3>) -> Vec<Corner> {
-    let creases: Vec<Crease> = []
+fn Shape.creases(s: Shape, setups: Vec<bw.solid.V3>) -> Vec<Crease> {
+    let out: Vec<Crease> = []
     for h in 0..s.mates.len() {
         let (i, j) = (h / 3, s.across[h])
         if s.is_sliver(i) || i >= j || s.piece[i] == s.piece[j] || s.face[i] == s.face[j] { continue }
         let c = corners(s.tris[i])
         let (p, q) = (s.verts[c[h % 3]], s.verts[c[(h % 3 + 1) % 3]])
         let way = q.sub(p).unit()
-        if !setups.any({ d => d.dot(way).abs() > UPRIGHT }) { continue }
         let mid = p.add(q).scale(0.5)
         let (m, n) = (s.out_at(i, mid), s.out_at(j, mid))
         // Where a round runs smoothly into a flat, facets that stop short of the line leave a small angle.
         let slack = 0.26 + s.stray(i) + s.stray(j)
         if m.cross(n).dot(way).atan2(m.dot(n)) > 0.0 - slack { continue }
+        // Along a curved edge the true direction changes, and a long facet may pass over where it stands upright.
+        let upright = setups.any({ d => d.dot(way).abs() > UPRIGHT })
+        for k in 0..9 {
+            let x = p.add(q.sub(p).scale(k.to_f64() / 8.0))
+            let run = s.out_at(i, x).cross(s.out_at(j, x)).unit()
+            if setups.any({ d => d.dot(run).abs() > UPRIGHT }) { upright = true }
+        }
+        if !upright { continue }
         let (a, b) = if s.piece[i] < s.piece[j] { (s.piece[i], s.piece[j]) } else { (s.piece[j], s.piece[i]) }
-        let (x, y) = (p.dot(way), q.dot(way))
-        let same = creases.find_index({ e => e.a == a && e.b == b && off_axis(p.sub(e.at), e.way).length() < 1e-3 + 2.0 * s.slack && e.way.dot(way).abs() > UPRIGHT })
-        if same is .Some(k) {
-            let (u, v) = (p.dot(creases[k].way), q.dot(creases[k].way))
-            creases[k].lo = creases[k].lo.min(u).min(v)
-            creases[k].hi = creases[k].hi.max(u).max(v)
-        } else { creases.push(Crease { a, b, i, j, at: p, way, lo: x, hi: y }) }
+        out.push(Crease { a, b, i, j, p, q, way })
     }
+    out
+}
+
+/// Whether two sides are of the same edge: they follow each other, or lie in one line.
+fn Shape.follows(s: Shape, e: Crease, f: Crease) -> bool {
+    if e.a != f.a || e.b != f.b { return false }
+    let near = e.p.sub(f.p).length().min(e.p.sub(f.q).length()).min(e.q.sub(f.p).length()).min(e.q.sub(f.q).length())
+    near < 1e-6 || off_axis(f.p.sub(e.p), e.way).length() < 1e-3 + 2.0 * s.slack && e.way.dot(f.way).abs() > UPRIGHT
+}
+
+fn Shape.sharp_corners(s: Shape, setups: Vec<bw.solid.V3>) -> Vec<Corner> {
+    let all = s.creases(setups)
+    let used = Vec.filled<bool>(all.len(), false)
     let out: Vec<Corner> = []
-    for e in creases {
-        let long = e.hi - e.lo
+    for first in 0..all.len() {
+        if used[first] { continue }
+        used[first] = true
+        let edge: Vec<u64> = [first]
+        let next: u64 = 0
+        while next < edge.len() {
+            for k in 0..all.len() {
+                if !used[k] && s.follows(all[edge[next]], all[k]) {
+                    used[k] = true
+                    edge.push(k)
+                }
+            }
+            next += 1
+        }
+        // The side that stands most upright speaks for the edge.
+        let lead = first
+        let best: f64 = 0.0
+        for k in edge {
+            for d in setups {
+                if d.dot(all[k].way).abs() > best + 1e-9 {
+                    best = d.dot(all[k].way).abs()
+                    lead = k
+                }
+            }
+        }
+        let e = all[lead]
+        let (lo, hi, bend) = (1e300f64, -1e300f64, 0.0f64)
+        for k in edge {
+            for x in [all[k].p, all[k].q] {
+                lo = lo.min(x.dot(e.way))
+                hi = hi.max(x.dot(e.way))
+                bend = bend.max(off_axis(x.sub(e.p), e.way).length())
+            }
+        }
+        let long = hi - lo
         if long <= 4.0 * s.slack + 1e-3 { continue }
-        let (m, n) = (s.out_at(e.i, e.at), s.out_at(e.j, e.at))
+        // The middle of the whole edge, or of the upright side if the edge is curved.
+        let straight = bend < 1e-3 + 2.0 * s.slack
+        let middle = if straight { slid(e.p, e.way, 0.5 * (lo + hi)) } else { e.p.add(e.q).scale(0.5) }
+        let (m, n) = (s.out_at(e.i, middle), s.out_at(e.j, middle))
         let clear = m.add(n).unit().scale(0.02 + 4.0 * s.slack)
-        let middle = slid(e.at, e.way, 0.5 * (e.lo + e.hi))
         let from: Vec<bw.solid.V3> = []
         for d in setups {
             let along = d.dot(e.way)
-            if along.abs() < UPRIGHT { continue }
-            let low = if along > 0.0 { e.lo + 0.01 * long } else { e.hi - 0.01 * long }
-            if s.is_open(slid(e.at, e.way, low).add(clear), d) { from.push(d) }
+            if along.abs() < UPRIGHT && straight { continue }
+            let low = if !straight { middle } else { slid(e.p, e.way, if along > 0.0 { lo + 0.01 * long } else { hi - 0.01 * long }) }
+            if s.is_open(low.add(clear), d) { from.push(d) }
         }
         if from.is_empty() { continue }
         // An endmill cuts it sharp with its end on one face and its side on the other.

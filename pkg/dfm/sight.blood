@@ -1,8 +1,10 @@
 /// Which surface no tool can get to.
 ///
 /// A tool comes straight down one of the setup directions. It gets to a point if the line from there back along the tool is
-/// free. Every triangle is laid out flat and the shadow of everything over it is cut away, so the area is exact for the
-/// facets and nothing is sampled.
+/// free. Every triangle is laid out flat and the shadow of everything over it is cut away, so nothing is sampled.
+///
+/// Whether a place faces the tool, and whether what is over it faces down, is asked of the true surface. The facets of a
+/// round wall that stands along the tool can all lean a little, this way and that, and none of them is out of reach.
 ///
 /// Not seen: the tool counts as a line without thickness, so its own width, its holder and the clamps are left out;
 /// `corners.blood` looks at the width. Shade narrower than the facets stray is taken for an effect of the facets.
@@ -11,8 +13,12 @@ namespace bw.dfm
 /// Surface that is out of reach, all in one place.
 struct Shade { area: f64, at: bw.solid.V3, tris: Vec<u64> }
 
-/// The corners of a triangle in its own plane, and that plane.
-struct Laid { p: bw.solid.V3, n: bw.solid.V3, u: bw.solid.V3, v: bw.solid.V3, flat: Vec<bw.math.Vec2> }
+/// A triangle seen square to its true surface, on a plane that touches it in the middle: that plane, the corners on it, and
+/// how far the furthest corner is off it.
+struct Laid { p: bw.solid.V3, n: bw.solid.V3, u: bw.solid.V3, v: bw.solid.V3, flat: Vec<bw.math.Vec2>, bend: f64 }
+
+/// A face that leans less than this from the tool stands along it.
+const ALONG: f64 = 1e-5
 
 fn Laid.on(l: Laid, q: bw.solid.V3) -> bw.math.Vec2 { bw.math.Vec2.new(q.sub(l.p).dot(l.u), q.sub(l.p).dot(l.v)) }
 
@@ -29,11 +35,14 @@ fn Shape.roof(s: Shape, d: bw.solid.V3) -> Roof {
     let out = Roof { d, u, v, lo, step, bins: Vec.filled<Vec<u64>>(BINS * BINS, []) }
     for i in 0..s.tris.len() {
         // Going up, a line enters the material only through what faces down.
-        if s.normal[i].dot(d) > -1e-6 { continue }
+        if s.is_sliver(i) || !s.facing(i, d.scale(-1.0)).any({ x => x > ALONG }) { continue }
         for b in out.squares([s.verts[c] for c in corners(s.tris[i])], 0.0) { out.bins[b].push(i) }
     }
     out
 }
+
+/// How much the true surface faces along `d` at each corner.
+fn Shape.facing(s: Shape, i: u64, d: bw.solid.V3) -> [f64; 3] { [s.corner[3 * i].dot(d), s.corner[3 * i + 1].dot(d), s.corner[3 * i + 2].dot(d)] }
 
 /// The squares under a triangle.
 fn Roof.squares(r: Roof, p: Vec<bw.solid.V3>, room: f64) -> Vec<u64> {
@@ -105,14 +114,23 @@ fn Shape.seats(s: Shape, setups: Vec<bw.solid.V3>) -> Vec<bool> {
 }
 
 fn Shape.laid(s: Shape, i: u64) -> Laid {
-    let c = corners(s.tris[i])
     let (u, v) = beside(s.normal[i])
-    let l = Laid { p: s.verts[c[0]], n: s.normal[i], u, v, flat: [] }
-    for k in c {
+    let l = Laid { p: s.centre(i), n: s.normal[i], u, v, flat: [], bend: 0.0 }
+    for k in corners(s.tris[i]) {
         let q = l.on(s.verts[k])
         l.flat.push(q)
+        l.bend = l.bend.max(s.verts[k].sub(l.p).dot(l.n).abs())
     }
+    // Seen from there, a narrow facet can lie the other way round.
+    if area(l.flat) < 0.0 { l.flat.reverse() }
     l
+}
+
+/// The least and the most that a triangle reaches along `d`.
+fn Shape.stretch(s: Shape, i: u64, d: bw.solid.V3) -> (f64, f64) {
+    let c = corners(s.tris[i])
+    let x = [s.verts[c[0]].dot(d), s.verts[c[1]].dot(d), s.verts[c[2]].dot(d)]
+    (x[0].min(x[1]).min(x[2]), x[0].max(x[1]).max(x[2]))
 }
 
 /// What is left of a triangle once everything that some setup reaches is taken away.
@@ -120,14 +138,23 @@ fn Shape.dark(s: Shape, i: u64, roofs: Vec<Roof>, skin: f64) -> Vec<Vec<bw.math.
     let l = s.laid(i)
     let left: Vec<Vec<bw.math.Vec2>> = [l.flat.clone()]
     for r in roofs {
-        let rise = l.n.dot(r.d)
-        if rise < -1e-6 { continue }
-        let lit: Vec<Vec<bw.math.Vec2>> = [l.flat.clone()]
+        // Of a triangle on a round only a part may face the tool.
+        let ends = [s.verts[c] for c in corners(s.tris[i])]
+        // One that leans back by less than the facets stray is not hidden by that. If the leaning goes on above it, what is
+        // there throws a shadow of its own.
+        let back = s.facing(i, r.d)
+        let (lo, hi) = s.stretch(i, r.d)
+        let least = back[0].min(back[1]).min(back[2])
+        let room = if least > 0.0 - LEVEL && least * (lo - hi) <= 0.5 * skin { 1.0 } else { ALONG }
+        let facing = [l.on(q) for q in above(ends, [x + room for x in back])]
+        if facing.len() < 3 { continue }
+        if area(facing) < 0.0 { facing.reverse() }
+        let lit: Vec<Vec<bw.math.Vec2>> = [facing.clone()]
         let seen: Set<u64> = Set.new()
         for b in r.squares([s.verts[c] for c in corners(s.tris[i])], skin) {
             for j in r.bins[b] {
                 if lit.is_empty() || !seen.insert(j) { continue }
-                let shadow = s.shadow(l, j, r.d, rise, skin)
+                let shadow = s.shadow(l, j, r.d, skin)
                 if !is_thread(shadow) { lit = without(lit, shadow) }
             }
         }
@@ -137,28 +164,39 @@ fn Shape.dark(s: Shape, i: u64, roofs: Vec<Roof>, skin: f64) -> Vec<Vec<bw.math.
     left
 }
 
+/// The part of a flat shape where a value given at its corners is not negative.
+fn above(p: Vec<bw.solid.V3>, x: Vec<f64>) -> Vec<bw.solid.V3> {
+    let out: Vec<bw.solid.V3> = []
+    for k in 0..p.len() {
+        let m = (k + 1) % p.len()
+        if x[k] >= 0.0 { out.push(p[k]) }
+        if (x[k] > 0.0 && x[m] < 0.0) || (x[k] < 0.0 && x[m] > 0.0) { out.push(p[k].add(p[m].sub(p[k]).scale(x[k] / (x[k] - x[m])))) }
+    }
+    out
+}
+
 /// The shadow of triangle `j` on the plane that lies `skin` over a triangle, for light along the tool.
-fn Shape.shadow(s: Shape, l: Laid, j: u64, d: bw.solid.V3, rise: f64, skin: f64) -> Vec<bw.math.Vec2> {
-    let c = corners(s.tris[j])
-    let high = [s.verts[k].sub(l.p).dot(l.n) - skin for k in c]
+fn Shape.shadow(s: Shape, l: Laid, j: u64, d: bw.solid.V3, skin: f64) -> Vec<bw.math.Vec2> {
+    let rise = l.n.dot(d)
+    // Only what faces down is a roof.
+    let roof = above([s.verts[c] for c in corners(s.tris[j])], [0.0 - x - ALONG for x in s.facing(j, d)])
+    // Nothing gets in the way of a line that runs along the tool on this side of the plane.
+    let out_of = if rise > ALONG { l.n } else { off_axis(l.n, d).unit() }
+    let high = [q.sub(l.p).dot(out_of) - skin - l.bend for q in roof]
     let out: Vec<bw.math.Vec2> = []
-    if rise > 1e-6 {
-        for k in 0..3 {
-            let m = (k + 1) % 3
-            let (p, q) = (s.verts[c[k]], s.verts[c[m]])
-            if high[k] >= 0.0 { out.push(l.on(p.sub(d.scale(high[k] / rise)))) }
-            if (high[k] > 0.0 && high[m] < 0.0) || (high[k] < 0.0 && high[m] > 0.0) { out.push(l.on(p.add(q.sub(p).scale(high[k] / (high[k] - high[m]))))) }
-        }
+    if rise > ALONG {
+        let over = above(roof, high)
+        out = [l.on(q.sub(d.scale((q.sub(l.p).dot(l.n) - skin - l.bend) / rise))) for q in over]
     } else {
         // An upright face sees the triangle edge on: it is a line, and all below that line is in the shade.
         let cut: Vec<bw.math.Vec2> = []
-        for k in 0..3 {
-            let m = (k + 1) % 3
-            let (p, q) = (s.verts[c[k]], s.verts[c[m]])
-            if (high[k] >= 0.0) != (high[m] >= 0.0) { cut.push(l.on(p.add(q.sub(p).scale(high[k] / (high[k] - high[m]))))) }
+        for k in 0..roof.len() {
+            let m = (k + 1) % roof.len()
+            if (high[k] >= 0.0) != (high[m] >= 0.0) { cut.push(l.on(roof[k].add(roof[m].sub(roof[k]).scale(high[k] / (high[k] - high[m]))))) }
         }
         if cut.len() < 2 { return [] }
         let down = bw.math.Vec2.new(0.0 - d.dot(l.u), 0.0 - d.dot(l.v))
+        down = down.scale(1.0 / down.norm())
         let far: f64 = 0.0
         for q in l.flat { far = far.max(q.sub(cut[0]).dot(down)).max(q.sub(cut[1]).dot(down)) }
         // Only what lies above some of the face.
