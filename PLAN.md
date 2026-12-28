@@ -95,7 +95,7 @@ app/<next> (robotic actuator & hardware benchmarks)
   - [ ] **FDM/SLA/SLS:** overhangs, bridging spans, bed contact, min wall, clearance for print-in-place joints.
   - [ ] **3-Axis CNC:** internal vertical corner radii vs. endmill diameter, deep pocket aspect ratio, tool accessibility / undercuts from setup directions (`+Z`, `-Z`, `±X`, `±Y`).
   - [ ] **Fastener & Bearing Standard Library:** ISO metric (`M2`–`M12`) clearance/tap/counterbore/countersink holes, heat-set insert bosses, standard radial bearings (`608`, `6806`, `6708`, etc.) with H7/g6 press & slip fit tolerances.
-- [ ] **STEP AP242 reader (`bw.step`):** Round-trip import of STEP files (enabling off-the-shelf vendor models like motors/bearings AND automated STEP round-trip tests).
+- [x] **STEP AP242 reader (`bw.step`):** Round-trip import of STEP files (enabling off-the-shelf vendor models like motors/bearings AND automated STEP round-trip tests).
 
 **Exit Gate (M2 Artifact — Two-Piece Bolted Clamping Enclosure):**
 - Multi-part enclosure with alignment lip, heat-set inserts, PCB standoffs, counterbored bolts, and fillets — compiled for **both** FDM (`PETG-CF`) and 3-axis CNC (`6061-T6`) from one Blood source.

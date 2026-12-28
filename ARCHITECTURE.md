@@ -38,7 +38,12 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 - **Scope (implemented):** `trace` turns a `bw.solid.Solid` back into its true faces, edges and corners (`Brep`). Triangles on one surface become one face. Two faces meet in the curve in which their surfaces really meet: a line, circle or ellipse, or else a cubic spline that stays within 1e-5 mm of both. Corners move onto every surface around them. `Brep.step` writes one part as STEP AP214, `assembly` many with names and colours.
 - **Refuses:** when a corner would have to move more than 0.2 mm, no curve fits, or a facet is not on the surface it names, it fails with `Error.Stuck` and names the faces and the place.
 - **Oracle:** `blood test` checks that every edge lies on both of its faces and is used once each way, and Euler-Poincaré with holes and hollows. Before the merge, Open CASCADE 8 read 42 awkward shapes and all 26 sconce parts as valid solids. Where the exact volume is known it agreed to 1 part in 40,000, or 1 in 1,000 where two equal rods cross.
-- **Limits:** a face without a known surface, as in `Solid.of(mesh)`, is written as flat facets. Slivers thinner than 0.05 mm that only the facets have are dropped. There is no STEP reader.
+- **Limits:** a face without a known surface, as in `Solid.of(mesh)`, is written as flat facets. Slivers thinner than 0.05 mm that only the facets have are dropped.
+
+### Reading STEP (`pkg/step`, `bw.step.read`)
+- **Scope (implemented):** AP203, AP214 and AP242 files with solids, assemblies, units, names and colours. Every face keeps its true surface, also when the file writes it as a spline, so a solid that was read can be cut and exported like any other. `inspect` passes every solid before it is returned.
+- **Refuses:** with the line and the entry. Swept and revolved surfaces, rings whose tube is wider than their radius, and shells whose faces contradict each other about which way is out.
+- **Oracle:** 279 files read and compared with Open CASCADE 8: 183 of our own and 96 that Open CASCADE wrote, in three schemas and units. It refused 19 for the reasons above. The rest agree to within what facets are off, at most 0.6 %, and to 0.003 % when written again.
 
 ### Fillets and chamfers (`pkg/blend`, `bw.blend`)
 - **Scope (implemented):** `fillet` rolls a ball along edges named by their two faces, or along all of them; `chamfer` cuts flats of one width. An edge that runs on smoothly is taken as a whole. The new faces are true rounds, rings, balls, cones or patches, and later steps can use their names. Facets elsewhere do not change.
@@ -73,5 +78,5 @@ Bloodworks is structured into **8 clean-room layers** with strict module boundar
 
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.
-- **Next:** STEP AP242 reader (round-trip verification), 3MF with units/materials, DXF/SVG 2D profiles, headless GPU orthographic/section/stress-heatmap renderer using Blood's `pkg/gpu`.
+- **Next:** 3MF with units/materials, DXF/SVG 2D profiles, headless GPU orthographic/section/stress-heatmap renderer using Blood's `pkg/gpu`.
 - **Oracle:** STEP imports into SolidWorks/FreeCAD as a valid closed solid with 0 faulty faces; binary STL exact byte-size & watertight check.
