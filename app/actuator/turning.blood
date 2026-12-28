@@ -114,88 +114,12 @@ fn Actuator.filled(s: Actuator) -> Actuator fails { bw.solid.Error } {
     Actuator { params: Params { ..s.params.clone() }, layout: l, pieces }
 }
 
-/// The room that a part takes up in all its turns: a ring around the axis of the actuator, from one radius to another and one height to another.
-@derive(Copy)
-struct Room { near: f64, far: f64, low: f64, high: f64 }
-
-/// How near a flat facet comes to the axis, seen along it.
-fn axis_distance(a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3) -> f64 {
-    let (least, inside, outside) = (std.f64.INFINITY, true, true)
-    for (p, q) in [(a, b), (b, c), (c, a)] {
-        let (dx, dy) = (q.x - p.x, q.y - p.y)
-        let along = if dx * dx + dy * dy > 1e-18 { (0.0 - (p.x * dx + p.y * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0) } else { 0.0 }
-        least = least.min(across(bw.solid.v3(p.x + along * dx, p.y + along * dy, 0.0)))
-        let side = p.x * q.y - p.y * q.x
-        if side > 0.0 { outside = false } else { inside = false }
-    }
-    if inside || outside { 0.0 } else { least }
-}
-
-fn Actuator.room(s: Actuator, q: Piece) -> Room {
-    let (lo, hi) = q.solid.mesh().bounds()
-    let (near, far) = (std.f64.INFINITY, 0.0f64)
-    for t in q.solid.tris {
-        let (a, b, c) = (q.solid.verts[t.a], q.solid.verts[t.b], q.solid.verts[t.c])
-        near = near.min(axis_distance(a, b, c))
-        far = far.max(across(a)).max(across(b)).max(across(c))
-    }
-    // A planet is drawn on the axis. It turns there, and goes round at its reach.
-    if q.body is .Planet { second, .. } {
-        let reach = if second { s.layout.second.reach } else { s.layout.first.reach }
-        return Room { near: reach - far, far: reach + far, low: lo.z, high: hi.z }
-    }
-    Room { near, far, low: lo.z, high: hi.z }
-}
-
-/// Whether two parts keep apart however they turn, because their rings do.
-fn Room.is_clear(a: Room, b: Room) -> bool {
-    a.near > b.far + APART || b.near > a.far + APART || a.low > b.high + APART || b.low > a.high + APART
-}
-
 /// One stage through a stretch of the turn of its carrier, with all that stands around it, but for the meshes.
 pub fn Actuator.turned(s: Actuator, d: Driven, from: f64, to: f64) -> bw.kin.SweepReport needs { std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error } {
     let skip: Vec<(str, str)> = []
     for second in [false, true] { if d.has(.Planet { second, k: 0 }) { for m in meshes(second) { skip.push(m.clone()) } } }
-    let here: Vec<Piece> = s.pieces.filter({ q => d.has(q.body) })
-    let rooms: Vec<Room> = [s.room(q) for q in here]
-    for i in 0..here.len() { for k in (i + 1)..here.len() {
-        if here[i].body != here[k].body && rooms[i].is_clear(rooms[k]) { skip.push((here[i].name.clone(), here[k].name.clone())) }
-    } }
-    let names: Vec<str> = [q.name.clone() for q in here]
+    let names: Vec<str> = [q.name.clone() for q in s.pieces if d.has(q.body)]
     s.linkage_of(d)?.sweep(s.group(names)?, DRIVE, from, to, skip: skip, near: APART, accuracy: 0.05)?
-}
-
-/// A full turn in twelve parts at the same time. The linkage cannot be followed all the way in one go, so each part starts anew from the drawn
-/// position.
-fn Actuator.turned_round(s: Actuator, d: Driven) -> bw.kin.SweepReport needs { std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error } {
-    let filled = s.filled()?
-    let starts: Vec<f64> = [-180.0 + 30.0 * k.to_f64() for k in 0..12]
-    let parts = std.tasks.par_map_dynamic(starts, 1) { a =>
-        let got: Option<bw.kin.SweepReport> = try filled.turned(d, a, a + 30.0)
-        got
-    }
-    // One that failed is asked again, for its reason.
-    let whole: Vec<bw.kin.SweepReport> = [parts[k].clone() ?? filled.turned(d, starts[k], starts[k] + 30.0)? for k in 0..parts.len()]
-    let out = whole[0].clone()
-    for part in whole { widen(mut out, part) }
-    out
-}
-
-/// Takes the worse of two stretches for every pair.
-fn widen(mut r: bw.kin.SweepReport, other: bw.kin.SweepReport) {
-    for g in other.pairs {
-        match r.pairs.find_index({ x => x.a == g.a && x.b == g.b }) {
-            .Some(i) => { if g.depth > r.pairs[i].depth || (r.pairs[i].depth <= 0.0 && g.floor < r.pairs[i].floor) { r.pairs[i] = g.clone() } }
-            .None => { r.pairs.push(g.clone()) }
-        }
-    }
-    for t in other.touching {
-        match r.touching.find_index({ x => x.a == t.a && x.b == t.b }) {
-            .Some(i) => { if r.touching[i].held && !t.held { r.touching[i] = t.clone() } }
-            .None => { r.touching.push(t.clone()) }
-        }
-    }
-    r.clear = r.clear.filter({ c => other.clear.any({ x => x.0 == c.0 && x.1 == c.1 }) })
 }
 
 /// The meshes through one tooth cycle, the output through its full turn, and the first carrier through one of its own with all that the motor
@@ -203,9 +127,9 @@ fn widen(mut r: bw.kin.SweepReport, other: bw.kin.SweepReport) {
 pub fn Report.check_turn(mut r: Report, s: Actuator) needs { std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error } {
     for of in PAIRS { r.read_sweep(s, s.mesh(of)?.turned()?, .Some(s.params.play_window(of.second))) }
     for (what, d) in [("a full turn of the output", Driven.Second), ("a full turn of the first carrier, ${fixed(s.layout.first.teeth.ratio(), 0)} of the motor", .First)] {
-        let seen = s.turned_round(d)?
+        let seen = s.filled()?.turned(d, -180.0, 180.0)?
         r.read_sweep(s, seen, .None)
-        r.yes("turn", "$what: pairs proven to stay more than ${fixed(seen.near, 2)} mm apart", true, "${seen.clear.len()}, and ${seen.skipped.len() - 2 * PLANETS} by their radii", "no limit")
+        r.yes("turn", "$what: pairs proven to stay more than ${fixed(seen.near, 2)} mm apart", true, "${seen.clear.len()}", "no limit")
     }
 }
 
@@ -214,7 +138,7 @@ pub fn Report.check_turn(mut r: Report, s: Actuator) needs { std.tasks.Tasks } f
 pub struct MeshPlay { pub mesh: str, pub least: f64, pub most: Option<f64>, pub ceiling: Option<f64>, pub fault: str }
 
 /// How finely the play is followed, mm: a small part of the play itself, or what is proven says nothing about it.
-fn Actuator.play_accuracy(s: Actuator, of: Pair) -> f64 { (0.15 * (if of.second { s.params.second_backlash } else { s.params.first_backlash })).min(0.015) }
+fn Actuator.play_accuracy(s: Actuator, of: Pair) -> f64 { (0.1 * (if of.second { s.params.second_backlash } else { s.params.first_backlash })).min(0.015) }
 
 /// Turns one gear of a mesh against the other, held, until it touches on either side, all through one tooth cycle.
 fn Actuator.play(s: Actuator, of: Pair) -> MeshPlay needs { std.tasks.Tasks } {
