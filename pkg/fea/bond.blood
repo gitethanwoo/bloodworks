@@ -1,0 +1,211 @@
+/// Finds where two faces of different solids lie on each other, and joins their tetrahedra there.
+///
+/// The meshes on both sides need not match. Every triangle of one face is cut up by the triangles of the other, so each piece lies on one
+/// tetrahedron of either solid, and nothing is counted twice or missed.
+namespace bw.fea
+
+/// Boxes of triangles by the cells of a lattice that they reach into.
+priv struct Cells { size: f64, in_cell: Map<(i64, i64, i64), Vec<u64>> }
+
+priv fn cell_range(size: f64, corners: [bw.solid.V3; 3], more: f64) -> ((i64, i64, i64), (i64, i64, i64)) {
+    let (a, b, c) = (corners[0], corners[1], corners[2])
+    let low = bw.solid.v3(a.x.min(b.x).min(c.x) - more, a.y.min(b.y).min(c.y) - more, a.z.min(b.z).min(c.z) - more)
+    let high = bw.solid.v3(a.x.max(b.x).max(c.x) + more, a.y.max(b.y).max(c.y) + more, a.z.max(b.z).max(c.z) + more)
+    (cell_at(size, low), cell_at(size, high))
+}
+
+priv fn cell_at(size: f64, p: bw.solid.V3) -> (i64, i64, i64) { ((p.x / size).floor().to_i64(), (p.y / size).floor().to_i64(), (p.z / size).floor().to_i64()) }
+
+priv fn cells_of(m: ElementMesh, tris: Vec<u64>, more: f64) -> Cells {
+    let total: f64 = 0.0
+    for i in tris {
+        let c = corners_of(m, i)
+        total += c[1].sub(c[0]).length() + c[2].sub(c[1]).length() + c[0].sub(c[2]).length()
+    }
+    let out = Cells { size: total / (3 * tris.len()).to_f64() + more, in_cell: Map.new() }
+    for k in 0..tris.len() {
+        let (lo, hi) = cell_range(out.size, corners_of(m, tris[k]), more)
+        for x in lo.0..hi.0 + 1 { for y in lo.1..hi.1 + 1 { for z in lo.2..hi.2 + 1 { out.in_cell.push_entry((x, y, z), k) } } }
+    }
+    out
+}
+
+/// Those that may touch a triangle, each once, in rising order.
+priv fn near_in(c: Cells, corners: [bw.solid.V3; 3]) -> Vec<u64> {
+    let (lo, hi) = cell_range(c.size, corners, 0.0)
+    let all: Vec<u64> = []
+    for x in lo.0..hi.0 + 1 { for y in lo.1..hi.1 + 1 { for z in lo.2..hi.2 + 1 {
+        if c.in_cell.get_view((x, y, z)) is .Some(list) { for k in list { all.push(k) } }
+    } } }
+    all.sort()
+    [all[i] for i in 0..all.len() if i == 0 || all[i] != all[i - 1]]
+}
+
+priv fn corners_of(m: ElementMesh, i: u64) -> [bw.solid.V3; 3] {
+    let at = i * m.skin_per
+    [m.nodes[m.skin[at]], m.nodes[m.skin[at + 1]], m.nodes[m.skin[at + 2]]]
+}
+
+/// The tetrahedron behind each of these skin triangles.
+priv fn tets_behind(m: ElementMesh, tris: Vec<u64>) -> Vec<u64> {
+    let want: Map<Side, u64> = Map.new()
+    for k in 0..tris.len() {
+        let at = tris[k] * m.skin_per
+        want.insert(side_of(m.skin[at], m.skin[at + 1], m.skin[at + 2]).0, k)
+    }
+    let out: Vec<u64> = Vec.filled(tris.len(), 0)
+    for t in 0..m.elems.len() / m.per {
+        let e = m.elems[t * m.per..t * m.per + 4]
+        for (a, b, c) in [(0u64, 1u64, 2u64), (0u64, 1u64, 3u64), (1u64, 2u64, 3u64), (0u64, 2u64, 3u64)] { if want.lookup(side_of(e[a], e[b], e[c]).0) is .Some(k) { out[k] = t } }
+    }
+    out
+}
+
+/// The shares in a tetrahedron of a place on its side, given by its shares in the skin triangle.
+priv fn shares_behind(m: ElementMesh, t: u64, tri: u64, at: [f64; 3]) -> [f64; 4] {
+    let out: [f64; 4] = [0.0; 4]
+    for i in 0u64..4 { for j in 0u64..3 { if m.elems[t * m.per + i] == m.skin[tri * m.skin_per + j] { out[i] = at[j] } } }
+    out
+}
+
+/// The shares of any place in a tetrahedron, also of one a little outside: some of them are then below 0.
+priv fn shares_at(m: ElementMesh, t: u64, p: bw.solid.V3) -> [f64; 4] {
+    let at: [f64; 4] = [0.25, 0.25, 0.25, 0.25]
+    let size = m.nodes[m.elems[t * m.per]].sub(m.nodes[m.elems[t * m.per + 1]]).length()
+    for _ in 0..20 {
+        let off = p.sub(place_of(m, t, node_weights(m.per == 10, at)))
+        if off.length() <= 1e-14 * size { break }
+        let s = element_slopes(m, t, at)
+        for i in 0u64..4 { at[i] += s.of[i].dot(off) }
+    }
+    at
+}
+
+/// How stiff a tetrahedron is behind its side `tri`: the most that the stress there can weigh against the work done in it, for a
+/// displacement that varies as a square (Warburton and Hesthaven's bound).
+priv fn stiff_behind(m: ElementMesh, x: Mix, t: u64, tri: u64) -> f64 {
+    let c = corners_of(m, tri)
+    let area = c[1].sub(c[0]).cross(c[2].sub(c[0])).length() * 0.5
+    let (lambda, mu) = x.lames[part_of(x, t)]
+    (3.0 * lambda + 2.0 * mu) * 8.0 / 3.0 * area / element_slopes(m, t, MIDDLE).volume
+}
+
+/// Enough for tetrahedra with two sides on the bond, and twice that.
+const HOLD_FAST: f64 = 8.0
+
+/// Every pair of tetrahedra that a bond joins.
+priv fn seams_of(m: ElementMesh, x: Mix, b: Bond, index: u64) -> Vec<Seam> fails { StressError } {
+    if !(b.reach >= 0.0) || !b.reach.is_finite() { fail StressError.BadLoad { message: "the bond between '${b.a}' and '${b.b}' has no proper reach" } }
+    if b.a == b.b { fail StressError.BadLoad { message: "the bond between '${b.a}' and '${b.b}' needs a face of each solid, under two names" } }
+    let (ones, twos) = (skin_of(m, b.a)?, skin_of(m, b.b)?)
+    let (behind_one, behind_two) = (tets_behind(m, ones), tets_behind(m, twos))
+    let cells = cells_of(m, twos, b.reach)
+    let out: Vec<Seam> = []
+    for i in 0..ones.len() {
+        let c = corners_of(m, ones[i])
+        let six = six_of(m, ones[i])
+        let n = c[1].sub(c[0]).cross(c[2].sub(c[0]))
+        let covered: f64 = 0.0
+        for k in near_in(cells, c) {
+            let other = corners_of(m, twos[k])
+            if part_of(x, behind_one[i]) == part_of(x, behind_two[k]) || n.unit().dot(other[1].sub(other[0]).cross(other[2].sub(other[0])).unit()) > -0.5 { continue }
+            // The other triangle, turned round, in shares of this one.
+            let shadow: [[f64; 2]; 3] = [[0.0; 2]; 3]
+            for j in 0u64..3 {
+                let q = other[2 - j].sub(c[0])
+                shadow[j] = [q.cross(c[2].sub(c[0])).dot(n) / n.dot(n), c[1].sub(c[0]).cross(q).dot(n) / n.dot(n)]
+            }
+            let piece = shared_piece(shadow)
+            if piece.len() < 3 { continue }
+            let (one, two) = (stiff_behind(m, x, behind_one[i], ones[i]), stiff_behind(m, x, behind_two[k], twos[k]))
+            let seam = Seam { bond: index, a: behind_one[i], b: behind_two[k], lean: two / (one + two), stiff: HOLD_FAST * one * two / (one + two), stitches: [] }
+            // How deep a place lies in the second solid: the share of the corner across from its side, times the height.
+            let height = 3.0 * element_slopes(m, behind_two[k], MIDDLE).volume / (other[1].sub(other[0]).cross(other[2].sub(other[0])).length() * 0.5)
+            let is_near = true
+            for j in 1..piece.len() - 1 {
+                let (p, q, r) = (piece[0], piece[j], piece[j + 1])
+                let size = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+                if !(size > 1e-14) { continue }
+                for (at, part) in bw.tet.TRIANGLE_SAMPLES {
+                    let (s, t) = (at[0] * p[0] + at[1] * q[0] + at[2] * r[0], at[0] * p[1] + at[1] * q[1] + at[2] * r[1])
+                    let here: [f64; 3] = [1.0 - s - t, s, t]
+                    let at_b = shares_at(m, behind_two[k], place_in(six, here))
+                    for v in 0u64..4 {
+                        let node = m.elems[behind_two[k] * m.per + v]
+                        let side = twos[k] * m.skin_per
+                        if node != m.skin[side] && node != m.skin[side + 1] && node != m.skin[side + 2] && !((at_b[v] * height).abs() <= b.reach) { is_near = false }
+                    }
+                    let square = bw.tet.tangent_normal(six, here)
+                    seam.stitches.push(Stitch { at_a: shares_behind(m, behind_one[i], ones[i], here), at_b, normal: square.unit(), area: square.length() * 0.5 * part * size })
+                }
+                covered += size
+            }
+            if is_near && !seam.stitches.is_empty() { out.push(seam) } else if !is_near { covered -= piece_size(piece) }
+        }
+        if covered > 1.0 + 1e-6 { fail StressError.BadLoad { message: "the bond between '${b.a}' and '${b.b}' finds two layers of '${b.b}' within its reach" } }
+    }
+    if out.is_empty() { fail StressError.BadLoad { message: "'${b.a}' and '${b.b}' do not lie on each other within ${b.reach} mm, or belong to one solid, so there is nothing to bond" } }
+    out
+}
+
+priv fn piece_size(p: Vec<[f64; 2]>) -> f64 {
+    let sum: f64 = 0.0
+    for j in 1..p.len() - 1 { sum += (p[j][0] - p[0][0]) * (p[j + 1][1] - p[0][1]) - (p[j][1] - p[0][1]) * (p[j + 1][0] - p[0][0]) }
+    sum
+}
+
+/// What a triangle, counter-clockwise, has in common with the one from (0, 0) to (1, 0) and (0, 1).
+priv fn shared_piece(t: [[f64; 2]; 3]) -> Vec<[f64; 2]> {
+    let left: Vec<[f64; 2]> = [t[0], t[1], t[2]]
+    for side in 0u64..3 {
+        let next: Vec<[f64; 2]> = []
+        for i in 0..left.len() {
+            let (p, q) = (left[i], left[(i + 1) % left.len()])
+            let (at_p, at_q) = (inside_by(side, p), inside_by(side, q))
+            if at_p >= 0.0 { next.push(p) }
+            if (at_p >= 0.0) == (at_q >= 0.0) { continue }
+            let s = at_p / (at_p - at_q)
+            next.push([p[0] + (q[0] - p[0]) * s, p[1] + (q[1] - p[1]) * s])
+        }
+        left = next
+        if left.len() < 3 { return [] }
+    }
+    left
+}
+
+priv fn inside_by(side: u64, p: [f64; 2]) -> f64 { if side == 0 { p[0] } else if side == 1 { p[1] } else { 1.0 - p[0] - p[1] } }
+
+/// Bonded pieces hold each other, so they count as one.
+priv fn join_pieces(mut m: ElementMesh, seams: Vec<Seam>) -> () {
+    let parent: Vec<u64> = [k for k in 0..m.pieces]
+    for s in seams {
+        let (p, q) = (root_of(mut parent, m.piece[m.elems[s.a * m.per]]), root_of(mut parent, m.piece[m.elems[s.b * m.per]]))
+        parent[bw.solid.most(p, q)] = bw.solid.least(p, q)
+    }
+    let (number, count): (Vec<u64>, u64) = (Vec.filled(m.pieces, 0), 0)
+    for k in 0..m.pieces {
+        let root = root_of(mut parent, k)
+        if root == k {
+            number[k] = count
+            count += 1
+        } else { number[k] = number[root] }
+    }
+    for p in mut m.piece { p = number[p] }
+    m.pieces = count
+}
+
+/// Puts the solids of a study into one mesh, and says at which tetrahedron each of them ends.
+priv fn gathered(mesh: bw.tet.TetMesh, joined: Vec<JoinedPart>) -> (bw.tet.TetMesh, Vec<u64>) {
+    let out = mesh.clone()
+    let ends: Vec<u64> = [mesh.tets.len()]
+    for j in joined {
+        let (n, f) = (out.nodes.len(), out.faces.len())
+        for p in j.mesh.nodes { out.nodes.push(p) }
+        for t in j.mesh.tets { out.tets.push(bw.tet.Tet { a: t.a + n, b: t.b + n, c: t.c + n, d: t.d + n }) }
+        for s in j.mesh.skin { out.skin.push(bw.tet.Skin { a: s.a + n, b: s.b + n, c: s.c + n, face: s.face + f }) }
+        for name in j.mesh.faces { out.faces.push(name.clone()) }
+        for e in j.mesh.middles { out.middles.push(bw.tet.Middle { a: e.a + n, b: e.b + n, place: e.place }) }
+        ends.push(out.tets.len())
+    }
+    (out, ends)
+}

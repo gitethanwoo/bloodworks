@@ -1,0 +1,97 @@
+/// Supports against formulas, what they are said to carry, and what they still allow.
+namespace bw.fea
+
+priv fn study_of(move supports: Vec<Support>, move loads: Vec<Load>) -> StressStudy { StressStudy { material: metal(), supports, loads } }
+
+test "a block on something soft sinks by its load over the stiffness" {
+    // 1200 N on 20 x 30 mm: 2 MPa on 50 MPa per mm.
+    let mesh = uneven_block(bw.solid.v3(20.0, 30.0, 5.0), (3, 4, 2))
+    let r = solve_stress(mesh, StressStudy { material: Material { poisson_ratio: 0.0, ..metal() }, supports: [.Soft { face: "base", press: 50.0, shear: 5.0 }], loads: [.Pressure { face: "top", mpa: 2.0 }] })?
+    for i in 0..r.nodes.len() { assert r.moved[i].add(Z.scale(0.04 + 2.0 / 210000.0 * r.nodes[i].z)).length() < 1e-11 }
+    let g = r.grips[0].clone()
+    assert g.force.sub(Z.scale(1200.0)).length() < 1e-7 && g.torque.length() < 1e-6 && off(g.area_mm2, 600.0) < 1e-12
+    // Pushed sideways at the base, the other stiffness holds it: 0.1 mm.
+    let side = solve_stress(mesh, study_of([.Soft { face: "base", press: 50.0, shear: 5.0 }], [.Force { face: "base", total: X.scale(300.0) }]))?
+    for i in 0..r.nodes.len() { assert (side.moved[i].x - 0.1).abs() < 0.001 || side.nodes[i].z > 0.0 }
+    assert side.grips[0].force.add(X.scale(300.0)).length() < 1e-7 && side.grips[0].torque.length() < 1e-6
+}
+
+test "a long beam on soft ground sags under a load in its middle as Winkler says" {
+    // 10 x 10 mm, half of 400 mm, on 20 MPa per mm: P / 2 L k with L^4 = 4 E I / k. Shear adds to
+    // it, which makes it P (1 / sqrt k + a / sqrt EI) / 2 sqrt(k a + 2 sqrt(k EI)) with a = EI over the stiffness against shear.
+    let (k, bend): (f64, f64) = (20.0 * 10.0, 210000.0 * 10000.0 / 12.0)
+    let a = bend / (5.0 / 6.0 * 100.0 * 210000.0 / 2.6)
+    let r = solve_stress(bw.tet.TetMesh.block(bw.solid.v3(200.0, 10.0, 10.0), (40, 2, 2)), study_of(
+        [.Along { face: "left", direction: X }, .Along { face: "front", direction: Y }, .Soft { face: "base", press: 20.0, shear: 0.0 }]
+        [.Force { face: "left", total: Z.scale(-500.0) }]
+    ))?
+    let want = 1000.0 * (1.0 / k.sqrt() + a / bend.sqrt()) / (2.0 * (k * a + 2.0 * (k * bend).sqrt()).sqrt())
+    assert off(want, 1000.0 / (2.0 * k) * (k / (4.0 * bend)).pow(0.25)) < 0.03
+    assert off(r.moved[node_at(r, bw.solid.v3(0.0, 5.0, 5.0))].z, -want) < 0.001
+    assert r.grips[2].force.sub(Z.scale(500.0)).length() < 1e-6
+    assert r.load.add(r.reaction).length() < 1e-6
+}
+
+test "a guide lets a block slide and a hinge lets a ring turn, and each says what it holds" {
+    let mesh = bw.tet.TetMesh.block(bw.solid.v3(20.0, 10.0, 10.0), (4, 2, 2))
+    let slides = solve_stress(mesh, study_of([.Slide { face: "base", direction: X }, .Along { face: "right", direction: X }], [.Force { face: "left", total: bw.solid.v3(2100.0, 0.0, -400.0) }]))?
+    // The guide takes what presses on it and nothing along itself; the stop takes the rest.
+    assert slides.grips[0].force.sub(Z.scale(400.0)).length() < 1e-7
+    assert slides.grips[1].force.add(X.scale(2100.0)).length() < 1e-7
+    assert refusal(mesh, [.Slide { face: "base", direction: X }]) == "loose: the part can still slide along x"
+    // A ring on a pin, pulled round at the outside and stopped there.
+    let ring = bw.solid.Solid.cylinder(radius: 12.0, height: 5.0, name: "ring")?.cut(bw.solid.Solid.cylinder(radius: 6.0, height: 20.0, centred: true, name: "bore")?)?
+    let m = bw.tet.TetMesh.fill(ring, size: 5.0, turn: 20.0)?
+    let pin: Support = .Hinge { face: "bore side", at: bw.solid.v3(0.0, 0.0, 50.0), axis: Z }
+    let loads: Vec<Load> = [.Torque { face: "ring top", total: Z.scale(1000.0) }]
+    let free = match try solve_stress(m, study_of([pin.clone()], loads.clone())) { .Ok(_) => "none", .Err(e) => "$e" }
+    assert free == "the part can still turn about z"
+    let sliding: Support = .Hinge { face: "bore side", at: bw.solid.ORIGIN, axis: Z, slides: true }
+    let freer = match try solve_stress(m, study_of([sliding], loads.clone())) { .Ok(_) => "none", .Err(e) => "$e" }
+    let flat: Support = .Hinge { face: "bore side", at: bw.solid.v3(1.5, 0.0, 0.0), axis: Z }
+    let wrong = match try solve_stress(m, study_of([flat], loads.clone())) { .Ok(_) => "none", .Err(e) => "$e" }
+    assert freer == "the part can still slide along z, turn about z"
+    assert wrong == "'bore side' is not round about the axis that it is to turn about"
+    let r = solve_stress(m, study_of([pin, .Soft { face: "ring side", press: 0.0, shear: 100.0 }], loads))?
+    // The pin gives no torque about its axis: the other support has it all.
+    assert r.grips[0].torque.z.abs() < 1e-7
+    assert (r.grips[1].torque.z + 1000.0).abs() < 1e-6
+    assert r.grips[0].force.add(r.grips[1].force).length() < 1e-7
+}
+
+test "a clamp on part of a face holds there, and a soft one makes no peak that grows" {
+    // The end of a strip in a clamp, pushed down at the other end.
+    let there: Spot = .Box { centre: bw.solid.v3(0.0, 0.0, 6.0), size: bw.solid.v3(20.0, 20.0, 2.0) }
+    let loads: Vec<Load> = [.Force { face: "right", total: Z.scale(-50.0) }]
+    provide { std.tasks.PoolTasks } {
+        let (last_hard, last_soft, last_step) = (0.0f64, 0.0f64, 1.0f64)
+        for n in [1u64, 2u64, 4u64] {
+            let mesh = bw.tet.TetMesh.block(bw.solid.v3(40.0, 2.0, 6.0), (20 * n, 1, 3 * n))
+            let hard = solve_stress_parallel(mesh, study_of([.Fixed { face: "top", within: .Some(there.clone()) }], loads.clone()))?
+            let soft = solve_stress_parallel(mesh, study_of([.Soft { face: "top", press: 20000.0, shear: 8000.0, within: .Some(there.clone()) }], loads.clone()))?
+            for g in [hard.grips[0].clone(), soft.grips[0].clone()] {
+                assert g.force.sub(Z.scale(50.0)).length() < 1e-6 && g.torque.add(Y.scale(1750.0)).length() < 1e-5
+                assert off(g.area_mm2, 20.0) < 1e-12
+            }
+            assert why(hard.suspect).starts_with("at the edge of the support on \"top\"") && soft.suspect is .None
+            let step = soft.most_stressed.value - last_soft
+            if n > 1 {
+                assert hard.most_stressed.value > 1.35 * last_hard
+                assert step < 0.11 * last_soft && step < last_step
+            }
+            last_hard = hard.most_stressed.value
+            last_soft = soft.most_stressed.value
+            last_step = if n > 1 { step } else { 1e9 }
+        }
+    }
+}
+
+test "a support on part of a face that has no node, and a spring that pushes back, are refused" {
+    let mesh = small_block()
+    let small: Spot = .Circle { centre: bw.solid.v3(0.7, 0.9, 0.0), axis: Z, radius: 0.3 }
+    assert refusal(mesh, [.Fixed { face: "base", within: .Some(small.clone()) }]) == "load: no node of the mesh lies in the part of 'base' that is to be held: check its place, or make the mesh finer there"
+    assert refusal(mesh, [.Soft { face: "base", press: -1.0, shear: 2.0 }]) == "load: the soft support on 'base' needs a stiffness, and none below 0"
+    assert refusal(mesh, [.Soft { face: "base", press: 0.0, shear: 2.0 }]) == "loose: the part can still slide along z, turn about x, turn about y"
+    // Springs need no node: they hold on the area itself.
+    assert refusal(mesh, [.Soft { face: "base", press: 1000.0, shear: 200.0, within: .Some(small) }]) == "none"
+}

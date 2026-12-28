@@ -28,6 +28,7 @@
 - `Palette` — The colours of the parts in a drawing
 - `Handle` — A hole in one closed surface; `Health.holes` adds them up without the voids
 - `Figure` — Points, lines, circles and arcs with constraints, solved to its true shape
+- `Drift` — How far the points of a part can move in a small step, for proofs between positions
 - `Pose` — A turn, then a shift, of a part
 - `Assembly` — Parts held together by mates
 - `FreedomReport` — What can still move, and which constraints add nothing
@@ -81,6 +82,12 @@
 - `Eigen` — Eigenvalues and eigenvectors of a small symmetric matrix
 - `TopologyReport` — Corners, edges and faces of a `Brep`, and whether they close up; belongs to `bw`
 - `CantileverFemResult` — Multi-element Euler-Bernoulli FEM result cross-checked against Roark's beam theory
+- `Bond` — Two faces of different solids that hold together in a stress study
+- `ClearStress` — Largest stress away from supports, joints and load edges
+- `Grip` — Force and torque that one support carries
+- `JointForce` — What one `Bond` carries
+- `Spot` — Part of a face, for a load or support: circle, ring or box
+- `Suspect` — Why a peak stress cannot be trusted
 
 ## Closed Suffixes & Style Laws
 - **`Spec`** — Input geometry/design definition (`LBracketSpec`)

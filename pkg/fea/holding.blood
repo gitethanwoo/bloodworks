@@ -1,0 +1,121 @@
+/// The supports of a study, put on the nodes of the mesh.
+namespace bw.fea
+
+/// A face held by springs: each covered skin triangle with the places to add up over.
+priv struct Cushion { support: u64, tri: u64, press: f64, shear: f64, dabs: Vec<Dab> }
+
+/// What one support covers, for telling afterwards what it carries and where its edge is.
+priv struct Held { face: str, cover: Cover, area: f64, middle: bw.solid.V3, way: Hold }
+
+@derive(Copy, Eq)
+priv enum Hold {
+    /// Only square to a flat face: a rest, or the cut of a symmetric part.
+    Rest
+    /// Rigidly, and not only that way.
+    Rigid
+    Springs
+}
+
+priv fn put_support(m: ElementMesh, s: Support, index: u64, mut h: Holds, mut cushions: Vec<Cushion>) -> Held fails { StressError } {
+    h.now = index.to_u32()
+    match s {
+        .Fixed { face, within } => {
+            for i in nodes_in(m, face, within)? { hold_all(mut h, i, bw.solid.ORIGIN) }
+            held_of(m, face, within, .Rigid)?
+        }
+        .Along { face, direction, within } => {
+            let size = direction.length()
+            if !(size > 0.0) || !size.is_finite() { fail StressError.BadLoad { message: "the support on '$face' has no direction" } }
+            let way = direction.scale(1.0 / size)
+            for i in nodes_in(m, face, within)? { hold(mut h, i, way, 0.0) }
+            let is_square = within is .None && (for i in skin_of(m, face)? { if !(facet_of(m, i).normal().dot(way).abs() > 1.0 - 1e-6) { break false } } else { true })
+            held_of(m, face, within, if is_square { Hold.Rest } else { Hold.Rigid })?
+        }
+        .Slide { face, direction, within } => {
+            let way = unit_of(direction, "the support on '$face'")?
+            let (one, two) = square_to(way)
+            for i in nodes_in(m, face, within)? {
+                hold(mut h, i, one, 0.0)
+                hold(mut h, i, two, 0.0)
+            }
+            held_of(m, face, within, .Rigid)?
+        }
+        .Hinge { face, at, axis, slides, within } => {
+            let way = unit_of(axis, "the axis of the support on '$face'")?
+            check_round(m, face, at, way)?
+            let (one, two) = square_to(way)
+            for i in nodes_in(m, face, within)? {
+                let q = m.nodes[i].sub(at)
+                let out = q.sub(way.scale(q.dot(way)))
+                if out.length() > 1e-9 * (1.0 + q.length()) { hold(mut h, i, out.unit(), 0.0) } else {
+                    hold(mut h, i, one, 0.0)
+                    hold(mut h, i, two, 0.0)
+                }
+                if !slides { hold(mut h, i, way, 0.0) }
+            }
+            held_of(m, face, within, .Rigid)?
+        }
+        .Soft { face, press, shear, within } => {
+            if !(press >= 0.0 && shear >= 0.0 && press + shear > 0.0) || !(press + shear).is_finite() { fail StressError.BadLoad { message: "the soft support on '$face' needs a stiffness, and none below 0" } }
+            let out = held_of(m, face, within, .Springs)?
+            for k in 0..out.cover.tris.len() { cushions.push(Cushion { support: index, tri: out.cover.tris[k], press, shear, dabs: out.cover.dabs[k].clone() }) }
+            out
+        }
+    }
+}
+
+priv fn held_of(m: ElementMesh, face: str, within: Option<Spot>, way: Hold) -> Held fails { StressError } {
+    let cover = cover_of(m, face, within)?
+    let (area, middle) = middle_of(m, cover)
+    Held { face: face.clone(), cover, area, middle, way }
+}
+
+/// The nodes of a face, or those of them that lie in a part of it.
+priv fn nodes_in(m: ElementMesh, face: str, within: Option<Spot>) -> Vec<u64> fails { StressError } {
+    let all = nodes_on(m, face)?
+    let .Some(spot) = within else { return all }
+    let walls = walls_of(spot, face)?
+    // A node on the outline counts as inside, whichever way it was rounded.
+    let out = [i for i in all if !walls.any({ w => depth_in(w, m.nodes[i]) < -1e-9 })]
+    if out.is_empty() { fail StressError.BadLoad { message: "no node of the mesh lies in the part of '$face' that is to be held: check its place, or make the mesh finer there" } }
+    out
+}
+
+/// Two directions square to a unit vector and to each other.
+priv fn square_to(way: bw.solid.V3) -> (bw.solid.V3, bw.solid.V3) {
+    let one = way.cross(if way.x.abs() < 0.6 { bw.solid.V3.X } else { bw.solid.V3.Y }).unit()
+    (one, way.cross(one))
+}
+
+/// A face can turn in its place only if turning does not lift it off itself. Flats on a round face lie askew by a few degrees.
+priv fn check_round(m: ElementMesh, face: str, at: bw.solid.V3, way: bw.solid.V3) -> () fails { StressError } {
+    for i in skin_of(m, face)? {
+        let six = six_of(m, i)
+        let third: f64 = 1.0 / 3.0
+        let place = place_in(six, [third, third, third])
+        let turn = way.cross(place.sub(at))
+        if turn.length() < 1e-9 * (1.0 + place.sub(at).length()) { continue }
+        let n = bw.tet.tangent_normal(six, [third, third, third]).unit()
+        if turn.unit().dot(n).abs() > 0.2 { fail StressError.BadLoad { message: "'$face' is not round about the axis that it is to turn about" } }
+    }
+}
+
+/// Where springs hold, for judging whether the part can still move.
+priv fn leans_of(m: ElementMesh, cushions: Vec<Cushion>) -> Vec<Lean> {
+    let out: Vec<Lean> = []
+    for c in cushions {
+        let six = six_of(m, c.tri)
+        let piece = m.piece[m.skin[c.tri * m.skin_per]]
+        for d in c.dabs {
+            let n = bw.tet.tangent_normal(six, d.at).unit()
+            let at = place_in(six, d.at)
+            let (one, two) = square_to(n)
+            if c.press > 0.0 { out.push(Lean { piece, at, way: n }) }
+            if c.shear > 0.0 {
+                out.push(Lean { piece, at, way: one })
+                out.push(Lean { piece, at, way: two })
+            }
+        }
+    }
+    out
+}

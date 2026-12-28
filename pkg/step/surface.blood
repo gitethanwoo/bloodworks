@@ -32,6 +32,14 @@ pub fn reading(s: bw.solid.Surface, p: bw.solid.V3) -> Reading {
     }
 }
 
+/// The same to a hundredth of what counts as a touch, in less time. `last` is where on a patch the place before was, for one close by.
+fn glance(s: bw.solid.Surface, p: bw.solid.V3, mut last: Option<(f64, f64)>, enough: f64 = std.f64.INFINITY) -> Reading {
+    let .Some(patch) = s.patch else { return reading(s, p) }
+    let (out, at) = read_from(patch, p, last ?? nearest_joint(patch, p), enough, 1e-8)
+    last = if out.off.is_finite() { .Some(at) } else { .None }
+    out
+}
+
 /// Height along an axis, distance from it, and the direction straight out from it. The axis has length 1.
 fn about(origin: bw.solid.V3, axis: bw.solid.V3, p: bw.solid.V3) -> (f64, f64, bw.solid.V3) {
     let q = p.sub(origin)
@@ -49,14 +57,25 @@ fn sideways(axis: bw.solid.V3) -> bw.solid.V3 {
     first.sub(w.scale(first.dot(w))).unit()
 }
 
-/// Finds the nearest place on a patch: from the nearest joint of its pieces, downhill.
-fn read_patch(s: bw.solid.Patch, p: bw.solid.V3) -> Reading {
-    let (u, v) = nearest_joint(s, p)
+/// Finds the nearest place on a patch: from the nearest joint of its pieces, downhill. It stops where it is clear that this is further away
+/// than `enough`, or where a step along the patch is shorter than `fine`.
+fn read_patch(s: bw.solid.Patch, p: bw.solid.V3, enough: f64 = std.f64.INFINITY, fine: f64 = 1e-13) -> Reading { read_from(s, p, nearest_joint(s, p), enough, fine).0 }
+
+/// The same from a place where it is known to be near, and where on the patch it is then.
+fn read_from(s: bw.solid.Patch, p: bw.solid.V3, start: (f64, f64), enough: f64, fine: f64) -> (Reading, (f64, f64)) {
+    let (u, v) = start
     let (lo_u, hi_u) = past_ends(s.us)
     let (lo_v, hi_v) = past_ends(s.vs)
     let (round_u, round_v) = is_closed(s)
-    for _ in 0..60 {
-        let at = s.at(u, v)
+    // The last places it was at, and how many steps are left.
+    let past: [(f64, f64); 4] = [(u, v), (u, v), (u, v), (u, v)]
+    let left: u64 = 60
+    // Who does not need the last digits gets the sums in a quicker order, and is spared the last place, which is no different.
+    let rough = fine > 1e-10
+    let at = bw.solid.PatchSpot { p: bw.solid.ORIGIN, du: bw.solid.ORIGIN, dv: bw.solid.ORIGIN }
+    while left > 0 {
+        left -= 1
+        at = if rough { rough_at(s, u, v) } else { patch_at(s, u, v) }
         let gap = p.sub(at.p)
         let uu = at.du.dot(at.du)
         let vv = at.dv.dot(at.dv)
@@ -72,18 +91,79 @@ fn read_patch(s: bw.solid.Patch, p: bw.solid.V3) -> Reading {
         // A patch that closes goes on from its other end.
         u = if round_u { wrapped(s.us, next_u) } else { next_u.clamp(lo_u, hi_u) }
         v = if round_v { wrapped(s.vs, next_v) } else { next_v.clamp(lo_v, hi_v) }
-        if moved < 1e-13 { break }
+        if moved < fine { break }
+        // Each step is shorter than the last one, so all others together do not get much further than this one.
+        if gap.length() - 4.0 * moved > enough { return (Reading { off: std.f64.INFINITY, way: gap }, (u, v)) }
+        // Rounding may keep it going round in a circle. Then it is known where that ends.
+        let round = for k in 1..5 { let q = past[(left + k) % 4]; if q.0 == u && q.1 == v { break k } } else { 0 }
+        if round > 0 {
+            left = left % round
+            if left == 0 { break }
+        }
+        past[left % 4] = (u, v)
     }
-    let at = s.at(u, v)
+    if !rough || left == 0 { at = patch_at(s, u, v) }
     let way = at.du.cross(at.dv)
     if way.length() <= 1e-6 * at.dv.length() * at.dv.length() {
         // At a pole: look a little further in.
         let middle = (s.vs[0] + s.vs[s.vs.len() - 1]) * 0.5
-        let near = s.at(u, v + (middle - v) * 1e-3)
+        let near = patch_at(s, u, v + (middle - v) * 1e-3)
         way = near.du.cross(near.dv)
     }
     way = way.unit()
-    Reading { off: p.sub(at.p).dot(way), way }
+    (Reading { off: p.sub(at.p).dot(way), way }, (u, v))
+}
+
+/// `Patch.at`, sum by sum, for one who asks very often.
+fn patch_at(s: bw.solid.Patch, u: f64, v: f64) -> bw.solid.PatchSpot {
+    let (i, j) = (piece_of(s.us, u), piece_of(s.vs, v))
+    let (wide, long) = (s.us[i + 1] - s.us[i], s.vs[j + 1] - s.vs[j])
+    let (a, da) = weights((u - s.us[i]) / wide)
+    let (b, db) = weights((v - s.vs[j]) / long)
+    let row = s.row()
+    let out = bw.solid.PatchSpot { p: bw.solid.ORIGIN, du: bw.solid.ORIGIN, dv: bw.solid.ORIGIN }
+    for m in 0..4 {
+        let first = (3 * i + m) * row + 3 * j
+        for n in 0..4 {
+            let c = s.net[first + n]
+            out.p = out.p.add(c.scale(a[m] * b[n]))
+            out.du = out.du.add(c.scale(da[m] * b[n] / wide))
+            out.dv = out.dv.add(c.scale(a[m] * db[n] / long))
+        }
+    }
+    out
+}
+
+/// The same but for the last digits, in half the time: first along the rows, then across them.
+fn rough_at(s: bw.solid.Patch, u: f64, v: f64) -> bw.solid.PatchSpot {
+    let (i, j) = (piece_of(s.us, u), piece_of(s.vs, v))
+    let (wide, long) = (s.us[i + 1] - s.us[i], s.vs[j + 1] - s.vs[j])
+    let (a, da) = weights((u - s.us[i]) / wide)
+    let (b, db) = weights((v - s.vs[j]) / long)
+    let row = s.row()
+    let out = bw.solid.PatchSpot { p: bw.solid.ORIGIN, du: bw.solid.ORIGIN, dv: bw.solid.ORIGIN }
+    for m in 0..4 {
+        let first = (3 * i + m) * row + 3 * j
+        let (c, d, e, f) = (s.net[first], s.net[first + 1], s.net[first + 2], s.net[first + 3])
+        let p = c.scale(b[0]).add(d.scale(b[1])).add(e.scale(b[2])).add(f.scale(b[3]))
+        let q = c.scale(db[0]).add(d.scale(db[1])).add(e.scale(db[2])).add(f.scale(db[3]))
+        out.p = out.p.add(p.scale(a[m]))
+        out.du = out.du.add(p.scale(da[m] / wide))
+        out.dv = out.dv.add(q.scale(a[m] / long))
+    }
+    out
+}
+
+fn piece_of(at: Vec<f64>, x: f64) -> u64 {
+    let k: u64 = 0
+    while k + 2 < at.len() && x >= at[k + 1] { k += 1 }
+    k
+}
+
+/// The four weights of a cubic piece at fraction `f`, and how they change.
+fn weights(f: f64) -> ([f64; 4], [f64; 4]) {
+    let g = 1.0 - f
+    ([g * g * g, 3.0 * g * g * f, 3.0 * g * f * f, f * f * f], [-3.0 * g * g, 3.0 * g * (g - 2.0 * f), 3.0 * f * (2.0 * g - f), 3.0 * f * f])
 }
 
 fn wrapped(at: Vec<f64>, x: f64) -> f64 { at[0] + (x - at[0]).rem_euclid(at[at.len() - 1] - at[0]) }
@@ -92,21 +172,24 @@ fn wrapped(at: Vec<f64>, x: f64) -> f64 { at[0] + (x - at[0]).rem_euclid(at[at.l
 fn is_closed(s: bw.solid.Patch) -> (bool, bool) {
     let row = s.row()
     let last = s.net.len() - row
-    let round_u = true
-    for j in 0..row { if s.net[j].sub(s.net[last + j]).length() > 1e-9 { round_u = false } }
-    let round_v = true
-    for i in 0..s.net.len() / row { if s.net[i * row].sub(s.net[(i + 1) * row - 1]).length() > 1e-9 { round_v = false } }
+    let round_u = for j in 0..row { if s.net[j].sub(s.net[last + j]).length() > 1e-9 { break false } } else { true }
+    let round_v = for i in 0..s.net.len() / row { if s.net[i * row].sub(s.net[(i + 1) * row - 1]).length() > 1e-9 { break false } } else { true }
     (round_u, round_v)
 }
 
 fn nearest_joint(s: bw.solid.Patch, p: bw.solid.V3) -> (f64, f64) {
-    let best: f64 = 1e300
+    let (best, least) = (1e300f64, 1e300f64)
     let out: (f64, f64) = (s.us[0], s.vs[0])
+    let row = s.row()
     for i in 0..s.us.len() {
         for j in 0..s.vs.len() {
-            let d = s.net[3 * i * s.row() + 3 * j].sub(p).length()
-            if d < best {
-                best = d
+            let gap = s.net[3 * i * row + 3 * j].sub(p)
+            let far = gap.dot(gap)
+            if far >= least { continue }
+            least = far
+            // Of two that only their squares tell apart, the first one counts.
+            if far.sqrt() < best {
+                best = far.sqrt()
                 out = (s.us[i], s.vs[j])
             }
         }

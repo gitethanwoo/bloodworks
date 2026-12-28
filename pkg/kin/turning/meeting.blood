@@ -1,0 +1,140 @@
+/// How two parts of a mechanism with parallel axes move against each other, and what follows from that alone, without steps.
+///
+/// Two that do not move against each other are measured once. For all others there is the space they sweep: seen from an axis that is fixed in
+/// one part, every piece of that part has a range of heights and distances from the axis that never changes. A piece of the other part keeps
+/// its heights, and its distances stay in a range too, because its own axis goes round at a known distance. Two points are never nearer to
+/// each other than their heights and distances are. So ranges that keep apart prove a gap for all angles at once.
+namespace bw.kin
+
+/// Seen from the first part, as it stands at the start of the way, in mm. The axis of the second goes round `centre` on the `arms`, each
+/// with how fast it turns and how it lies at the start, and the second part turns about its axis by `spin`.
+priv struct Meeting { along: bw.solid.V3, spin: f64, centre: bw.solid.V3, arms: Vec<(f64, bw.solid.V3)>, axis: bw.solid.V3, from: (Pose, Pose) }
+
+/// None when the motion is not known in closed form.
+priv fn meeting_of(t: Track, a: Assembly, one: u64, two: u64) -> Option<Meeting> {
+    let x = t.knots[0].x
+    let from = (pose_in(t, a, x, one), pose_in(t, a, x, two))
+    let still = Meeting { along: bw.solid.V3.Z, spin: 0.0, centre: bw.solid.ORIGIN, arms: [], axis: bw.solid.ORIGIN, from }
+    if t.s.slots[one].is_none() && t.s.slots[two].is_none() { return .Some(still) }
+    let .Some(w) = t.wheels else { return .None }
+    let (own, other) = (w.each[one].rate, w.each[two].rate)
+    let (p, q) = (w.each[one].axis, w.each[two].axis)
+    let (arms, rest) = wheels_between(w, t.s, one, p, two, q)
+    arms.push(Arm { on: 0, rate: 0.0, way: rest })
+    let out = still
+    out.along = w.along
+    out.spin = if same_rate(own, other) { 0.0 } else { other - own }
+    out.axis = q.scale(t.s.size)
+    let centre = p
+    for arm in arms {
+        if same_rate(arm.rate, own) { centre = centre.add(arm.way) } else if arm.way.length() > SAME { out.arms.push((arm.rate - own, arm.way.scale(t.s.size))) }
+    }
+    out.centre = centre.scale(t.s.size)
+    .Some(out)
+}
+
+priv fn meets_still(m: Meeting) -> bool { m.spin == 0.0 && m.arms.is_empty() }
+
+/// The most that the way of a point bends which is `far` from the axis of the second part, in mm for the square of a unit of `Knot.at`.
+priv fn meets_bend(m: Meeting, far: f64) -> f64 {
+    let sum = m.spin * m.spin * far
+    for (rate, long) in m.arms { sum += rate * rate * long.length() }
+    sum
+}
+
+/// How far a point of the second part, in its own coordinates, is from its axis.
+priv fn meets_off(m: Meeting, v: bw.solid.V3) -> f64 { off_axis(m.from.1.point(v), m.axis, m.along).length() }
+
+/// Whether a slide that is fixed in the first part never changes for the second.
+priv fn meets_level(m: Meeting, f: Slide) -> bool {
+    let home = m.from.0
+    match f {
+        .Level { way } => home.direction(way).cross(m.along).length() < SAME
+        .Round { at, way } => m.arms.is_empty() && home.direction(way).cross(m.along).length() < SAME && off_axis(home.point(at), m.centre, m.along).length() < 1e-7
+    }
+}
+
+/// What a piece of surface keeps while it is turned: its distances from an axis and its heights, from and to.
+@derive(Copy)
+priv struct Ring { near: f64, far: f64, low: f64, high: f64 }
+
+/// The rings of all triangles, each once. They are up to `grain` larger than the triangles.
+priv fn rings_of(s: bw.solid.Solid, p: Pose, at: bw.solid.V3, along: bw.solid.V3, grain: f64) -> Vec<Ring> {
+    let u = across(along)
+    let v = along.cross(u)
+    let flat: Vec<bw.solid.V3> = []
+    for q in s.verts {
+        let w = p.point(q)
+        // The height is counted from the origin, as two parts have their axes at any height.
+        flat.push(bw.solid.v3(w.sub(at).dot(u), w.sub(at).dot(v), w.dot(along)))
+    }
+    let seen: Map<(i64, i64, i64, i64), bool> = []
+    let out: Vec<Ring> = []
+    let up = bw.solid.V3.Z
+    for t in s.tris {
+        let c: [bw.solid.V3; 3] = [flat[t.a], flat[t.b], flat[t.c]]
+        let level: Vec<bw.solid.V3> = [bw.solid.v3(o.x, o.y, 0.0) for o in c]
+        let far = level[0].length().max(level[1].length()).max(level[2].length())
+        let key = (
+            (flat_nearest(level, up) / grain).floor().to_i64(), (far / grain).ceil().to_i64(),
+            (c[0].z.min(c[1].z).min(c[2].z) / grain).floor().to_i64(), (c[0].z.max(c[1].z).max(c[2].z) / grain).ceil().to_i64(),
+        )
+        if seen.contains(key) { continue }
+        seen.insert(key, true)
+        out.push(Ring { near: key.0.to_f64() * grain, far: key.1.to_f64() * grain, low: key.2.to_f64() * grain, high: key.3.to_f64() * grain })
+    }
+    out
+}
+
+/// The least distance between two lists of rings about one axis, when the second list is carried round that axis at a distance of `least` to
+/// `most`. As soon as it is less than `enough` some value below that is given.
+priv fn rings_apart(a: Vec<Ring>, b: Vec<Ring>, least: f64, most: f64, enough: f64) -> f64 {
+    let best = std.f64.INFINITY
+    for r in b {
+        let near = (least - r.far).max(r.near - most).max(0.0)
+        let far = r.far + most
+        for q in a {
+            let wide = (near - q.far).max(q.near - far).max(0.0)
+            let high = (r.low - q.high).max(q.low - r.high).max(0.0)
+            let d = wide * wide + high * high
+            if d < best {
+                best = d
+                if best < enough * enough { return best.sqrt() }
+            }
+        }
+    }
+    best.sqrt()
+}
+
+/// A gap that the surfaces of the two parts keep at every angle, by the space they sweep, or 0. Whether one lies inside the other is not asked.
+/// More than `near` is not told apart.
+priv fn meets_apart(m: Meeting, one: bw.solid.Solid, two: bw.solid.Solid, near: f64, grain: f64) -> f64 {
+    let (long, sum) = (0.0f64, 0.0f64)
+    for (_, a) in m.arms {
+        long = long.max(a.length())
+        sum += a.length()
+    }
+    let least = (2.0 * long - sum).max(0.0)
+    // Seen from the first part, the axis of the second goes round `centre`. Seen from the second, `centre` goes round that axis, as far away.
+    let (rings, others) = (rings_of(one, m.from.0, m.centre, m.along, grain), rings_of(two, m.from.1, m.axis, m.along, grain))
+    let best = rings_apart(rings, others, least, sum, 0.0)
+    if sum > 0.0 && best < near { best = best.max(rings_apart(others, rings, least, sum, best)) }
+    best.min(near)
+}
+
+/// How far the second part can go, seen from the first, within `half` before and after the place `by` along the way.
+priv fn meets_drift(m: Meeting, by: f64, half: f64) -> bw.solid.Drift {
+    let (at, speed, bend) = (m.centre, bw.solid.ORIGIN, 0.0f64)
+    for (rate, long) in m.arms {
+        let arm = spun(long, m.along, rate * by)
+        at = at.add(arm)
+        speed = speed.add(m.along.cross(arm).scale(rate))
+        bend += rate * rate * long.length()
+    }
+    let home = m.from.0.inverse()
+    let (along, axis) = (home.direction(m.along), home.point(at))
+    let turn = along.scale(m.spin * half)
+    // What a steady speed leaves out is at most half the greatest bend, for the square of the time.
+    let square = 0.5 * half * half
+    bw.solid.Drift { by: home.direction(speed).scale(half).sub(turn.cross(axis)), turn, bend: bend * square, curl: m.spin * m.spin * square, at: axis, along }
+}

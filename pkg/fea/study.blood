@@ -1,0 +1,213 @@
+/// What the stress solver is asked, and what it answers.
+///
+///     let held = StressStudy { material: Material.pla(), supports: [.Fixed { face: "foot base" }], loads: [.Force { face: "arm top", total: v3(0.0, 0.0, -50.0) }] }
+///     let r = solve_stress(TetMesh.fill(hook, size: 3.0)?, held)?
+///
+/// Faces go by their names in `TetMesh.faces`; a name that several faces share means all of them. A load or support that covers only
+/// part of a face says so with `within`. Solids that are pressed, glued or moulded together are each filled on their own and given as
+/// `joined`, with a `Bond` for every pair of faces that hold together.
+namespace bw.fea
+
+/// A part of a face, so that nothing has to be cut into the solid for a washer or a line of contact. Its outline need not follow
+/// the edges of the mesh: loads are added up to the outline itself.
+pub enum Spot {
+    /// Nearer than `radius` to the line through `centre` along `axis`: what lies under the head of a screw.
+    Circle { centre: bw.solid.V3, axis: bw.solid.V3, radius: f64 }
+    /// Between two circles about that line: what lies under a washer. About the axis of a gear, a narrow one is a line of contact
+    /// on the flank of a tooth.
+    Ring { centre: bw.solid.V3, axis: bw.solid.V3, inner: f64, outer: f64 }
+    /// A box about `centre`, as long as `size.x` along `along`, `size.y` along `across`, and `size.z` square to both.
+    Box { centre: bw.solid.V3, size: bw.solid.V3, along: bw.solid.V3 = bw.solid.V3.X, across: bw.solid.V3 = bw.solid.V3.Y }
+}
+
+/// What holds the part. All of them hold against pulling as well as against pushing: none lets go.
+/// With `within`, those nodes are held that lie in that part of the face, so the mesh there has to be finer than the part.
+pub enum Support {
+    /// Held still.
+    Fixed { face: str, within: Option<Spot> = .None }
+    /// Held only along `direction`, free to slide across it. With a flat face's own normal this is a frictionless rest or
+    /// the cut of a part that is symmetric.
+    Along { face: str, direction: bw.solid.V3, within: Option<Spot> = .None }
+    /// Free to slide along `direction`, and held across it: a guide.
+    Slide { face: str, direction: bw.solid.V3, within: Option<Spot> = .None }
+    /// Free to turn about the axis through `at`, on a pin without friction or play. The face must be round about that axis. With
+    /// `slides` it may move along the axis too.
+    Hinge { face: str, at: bw.solid.V3, axis: bw.solid.V3, slides: bool = false, within: Option<Spot> = .None }
+    /// Held by something that gives way: `press` is how many MPa it takes to push the face in by 1 mm, and `shear` to shift it by
+    /// 1 mm sideways. A layer has its Young's and its shear modulus over its thickness. It makes no false peak at its edge, as a
+    /// rigid support does.
+    Soft { face: str, press: f64, shear: f64, within: Option<Spot> = .None }
+}
+
+pub enum Load {
+    /// MPa pressing on the face, square to it. Negative pulls.
+    Pressure { face: str, mpa: f64, within: Option<Spot> = .None }
+    /// A force in N, spread evenly over the area.
+    Force { face: str, total: bw.solid.V3, within: Option<Spot> = .None }
+    /// A torque in N mm about the axis that `total` points along, right-handed. The pull on the face grows with the distance from the middle
+    /// of its area, as in a twisted round bar. It adds no force, so it does the same wherever the axis lies.
+    Torque { face: str, total: bw.solid.V3, within: Option<Spot> = .None }
+    /// A force in N with which a pin and its hole, or a ball and its seat, press on each other. It acts on the side that it pushes against,
+    /// square to the face, and falls off as the cosine of the angle from its direction. It cannot pull, nor push along the axis.
+    Bearing { face: str, total: bw.solid.V3, within: Option<Spot> = .None }
+    /// The weight of everything, towards `down`. `times` is more than 1 for a jolt.
+    Weight { down: bw.solid.V3, times: f64 = 1.0 }
+    /// What steady turning about the axis through `at` does: everything is pulled outwards.
+    Turning { at: bw.solid.V3, axis: bw.solid.V3, rpm: f64 }
+}
+
+/// One more solid, and what it is made of. Give its faces names that the others do not have, or a load on one falls on all.
+pub struct JoinedPart { pub mesh: bw.tet.TetMesh, pub material: Material }
+
+/// Two faces of different solids that hold together wherever they lie on each other. Their meshes need not match.
+/// A bond never opens and never slips, however hard it is pulled. A press fit or a seat does: there the bond hides the gap that opens
+/// on one side, the rubbing, and the squeeze that pressing together itself leaves behind. `JointForce.pulled` and `sheared` tell how much it
+/// is asked to hold.
+pub struct Bond {
+    pub a: str
+    pub b: str
+    /// The faces may be this far apart, or this deep in each other, in mm.
+    pub reach: f64 = 0.05
+}
+
+pub struct StressStudy {
+    pub material: Material
+    pub supports: Vec<Support>
+    pub loads: Vec<Load>
+    pub order: Order = .Quadratic
+    /// Other solids that `bonds` join to the first one. Their faces may be held and loaded like its own.
+    pub joined: Vec<JoinedPart> = []
+    pub bonds: Vec<Bond> = []
+    /// Also give the largest stress further than this from supports, joints and the edges of loads, in mm. See `StressResult.clear`.
+    pub clear_of: Option<f64> = .None
+}
+
+pub enum StressError {
+    BadMesh { message: str }
+    /// A stiffness, Poisson's ratio or yield strength that no elastic solid has.
+    BadMaterial { message: str }
+    NoFace { name: str }
+    /// A direction without length, or a load that is not a number, or none at all, or a place that is not on the part.
+    BadLoad { message: str }
+    /// The supports leave the part, or a separate piece of it, free to move.
+    Loose { message: str }
+    /// The equations were not solved closely enough, usually because of very thin tetrahedra.
+    NotSolved { message: str }
+}
+
+impl std.Show for StressError {
+    fn show(e: StressError, mut out: str) {
+        match e {
+            .BadMesh { message } | .BadMaterial { message } | .BadLoad { message } | .Loose { message } | .NotSolved { message } => out.push(message)
+            .NoFace { name } => out.push("the mesh has no face \"$name\"")
+        }
+    }
+}
+
+/// A largest value and where it is.
+@derive(Copy)
+pub struct Peak { pub value: f64, pub node: u64, pub place: bw.solid.V3 }
+
+/// Why a stress cannot be trusted: it was found on such an edge, or in a tetrahedron that touches it.
+@derive(Eq)
+pub enum Suspect {
+    HeldEdge { face: str }
+    LoadEdge { face: str }
+    JointEdge { a: str, b: str }
+    /// A sharp inner corner between two faces.
+    InnerCorner { a: str, b: str }
+}
+
+impl std.Show for Suspect {
+    fn show(s: Suspect, mut out: str) {
+        match s {
+            .HeldEdge { face } => out.push("at the edge of the support on \"$face\"")
+            .LoadEdge { face } => out.push("at the edge of the load on \"$face\"")
+            .JointEdge { a, b } => out.push("at the edge of the joint between \"$a\" and \"$b\"")
+            .InnerCorner { a, b } => out.push("in the sharp inner corner between \"$a\" and \"$b\"")
+        }
+        out.push(": it can grow without end as the mesh gets finer, so the figure means little")
+    }
+}
+
+/// What one support does to the part.
+pub struct Grip {
+    pub face: str
+    /// The middle of the area it holds.
+    pub at: bw.solid.V3
+    pub area_mm2: f64
+    /// In N. Where two supports hold the same node, what the first of them holds is counted with the first.
+    pub force: bw.solid.V3
+    /// About `at`, in N mm.
+    pub torque: bw.solid.V3
+}
+
+/// What a bond carries.
+pub struct JointForce {
+    pub a: str
+    pub b: str
+    pub at: bw.solid.V3
+    pub area_mm2: f64
+    /// What the solid with face `b` does to the one with face `a`, in N, and in N mm about `at`.
+    pub force: bw.solid.V3
+    pub torque: bw.solid.V3
+    /// How hard the faces press on each other on the whole, in MPa. Negative when they are pulled apart.
+    pub pressure: f64
+    /// The hardest pull across the bond in MPa, 0 without any. A joint that is only pressed together would open there.
+    pub pulled: f64
+    /// The hardest shear along the bond in MPa. A joint without glue slips where this is more than the friction of the pressure there.
+    pub sheared: f64
+}
+
+/// The largest stress away from supports, joints and the edges of loads.
+pub struct ClearStress {
+    /// How far away, in mm, and from what.
+    pub distance: f64
+    pub left_out: Vec<str>
+    /// Nodes that were passed over.
+    pub skipped: u64
+    /// Largest von Mises stress of the others.
+    pub most_stressed: Peak
+    pub safety_factor: Option<f64>
+    /// Set when it lies on a sharp inner corner, which is not left out.
+    pub suspect: Option<Suspect>
+}
+
+/// All per-node lists run along `nodes`: first those of the `TetMesh`, in its order, then those of each `joined` one, then with ten-node
+/// tetrahedra the middles of the edges. The stress at a node is the average of what the tetrahedra around it say, by volume.
+/// At a sharp inner corner or the rim of a fixed face the true elastic stress has no limit, so a peak there only grows as
+/// the mesh gets finer, and `safety_factor` with it means little. `suspect` says when that is so.
+pub struct StressResult {
+    pub nodes: Vec<bw.solid.V3>
+    /// Displacement in mm.
+    pub moved: Vec<bw.solid.V3>
+    pub stress: Vec<Stress>
+    /// MPa, one per node, to colour a picture with.
+    pub von_mises: Vec<f64>
+    /// The force in N with which the supports hold each node.
+    pub reactions: Vec<bw.solid.V3>
+    /// The outside as triangles between these nodes, four to a ten-node tetrahedron's side, to draw a picture of.
+    pub skin: Vec<bw.solid.Tri>
+    /// All loads and all reactions added up. They cancel.
+    pub load: bw.solid.V3
+    pub reaction: bw.solid.V3
+    pub most_moved: Peak
+    pub most_stressed: Peak
+    /// Largest pull and strongest squeeze (the lowest number) in any direction.
+    pub most_pulled: Peak
+    pub most_squeezed: Peak
+    /// Yield strength over the largest von Mises stress; with several materials, the least of all nodes. None when nothing is stressed.
+    pub safety_factor: Option<f64>
+    pub unknowns: u64
+    pub steps: u64
+    pub residual: f64
+    /// Which solid each node belongs to: 0 for the first, then the `joined` ones.
+    pub part: Vec<u64> = []
+    /// One for each support and each bond of the study, in its order.
+    pub grips: Vec<Grip> = []
+    pub joints: Vec<JointForce> = []
+    /// Set when `most_stressed` lies where the model has no true largest stress.
+    pub suspect: Option<Suspect> = .None
+    /// Set when the study asks for it with `clear_of`.
+    pub clear: Option<ClearStress> = .None
+}

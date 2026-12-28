@@ -1,0 +1,441 @@
+/// The faces, edges and corners of a solid on their way from facets to true ones: first as the facets have them, then put right
+/// where true surfaces touch (`untangle.blood`), and at last with their true curves.
+namespace bw.step
+
+/// A corner. Where surfaces touch or nearly do, `aim` is where they do so, and `gap` how far they stay apart there if they do not
+/// meet at all. Points of an edge within `reach` of it are left out: the facets are of no use there. `raw` is where the facets have it, and
+/// `met` whether its surfaces meet as near to that as they do anywhere else.
+struct Knot { at: bw.solid.V3, raw: bw.solid.V3, on: Vec<u64>, aim: Option<bw.solid.V3> = .None, gap: Option<f64> = .None, reach: f64 = 0.0, met: bool = true }
+
+/// An edge, by the sides of the facets that stand for it.
+struct Strand { from: u64, to: u64, sides: Vec<u64>, gone: bool = false }
+
+/// A face on surface `skin`.
+struct Region { skin: u64, loops: Vec<Vec<Use>>, facets: Vec<u64>, gone: bool = false }
+
+/// Where an edge is used: the region, the loop in it, and the place in the loop.
+@derive(Copy)
+struct Seat { face: u64, ring: u64, at: u64 }
+
+/// `label` is the region of every facet. Edges in `forced` are known to be one and the same. With `eased`,
+/// points of an edge that went the wrong way along it are left out: beside a touch they slide far.
+struct Weave { net: Net, slack: f64, knots: Vec<Knot>, strands: Vec<Strand>, regions: Vec<Region>, label: Vec<u64>, moved: f64, forced: Vec<(u64, u64)> = [], eased: bool = false }
+
+/// The faces, edges and corners just as the facets have them, with every corner in its true place.
+fn Net.weave(n: Net, slack: f64) -> Weave fails { bw.solid.Error } {
+    let count = n.twin.len()
+    let starts = n.starts()
+    let place: Vec<Option<u64>> = Vec.filled<Option<u64>>(n.solid.verts.len(), .None)
+    let around = n.around()
+    let owner = Vec.filled<Option<Use>>(count, .None)
+    let out = Weave { net: n.clone(), slack, knots: [], strands: [], regions: [], label: [], moved: 0.0 }
+    // First the edges between corners, then the rings that have none, which get one where they start.
+    for ringed in [false, true] {
+        for h in 0..count {
+            if !n.is_border(h) || owner[h] is .Some(_) { continue }
+            if ringed { starts[n.ring_start(h)] = true }
+            if !starts[n.tail(h)] { continue }
+            let run: Vec<u64> = [h]
+            let next = n.next_border(h)
+            while !starts[n.tail(next)] {
+                run.push(next)
+                next = n.next_border(next)
+            }
+            let ends: Vec<u64> = []
+            for v in [n.tail(h), n.tail(next)] {
+                if place[v] is .None {
+                    place[v] = .Some(out.knots.len())
+                    let k = n.knot(v, around[v], slack)?
+                    if k.gap is .None { out.moved = out.moved.max(k.at.sub(n.solid.verts[v]).length()) }
+                    out.knots.push(k)
+                }
+                ends.push(place[v] ?? 0)
+            }
+            let edge = out.strands.len()
+            for x in run {
+                owner[x] = .Some(Use { edge, forward: true })
+                owner[n.twin[x]] = .Some(Use { edge, forward: false })
+            }
+            out.strands.push(Strand { from: ends[0], to: ends[1], sides: run })
+        }
+    }
+    out.moved = out.moved.max(n.strayed(slack)?)
+    let (part, parts) = n.patches()
+    out.regions = [Region { skin: 0, loops: [], facets: [] } for _ in 0..parts]
+    for t in 0..part.len() {
+        out.regions[part[t]].skin = n.skin[t]
+        out.regions[part[t]].facets.push(t)
+    }
+    out.label = part
+    let done = Vec.filled<bool>(count, false)
+    for h in 0..count {
+        if done[h] || !n.is_border(h) || !starts[n.tail(h)] { continue }
+        let ring: Vec<Use> = []
+        let k = h
+        while !done[k] {
+            done[k] = true
+            if starts[n.tail(k)] && owner[k] is .Some(u) { ring.push(u) }
+            k = n.next_border(k)
+        }
+        out.regions[out.label[h / 3]].loops.push(ring)
+    }
+    out
+}
+
+/// A corner in its true place.
+fn Net.knot(n: Net, v: u64, on: Vec<u64>, slack: f64) -> Knot fails { bw.solid.Error } {
+    let from = n.solid.verts[v]
+    let real: Vec<u64> = [k for k in on if !n.rough[k]]
+    let place = try n.settled(v, on, slack)
+    let touch = near_touch(n.all, real, from, if place is .Ok((p, _)) { .Some(p) } else { .None })
+    let out = Knot { at: from, raw: from, on: on.clone() }
+    if touch is .Some(m) { out.aim = .Some(m.at) }
+    match place {
+        .Ok((p, _)) => {
+            out.at = p
+            // Surfaces that do meet here, and come near each other further on.
+            if touch is .Some(m) && m.gap is .Some(g) && g.abs() > TOUCH { out.aim = .None }
+        }
+        .Err(e) => {
+            let .Some(m) = touch else { fail e }
+            if real.len() == 2 && m.gap is .Some(g) && g.abs() > TOUCH {
+                if rim_of_lens(n.all, real, m.at, from) is .Some(p) {
+                    out.at = p
+                    out.aim = .None
+                    return out
+                }
+            }
+            out.at = m.at
+            out.met = false
+            if m.gap is .Some(g) && g.abs() > TOUCH { out.gap = .Some(g) }
+        }
+    }
+    out
+}
+
+/// Where two surfaces that overlap by a little at `at` cross again on the way from there to a corner of the facets, or not much further on.
+fn rim_of_lens(all: Vec<bw.solid.Surface>, on: Vec<u64>, at: bw.solid.V3, corner: bw.solid.V3) -> Option<bw.solid.V3> {
+    let off: fn(Vec<bw.solid.Surface>, Vec<u64>, bw.solid.V3) -> f64 = { all, on, p => reading(all[on[1]], onto(all[on[0]], p)).off }
+    let whole = corner.sub(at)
+    let first = off(all, on, at)
+    let (low, high) = (0.0f64, 0.0f64)
+    for k in 1..31 {
+        high = 0.1 * k.to_f64()
+        if off(all, on, at.add(whole.scale(high))) * first <= 0.0 { break }
+        low = high
+    }
+    if low == high { return .None }
+    for _ in 0..50 {
+        let mid = (low + high) * 0.5
+        if off(all, on, at.add(whole.scale(mid))) * first > 0.0 { low = mid } else { high = mid }
+    }
+    let (p, rest) = settle(all, on, at.add(whole.scale(high)))
+    if rest <= MEET && stays_close(all, on, at, p) { .Some(p) } else { .None }
+}
+
+/// Where surfaces that all but touch near a corner meet, or come nearest to each other. None where they cross at a clear angle.
+/// `met` is where they are known to meet.
+fn near_touch(all: Vec<bw.solid.Surface>, on: Vec<u64>, from: bw.solid.V3, met: Option<bw.solid.V3>) -> Option<Meeting> {
+    if on.len() < 2 { return .None }
+    if on.len() == 2 {
+        if lean_of(all, on[0], on[1], from).length() > 0.7 { return .None }
+        let .Some(c) = contact_near(all, on[0], on[1], from) else { return .None }
+        return if c.gap.abs() <= THIN && stays_close(all, on, from, c.at) { .Some(Meeting { at: c.at, gap: .Some(c.gap) }) } else { .None }
+    }
+    // Along the curve of the two that cross most clearly, the others come to it or not.
+    let (a, b, best) = (on[0], on[1], -1.0f64)
+    for i in 0..on.len() {
+        for j in i + 1..on.len() {
+            let clear = seam_way(all, on[i], on[j], from).length()
+            if clear > best + 1e-9 {
+                best = clear
+                a = on[i]
+                b = on[j]
+            }
+        }
+    }
+    let out: Option<Meeting> = .None
+    let least: f64 = std.f64.INFINITY
+    for c in on {
+        if c == a || c == b || turning_of(all, a, b, c, from).abs() > 0.6 { continue }
+        // Most corners tell at once. Only where they do not, the whole way along the curve counts.
+        let quick: Option<Meeting> = if met is .Some(p) { meeting_at(all, a, b, c, p) } else { .None }
+        let known: Vec<Meeting> = if quick is .Some(m) && stray(all, on, m.at) <= MEET { [m] } else { meetings(all, a, b, c, from) }
+        for m in known {
+            // One that all of them share counts before one where they miss, and then the nearest.
+            let off = stray(all, on, m.at)
+            let score = m.at.sub(from).length() + if off > MEET { 1e3 + 1e6 * off } else { 0.0 }
+            if score < least {
+                least = score
+                out = .Some(if off > MEET && m.gap is .None { Meeting { at: m.at, gap: .Some(off) } } else { m })
+            }
+        }
+    }
+    out
+}
+
+/// Whether surfaces stay closer together than facets can tell all the way from one place to another, so that a corner may slide there.
+fn stays_close(all: Vec<bw.solid.Surface>, on: Vec<u64>, from: bw.solid.V3, to: bw.solid.V3) -> bool {
+    for f in [0.25f64, 0.5, 0.75] { if stray(all, on, from.add(to.sub(from).scale(f))) > 1.2 * THIN { return false } }
+    true
+}
+
+/// Where a use of an edge starts, and where it ends.
+fn Weave.tail(w: Weave, u: Use) -> u64 { if u.forward { w.strands[u.edge].from } else { w.strands[u.edge].to } }
+fn Weave.head(w: Weave, u: Use) -> u64 { if u.forward { w.strands[u.edge].to } else { w.strands[u.edge].from } }
+
+fn turned_back(u: Use) -> Use { Use { edge: u.edge, forward: !u.forward } }
+
+/// Where every edge is used, forward and backward.
+fn Weave.seats(w: Weave) -> Vec<(Option<Seat>, Option<Seat>)> {
+    let out = Vec.filled<(Option<Seat>, Option<Seat>)>(w.strands.len(), (.None, .None))
+    for f in 0..w.regions.len() {
+        if w.regions[f].gone { continue }
+        for ring in 0..w.regions[f].loops.len() {
+            let l = w.regions[f].loops[ring].clone()
+            for at in 0..l.len() {
+                let seat: Option<Seat> = .Some(Seat { face: f, ring, at })
+                let (ahead, back) = out[l[at].edge]
+                out[l[at].edge] = if l[at].forward { (seat, back) } else { (ahead, seat) }
+            }
+        }
+    }
+    out
+}
+
+/// The two surfaces that meet at every edge: that of the face on its left, and the other one.
+fn Weave.pairs(w: Weave) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for (ahead, back) in w.seats() {
+        out.push(if ahead is .Some(a) && back is .Some(b) { [w.regions[a.face].skin, w.regions[b.face].skin] } else { [] })
+    }
+    out
+}
+
+/// The points of an edge on both its surfaces, from corner to corner.
+fn Weave.points(w: Weave, s: Strand, on: Vec<u64>) -> (Vec<bw.solid.V3>, f64) fails { bw.solid.Error } {
+    let (from, to) = (w.knots[s.from].clone(), w.knots[s.to].clone())
+    if w.eased { if w.walked(s, on) is .Some(pts) { return (pts, 0.0) } }
+    let pts: Vec<bw.solid.V3> = [from.at]
+    let moved: f64 = 0.0
+    for k in 1..s.sides.len() {
+        let v = w.net.tail(s.sides[k])
+        let raw = w.net.solid.verts[v]
+        if raw.sub(from.at).length() < from.reach || raw.sub(to.at).length() < to.reach { continue }
+        let (p, far) = w.net.settled(v, on, w.slack) catch {
+            // Beside a touch the true curve may be far along the surfaces. The rest of the edge says how it runs.
+            e => { if lean_of(w.net.all, on[0], on[1], raw).length() < 0.5 { continue } else { fail e } }
+        }
+        if w.eased && !w.goes_on(s, k, on, pts[pts.len() - 1], p) { continue }
+        pts.push(p)
+        moved = moved.max(far)
+    }
+    // The last of them may have gone past the end.
+    while w.eased && pts.len() > 1 && !w.goes_on(s, s.sides.len() - 1, on, pts[pts.len() - 1], to.at) { pts.truncate(pts.len() - 1) }
+    pts.push(to.at)
+    (pts, moved)
+}
+
+/// The points of an edge that runs beside a touch, found by walking along the curve itself from where it is clearest to both ends.
+/// None where it is clear all along, or where the walk does not get there.
+fn Weave.walked(w: Weave, s: Strand, on: Vec<u64>) -> Option<Vec<bw.solid.V3>> {
+    if w.net.rough[on[0]] || w.net.rough[on[1]] { return .None }
+    let best: Option<(bw.solid.V3, bw.solid.V3)> = .None
+    let (widest, least, long) = (0.0f64, 1.0f64, 0.0f64)
+    for h in s.sides {
+        let (a, b) = (w.net.solid.verts[w.net.tail(h)], w.net.solid.verts[w.net.tail(after(h))])
+        long += b.sub(a).length()
+        let clear = lean_of(w.net.all, on[0], on[1], a).length().min(lean_of(w.net.all, on[0], on[1], b).length())
+        least = least.min(clear)
+        if clear <= widest { continue }
+        let (p, off) = settle(w.net.all, on, a.add(b).scale(0.5))
+        if off > MEET || p.sub(a).length() > w.slack + b.sub(a).length() { continue }
+        widest = clear
+        best = .Some((p, b.sub(a)))
+    }
+    let .Some((p, run)) = best else { return .None }
+    if least > 0.5 && w.knots[s.from].reach == 0.0 && w.knots[s.to].reach == 0.0 { return .None }
+    let way = seam_way(w.net.all, on[0], on[1], p).unit()
+    if way.dot(run) < 0.0 { way = way.scale(-1.0) }
+    let .Some(back) = walk_to(w.net.all, on, p, way.scale(-1.0), w.knots[s.from].at, 1.5 * long + 1.0) else { return .None }
+    let .Some(ahead) = walk_to(w.net.all, on, p, way, w.knots[s.to].at, 1.5 * long + 1.0) else { return .None }
+    let out = back.clone()
+    out.reverse()
+    out.push(p)
+    for q in ahead { out.push(q) }
+    // A curve through points that all but coincide has no direction there.
+    let apart: Vec<bw.solid.V3> = [out[0]]
+    for k in 1..bw.solid.most(out.len(), 2) - 1 {
+        if out[k].sub(apart[apart.len() - 1]).length() > 1e-4 && out[k].sub(out[out.len() - 1]).length() > 1e-4 { apart.push(out[k]) }
+    }
+    apart.push(out[out.len() - 1])
+    .Some(apart)
+}
+
+/// The points after `from` along the curve in which two surfaces meet, up to `end`, and no longer than `most`. Steps are
+/// short where it turns, and where the surfaces all but touch.
+fn walk_to(all: Vec<bw.solid.Surface>, on: Vec<u64>, from: bw.solid.V3, way: bw.solid.V3, end: bw.solid.V3, most: f64) -> Option<Vec<bw.solid.V3>> {
+    let out: Vec<bw.solid.V3> = []
+    let (p, ahead, h, gone) = (from, way, 0.05f64, 0.0f64)
+    for _ in 0..4000 {
+        let left = end.sub(p)
+        // A corner where surfaces touch is only so exact, and across a shallow angle the curve passes it by as much more.
+        if left.length() < 1e-4 {
+            if out.is_empty() { return .None }
+            out[out.len() - 1] = end
+            return .Some(out)
+        }
+        if left.length() <= h && left.unit().dot(ahead) > 0.995 {
+            out.push(end)
+            return .Some(out)
+        }
+        // Never past the end: a curve may cross itself there.
+        let step = h.min((left.length() * 0.5).max(5e-5))
+        let guess = p.add(ahead.scale(step))
+        let (q, off) = settle(all, on, guess)
+        let next = seam_way(all, on[0], on[1], q)
+        let clear = next.length() > 1e-9
+        let turn = if clear { next.unit() } else { ahead }
+        if turn.dot(ahead) < 0.0 { turn = turn.scale(-1.0) }
+        if off > MEET || q.sub(guess).length() > 0.1 * step || turn.dot(ahead) < 0.995 {
+            h = step * 0.5
+            if h < 1e-7 { return .None }
+            continue
+        }
+        out.push(q)
+        gone += q.sub(p).length()
+        if gone > most { return .None }
+        p = q
+        ahead = turn
+        h = (step * 1.5).max(h).min(1.0)
+    }
+    .None
+}
+
+/// Whether an edge gets from one place on it to another by going the way that its facets go at side k.
+fn Weave.goes_on(w: Weave, s: Strand, k: u64, on: Vec<u64>, from: bw.solid.V3, to: bw.solid.V3) -> bool {
+    let run = w.net.solid.verts[w.net.tail(after(s.sides[k]))].sub(w.net.solid.verts[w.net.tail(s.sides[bw.solid.most(k, 1) - 1])])
+    let step = to.sub(from)
+    let way = seam_way(w.net.all, on[0], on[1], from.add(step.scale(0.5)))
+    if way.length() < 1e-6 { return step.dot(run) > 0.0 }
+    step.dot(way) * run.dot(way) > 0.0 && step.length() > 1e-4
+}
+
+/// The finished solid.
+fn Weave.brep(w: Weave) -> Brep fails { bw.solid.Error } {
+    let n = w.net.clone()
+    let out = Brep { corners: [], edges: [], faces: [], lumps: [], moved: w.moved }
+    let place = Vec.filled<Option<u64>>(w.knots.len(), .None)
+    let number = Vec.filled<u64>(w.strands.len(), 0)
+    let pairs = w.pairs()
+    for e in 0..w.strands.len() {
+        let s = w.strands[e].clone()
+        if s.gone { continue }
+        for k in [s.from, s.to] {
+            if place[k] is .Some(_) { continue }
+            place[k] = .Some(out.corners.len())
+            out.corners.push(w.knots[k].at)
+        }
+        let on = pairs[e].clone()
+        let (pts, moved) = w.points(s, on)?
+        out.moved = out.moved.max(moved).max(w.knots[s.from].reach).max(w.knots[s.to].reach)
+        let long: f64 = 0.0
+        for k in 1..pts.len() { long += pts[k].sub(pts[k - 1]).length() }
+        if w.eased && long < 1e-3 { fail stuck("\"${n.all[on[0]].name}\" and \"${n.all[on[1]].name}\" only touch, in one point near ${spot(pts[0])}: move them until they overlap, or stand clear") }
+        let .Some(curve) = curve_between(n.all, on, pts, s.from == s.to) else {
+            let why = if w.eased { "they all but touch there. Move them until they overlap, or stand clear" } else { "no curve fits" }
+            fail stuck("near ${spot(pts[pts.len() / 2])}, where \"${n.all[on[0]].name}\" meets \"${n.all[on[1]].name}\": $why")
+        }
+        number[e] = out.edges.len()
+        let edge = Edge { from: place[s.from] ?? 0, to: place[s.to] ?? 0, curve, sides: s.sides.clone() }
+        // Ends across from each other do not say which half of a circle it is.
+        if pts.len() == 2 && edge.is_half(pts[0], pts[1]) { if edge.other_way() is .Some(other) { if n.far_off(other, out.corners) < n.far_off(edge, out.corners) { edge = other } } }
+        out.edges.push(edge)
+    }
+    let label = Vec.filled<u64>(n.skin.len(), 0)
+    for r in w.regions {
+        if r.gone { continue }
+        for t in r.facets { label[t] = out.faces.len() }
+        let s = n.all[r.skin].clone()
+        let loops: Vec<Vec<Use>> = [[Use { edge: number[u.edge], forward: u.forward } for u in l] for l in r.loops]
+        out.faces.push(Face { surface: bw.solid.Surface { name: s.name.clone(), kind: s.kind, patch: s.patch.clone() }, flipped: n.facing(r) < 0.0, loops, facets: r.facets.clone() })
+    }
+    let whole = out.connected()
+    out.lumps = n.lumps(label, whole, if w.eased { out.meeting_places(whole) } else { Vec.filled<Option<bw.solid.V3>>(whole.len(), .None) })?
+    out
+}
+
+/// Whether an edge is half a circle, or nearly.
+fn Edge.is_half(e: Edge, from: bw.solid.V3, to: bw.solid.V3) -> bool {
+    let (.Circle { centre, .. } | .Ellipse { centre, .. }) = e.curve else { return false }
+    from.sub(centre).unit().add(to.sub(centre).unit()).length() < 0.01
+}
+
+/// The rest of the circle or ellipse of which an edge is a part.
+fn Edge.other_way(e: Edge) -> Option<Edge> {
+    let curve = match e.curve {
+        .Circle { centre, axis, radius } => Curve.Circle { centre, axis: axis.scale(-1.0), radius }
+        .Ellipse { centre, axis, long, short } => Curve.Ellipse { centre, axis: axis.scale(-1.0), long, short }
+        .Line | .Spline { .. } => return .None
+    }
+    if e.from == e.to { .None } else { .Some(Edge { from: e.from, to: e.to, curve, sides: e.sides.clone() }) }
+}
+
+/// How far an edge is off the facets' sides that stand for it, at the worst of a few places.
+fn Net.far_off(n: Net, e: Edge, corners: Vec<bw.solid.V3>) -> f64 {
+    let worst: f64 = 0.0
+    for f in [0.25f64, 0.5, 0.75] {
+        let (p, _) = e.spot(corners[e.from], corners[e.to], f)
+        let off = std.f64.INFINITY
+        for h in e.sides { off = off.min(n.nearest(h, p).sub(p).length()) }
+        worst = worst.max(off)
+    }
+    worst
+}
+
+/// For every shell, by its number, a place where it touches another one.
+fn Brep.meeting_places(b: Brep, whole: Vec<u64>) -> Vec<Option<bw.solid.V3>> {
+    let out = Vec.filled<Option<bw.solid.V3>>(whole.len(), .None)
+    let shell = Vec.filled<u64>(b.corners.len(), 0)
+    for f in 0..b.faces.len() { for l in b.faces[f].loops { for u in l { for c in [b.edges[u.edge].from, b.edges[u.edge].to] { shell[c] = whole[f] } } } }
+    let order: Vec<u64> = [k for k in 0..b.corners.len()]
+    order.sort_by_key({ k => b.corners[k].x })
+    for i in 0..order.len() {
+        for j in i + 1..order.len() {
+            let (p, q) = (b.corners[order[i]], b.corners[order[j]])
+            if q.x - p.x > ONE_LINE { break }
+            if shell[order[i]] == shell[order[j]] || q.sub(p).length() > ONE_LINE { continue }
+            out[shell[order[i]]] = .Some(p)
+            out[shell[order[j]]] = .Some(p)
+        }
+    }
+    out
+}
+
+/// Numbers the closed shells: for every face the one it is in. Faces are in one shell when an edge joins them.
+fn Brep.connected(b: Brep) -> Vec<u64> {
+    let root: Vec<u64> = [k for k in 0..b.faces.len()]
+    let owner = Vec.filled<Option<u64>>(b.edges.len(), .None)
+    for f in 0..b.faces.len() {
+        for l in b.faces[f].loops {
+            for u in l {
+                if owner[u.edge] is .Some(g) {
+                    let (x, y) = (root_of(root, f), root_of(root, g))
+                    root[bw.solid.most(x, y)] = bw.solid.least(x, y)
+                } else { owner[u.edge] = .Some(f) }
+            }
+        }
+    }
+    [root_of(root, f) for f in 0..root.len()]
+}
+
+/// More than 0 where the facets face the way of their surface.
+fn Net.facing(n: Net, r: Region) -> f64 {
+    let sum: f64 = 0.0
+    for t in r.facets {
+        let c = n.solid.tris[t]
+        let (a, b, d) = (n.solid.verts[c.a], n.solid.verts[c.b], n.solid.verts[c.c])
+        sum += b.sub(a).cross(d.sub(a)).dot(reading(n.all[r.skin], a.add(b).add(d).scale(1.0 / 3.0)).way)
+    }
+    sum
+}
