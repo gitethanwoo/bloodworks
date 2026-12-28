@@ -1,0 +1,117 @@
+/// Filling a solid with tetrahedra.
+///
+///     let mesh = TetMesh.fill(bracket, size: 3.0)?
+///
+/// How it works. The solid's own triangles are cut up afresh into even ones, with their corners on the true surfaces and
+/// every edge between two faces kept (`sheet`, `sizes`, `remesh`). Those corners are joined up into tetrahedra by Delaunay's
+/// rule (`exact`, `space`), and the skin is brought to be made of their sides (`recover`): from there on it cannot be
+/// broken. A lattice of points fills the inside (`inside`), and the bad tetrahedra that remain are mended (`improve`).
+/// Everything is checked at the end (`check`), so a mesh that is returned is sound.
+///
+/// Why not cut the solid's own triangles as they are: those on round parts are long and thin, and so would the tetrahedra
+/// on them be. Why not a lattice with its outside pressed onto the skin: it rounds off edges and loses thin walls.
+///
+/// What it does not do: a face or step narrower than the finest edge is kept as it is, so tetrahedra there are as thin as
+/// it is (`quality` shows it), and a sharp edge of the part gives tetrahedra as sharp. A part that touches itself along an
+/// edge is refused.
+namespace bw.tet
+
+/// How fine the tetrahedra are to be. Lengths in mm.
+@derive(Copy)
+pub struct TetMesh.Options {
+    /// The edge length away from curves and thin walls.
+    pub size: f64
+    /// How far one edge may turn on a round face, in degrees: 9 puts 40 edges on a circle.
+    pub turn: f64 = 9.0
+    /// No edge is made shorter than this for the sake of a curve or a thin wall; a wall thinner than this is refused.
+    /// A tenth of `size` unless given.
+    pub finest: Option<f64> = .None
+}
+
+pub enum TetMesh.Error {
+    /// The options or the solid cannot be used. The message says why.
+    BadInput(str)
+    /// A wall is thinner than the finest edge allowed.
+    TooThin { face: str, at: bw.solid.V3, wall: f64 }
+    /// The mesher gave up near this place rather than return a wrong mesh.
+    Stuck { face: str, at: bw.solid.V3, message: str }
+}
+
+impl std.Show for TetMesh.Error {
+    fn show(e: TetMesh.Error, mut out: str) {
+        match e {
+            .BadInput(message) => out.push(message)
+            .TooThin { face, at, wall } => out.push("\"$face\" is only $wall mm thick near (${at.x}, ${at.y}, ${at.z}): ask for a smaller size, or a smaller finest edge")
+            .Stuck { face, at, message } => out.push("$message on \"$face\" near (${at.x}, ${at.y}, ${at.z})")
+        }
+    }
+}
+
+/// More tetrahedra than this are a slip in the size, and would take minutes.
+const MOST: f64 = 5e6
+
+/// Fills a solid with tetrahedra about `size` mm large. `faces` are the solid's own, in the same order. The same solid
+/// and options always give the same mesh.
+pub fn TetMesh.fill(solid: bw.solid.Solid, o: TetMesh.Options) -> TetMesh fails { TetMesh.Error } {
+    let finest = o.finest ?? o.size * 0.1
+    if !(o.size > 0.0 && o.size < 1e6) { fail .BadInput("size must be more than 0 mm, got ${o.size}") }
+    if !(o.turn >= 1.0 && o.turn <= 45.0) { fail .BadInput("turn must be from 1 to 45 degrees, got ${o.turn}") }
+    if !(finest > 0.0 && finest <= o.size) { fail .BadInput("finest must be more than 0 and at most size, got $finest") }
+    if solid.tris.is_empty() { fail .BadInput("the solid is empty") }
+    let mesh = solid.mesh()
+    if mesh.open_edges() > 0 { fail .BadInput("the solid is not closed") }
+    let volume = mesh.volume()
+    if volume <= 0.0 { fail .BadInput("the solid is inside out") }
+    // An even tetrahedron has size³ / (6 √2) of volume.
+    if volume * 8.5 / (o.size * o.size * o.size) > MOST { fail .BadInput("size ${o.size} would take over 5 million tetrahedra") }
+    let shape = Shape.of(solid, o.turn * std.f64.PI / 180.0, finest)
+    let sheet = Sheet.of(solid, mut shape)
+    sheet.size_curves(shape, o.size)
+    sheet.even_out(shape, 4)
+    for rounds in [4u64, 3u64] {
+        let thin = sheet.size_walls(shape)
+        if !thin.is_empty() { fail .TooThin { face: solid.faces[thin[0].face.to_u64()].name.clone(), at: thin[0].at, wall: thin[0].wall } }
+        sheet.even_out(shape, rounds)
+    }
+    let f = Filling.start(shape, sheet, o.size)
+    if f.recover() is .Some(leaf) { fail f.stuck_at(solid, leaf, "two edges of the part touch, or nearly,") }
+    if !f.wall_off() { fail f.stuck_at(solid, 0, "the skin crosses itself") }
+    f.fill_inside(o.size)
+    f.space.carve()
+    f.improve(GOAL, 10)
+    let out = f.collect(solid)
+    let flaws = out.flaws()
+    if !flaws.is_empty() { fail f.stuck_at(solid, 0, flaws[0]) }
+    out
+}
+
+/// Cells whose worst angle has a smaller sine than this are worked on: the sine of 30 degrees.
+const GOAL: f64 = 0.5
+
+fn Filling.stuck_at(f: Filling, solid: bw.solid.Solid, leaf: u32, message: str) -> TetMesh.Error {
+    let i = leaf.to_u64()
+    TetMesh.Error.Stuck { face: solid.faces[f.sheet.face[i].to_u64()].name.clone(), at: f.sheet.at(f.sheet.leaves[i].v[0]), message: message.clone() }
+}
+
+/// The finished cells as a mesh.
+fn Filling.collect(f: Filling, solid: bw.solid.Solid) -> TetMesh {
+    let out = TetMesh { nodes: [], tets: [], skin: [], faces: [] }
+    for s in solid.faces { out.faces.push(s.name.clone()) }
+    let place = Vec.filled<Option<u64>>(f.space.points.len(), .None)
+    for i in 0..f.space.cells.len() {
+        if !f.space.live[i] { continue }
+        let c = f.space.cells[i]
+        let v: [u64; 4] = [0, 0, 0, 0]
+        for k in 0u64..4 {
+            let n = c.v[k].to_u64()
+            v[k] = place[n] ?? out.nodes.len()
+            if v[k] == out.nodes.len() {
+                out.nodes.push(f.space.points[n].p)
+                place[n] = .Some(v[k])
+            }
+        }
+        out.tets.push(Tet { a: v[0], b: v[1], c: v[2], d: v[3] })
+        for k in 0u64..4 { if c.side[k] is .Skin(face) { out.skin.push(Skin { a: v[TURNED[k][0]], b: v[TURNED[k][1]], c: v[TURNED[k][2]], face: face.to_u64() }) } }
+    }
+    out
+}

@@ -1,0 +1,115 @@
+/// Points inside the part: a lattice of cubes with a point in every corner and middle, whose tetrahedra are nearly the best
+/// there are, finer where the skin is, and single points where the lattice leaves gaps along the skin.
+namespace bw.tet
+
+/// The finest cubes are the coarsest halved this many times.
+const HALVINGS: u64 = 10
+
+/// The edge length wanted at p, which lies in `cell`: no more than growth allows from any corner of the cell.
+fn Filling.size_at(f: Filling, cell: u64, p: bw.solid.V3, size: f64) -> f64 {
+    let least = size
+    for v in f.space.cells[cell].v { least = least.min(f.sizes[v.to_u64()] + GROWTH * f.space.at(v).sub(p).length()) }
+    least
+}
+
+/// Puts in a point if it is in the part and not too near another (`apart`) or the skin (`clear`), both in edge lengths.
+fn Filling.place(mut f: Filling, p: bw.solid.V3, size: f64, apart: f64, clear: f64) -> bool {
+    let cell = f.space.locate(p)
+    if !f.space.inside[cell] { return false }
+    let h = f.size_at(cell, p, size)
+    for v in f.space.cells[cell].v { if f.space.at(v).sub(p).length() < apart * h { return false } }
+    let e = Lifted { p, h: f.space.height(f.space.points.len(), p) }
+    if f.space.dig(e) is .Err(_) { return false }
+    for r in f.space.rim {
+        let (a, b, c) = (f.space.at(r.a), f.space.at(r.b), f.space.at(r.c))
+        for q in [a, b, c] { if q.sub(p).length() < apart * h { return false } }
+        if r.beyond is .Wall { .. } && a.sub(p).dot(b.sub(a).cross(c.sub(a)).unit()) < clear * h { return false }
+    }
+    let _ = f.space.fill_hole(e)
+    f.sizes.push(h)
+    f.owner.push(.None)
+    true
+}
+
+fn Filling.fill_inside(mut f: Filling, size: f64) {
+    let (lo, hi) = (f.sheet.points[0], f.sheet.points[0])
+    for v in f.sheet.points {
+        lo = low(lo, v)
+        hi = high(hi, v)
+    }
+    let whole = size * 1.1
+    let step = whole / (2u64 << HALVINGS).to_f64()
+    let seen: Set<bw.solid.WeldKey> = Set.new()
+    let span = hi.sub(lo)
+    let todo: Vec<(u64, u64, u64, u64)> = []
+    for k in 0..(span.z / whole).to_u64() + 1 {
+        for j in 0..(span.y / whole).to_u64() + 1 {
+            for i in 0..(span.x / whole).to_u64() + 1 { todo.push((i, j, k, 0)) }
+        }
+    }
+    // Leftover room is shared between both ends.
+    let base = lo.add(span.sub(bw.solid.v3((span.x / whole).ceil(), (span.y / whole).ceil(), (span.z / whole).ceil()).scale(whole)).scale(0.5))
+    while (try todo.pop()).ok() is .Some((i, j, k, level)) {
+        // Places are counted in halves of the finest cubes.
+        let side = 2u64 << (HALVINGS - level)
+        let middle = bw.solid.v3((i * side + side / 2).to_f64(), (j * side + side / 2).to_f64(), (k * side + side / 2).to_f64()).scale(step).add(base)
+        let long = side.to_f64() * step
+        let cell = f.space.locate(middle)
+        if level < HALVINGS && long > 1.45 * f.size_at(cell, middle, size) {
+            for c in 0u64..8 { todo.push((2 * i + (c & 1), 2 * j + ((c >> 1) & 1), 2 * k + (c >> 2), level + 1)) }
+            continue
+        }
+        let _ = f.place(middle, size, 0.7, 0.45)
+        for c in 0u64..8 {
+            let key = bw.solid.WeldKey { x: (i + (c & 1)) * side, y: (j + ((c >> 1) & 1)) * side, z: (k + (c >> 2)) * side }
+            if !seen.insert(key) { continue }
+            let _ = f.place(bw.solid.v3(key.x.to_f64(), key.y.to_f64(), key.z.to_f64()).scale(step).add(base), size, 0.7, 0.45)
+        }
+    }
+    f.fill_gaps(size)
+}
+
+/// The middle of the ball through a cell's corners.
+fn Space.centre(s: Space, i: u64) -> bw.solid.V3 {
+    let v = s.cells[i].v
+    let d = s.at(v[3])
+    let (a, b, c) = (s.at(v[0]).sub(d), s.at(v[1]).sub(d), s.at(v[2]).sub(d))
+    let up = b.cross(c).scale(a.dot(a)).add(c.cross(a).scale(b.dot(b))).add(a.cross(b).scale(c.dot(c)))
+    d.add(up.scale(0.5 / a.dot(b.cross(c))))
+}
+
+/// Adds points in the middle of balls that are too large for the size wanted there.
+fn Filling.fill_gaps(mut f: Filling, size: f64) {
+    for _ in 0..4 {
+        let added: u64 = 0
+        for i in 0..f.space.cells.len() {
+            if !f.space.live[i] || !f.space.inside[i] { continue }
+            let v = f.space.cells[i].v
+            let h = (f.sizes[v[0].to_u64()] + f.sizes[v[1].to_u64()] + f.sizes[v[2].to_u64()] + f.sizes[v[3].to_u64()]) * 0.25
+            let p = f.space.centre(i)
+            if p.sub(f.space.at(v[0])).length() < 0.8 * h || !(p.length() < 1e9) { continue }
+            f.space.last = i.to_u32()
+            if f.place(p, size, 0.7, 0.35) { added += 1 }
+        }
+        if added == 0 { return }
+    }
+}
+
+/// Throws away everything outside the part. What is left ends at its skin.
+fn Space.carve(mut s: Space) {
+    for i in 0..s.cells.len() {
+        if !s.live[i] { continue }
+        if !s.inside[i] {
+            s.drop_cell(i.to_u32())
+            continue
+        }
+        for k in 0u64..4 { if s.cells[i].side[k] is .Wall { face, .. } { s.cells[i].side[k] = .Skin(face) } }
+        for v in s.cells[i].v { s.home[v.to_u64()] = i.to_u32() }
+    }
+    for i in 0..s.live.len() {
+        if s.live[i] {
+            s.last = i.to_u32()
+            return
+        }
+    }
+}

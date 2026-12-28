@@ -1,0 +1,325 @@
+/// The part's skin as triangles that know their neighbours, so that it can be cut up afresh into even ones.
+/// Edges where two surfaces meet, or where a free-form one has a sharp bend, are creases: they are never flipped or lost.
+namespace bw.tet
+
+/// How far a point of the sheet may move.
+@derive(Copy, Eq)
+enum Hold {
+    /// Over its surface.
+    Smooth
+    /// Along a crease.
+    Crease(u32)
+    /// Not at all: a corner.
+    Fixed
+}
+
+/// Edge k runs from corner k + 1 to corner k + 2, opposite corner k. `next[k]` is the patch beyond it.
+@derive(Copy)
+struct Leaf { v: [u32; 3], next: [u32; 3], crease: [Option<u32>; 3] }
+
+struct Sheet {
+    points: Vec<bw.solid.V3>
+    holds: Vec<Hold>
+    /// The edge length wanted at each point.
+    sizes: Vec<f64>
+    /// A leaf at each point.
+    home: Vec<u32>
+    leaves: Vec<Leaf>
+    face: Vec<u32>
+    live: Vec<bool>
+}
+
+const AFTER: [u64; 3] = [1, 2, 0]
+const BEFORE: [u64; 3] = [2, 0, 1]
+
+/// A free-form surface that bends by more than this between two facets has an edge there. The cosine of 30 degrees.
+const BEND: f64 = 0.866
+
+fn Sheet.at(s: Sheet, v: u32) -> bw.solid.V3 { s.points[v.to_u64()] }
+
+/// Which corner of a leaf a point is.
+fn Leaf.corner(l: Leaf, v: u32) -> u64 { if l.v[0] == v { 0 } else if l.v[1] == v { 1 } else { 2 } }
+
+/// Whether a point still has a leaf.
+fn Sheet.is_used(s: Sheet, v: u32) -> bool {
+    let i = s.home[v.to_u64()].to_u64()
+    let l = s.leaves[i]
+    s.live[i] && (l.v[0] == v || l.v[1] == v || l.v[2] == v)
+}
+
+fn Sheet.cross(s: Sheet, a: u32, b: u32, c: u32) -> bw.solid.V3 {
+    let p = s.at(a)
+    s.at(b).sub(p).cross(s.at(c).sub(p))
+}
+
+/// The solid's own triangles as a sheet, and its creases, which are added to `shape`. The solid must be closed.
+fn Sheet.of(solid: bw.solid.Solid, mut shape: Shape) -> Sheet {
+    let out = Sheet { points: [], holds: [], sizes: [], home: [], leaves: [], face: [], live: [] }
+    for v in solid.verts {
+        out.points.push(v)
+        out.home.push(0)
+    }
+    let sides: Map<u64, (u32, u64)> = Map.new()
+    for i in 0..solid.tris.len() {
+        let t = solid.tris[i]
+        let v: [u32; 3] = [t.a.to_u32(), t.b.to_u32(), t.c.to_u32()]
+        for k in 0u64..3 {
+            sides.insert((v[AFTER[k]].to_u64() << 32) | v[BEFORE[k]].to_u64(), (i.to_u32(), k))
+            out.home[v[k].to_u64()] = i.to_u32()
+        }
+        out.leaves.push(Leaf { v, next: [0, 0, 0], crease: [.None, .None, .None] })
+        out.face.push(solid.face[i].to_u32())
+        out.live.push(true)
+    }
+    let same: Vec<u32> = []
+    // Two surfaces may meet in several places. Each connected stretch is a crease of its own.
+    let known: Map<bw.solid.WeldKey, u32> = Map.new()
+    for i in 0..out.leaves.len() {
+        for k in 0u64..3 {
+            let l = out.leaves[i]
+            let (a, b) = (l.v[AFTER[k]], l.v[BEFORE[k]])
+            let .Some((j, _)) = sides.lookup((b.to_u64() << 32) | a.to_u64()) else { continue }
+            out.leaves[i].next[k] = j
+            let (f, g) = (out.face[i], out.face[j.to_u64()])
+            let m = out.leaves[j.to_u64()]
+            let is_bent = shape.kinds[f.to_u64()] is .Free && out.cross(l.v[0], l.v[1], l.v[2]).unit().dot(out.cross(m.v[0], m.v[1], m.v[2]).unit()) < BEND
+            if f == g && !is_bent { continue }
+            let (x, y) = (bw.solid.least(f.to_u64(), g.to_u64()), bw.solid.most(f.to_u64(), g.to_u64()))
+            let ends = [bw.solid.WeldKey { x, y, z: a.to_u64() }, bw.solid.WeldKey { x, y, z: b.to_u64() }]
+            let (one, two) = (known.lookup(ends[0]), known.lookup(ends[1]))
+            let id = one ?? two ?? same.len().to_u32()
+            if id.to_u64() == same.len() { same.push(id) }
+            if two is .Some(other) {
+                // The edge joins two stretches: from now on the later one counts as the earlier one.
+                let (p, q) = (first_of(same, id), first_of(same, other))
+                if p < q { same[q.to_u64()] = p } else { same[p.to_u64()] = q }
+            }
+            for e in ends { known.insert(e, id) }
+            out.leaves[i].crease[k] = .Some(id)
+        }
+    }
+    let runs: Vec<Vec<Facet>> = []
+    let sides_of = Vec.filled<(u32, u32)>(same.len(), (0, 0))
+    for _ in same { runs.push([]) }
+    for i in 0..out.leaves.len() {
+        for k in 0u64..3 {
+            let l = out.leaves[i]
+            let .Some(old) = l.crease[k] else { continue }
+            let id = first_of(same, old)
+            out.leaves[i].crease[k] = .Some(id)
+            let (a, b) = (l.v[AFTER[k]], l.v[BEFORE[k]])
+            sides_of[id.to_u64()] = (out.face[i], out.face[l.next[k].to_u64()])
+            if a < b { runs[id.to_u64()].push(Facet { a: out.at(a), b: out.at(b), c: out.at(b), face: 0 }) }
+        }
+    }
+    for i in 0..same.len() { shape.creases.push(Crease { left: sides_of[i].0, right: sides_of[i].1, line: Tree.of(runs[i].clone()) }) }
+    let pinched = out.part_pinches()
+    for v in 0..out.points.len() { out.holds.push(out.hold_of(v.to_u32(), shape)) }
+    for v in pinched { out.holds[v.to_u64()] = .Fixed }
+    out
+}
+
+/// The stretch that a stretch counts as, after all those it was joined to.
+fn first_of(same: Vec<u32>, id: u32) -> u32 {
+    let at = id
+    while same[at.to_u64()] != at { at = same[at.to_u64()] }
+    at
+}
+
+/// Where separate bits of skin touch in one point, each gets a point of its own. Returns all of those.
+fn Sheet.part_pinches(mut s: Sheet) -> Vec<u32> {
+    let pinched: Vec<u32> = []
+    let done = Vec.filled<bool>(s.leaves.len() * 3, false)
+    let is_taken = Vec.filled<bool>(s.points.len(), false)
+    for i in 0..s.leaves.len() {
+        for k in 0u64..3 {
+            if done[i * 3 + k] { continue }
+            let old = s.leaves[i].v[k]
+            let v = old
+            if is_taken[old.to_u64()] {
+                v = s.points.len().to_u32()
+                s.points.push(s.at(old))
+                s.home.push(i.to_u32())
+                pinched.push(old)
+                pinched.push(v)
+            } else { is_taken[old.to_u64()] = true }
+            s.home[v.to_u64()] = i.to_u32()
+            let (at, c) = (i, k)
+            while !done[at * 3 + c] {
+                done[at * 3 + c] = true
+                s.leaves[at].v[c] = v
+                let to = s.leaves[at].next[AFTER[c]].to_u64()
+                let m = s.leaves[to]
+                // The edge we came through runs the other way there, so the point is its first corner.
+                let from = for q in 0u64..3 { if m.next[q] == at.to_u32() && m.v[AFTER[q]] == old { break q } } else { return pinched }
+                at = to
+                c = AFTER[from]
+            }
+        }
+    }
+    pinched
+}
+
+/// The leaves round a point in turn, each with the corner that the point is.
+fn Sheet.fan(s: Sheet, v: u32, mut out: Vec<(u32, u64)>) {
+    out.clear()
+    let first = s.home[v.to_u64()]
+    let at = first
+    while true {
+        let l = s.leaves[at.to_u64()]
+        let k = l.corner(v)
+        out.push((at, k))
+        at = l.next[AFTER[k]]
+        if at == first || out.len() > 4096 { break }
+    }
+}
+
+/// Whether a point is a corner, on a crease or neither.
+fn Sheet.hold_of(s: Sheet, v: u32, shape: Shape) -> Hold {
+    let fan: Vec<(u32, u64)> = []
+    if !s.is_used(v) { return .Fixed }
+    s.fan(v, mut fan)
+    let p = s.at(v)
+    let ends: Vec<(u32, bw.solid.V3)> = []
+    let is_free = false
+    let is_flat = true
+    let sum = bw.solid.ORIGIN
+    for (i, k) in fan {
+        let l = s.leaves[i.to_u64()]
+        let kind = shape.kinds[s.face[i.to_u64()].to_u64()]
+        if kind is .Free { is_free = true }
+        if !(kind is .Plane { .. }) { is_flat = false }
+        if kind is .Cone { apex, .. } && apex.sub(p).length() < 1e-6 { return .Fixed }
+        sum = sum.add(s.cross(l.v[0], l.v[1], l.v[2]).unit())
+        if l.crease[BEFORE[k]] is .Some(c) { ends.push((c, s.at(l.v[AFTER[k]]).sub(p).unit())) }
+    }
+    if ends.is_empty() {
+        // The tip of a free-form spike.
+        if is_free {
+            for (i, _) in fan {
+                let l = s.leaves[i.to_u64()]
+                let n = s.cross(l.v[0], l.v[1], l.v[2])
+                if n.length() > 0.0 && n.unit().dot(sum.unit()) < 0.8 { return .Fixed }
+            }
+        }
+        return .Smooth
+    }
+    if ends.len() != 2 || ends[0].0 != ends[1].0 { return .Fixed }
+    if (is_free || is_flat) && ends[0].1.dot(ends[1].1) > -0.8 { return .Fixed }
+    .Crease(ends[0].0)
+}
+
+/// Cuts edge k of a leaf in two at p, and the two leaves beside it with it. Returns the new point.
+fn Sheet.split(mut s: Sheet, leaf: u32, k: u64, p: bw.solid.V3) -> u32 {
+    let l = s.leaves[leaf.to_u64()]
+    let other = l.next[k]
+    let m = s.leaves[other.to_u64()]
+    let (a, b, c) = (l.v[k], l.v[AFTER[k]], l.v[BEFORE[k]])
+    let j = for q in 0u64..3 { if m.v[AFTER[q]] == c && m.v[BEFORE[q]] == b { break q } } else { 0 }
+    let d = m.v[j]
+    let new = s.points.len().to_u32()
+    s.points.push(p)
+    s.sizes.push((s.sizes[b.to_u64()] + s.sizes[c.to_u64()]) * 0.5)
+    s.holds.push(if l.crease[k] is .Some(id) { .Crease(id) } else { .Smooth })
+    let (left, right) = (s.leaves.len().to_u32(), s.leaves.len().to_u32() + 1)
+    // leaf: a b new; left: a new c; other: d c new; right: d new b.
+    s.leaves[leaf.to_u64()] = Leaf { v: [a, b, new], next: [right, left, l.next[BEFORE[k]]], crease: [l.crease[k], .None, l.crease[BEFORE[k]]] }
+    s.leaves.push(Leaf { v: [a, new, c], next: [other, l.next[AFTER[k]], leaf], crease: [l.crease[k], l.crease[AFTER[k]], .None] })
+    s.leaves[other.to_u64()] = Leaf { v: [d, c, new], next: [left, right, m.next[BEFORE[j]]], crease: [l.crease[k], .None, m.crease[BEFORE[j]]] }
+    s.leaves.push(Leaf { v: [d, new, b], next: [leaf, m.next[AFTER[j]], other], crease: [l.crease[k], m.crease[AFTER[j]], .None] })
+    s.face.push(s.face[leaf.to_u64()])
+    s.face.push(s.face[other.to_u64()])
+    s.live.push(true)
+    s.live.push(true)
+    s.relink(l.next[AFTER[k]], a, c, left)
+    s.relink(m.next[AFTER[j]], d, b, right)
+    s.home[a.to_u64()] = leaf
+    s.home[b.to_u64()] = leaf
+    s.home[c.to_u64()] = left
+    s.home[d.to_u64()] = other
+    s.home.push(leaf)
+    new
+}
+
+/// Tells a leaf that `new` now lies beyond its edge between u and v.
+fn Sheet.relink(mut s: Sheet, leaf: u32, u: u32, v: u32, new: u32) {
+    let i = leaf.to_u64()
+    for k in 0u64..3 {
+        let w = s.leaves[i].v[k]
+        if w != u && w != v {
+            s.leaves[i].next[k] = new
+            return
+        }
+    }
+}
+
+/// Turns the edge between two leaves to join the other two corners.
+fn Sheet.flip(mut s: Sheet, leaf: u32, k: u64) {
+    let l = s.leaves[leaf.to_u64()]
+    let other = l.next[k]
+    let m = s.leaves[other.to_u64()]
+    let (a, b, c) = (l.v[k], l.v[AFTER[k]], l.v[BEFORE[k]])
+    let j = for q in 0u64..3 { if m.v[AFTER[q]] == c && m.v[BEFORE[q]] == b { break q } } else { 0 }
+    let d = m.v[j]
+    // leaf: a b d; other: a d c.
+    s.leaves[leaf.to_u64()] = Leaf { v: [a, b, d], next: [m.next[AFTER[j]], other, l.next[BEFORE[k]]], crease: [m.crease[AFTER[j]], .None, l.crease[BEFORE[k]]] }
+    s.leaves[other.to_u64()] = Leaf { v: [a, d, c], next: [m.next[BEFORE[j]], l.next[AFTER[k]], leaf], crease: [m.crease[BEFORE[j]], l.crease[AFTER[k]], .None] }
+    s.relink(m.next[AFTER[j]], d, b, leaf)
+    s.relink(l.next[AFTER[k]], a, c, other)
+    s.home[a.to_u64()] = leaf
+    s.home[b.to_u64()] = leaf
+    s.home[c.to_u64()] = other
+    s.home[d.to_u64()] = leaf
+}
+
+/// The corner beyond edge k of a leaf.
+fn Sheet.facing_corner(s: Sheet, leaf: u32, k: u64) -> u32 {
+    let l = s.leaves[leaf.to_u64()]
+    let m = s.leaves[l.next[k].to_u64()]
+    let (b, c) = (l.v[AFTER[k]], l.v[BEFORE[k]])
+    for v in m.v { if v != b && v != c { return v } }
+    l.v[k]
+}
+
+/// Shrinks edge k of a leaf to one of its ends, `keep`; the other, `lose`, goes, and two leaves with it.
+/// `fan` is the fan of the point that goes.
+fn Sheet.merge(mut s: Sheet, leaf: u32, k: u64, keep: u32, lose: u32, fan: Vec<(u32, u64)>) {
+    let other = s.leaves[leaf.to_u64()].next[k]
+    for (i, c) in fan { s.leaves[i.to_u64()].v[c] = keep }
+    for gone in [leaf, other] {
+        let l = s.leaves[gone.to_u64()]
+        let tip = for q in 0u64..3 { if l.v[q] != keep && l.v[q] != lose { break q } } else { 0 }
+        // Its two other edges fall together.
+        let (x, y) = (l.next[AFTER[tip]], l.next[BEFORE[tip]])
+        let crease: Option<u32> = if l.crease[AFTER[tip]] is .Some(id) { .Some(id) } else { l.crease[BEFORE[tip]] }
+        let v = l.v[tip]
+        s.relink(x, v, keep, y)
+        s.relink(y, v, keep, x)
+        for z in [x, y] {
+            let e = s.leaves[z.to_u64()]
+            for q in 0u64..3 { if e.v[q] != v && e.v[q] != keep { s.leaves[z.to_u64()].crease[q] = crease } }
+        }
+        s.home[v.to_u64()] = x
+        s.home[keep.to_u64()] = x
+        s.live[gone.to_u64()] = false
+    }
+}
+
+/// How many leaves are wrong: a neighbour that does not know them, or a corner whose fan does not hold them. For tests.
+fn Sheet.count_faults(s: Sheet) -> u64 {
+    let bad: u64 = 0
+    let fan: Vec<(u32, u64)> = []
+    for i in 0..s.leaves.len() {
+        if !s.live[i] { continue }
+        let l = s.leaves[i]
+        for k in 0u64..3 {
+            let m = s.leaves[l.next[k].to_u64()]
+            let known = for q in 0u64..3 { if m.next[q] == i.to_u32() && m.v[AFTER[q]] == l.v[BEFORE[k]] && m.v[BEFORE[q]] == l.v[AFTER[k]] { break m.crease[q].is_some() == l.crease[k].is_some() } } else { false }
+            if !known || !s.live[l.next[k].to_u64()] { bad += 1 }
+            s.fan(l.v[k], mut fan)
+            let held = for f in fan { if f.0 == i.to_u32() { break true } } else { false }
+            if !held { bad += 1 }
+        }
+    }
+    bad
+}
