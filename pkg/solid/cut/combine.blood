@@ -1,0 +1,130 @@
+/// Join, cut and common part of two solids.
+///
+/// The method is the one behind the Manifold library (after Julian Smith's "robust boolean"), with
+/// its floating-point tests replaced by exact ones:
+///
+///  1. Both solids go onto one fine whole-number grid (`pln_mesh`).
+///  2. The first solid is nudged by a few grid steps so that flush faces are never exactly flush: it
+///     grows for a join and shrinks for a cut or a common part (`pln_nudge`). Remaining ties are
+///     settled as if it had also moved by a vanishingly small step (`pln_num`).
+///  3. Edges are tested against triangles, exactly. Winding numbers follow by counting, and say which
+///     stretches of every outline survive (`pln_carve`).
+///  4. The nudge is forgotten: the outlines go back to the positions that were passed in. Points that
+///     now coincide merge, an edge of one solid that lies on the other becomes an edge of both, and
+///     each flat patch that was touched is filled again from its outline (`pln_tidy`, `pln_lines`,
+///     `pln_touch`, `pln_flat`).
+///  5. Triangles that face each other in the same place cancel, triangles without height are turned or
+///     closed up, and skins without thickness are taken out (`pln_fold`). Then vertices are shared out
+///     so that every directed edge is used once, and the result is checked (`pln_seal`).
+///
+/// Which side is solid is decided only by exact arithmetic. The result closes because every later
+/// step keeps closed surfaces closed, not because positions happen to agree.
+///
+/// Parts of a result that touch along an edge or at a point are returned as separately closed
+/// surfaces, each with its own copy of the shared vertices. Where two parts of one solid touch face to
+/// face near the other solid, the wall between them goes.
+///
+/// Gaps and skins thinner than about 1e-10 of the size of both solids together (1e-8 mm on a part of
+/// 100 mm), and up to five times that along sharp edges, count as flush: they may be closed, dropped,
+/// or left with one side passing that far through the other. Where many of them meet, points up to
+/// 5e-9 of the size apart (5e-7 mm) may merge, and skins up to 2e-8 of the size thick may close.
+///
+/// A result never has the same triangle twice, a triangle without height, or, where it was rebuilt, a
+/// wall or gap thinner than one grid step (2e-12 of the size). It is refused as `Stuck` where that
+/// cannot be put right: when a solid passes through itself, when rounding has left many points on one
+/// line, or when parts of one solid touch and their outlines cross there. Also refused, though not
+/// wrong in itself: a point where more than about 3000 triangles meet when the other solid ends a hair
+/// beside it, neither at it nor further away than about 1e-4 mm.
+namespace bw.solid
+
+/// How far, in grid steps, the triangles of a flat patch may stray from its plane.
+const PLN_SLACK: f64 = 4.0
+
+/// Joins two solids, cuts b out of a, or keeps what they share. Triangles keep the face they came
+/// from: the result's face table is a's followed by b's, and where faces of both coincide a's wins.
+pub fn combine(a: Solid, b: Solid, op: Op) -> Solid fails { Error } {
+    let (alo, ahi) = pln_vet(a, "first")?
+    let (blo, bhi) = pln_vet(b, "second")?
+    let frame = pln_frame(pln_low(alo, blo), pln_high(ahi, bhi))
+    let one = pln_take(a, frame, 0, "first")?
+    let two = pln_take(b, frame, a.faces.len(), "second")?
+    let slack = PLN_SLACK / frame.scale
+    let (low, high) = pln_grid_box(two)
+    let near = pln_near(one, low, high)
+    let (low_one, high_one) = pln_grid_box(one)
+    let facing = pln_near(two, low_one, high_one)
+    let flats = pln_flats(one, near, slack)
+    let rival = pln_flats(two, facing, slack)
+    let moved = pln_nudge(one, mut flats, near, if op == .Join { 1.0 } else { -1.0 })?
+    let carved = pln_carve(moved, flats, two, rival, op, near, facing, slack)?
+    let parts = pln_parts(one, moved, flats, two, rival, move carved, frame, op)
+    let want = pln_loose_volume(parts)
+    let filled = pln_tidy(mut parts)?
+    let faces = a.faces.clone()
+    for f in b.faces { faces.push(f.clone()) }
+    // Everything that was rebuilt is between these two corners.
+    let (from, to) = (v3(1e30, 1e30, 1e30), v3(-1e30, -1e30, -1e30))
+    for s in parts.seams {
+        from = pln_low(from, pln_low(parts.nodes[s.a], parts.nodes[s.b]))
+        to = pln_high(to, pln_high(parts.nodes[s.a], parts.nodes[s.b]))
+    }
+    let out = pln_seal(filled, mut parts.nodes, parts.frame, from, to, move faces)?
+    pln_judge(out, want, a, b, op, parts.step)?
+    out
+}
+
+/// The volume enclosed by the outlines and untouched triangles, before any tidying.
+priv fn pln_loose_volume(p: PlnParts) -> f64 {
+    let six: f64 = 0.0
+    let mid = p.frame.mid
+    for t in 0..p.of.len() {
+        if p.kept[t] == 0 || (p.of[t] != PLN_NONE && p.dirty[p.of[t]]) { continue }
+        let a = p.nodes[p.ends[3 * t]].sub(mid)
+        six += a.dot(p.nodes[p.ends[3 * t + 1]].sub(mid).cross(p.nodes[p.ends[3 * t + 2]].sub(mid))) * p.kept[t].to_f64()
+    }
+    // A flat patch counts as a fan from any point of its plane.
+    let hub = Vec.filled<u64>(p.normal.len(), PLN_NONE)
+    for s in p.seams {
+        if hub[s.patch] == PLN_NONE { hub[s.patch] = s.a }
+        let a = p.nodes[hub[s.patch]].sub(mid)
+        six += a.dot(p.nodes[s.a].sub(mid).cross(p.nodes[s.b].sub(mid))) * s.count.to_f64()
+    }
+    six / 6.0
+}
+
+priv fn pln_volume_area(s: Solid) -> (f64, f64) {
+    let base = s.verts[s.tris[0].a]
+    let six: f64 = 0.0
+    let double: f64 = 0.0
+    for t in s.tris {
+        let a = s.verts[t.a].sub(base)
+        let b = s.verts[t.b].sub(base)
+        let c = s.verts[t.c].sub(base)
+        six += a.dot(b.cross(c))
+        double += b.sub(a).cross(c.sub(a)).length()
+    }
+    (six / 6.0, double / 2.0)
+}
+
+/// Refuses a result whose volume cannot be right.
+priv fn pln_judge(out: Solid, want: f64, a: Solid, b: Solid, op: Op, step: f64) fails { Error } {
+    let (volume, area) = pln_volume_area(out)
+    let (va, aa) = pln_volume_area(a)
+    let (vb, ab) = pln_volume_area(b)
+    // Tidying moves the surface by a few grid steps at most, and the nudge by a few dozen.
+    let fine = (area + aa + ab) * step * 64.0
+    let room = (area + aa + ab) * step * 1024.0
+    if (volume - want).abs() > fine { fail .Stuck("tidying changed the volume from $want to $volume") }
+    let range: (f64, f64) = match op {
+        .Join => (va.max(vb), va + vb)
+        .Cut => (va - vb, va)
+        .Common => (0.0, va.min(vb))
+    }
+    if volume < range.0 - room || volume > range.1 + room { fail .Stuck("the volume $volume is out of range") }
+    // Every bit of the result's surface comes from one of the two solids, and is used once. Moving
+    // outlines may add a strip a thousand steps wide across the whole scene, 2^39 steps.
+    let strip = 1024.0 * step * step * 549755813888.0
+    if area > (aa + ab) * 1.000001 + strip { fail .Stuck("the result has more surface than the two solids together") }
+    // Skins thinner than the grid can tell apart are nothing at all.
+    if volume <= area * step * 16.0 { fail Error.Empty }
+}

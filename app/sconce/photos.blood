@@ -1,0 +1,256 @@
+/// Holds the lamp against its photos: finds the camera that lines the two outlines up best, and says how well they agree.
+/// It works like the matcher of the first tool, so that its numbers can be compared with the ones in the plan.
+namespace sconce
+
+/// Which pixels belong to the lamp.
+pub struct Mask { pub width: u64, pub height: u64, pub on: Vec<bool> }
+
+/// A photo and roughly where its camera stood. The hint matters: a round rim has the same outline from above and from below.
+pub struct View { pub name: str, pub yaw: f64, pub dist: f64, pub height: f64, pub least: f64 }
+
+@derive(Copy)
+pub struct Fit { pub cam: bw.solid.Camera, pub score: f64 }
+
+/// The three photos, with the least match the plan asks for, in percent.
+pub fn views() -> Vec<View> {
+    [
+        wall_on_left(View { name: "front", yaw: 0.0, dist: 1600.0, height: 80.0, least: 98.5 })
+        wall_on_left(View { name: "side", yaw: 79.0, dist: 1450.0, height: -100.0, least: 97.0 })
+        wall_on_left(View { name: "angle", yaw: 39.0, dist: 1400.0, height: -10.0, least: 97.3 })
+    ]
+}
+
+/// Turns the camera to the side from which the wall is on the left, as in the photos. The engine mirrors its pictures
+/// (ENGINE_NOTES.md, 2), so which side that is gets asked and not assumed: this must go on working when that is mended.
+fn wall_on_left(move v: View) -> View {
+    let rig = bw.solid.Camera { yaw: v.yaw, dist: v.dist, height: v.height, focal: 1.0, cx: 0.0, cy: 0.0 }.rig(bw.solid.ORIGIN)
+    if rig.right.y < 0.0 { v.yaw = 0.0 - v.yaw }
+    v
+}
+
+/// A camera about where the photo was taken, for a picture of 900 by 1200 with the whole lamp in it.
+pub fn View.guess(v: View) -> bw.solid.Camera {
+    let focal = v.dist * 2.8
+    bw.solid.Camera { yaw: v.yaw, dist: v.dist, height: v.height, focal, cx: 450.0, cy: 600.0 + focal * (143.0 - v.height) / v.dist }
+}
+
+/// The middle of the glass, which the cameras aim at.
+pub fn Sconce.middle_of_glass(s: Sconce) -> bw.solid.V3 {
+    let (lo, hi) = s.glass.mesh().bounds()
+    lo.add(hi).scale(0.5)
+}
+
+fn little_endian(b: [u8], at: u64, count: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..count { x = x | (b[at + i].to_u64() << (8 * i)) }
+    x
+}
+
+/// Reads an uncompressed 24 or 32 bit BMP.
+pub fn read_bmp(b: [u8]) -> Option<bw.solid.Image> {
+    if b.len() < 54 || b[0] != 'B' || b[1] != 'M' { return .None }
+    let start = little_endian(b, 10, 4)
+    let width = little_endian(b, 18, 4)
+    let tall = little_endian(b, 22, 4).to_u32().to_i32()
+    let height = tall.abs().to_u64()
+    let bytes = little_endian(b, 28, 2) / 8
+    if bytes != 3 && bytes != 4 || width == 0 || height == 0 { return .None }
+    let stride = (width * bytes + 3) / 4 * 4
+    if b.len() < start + stride * height { return .None }
+    let rgb: Vec<u8> = Vec.with_capacity(3 * width * height)
+    for y in 0..height {
+        let row = start + stride * (if tall > 0 { height - 1 - y } else { y })
+        for x in 0..width {
+            let p = row + x * bytes
+            rgb.push(b[p + 2])
+            rgb.push(b[p + 1])
+            rgb.push(b[p])
+        }
+    }
+    .Some(bw.solid.Image { width, height, rgb })
+}
+
+/// Everything not reached from the border over plain backdrop, so pale glass still counts as lamp.
+pub fn photo_mask(im: bw.solid.Image, tolerance: i64) -> Mask {
+    let (w, h) = (im.width, im.height)
+    let on = Vec.filled<bool>(w * h, true)
+    let queue: Vec<u64> = []
+    for x in 0..w {
+        queue.push(x)
+        queue.push((h - 1) * w + x)
+    }
+    for y in 0..h {
+        queue.push(y * w)
+        queue.push(y * w + w - 1)
+    }
+    let plain = 3 * (5 * w + 5)
+    while !queue.is_empty() {
+        let at = queue[queue.len() - 1]
+        queue.truncate(queue.len() - 1)
+        if !on[at] { continue }
+        let lamp = false
+        for c in 0..3 { if (im.rgb[3 * at + c].to_i64() - im.rgb[plain + c].to_i64()).abs() > tolerance { lamp = true } }
+        if lamp { continue }
+        on[at] = false
+        let x = at % w
+        if x > 0 { queue.push(at - 1) }
+        if x + 1 < w { queue.push(at + 1) }
+        if at >= w { queue.push(at - w) }
+        if at + w < w * h { queue.push(at + w) }
+    }
+    Mask { width: w, height: h, on }
+}
+
+pub fn Mask.shrink(m: Mask, by: u64) -> Mask {
+    let (w, h) = (m.width / by, m.height / by)
+    let on: Vec<bool> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w { on.push(m.on[(y * by + by / 2) * m.width + x * by + by / 2]) }
+    }
+    Mask { width: w, height: h, on }
+}
+
+/// The box round what is on: left, top, right, bottom.
+fn Mask.box(m: Mask) -> (f64, f64, f64, f64) {
+    let (x0, y0, x1, y1) = (1e30f64, 1e30f64, -1e30f64, -1e30f64)
+    for i in 0..m.on.len() {
+        if !m.on[i] { continue }
+        let (x, y) = ((i % m.width).to_f64(), (i / m.width).to_f64())
+        x0 = x0.min(x)
+        x1 = x1.max(x)
+        y0 = y0.min(y)
+        y1 = y1.max(y)
+    }
+    (x0, y0, x1, y1)
+}
+
+/// The filled outline of some meshes as a camera sees them.
+pub fn silhouette(meshes: Vec<bw.solid.Mesh>, rig: bw.solid.Rig, width: u64, height: u64) -> Mask {
+    let on = Vec.filled<bool>(width * height, false)
+    for m in meshes {
+        let flat = [rig.project(v) for v in m.verts]
+        for t in m.tris {
+            let (a, b, c) = (flat[t.a], flat[t.b], flat[t.c])
+            let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+            // The far side of a closed part covers the same pixels as the near one.
+            if area <= 0.0 { continue }
+            let x0 = (a.0.min(b.0).min(c.0) - 0.5).ceil().max(0.0).to_u64()
+            let x1 = bw.solid.least((a.0.max(b.0).max(c.0) + 0.5).floor().max(0.0).to_u64(), width)
+            let y0 = (a.1.min(b.1).min(c.1) - 0.5).ceil().max(0.0).to_u64()
+            let y1 = bw.solid.least((a.1.max(b.1).max(c.1) + 0.5).floor().max(0.0).to_u64(), height)
+            for y in y0..bw.solid.most(y1, y0) {
+                let py = y.to_f64() + 0.5
+                for x in x0..bw.solid.most(x1, x0) {
+                    let px = x.to_f64() + 0.5
+                    let e0 = (b.0 - a.0) * (py - a.1) - (b.1 - a.1) * (px - a.0)
+                    let e1 = (c.0 - b.0) * (py - b.1) - (c.1 - b.1) * (px - b.0)
+                    let e2 = (a.0 - c.0) * (py - c.1) - (a.1 - c.1) * (px - c.0)
+                    if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 { on[y * width + x] = true }
+                }
+            }
+        }
+    }
+    Mask { width, height, on }
+}
+
+/// Shared area over combined area: 1 is a perfect match.
+pub fn overlap(a: Mask, b: Mask) -> f64 {
+    let (both, either) = (0u64, 0u64)
+    for i in 0..a.on.len() {
+        if a.on[i] && b.on[i] { both += 1 }
+        if a.on[i] || b.on[i] { either += 1 }
+    }
+    both.to_f64() / bw.solid.most(either, 1).to_f64()
+}
+
+fn shrunk(c: bw.solid.Camera, by: f64) -> bw.solid.Camera { bw.solid.Camera { focal: c.focal / by, cx: c.cx / by, cy: c.cy / by, ..c } }
+
+/// Turns one of the six knobs of a camera.
+fn nudged(c: bw.solid.Camera, knob: u64, by: f64) -> bw.solid.Camera {
+    match knob {
+        0 => bw.solid.Camera { cx: c.cx + by * 6.0, ..c }
+        1 => bw.solid.Camera { cy: c.cy + by * 6.0, ..c }
+        2 => bw.solid.Camera { focal: c.focal * (1.0 + 0.03 * by), ..c }
+        3 => bw.solid.Camera { yaw: c.yaw + 3.0 * by, ..c }
+        // These two keep the lamp in its place and at its size, so they only change the perspective.
+        4 => bw.solid.Camera { dist: c.dist * (1.0 + 0.15 * by), focal: c.focal * (1.0 + 0.15 * by), ..c }
+        _ => bw.solid.Camera { height: c.height + 40.0 * by, cy: c.cy - c.focal * 40.0 * by / c.dist, ..c }
+    }
+}
+
+/// What a search for a camera looks at.
+struct CameraSearch { meshes: Vec<bw.solid.Mesh>, focus: bw.solid.V3, goal: Mask, shrink: f64, hint: View }
+
+fn CameraSearch.score(s: CameraSearch, c: bw.solid.Camera) -> f64 {
+    overlap(silhouette(s.meshes, shrunk(c, s.shrink).rig(s.focus), s.goal.width, s.goal.height), s.goal)
+}
+
+fn CameraSearch.allows(s: CameraSearch, c: bw.solid.Camera) -> bool {
+    c.dist >= s.hint.dist * 0.6 && c.dist <= s.hint.dist * 1.7 && (c.yaw - s.hint.yaw).abs() <= 14.0 && (c.height - s.hint.height).abs() <= 130.0
+}
+
+/// Turns one knob after another as long as the match gets better, in ever smaller steps.
+fn CameraSearch.climb(s: CameraSearch, start: bw.solid.Camera) -> Fit {
+    let best = Fit { cam: start, score: s.score(start) }
+    let size: f64 = 4.0
+    while size > 0.03 {
+        let better = false
+        for knob in 0..6 {
+            for sign in [1.0f64, -1.0] {
+                let next = nudged(best.cam, knob, size * sign)
+                if !s.allows(next) { continue }
+                let score = s.score(next)
+                if score > best.score {
+                    best = Fit { cam: next, score }
+                    better = true
+                }
+            }
+        }
+        if !better { size *= 0.5 }
+    }
+    best
+}
+
+/// Finds the camera by climbing from many places round the hint, on a small copy of the photo, and scores it on the whole one.
+pub fn fit_camera(meshes: Vec<bw.solid.Mesh>, photo: Mask, focus: bw.solid.V3, hint: View) -> Fit needs { std.tasks.Tasks } {
+    let by = bw.solid.most(photo.width / 240, 1)
+    let (x0, y0, x1, y1) = photo.box()
+    let (low, high) = (1e30f64, -1e30f64)
+    for m in meshes {
+        let (a, b) = m.bounds()
+        low = low.min(a.z)
+        high = high.max(b.z)
+    }
+    let mid = 0.5 * (low + high)
+    let starts: Vec<bw.solid.Camera> = []
+    for reach in [0.7f64, 0.85, 1.0, 1.2, 1.5] { for rise in [-80.0f64, -40.0, 0.0, 40.0, 80.0] { for turn in [-6.0f64, 0.0, 6.0] {
+        let dist = hint.dist * reach
+        let height = hint.height + rise
+        let focal = dist * (y1 - y0) / (high - low)
+        starts.push(bw.solid.Camera { yaw: hint.yaw + turn, dist, height, focal, cx: 0.5 * (x0 + x1), cy: 0.5 * (y0 + y1) + focal * (mid - height) / dist })
+    } } }
+    let search = CameraSearch {
+        meshes: meshes.clone(), focus, goal: photo.shrink(by), shrink: by.to_f64()
+        hint: View { name: hint.name.clone(), ..hint }
+    }
+    let tries = std.tasks.par_map_dynamic(starts, 1, { start => search.climb(start) })
+    let best = tries[0]
+    for t in tries { if t.score > best.score { best = t } }
+    Fit { cam: best.cam, score: overlap(silhouette(meshes, best.cam.rig(focus), photo.width, photo.height), photo) }
+}
+
+/// Photo beside picture, and beside them where the outlines agree in grey, photo only in red and lamp only in blue.
+pub fn board(photo: bw.solid.Image, shot: bw.solid.Image, want: Mask, got: Mask) -> bw.solid.Image {
+    let rgb: Vec<u8> = Vec.with_capacity(9 * photo.width * photo.height)
+    let row = 3 * photo.width
+    for y in 0..photo.height {
+        rgb.push_bytes(photo.rgb.view_of()[(row * y)..(row * (y + 1))])
+        rgb.push_bytes(shot.rgb.view_of()[(row * y)..(row * (y + 1))])
+        for x in 0..photo.width {
+            let i = y * photo.width + x
+            let c: [u8; 3] = if want.on[i] && got.on[i] { [205, 205, 205] } else if want.on[i] { [214, 40, 40] } else if got.on[i] { [40, 90, 214] } else { [250, 250, 250] }
+            rgb.push_bytes(c)
+        }
+    }
+    bw.solid.Image { width: 3 * photo.width, height: photo.height, rgb }
+}

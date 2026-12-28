@@ -1,0 +1,266 @@
+/// Meshes with neighbour links, the input check, the whole-number grid and a box tree, for the
+/// boolean in `combine.blood`.
+namespace bw.solid
+
+const PLN_NONE: u64 = std.u64.MAX
+
+/// Half the width of the grid. Leaves room for the nudge, so coordinates stay below 2^39.
+const PLN_HALF: f64 = 274877906944.0
+
+/// A grid step is never finer than 2^-48 of the largest coordinate, sixteen times its rounding.
+const PLN_BLUR: f64 = 0.0009765625
+
+/// Vertex and half-edge numbers must fit in 32 bits, because pairs of them are packed into one u64.
+const PLN_MOST: u64 = 1_000_000_000
+
+/// A closed mesh ready for cutting. Half-edge `3 * t + k` runs from corner k of triangle t to the
+/// next corner of t.
+struct PlnMesh {
+    /// Positions in mm.
+    at: Vec<V3>
+    /// The same positions as whole grid steps. Every exact test uses these.
+    grid: Vec<V3>
+    /// Corner vertices, three per triangle.
+    ends: Vec<u64>
+    /// For each half-edge, the one running the other way along the same edge.
+    twin: Vec<u64>
+    /// For each triangle, its place in the merged face table.
+    tag: Vec<u64>
+}
+
+/// Where the grid sits: `mid` is its centre in mm and `scale` is steps per mm.
+@derive(Copy)
+struct PlnFrame { mid: V3, scale: f64 }
+
+priv fn pln_next(h: u64) -> u64 { if h % 3 == 2 { h - 2 } else { h + 1 } }
+priv fn pln_prev(h: u64) -> u64 { if h % 3 == 0 { h + 2 } else { h - 1 } }
+
+priv fn pln_low(a: V3, b: V3) -> V3 { v3(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)) }
+priv fn pln_high(a: V3, b: V3) -> V3 { v3(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)) }
+priv fn pln_apart(alo: V3, ahi: V3, blo: V3, bhi: V3) -> bool {
+    alo.x > bhi.x || blo.x > ahi.x || alo.y > bhi.y || blo.y > ahi.y || alo.z > bhi.z || blo.z > ahi.z
+}
+
+priv fn pln_to_grid(f: PlnFrame, v: V3) -> V3 {
+    v3(((v.x - f.mid.x) * f.scale).round(), ((v.y - f.mid.y) * f.scale).round(), ((v.z - f.mid.z) * f.scale).round())
+}
+
+/// The finest power-of-two grid that holds both boxes. Far from the origin, positions in f64 are
+/// themselves coarse, so there the grid is kept a good deal coarser than they are.
+priv fn pln_frame(lo: V3, hi: V3) -> PlnFrame {
+    let mid = lo.add(hi).scale(0.5)
+    let far = lo.x.abs().max(lo.y.abs()).max(lo.z.abs()).max(hi.x.abs()).max(hi.y.abs()).max(hi.z.abs())
+    let half = ((hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z) * 0.5).max(far * PLN_BLUR)
+    let scale: f64 = 1.0
+    while half * scale > PLN_HALF { scale *= 0.5 }
+    while half * scale * 2.0 <= PLN_HALF { scale *= 2.0 }
+    PlnFrame { mid, scale }
+}
+
+/// Links every half-edge to its twin. None when some edge is not used equally often both ways.
+/// Where four or more triangles share an edge, they are paired so that each pair encloses solid.
+priv fn pln_twins(ends: Vec<u64>, at: Vec<V3>) -> Option<Vec<u64>> {
+    let first = Vec.filled<u64>(at.len() + 1, 0)
+    for h in 0..ends.len() { first[least(ends[h], ends[pln_next(h)]) + 1] += 1 }
+    for v in 0..at.len() { first[v + 1] += first[v] }
+    // One bucket per lower end; each entry packs the higher end with the half-edge.
+    let fill = first.clone()
+    let slots = Vec.filled<u64>(ends.len(), 0)
+    for h in 0..ends.len() {
+        let a = ends[h]
+        let b = ends[pln_next(h)]
+        let lo = least(a, b)
+        slots[fill[lo]] = (most(a, b) << 32) | h
+        fill[lo] += 1
+    }
+    let twin = Vec.filled<u64>(ends.len(), PLN_NONE)
+    for v in 0..at.len() {
+        let from = first[v]
+        let stop = first[v + 1]
+        if stop - from > 1 {
+            let bucket = slots.slice_mut(from, stop)
+            bucket.sort_u64()
+        }
+        let i = from
+        while i < stop {
+            let far = slots[i] >> 32
+            let j = i + 1
+            while j < stop && slots[j] >> 32 == far { j += 1 }
+            if j - i == 2 {
+                let g = slots[i] & 0xffff_ffff
+                let h = slots[i + 1] & 0xffff_ffff
+                if ends[g] == ends[h] { return .None }
+                twin[g] = h
+                twin[h] = g
+            } else {
+                let ring: Vec<u64> = []
+                for k in i..j { ring.push(slots[k] & 0xffff_ffff) }
+                if !pln_pair_ring(ends, at, v, far, ring, mut twin) { return .None }
+            }
+            i = j
+        }
+    }
+    .Some(twin)
+}
+
+@derive(Copy)
+struct PlnSpoke { h: u64, angle: f64, along: bool }
+
+/// Pairs the triangles around one crowded edge lo-far by angle, so that solid lies between partners.
+priv fn pln_pair_ring(ends: Vec<u64>, at: Vec<V3>, lo: u64, far: u64, ring: Vec<u64>, mut twin: Vec<u64>) -> bool {
+    let axis = at[far].sub(at[lo]).unit()
+    let base = at[ends[pln_prev(ring[0])]].sub(at[lo])
+    let across = base.sub(axis.scale(base.dot(axis))).unit()
+    let up = axis.cross(across)
+    let spokes: Vec<PlnSpoke> = []
+    let balance: i64 = 0
+    for h in ring {
+        let arm = at[ends[pln_prev(h)]].sub(at[lo])
+        let along = ends[h] == lo
+        balance += if along { 1 } else { -1 }
+        spokes.push(PlnSpoke { h, angle: arm.dot(up).atan2(arm.dot(across)), along })
+    }
+    if balance != 0 { return false }
+    spokes.sort_by { p, q => if p.angle < q.angle { .Less } else if p.angle > q.angle { .Greater } else { p.h.cmp(q.h) } }
+    // Turning about the axis, solid starts at a triangle that runs against it and ends at one that
+    // runs along it: match them like brackets, starting where the nesting is shallowest.
+    let depth: i64 = 0
+    let least_depth: i64 = 0
+    let start: u64 = 0
+    for i in 0..spokes.len() {
+        depth += if spokes[i].along { -1 } else { 1 }
+        if depth < least_depth {
+            least_depth = depth
+            start = i + 1
+        }
+    }
+    let open: Vec<u64> = []
+    for i in 0..spokes.len() {
+        let s = spokes[(start + i) % spokes.len()]
+        if s.along {
+            let .Some(partner) = open.try_pop() else { return false }
+            twin[s.h] = partner
+            twin[partner] = s.h
+        } else {
+            open.push(s.h)
+        }
+    }
+    true
+}
+
+/// Checks one input and links it up. `shift` is added to its face numbers.
+priv fn pln_take(s: Solid, f: PlnFrame, shift: u64, which: str) -> PlnMesh fails { Error } {
+    let ends: Vec<u64> = Vec.with_capacity(3 * s.tris.len())
+    let tag: Vec<u64> = Vec.with_capacity(s.tris.len())
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        if t.a != t.b && t.b != t.c && t.c != t.a {
+            ends.push(t.a)
+            ends.push(t.b)
+            ends.push(t.c)
+            tag.push(s.face[i] + shift)
+        }
+    }
+    let .Some(twin) = pln_twins(ends, s.verts) else { fail .BadInput("the $which solid has open edges") }
+    let grid: Vec<V3> = Vec.with_capacity(s.verts.len())
+    for v in s.verts { grid.push(pln_to_grid(f, v)) }
+    PlnMesh { at: s.verts.clone(), grid, ends, twin, tag }
+}
+
+/// The box of a solid, after checking that its numbers make sense.
+priv fn pln_vet(s: Solid, which: str) -> (V3, V3) fails { Error } {
+    if s.tris.is_empty() || s.verts.is_empty() { fail .BadInput("the $which solid has no triangles") }
+    if s.face.len() != s.tris.len() { fail .BadInput("the $which solid has ${s.tris.len()} triangles but ${s.face.len()} face numbers") }
+    if s.verts.len() > PLN_MOST || s.tris.len() > PLN_MOST / 3 { fail .BadInput("the $which solid is too large") }
+    for v in s.verts {
+        if !(v.x.abs() < 1e12 && v.y.abs() < 1e12 && v.z.abs() < 1e12) { fail .BadInput("the $which solid has a vertex that is not a sensible number") }
+    }
+    let lo = v3(1e30, 1e30, 1e30)
+    let hi = v3(-1e30, -1e30, -1e30)
+    let six: f64 = 0.0
+    let base = s.verts[least(s.tris[0].a, s.verts.len() - 1)]
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        if t.a >= s.verts.len() || t.b >= s.verts.len() || t.c >= s.verts.len() { fail .BadInput("triangle $i of the $which solid points at a missing vertex") }
+        if s.face[i] >= s.faces.len() { fail .BadInput("triangle $i of the $which solid points at a missing face") }
+        let a = s.verts[t.a]
+        let b = s.verts[t.b]
+        let c = s.verts[t.c]
+        lo = pln_low(lo, pln_low(a, pln_low(b, c)))
+        hi = pln_high(hi, pln_high(a, pln_high(b, c)))
+        six += a.sub(base).dot(b.sub(base).cross(c.sub(base)))
+    }
+    if !(six > 0.0) { fail .BadInput("the $which solid is inside out or has no volume") }
+    (lo, hi)
+}
+
+/// Triangles in boxes in boxes. Items are sorted along a space-filling curve and packed four to a
+/// leaf; node i has children 2i and 2i + 1.
+struct PlnTree { lo: Vec<V3>, hi: Vec<V3>, items: Vec<u64>, leaves: u64 }
+
+const PLN_LEAF: u64 = 4
+
+/// A tree of the triangles `picks`, three to a triangle in `ends`, with corners at `at`.
+priv fn pln_tree(at: Vec<V3>, ends: Vec<u64>, move picks: Vec<u64>) -> PlnTree {
+    let lo = v3(1e30, 1e30, 1e30)
+    let hi = v3(-1e30, -1e30, -1e30)
+    for t in picks {
+        lo = pln_low(lo, at[ends[3 * t]])
+        hi = pln_high(hi, at[ends[3 * t]])
+    }
+    let span = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z)
+    let tight = if span > 0.0 { 1023.0 / span } else { 0.0 }
+    let keys: Vec<u64> = Vec.with_capacity(picks.len())
+    for i in 0..picks.len() {
+        let p = at[ends[3 * picks[i]]].sub(lo).scale(tight)
+        keys.push((pln_weave(p.x.to_u64()) | (pln_weave(p.y.to_u64()) << 1) | (pln_weave(p.z.to_u64()) << 2)) << 32 | i)
+    }
+    keys.sort_u64()
+    let items: Vec<u64> = Vec.with_capacity(picks.len())
+    for k in keys { items.push(picks[k & 0xffff_ffff]) }
+    let leaves: u64 = 1
+    while leaves * PLN_LEAF < items.len() { leaves *= 2 }
+    let los = Vec.filled<V3>(2 * leaves, v3(1e30, 1e30, 1e30))
+    let his = Vec.filled<V3>(2 * leaves, v3(-1e30, -1e30, -1e30))
+    for i in 0..items.len() {
+        let leaf = leaves + i / PLN_LEAF
+        for k in 0..3 {
+            let p = at[ends[3 * items[i] + k]]
+            los[leaf] = pln_low(los[leaf], p)
+            his[leaf] = pln_high(his[leaf], p)
+        }
+    }
+    for i in 1..leaves {
+        let node = leaves - i
+        los[node] = pln_low(los[2 * node], los[2 * node + 1])
+        his[node] = pln_high(his[2 * node], his[2 * node + 1])
+    }
+    PlnTree { lo: los, hi: his, items, leaves }
+}
+
+/// Spreads ten bits out so that two empty bits follow each one.
+priv fn pln_weave(x: u64) -> u64 {
+    let v = x & 1023
+    v = (v | (v << 16)) & 0x30000ff
+    v = (v | (v << 8)) & 0x300f00f
+    v = (v | (v << 4)) & 0x30c30c3
+    (v | (v << 2)) & 0x9249249
+}
+
+/// Fills `found` with every item whose leaf box touches the box lo..hi, a superset of the answer.
+priv fn pln_find(tree: PlnTree, lo: V3, hi: V3, mut stack: Vec<u64>, mut found: Vec<u64>) {
+    found.clear()
+    stack.clear()
+    stack.push(1)
+    while stack.try_pop() is .Some(node) {
+        if !pln_apart(lo, hi, tree.lo[node], tree.hi[node]) {
+            if node >= tree.leaves {
+                let from = (node - tree.leaves) * PLN_LEAF
+                for i in from..least(from + PLN_LEAF, tree.items.len()) { found.push(tree.items[i]) }
+            } else {
+                stack.push(2 * node + 1)
+                stack.push(2 * node)
+            }
+        }
+    }
+}

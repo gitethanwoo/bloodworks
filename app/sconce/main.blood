@@ -1,0 +1,168 @@
+/// Builds the wall sconce, holds it against the acceptance checks of its plan, and draws it.
+namespace sconce
+
+const USAGE: str = "usage: sconce OUT_DIR [--drawings DIR] [--photos DIR] [--samples N]\n  Builds every part, makes the checks of the plan on them, and writes a report, one STL and one STEP file per part, the whole lamp as STEP, and pictures.\n  --drawings  where plan.cad and first.cad are, to compare outlines with (app/sconce/reference)\n  --photos    where front.bmp, side.bmp and angle.bmp are, to line the lamp up with\n  --samples   rays per pixel for the pictures from the side of the photos (64)\n  Ends with 0 if every check was made and passed, with 3 if the lamp only differs from the drawings, and with 1 otherwise.\n"
+
+struct Job { out: str, drawings: str, photos: Option<str>, samples: u64 }
+
+fn read_job(args: Vec<str>) -> Option<Job> {
+    if args.is_empty() || args[0].starts_with("-") || args.len() % 2 == 0 { return .None }
+    let job = Job { out: args[0].clone(), drawings: "app/sconce/reference", photos: .None, samples: 64 }
+    let i: u64 = 1
+    while i < args.len() {
+        let value = args[i + 1].clone()
+        match args[i] {
+            "--drawings" => { job.drawings = value }
+            "--photos" => { job.photos = .Some(value) }
+            "--samples" => { job.samples = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .None } }
+            _ => return .None
+        }
+        i += 2
+    }
+    .Some(job)
+}
+
+/// Checks 1 to 8, which need nothing but the parts.
+pub fn Report.check_parts(mut r: Report, p: Params, s: Sconce) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    r.check_solids(s)
+    r.check_thin(p, s)?
+    r.check_contacts(s)?
+    r.check_gaps_at_wall(p, s)?
+    r.check_gaps_in_stack(p, s)?
+    r.check_channel(s.arm)?
+    r.check_wire_way(p, s)?
+    r.check_core_off(p)?
+    r.check_assembly(s)?
+    r.check_tools(p, s)?
+    r.check_threads(s)?
+}
+
+/// Check 9 against the drawings. One that cannot be read leaves the check open.
+fn Report.check_drawings(mut r: Report, p: Params, s: Sconce, folder: str) needs { std.sys.Fs } fails { bw.solid.Error } {
+    for (file, first) in [("plan.cad", false), ("first.cad", true)] {
+        let path = "$folder/$file"
+        try {
+            let parts = read_drawing(std.sys.Fs.read_text(path)?)?
+            if first { r.check_first_drawing(p, s, parts)? } else { r.check_outlines(p, s, parts)? }
+        } catch {
+            DrawingError { line, message } => r.omitted.push(Omission { check: 9, why: "outlines: $path, line $line: $message" })
+            std.sys.IoError { .. } => r.omitted.push(Omission { check: 9, why: "outlines: cannot read $path" })
+            std.Malformed { .. } => r.omitted.push(Omission { check: 9, why: "outlines: $path is not text" })
+            e => fail e
+        }
+    }
+}
+
+/// A photo with the camera that fits it, or without one a camera about where the photo was taken.
+struct Shot { view: View, photo: Option<bw.solid.Image>, cam: bw.solid.Camera, width: u64, height: u64 }
+
+/// Checks 9 and 10 against one photo. Without the photo the camera is a guess: check 10 is made from there, and 9 is not.
+fn Report.check_view(mut r: Report, s: Sconce, folder: Option<str>, view: View) -> Shot needs { std.sys.Fs, std.tasks.Tasks } fails { bw.solid.Error } {
+    let shot = Shot { view: View { name: view.name.clone(), ..view }, photo: .None, cam: view.guess(), width: 900, height: 1200 }
+    let focus = s.middle_of_glass()
+    let why = "photo from the ${view.name}: no --photos given"
+    if folder is .Some(dir) {
+        let path = "$dir/${view.name}.bmp"
+        why = "photo from the ${view.name}: cannot read $path as a 24 or 32 bit BMP"
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+        shot.photo = read_bmp(bytes)
+    }
+    if shot.photo is .Some(photo) {
+        let meshes = [s.solid(q).mesh() for q in PARTS if !q.is_in_wall()]
+        let fit = fit_camera(meshes, photo_mask(photo, PLAIN), focus, view)
+        r.check_photo(view, fit)
+        shot.cam = fit.cam
+        shot.width = photo.width
+        shot.height = photo.height
+    } else { r.omitted.push(Omission { check: 9, why }) }
+    r.check_hidden(view, s.seen_from(shot.cam.rig(focus), shot.width, shot.height)?)
+    shot
+}
+
+/// How far a pixel of a photo may be from the colour of its corner and still be backdrop.
+const PLAIN: i64 = 4
+
+fn write_solids(s: Sconce, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    for p in PARTS {
+        std.sys.Fs.write("$folder/${p.name().replace(" ", "-")}.stl", std.bytes.Bytes.into_vec(s.solid(p).mesh().stl()))?
+    }
+}
+
+/// Every part with its true curves, and the whole lamp in one file.
+fn write_true_solids(s: Sconce, folder: str) needs { std.sys.Fs } fails { bw.solid.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let items: Vec<bw.step.Item> = []
+    for p in PARTS {
+        let solid = bw.step.trace(s.solid(p))?
+        std.sys.Fs.write("$folder/${p.name().replace(" ", "-")}.step", std.bytes.of_str(solid.step(p.name())))?
+        items.push(bw.step.Item { name: p.name(), solid, colour: .Some(p.colour()) })
+    }
+    std.sys.Fs.write("$folder/wall-sconce.step", std.bytes.of_str(bw.step.assembly("wall sconce", items)))?
+}
+
+/// Where the drawings are looked at from: over the front corner of the arm, and more from the side.
+const CORNER: bw.solid.V3 = bw.solid.V3 { x: 1.0, y: 0.9, z: 0.45 }
+const SIDE: bw.solid.V3 = bw.solid.V3 { x: 1.0, y: 0.3, z: 0.4 }
+
+fn write_drawings(p: Params, s: Sconce, out: str) needs { std.sys.Fs, std.tasks.Tasks } fails { bw.solid.Error, std.sys.IoError } {
+    std.sys.Fs.write("$out/section.png", s.section_drawing("Wall sconce, cut through the middle")?.png())?
+    std.sys.Fs.write("$out/assembled.png", s.view_from(bw.solid.Look { title: "Wall sconce", names: part_names(), from: CORNER, width: 1500, height: 1700 })?.png())?
+    let look = bw.solid.Look { title: "Wall sconce, cut open", names: part_names(), from: CORNER, cut: .Some((bw.solid.ORIGIN, bw.solid.V3.X)), width: 1500, height: 1700 }
+    std.sys.Fs.write("$out/cutaway.png", s.view_from(look)?.png())?
+    let apart = s.pulled_apart()?
+    let look = bw.solid.Look { title: "Wall sconce, pulled apart", names: part_names(), marks: apart.labels(), from: SIDE, width: 1700, height: 2800 }
+    std.sys.Fs.write("$out/exploded.png", apart.view_from(look)?.png())?
+}
+
+fn write_shots(s: Sconce, shots: Vec<Shot>, samples: u64, out: str) needs { std.sys.Fs, std.tasks.Tasks } fails { bw.solid.Error, std.sys.IoError } {
+    let focus = s.middle_of_glass()
+    let model = s.model()
+    let scene = bw.solid.Scene.of(model)?
+    for shot in shots {
+        let rig = shot.cam.rig(focus)
+        let image = scene.render(rig, shot.width, shot.height, samples)
+        std.sys.Fs.write("$out/${shot.view.name}.png", image.png())?
+        let .Some(photo) = shot.photo else { continue }
+        let got = silhouette([q.mesh.clone() for q in model.parts], rig, shot.width, shot.height)
+        std.sys.Fs.write("$out/${shot.view.name}-beside-photo.png", board(photo, image, photo_mask(photo, PLAIN), got).png())?
+    }
+}
+
+/// Does everything, and gives the number to end with.
+fn run(job: Job) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bw.solid.Error, std.sys.IoError } {
+    let p = Params {}
+    let s = p.build()?
+    std.sys.Fs.make_dir_all(job.out)?
+    write_solids(s, "${job.out}/stl")?
+    let r = Report {}
+    r.check_parts(p, s)?
+    r.check_drawings(p, s, job.drawings)?
+    let shots: Vec<Shot> = []
+    for view in views() { shots.push(r.check_view(s, job.photos, view)?) }
+    std.sys.Fs.write("${job.out}/report.txt", std.bytes.of_str(r.text()))?
+    std.sys.Stdio.write_out(r.text())?
+    write_true_solids(s, "${job.out}/step")?
+    write_drawings(p, s, job.out)?
+    write_shots(s, shots, job.samples, job.out)?
+    r.exit_code()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let .Some(job) = read_job(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        run(job) catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot read or write $path")
+                return 1
+            }
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                return 1
+            }
+        }
+    }
+}

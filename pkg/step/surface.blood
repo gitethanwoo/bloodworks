@@ -1,0 +1,157 @@
+/// The true surfaces under the facets: how far a point is off one, and which way it faces.
+namespace bw.step
+
+/// How far a point is off a surface, positive on the side it faces, and the direction in which that grows. Rounds, cones,
+/// balls and rings face away from their middle.
+@derive(Copy)
+pub struct Reading { pub off: f64, pub way: bw.solid.V3 }
+
+/// Reads a point against a surface. A `Free` one needs its patch.
+pub fn reading(s: bw.solid.Surface, p: bw.solid.V3) -> Reading {
+    match s.kind {
+        .Plane { normal, offset } => Reading { off: normal.dot(p) - offset, way: normal }
+        .Cylinder { origin, axis, radius } => {
+            let (_, r, out) = about(origin, axis, p)
+            Reading { off: r - radius, way: out }
+        }
+        .Cone { apex, axis, slope } => {
+            let (h, r, out) = about(apex, axis, p)
+            let long = (1.0 + slope * slope).sqrt()
+            Reading { off: (r - slope * h) / long, way: out.sub(axis.scale(slope)).scale(1.0 / long) }
+        }
+        .Sphere { centre, radius } => {
+            let q = p.sub(centre)
+            Reading { off: q.length() - radius, way: q.unit() }
+        }
+        .Torus { centre, spin, radius } => {
+            let (_, _, out) = about(centre, spin.unit(), p)
+            let q = p.sub(centre.add(out.scale(spin.length())))
+            Reading { off: q.length() - radius, way: q.unit() }
+        }
+        .Free => if s.patch is .Some(patch) { read_patch(patch, p) } else { Reading { off: 0.0, way: bw.solid.ORIGIN } }
+    }
+}
+
+/// Height along an axis, distance from it, and the direction straight out from it. The axis has length 1.
+fn about(origin: bw.solid.V3, axis: bw.solid.V3, p: bw.solid.V3) -> (f64, f64, bw.solid.V3) {
+    let q = p.sub(origin)
+    let h = q.dot(axis)
+    let flat = q.sub(axis.scale(h))
+    let r = flat.length()
+    (h, r, if r > 1e-12 { flat.scale(1.0 / r) } else { sideways(axis) })
+}
+
+/// Where angles about an axis start: the way shapes start when they are turned about it, so that a patch and the round face
+/// beside it start in the same place.
+fn sideways(axis: bw.solid.V3) -> bw.solid.V3 {
+    let w = axis.unit()
+    let first = if w.x.abs() > w.y.abs() && w.x.abs() > w.z.abs() { bw.solid.V3.Y } else { bw.solid.V3.X }
+    first.sub(w.scale(first.dot(w))).unit()
+}
+
+/// Finds the nearest place on a patch: from the nearest joint of its pieces, downhill.
+fn read_patch(s: bw.solid.Patch, p: bw.solid.V3) -> Reading {
+    let (u, v) = nearest_joint(s, p)
+    let (lo_u, hi_u) = past_ends(s.us)
+    let (lo_v, hi_v) = past_ends(s.vs)
+    let (round_u, round_v) = is_closed(s)
+    for _ in 0..60 {
+        let at = s.at(u, v)
+        let gap = p.sub(at.p)
+        let uu = at.du.dot(at.du)
+        let vv = at.dv.dot(at.dv)
+        let uv = at.du.dot(at.dv)
+        // The little extra keeps the step finite at a pole, where one direction has no length.
+        let little = 1e-13 * (uu + vv)
+        let det = (uu + little) * (vv + little) - uv * uv
+        let a = at.du.dot(gap)
+        let b = at.dv.dot(gap)
+        let next_u = (u + ((vv + little) * a - uv * b) / det)
+        let next_v = (v + ((uu + little) * b - uv * a) / det)
+        let moved = (next_u - u).abs() * uu.sqrt() + (next_v - v).abs() * vv.sqrt()
+        // A patch that closes goes on from its other end.
+        u = if round_u { wrapped(s.us, next_u) } else { next_u.clamp(lo_u, hi_u) }
+        v = if round_v { wrapped(s.vs, next_v) } else { next_v.clamp(lo_v, hi_v) }
+        if moved < 1e-13 { break }
+    }
+    let at = s.at(u, v)
+    let way = at.du.cross(at.dv)
+    if way.length() <= 1e-6 * at.dv.length() * at.dv.length() {
+        // At a pole: look a little further in.
+        let middle = (s.vs[0] + s.vs[s.vs.len() - 1]) * 0.5
+        let near = s.at(u, v + (middle - v) * 1e-3)
+        way = near.du.cross(near.dv)
+    }
+    way = way.unit()
+    Reading { off: p.sub(at.p).dot(way), way }
+}
+
+fn wrapped(at: Vec<f64>, x: f64) -> f64 { at[0] + (x - at[0]).rem_euclid(at[at.len() - 1] - at[0]) }
+
+/// Whether a patch comes back to where it started, along u and along v.
+fn is_closed(s: bw.solid.Patch) -> (bool, bool) {
+    let row = s.row()
+    let last = s.net.len() - row
+    let round_u = true
+    for j in 0..row { if s.net[j].sub(s.net[last + j]).length() > 1e-9 { round_u = false } }
+    let round_v = true
+    for i in 0..s.net.len() / row { if s.net[i * row].sub(s.net[(i + 1) * row - 1]).length() > 1e-9 { round_v = false } }
+    (round_u, round_v)
+}
+
+fn nearest_joint(s: bw.solid.Patch, p: bw.solid.V3) -> (f64, f64) {
+    let best: f64 = 1e300
+    let out: (f64, f64) = (s.us[0], s.vs[0])
+    for i in 0..s.us.len() {
+        for j in 0..s.vs.len() {
+            let d = s.net[3 * i * s.row() + 3 * j].sub(p).length()
+            if d < best {
+                best = d
+                out = (s.us[i], s.vs[j])
+            }
+        }
+    }
+    out
+}
+
+/// A facet's corner may lie a little beyond the end of the true surface.
+fn past_ends(at: Vec<f64>) -> (f64, f64) {
+    let n = at.len()
+    (at[0] - 0.3 * (at[1] - at[0]), at[n - 1] + 0.3 * (at[n - 1] - at[n - 2]))
+}
+
+/// Closer than this, two surfaces are one, in mm.
+const SAME: f64 = 1e-7
+
+/// Whether two surfaces are one and the same. Two patches never are.
+fn is_same(a: bw.solid.SurfaceKind, b: bw.solid.SurfaceKind) -> bool {
+    match (a, b) {
+        (.Plane { normal: n, offset: d }, .Plane { normal: m, offset: e }) => {
+            let hand = if n.dot(m) < 0.0 { -1.0 } else { 1.0 }
+            n.sub(m.scale(hand)).length() < 1e-9 && (d - hand * e).abs() < SAME
+        }
+        (.Cylinder { origin: o, axis: k, radius: r }, .Cylinder { origin: q, axis: l, radius: t }) => {
+            let (_, off, _) = about(o, k, q)
+            k.cross(l).length() < 1e-9 && off < SAME && (r - t).abs() < SAME
+        }
+        (.Cone { apex: o, axis: k, slope: s }, .Cone { apex: q, axis: l, slope: t }) => {
+            k.sub(l).length() < 1e-9 && o.sub(q).length() < SAME && (s - t).abs() < 1e-9
+        }
+        (.Sphere { centre: o, radius: r }, .Sphere { centre: q, radius: t }) => o.sub(q).length() < SAME && (r - t).abs() < SAME
+        (.Torus { centre: o, spin: k, radius: r }, .Torus { centre: q, spin: l, radius: t }) => {
+            o.sub(q).length() < SAME && (r - t).abs() < SAME && k.sub(l).length().min(k.add(l).length()) < SAME
+        }
+        _ => false
+    }
+}
+
+/// The same surface under all directions of one length: every axis and normal is made exactly 1 long.
+fn tidied(s: bw.solid.Surface) -> bw.solid.Surface {
+    let kind: bw.solid.SurfaceKind = match s.kind {
+        .Plane { normal, offset } => .Plane { normal: normal.unit(), offset: offset / normal.length() }
+        .Cylinder { origin, axis, radius } => .Cylinder { origin, axis: axis.unit(), radius }
+        .Cone { apex, axis, slope } => .Cone { apex, axis: axis.unit(), slope: slope * axis.length() }
+        k => k
+    }
+    bw.solid.Surface { name: s.name.clone(), kind, patch: s.patch.clone() }
+}

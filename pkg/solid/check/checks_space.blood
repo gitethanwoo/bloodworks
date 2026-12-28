@@ -1,0 +1,656 @@
+/// Engineering checks on solids: is it sound, how thin is it, do parts clear each other, does something
+/// pass through, can it be pushed home, what does a cut look like. Every answer is a measurement with the
+/// place it was found, so a part program can assert on the number and print where to look.
+///
+/// All of it is measured on the triangles as given, without sampling unless a comment says so. A curved
+/// face is only as true as its facets: `Solid.facet_error` says how far those are from the real cylinder.
+namespace bw.solid
+
+/// Default contact tolerance, mm. Surfaces closer than this touch, and parts that share no more than a
+/// skin this thick are touching rather than overlapping.
+pub const TOUCH: f64 = 0.001
+
+/// A place on a solid's surface: the point, its triangle and the face that triangle belongs to.
+@derive(Copy)
+pub struct Spot { pub at: V3, pub tri: u64, pub face: u64 }
+
+/// No such triangle, face or edge.
+const CHK_NONE: u64 = 0xffff_ffff_ffff_ffff
+const CHK_FAR: f64 = 1.0e300
+
+// ------------------------------------------------------------------ box tree
+
+/// A triangle with its unit normal. The normal is zero for a sliver: a triangle less than a millionth of a
+/// millimetre high, whose direction is only rounding noise. Slivers are measured by their edges.
+struct ChkTri { a: V3, b: V3, c: V3, n: V3, id: u64 }
+
+/// Nodes lie depth first: the first child follows its parent and `skip` is the next node after the subtree.
+struct ChkNode { lo: V3, hi: V3, skip: u64, first: u64, count: u64 }
+
+struct ChkTree { tris: Vec<ChkTri>, nodes: Vec<ChkNode> }
+
+fn chk_min(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+fn chk_max(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn chk_low(a: V3, b: V3) -> V3 { v3(chk_min(a.x, b.x), chk_min(a.y, b.y), chk_min(a.z, b.z)) }
+fn chk_high(a: V3, b: V3) -> V3 { v3(chk_max(a.x, b.x), chk_max(a.y, b.y), chk_max(a.z, b.z)) }
+fn chk_part(v: V3, axis: u64) -> f64 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+fn chk_even(p: V3, q: V3) -> V3 { p.add(q).scale(0.5) }
+fn chk_order(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+fn chk_tri(a: V3, b: V3, c: V3, id: u64) -> ChkTri {
+    let ab = b.sub(a)
+    let bc = c.sub(b)
+    let ca = a.sub(c)
+    let lab = ab.dot(ab)
+    let lbc = bc.dot(bc)
+    let lca = ca.dot(ca)
+    // The two shorter sides give the best conditioned normal.
+    let twice = if lbc >= lab && lbc >= lca { ca.cross(ab) } else if lca >= lab { ab.cross(bc) } else { bc.cross(ca) }
+    let size = twice.length()
+    let long = chk_max(lab, chk_max(lbc, lca)).sqrt()
+    let flat = size <= 1e-6 * long || size <= 1e-8 * long * long
+    ChkTri { a, b, c, n: if flat { ORIGIN } else { twice.scale(1.0 / size) }, id }
+}
+
+fn ChkTri.is_sliver(t: ChkTri) -> bool { t.n.dot(t.n) == 0.0 }
+fn ChkTri.centre(t: ChkTri) -> V3 { t.a.add(t.b).add(t.c).scale(1.0 / 3.0) }
+
+/// All triangles of a solid whose vertices have been moved to `verts`, in order.
+fn chk_loose(s: Solid, verts: Vec<V3>) -> Vec<ChkTri> {
+    let out: Vec<ChkTri> = Vec.with_capacity(s.tris.len())
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        out.push(chk_tri(verts[t.a], verts[t.b], verts[t.c], i))
+    }
+    out
+}
+
+fn chk_tree(s: Solid) -> ChkTree { chk_plant(chk_loose(s, s.verts)) }
+
+fn chk_plant(loose: Vec<ChkTri>) -> ChkTree {
+    let mids: Vec<V3> = Vec.with_capacity(loose.len())
+    let order: Vec<u64> = Vec.with_capacity(loose.len())
+    for i in 0..loose.len() {
+        mids.push(loose[i].centre())
+        order.push(i)
+    }
+    let nodes: Vec<ChkNode> = Vec.with_capacity(loose.len())
+    if loose.len() > 0 { chk_grow(mut nodes, mut order, loose, mids, 0, loose.len()) }
+    let tris: Vec<ChkTri> = Vec.with_capacity(loose.len())
+    for i in order { tris.push(loose[i].clone()) }
+    ChkTree { tris, nodes }
+}
+
+fn chk_grow(mut nodes: Vec<ChkNode>, mut order: Vec<u64>, loose: Vec<ChkTri>, mids: Vec<V3>, from: u64, to: u64) {
+    let lo = v3(CHK_FAR, CHK_FAR, CHK_FAR)
+    let hi = v3(0.0 - CHK_FAR, 0.0 - CHK_FAR, 0.0 - CHK_FAR)
+    for i in from..to {
+        let t = loose[order[i]]
+        lo = chk_low(lo, chk_low(t.a, chk_low(t.b, t.c)))
+        hi = chk_high(hi, chk_high(t.a, chk_high(t.b, t.c)))
+    }
+    let me = nodes.len()
+    let size = to - from
+    let leaf = size <= 4
+    nodes.push(ChkNode { lo, hi, skip: 0, first: from, count: if leaf { size } else { 0 } })
+    if !leaf {
+        let span = hi.sub(lo)
+        let axis: u64 = if span.x >= span.y && span.x >= span.z { 0 } else if span.y >= span.z { 1 } else { 2 }
+        let mean: f64 = 0.0
+        for i in from..to { mean += chk_part(mids[order[i]], axis) }
+        mean = mean / size.to_f64()
+        let cut = from
+        for i in from..to {
+            let id = order[i]
+            if chk_part(mids[id], axis) < mean {
+                order[i] = order[cut]
+                order[cut] = id
+                cut += 1
+            }
+        }
+        // A very uneven split could make the tree as deep as it is long. Halve the list instead.
+        let small = least(cut - from, to - cut)
+        if small * 16 < size {
+            let some = [order[i] for i in from..to]
+            some.sort_by { a, b => chk_order(chk_part(mids[a], axis), chk_part(mids[b], axis)) }
+            for i in from..to { order[i] = some[i - from] }
+            cut = from + size / 2
+        }
+        chk_grow(mut nodes, mut order, loose, mids, from, cut)
+        chk_grow(mut nodes, mut order, loose, mids, cut, to)
+    }
+    nodes[me].skip = nodes.len()
+}
+
+/// Squared distance between two boxes.
+fn ChkNode.gap(a: ChkNode, b: ChkNode) -> f64 {
+    let x = chk_max(0.0, chk_max(a.lo.x - b.hi.x, b.lo.x - a.hi.x))
+    let y = chk_max(0.0, chk_max(a.lo.y - b.hi.y, b.lo.y - a.hi.y))
+    let z = chk_max(0.0, chk_max(a.lo.z - b.hi.z, b.lo.z - a.hi.z))
+    x * x + y * y + z * z
+}
+
+/// Squared distance from a point to a box.
+fn ChkNode.far(n: ChkNode, p: V3) -> f64 {
+    let x = chk_max(0.0, chk_max(n.lo.x - p.x, p.x - n.hi.x))
+    let y = chk_max(0.0, chk_max(n.lo.y - p.y, p.y - n.hi.y))
+    let z = chk_max(0.0, chk_max(n.lo.z - p.z, p.z - n.hi.z))
+    x * x + y * y + z * z
+}
+
+// ------------------------------------------------------------------ distances
+
+fn chk_near_line(p: V3, a: V3, b: V3) -> V3 {
+    let d = b.sub(a)
+    let len = d.dot(d)
+    if len <= 0.0 { return a }
+    let t = p.sub(a).dot(d) / len
+    if t <= 0.0 { a } else if t >= 1.0 { b } else { a.add(d.scale(t)) }
+}
+
+/// The point of a triangle nearest to `p`.
+fn ChkTri.nearest(t: ChkTri, p: V3) -> V3 {
+    if !t.is_sliver() {
+        // Straight above or below the triangle: drop square onto its plane.
+        let ab = t.n.cross(t.b.sub(t.a)).dot(p.sub(t.a))
+        let bc = t.n.cross(t.c.sub(t.b)).dot(p.sub(t.b))
+        let ca = t.n.cross(t.a.sub(t.c)).dot(p.sub(t.c))
+        if ab >= 0.0 && bc >= 0.0 && ca >= 0.0 { return p.sub(t.n.scale(p.sub(t.a).dot(t.n))) }
+    }
+    let x = chk_near_line(p, t.a, t.b)
+    let y = chk_near_line(p, t.b, t.c)
+    let z = chk_near_line(p, t.c, t.a)
+    let dx = chk_square(p, x)
+    let dy = chk_square(p, y)
+    let dz = chk_square(p, z)
+    if dx <= dy && dx <= dz { x } else if dy <= dz { y } else { z }
+}
+
+fn chk_square(p: V3, q: V3) -> f64 {
+    let d = p.sub(q)
+    d.dot(d)
+}
+
+/// The closest points of lines p-q and r-s, when both lie strictly between the ends. The other cases have a
+/// closest point at an end, which the point-to-triangle distance covers.
+fn chk_pass(p: V3, q: V3, r: V3, s: V3) -> Option<(V3, V3)> {
+    let u = q.sub(p)
+    let v = s.sub(r)
+    let w = r.sub(p)
+    let c = u.cross(v)
+    let cc = c.dot(c)
+    if cc <= 1e-24 * u.dot(u) * v.dot(v) { return .None }
+    let i = w.cross(v).dot(c) / cc
+    let j = w.cross(u).dot(c) / cc
+    if i <= 0.0 || i >= 1.0 || j <= 0.0 || j >= 1.0 { return .None }
+    .Some((p.add(u.scale(i)), r.add(v.scale(j))))
+}
+
+/// Where the segment p-q goes through a triangle, if it crosses its plane strictly.
+fn ChkTri.pierced(t: ChkTri, p: V3, q: V3) -> Option<V3> {
+    let dp = p.sub(t.a).dot(t.n)
+    let dq = q.sub(t.a).dot(t.n)
+    if dp * dq >= 0.0 { return .None }
+    let x = p.add(q.sub(p).scale(dp / (dp - dq)))
+    let ab = t.n.cross(t.b.sub(t.a)).dot(x.sub(t.a))
+    let bc = t.n.cross(t.c.sub(t.b)).dot(x.sub(t.b))
+    let ca = t.n.cross(t.a.sub(t.c)).dot(x.sub(t.c))
+    if ab >= 0.0 && bc >= 0.0 && ca >= 0.0 { .Some(x) } else { .None }
+}
+
+/// Two nearest points: squared distance, one point on each side, and which triangles they are on.
+struct ChkGap { far: f64, on_a: V3, on_b: V3, a: u64, b: u64 }
+
+const CHK_NO_GAP: ChkGap = ChkGap { far: 1.0e300, on_a: V3 { x: 0.0, y: 0.0, z: 0.0 }, on_b: V3 { x: 0.0, y: 0.0, z: 0.0 }, a: 0xffff_ffff_ffff_ffff, b: 0xffff_ffff_ffff_ffff }
+
+/// Smaller distance first. Equal distances go to the lower triangle numbers, so that the answer does not
+/// depend on which core got there first.
+fn ChkGap.closer(x: ChkGap, y: ChkGap) -> bool {
+    if x.far != y.far { return x.far < y.far }
+    if x.a != y.a { return x.a < y.a }
+    x.b < y.b
+}
+
+/// Smallest distance between two triangles. Gives up early, returning nothing, once it is certain to be
+/// more than `cap` (squared).
+fn ChkTri.gap(p: ChkTri, q: ChkTri, cap: f64) -> ChkGap {
+    let through = true
+    if !p.is_sliver() {
+        let x = q.a.sub(p.a).dot(p.n)
+        let y = q.b.sub(p.a).dot(p.n)
+        let z = q.c.sub(p.a).dot(p.n)
+        let lo = chk_min(x, chk_min(y, z))
+        let hi = chk_max(x, chk_max(y, z))
+        if lo > 0.0 && lo * lo > cap { return CHK_NO_GAP }
+        if hi < 0.0 && hi * hi > cap { return CHK_NO_GAP }
+        if lo >= 0.0 || hi <= 0.0 { through = false }
+    }
+    if !q.is_sliver() {
+        let x = p.a.sub(q.a).dot(q.n)
+        let y = p.b.sub(q.a).dot(q.n)
+        let z = p.c.sub(q.a).dot(q.n)
+        let lo = chk_min(x, chk_min(y, z))
+        let hi = chk_max(x, chk_max(y, z))
+        if lo > 0.0 && lo * lo > cap { return CHK_NO_GAP }
+        if hi < 0.0 && hi * hi > cap { return CHK_NO_GAP }
+        if lo >= 0.0 || hi <= 0.0 { through = false }
+    }
+    let ps: [V3; 3] = [p.a, p.b, p.c]
+    let qs: [V3; 3] = [q.a, q.b, q.c]
+    let best = CHK_NO_GAP
+    if through {
+        for i in 0..3 {
+            if q.pierced(ps[i], ps[(i + 1) % 3]) is .Some(x) { return ChkGap { far: 0.0, on_a: x, on_b: x, a: p.id, b: q.id } }
+            if p.pierced(qs[i], qs[(i + 1) % 3]) is .Some(x) { return ChkGap { far: 0.0, on_a: x, on_b: x, a: p.id, b: q.id } }
+        }
+    }
+    for i in 0..3 {
+        let x = q.nearest(ps[i])
+        let d = chk_square(x, ps[i])
+        if d < best.far { best = ChkGap { far: d, on_a: ps[i], on_b: x, a: p.id, b: q.id } }
+        let y = p.nearest(qs[i])
+        let e = chk_square(y, qs[i])
+        if e < best.far { best = ChkGap { far: e, on_a: y, on_b: qs[i], a: p.id, b: q.id } }
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            if chk_pass(ps[i], ps[(i + 1) % 3], qs[j], qs[(j + 1) % 3]) is .Some(m) {
+                let d = chk_square(m.0, m.1)
+                if d < best.far { best = ChkGap { far: d, on_a: m.0, on_b: m.1, a: p.id, b: q.id } }
+            }
+        }
+    }
+    best
+}
+
+/// The nearest point of a surface, if it is within `cap` (squared). `a` is not used.
+fn ChkTree.nearest(tree: ChkTree, p: V3, cap: f64) -> ChkGap {
+    let best = CHK_NO_GAP
+    best.far = cap
+    if tree.nodes.len() == 0 { return best }
+    let todo: [u64; 256] = [0; 256]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let at = todo[top]
+        let n = tree.nodes[at]
+        if n.far(p) > best.far { continue }
+        if n.count > 0 {
+            for i in n.first..(n.first + n.count) {
+                let t = tree.tris[i]
+                let x = t.nearest(p)
+                let d = chk_square(x, p)
+                if d < best.far || (d == best.far && t.id < best.b) { best = ChkGap { far: d, on_a: p, on_b: x, a: CHK_NONE, b: t.id } }
+            }
+        } else {
+            let left = at + 1
+            let right = tree.nodes[left].skip
+            if tree.nodes[left].far(p) <= tree.nodes[right].far(p) {
+                todo[top] = right
+                todo[top + 1] = left
+            } else {
+                todo[top] = left
+                todo[top + 1] = right
+            }
+            top += 2
+        }
+    }
+    best
+}
+
+/// Lowers a bound that all cores share. Distances are never negative, so their bits sort like the numbers.
+fn chk_tighten(best: std.sync.Atomic<u64>, x: f64) {
+    let want = x.to_bits()
+    let seen = best.load(.Relaxed)
+    while want < seen {
+        let (now, ok) = best.compare_exchange(seen, want, .Relaxed, .Relaxed)
+        if ok { return }
+        seen = now
+    }
+}
+
+/// Two nodes to compare and the least distance (squared) their contents can have.
+@derive(Copy)
+struct ChkTwo { far: f64, a: u64, b: u64 }
+
+/// Splits the comparison of two trees into a list of smaller ones, nearest first.
+fn ChkTree.front(a: ChkTree, b: ChkTree, cap: f64, want: u64) -> Vec<ChkTwo> {
+    let front: Vec<ChkTwo> = []
+    if a.nodes.len() == 0 || b.nodes.len() == 0 { return front }
+    front.push(ChkTwo { far: a.nodes[0].gap(b.nodes[0]), a: 0, b: 0 })
+    let more = true
+    while more && front.len() < want {
+        more = false
+        let next: Vec<ChkTwo> = []
+        for t in front {
+            if t.far > cap { continue }
+            let p = a.nodes[t.a]
+            let q = b.nodes[t.b]
+            if p.count > 0 && q.count > 0 {
+                next.push(t)
+                continue
+            }
+            more = true
+            if q.count > 0 || (p.count == 0 && chk_square(p.lo, p.hi) >= chk_square(q.lo, q.hi)) {
+                let left = t.a + 1
+                let right = a.nodes[left].skip
+                next.push(ChkTwo { far: a.nodes[left].gap(q), a: left, b: t.b })
+                next.push(ChkTwo { far: a.nodes[right].gap(q), a: right, b: t.b })
+            } else {
+                let left = t.b + 1
+                let right = b.nodes[left].skip
+                next.push(ChkTwo { far: p.gap(b.nodes[left]), a: t.a, b: left })
+                next.push(ChkTwo { far: p.gap(b.nodes[right]), a: t.a, b: right })
+            }
+        }
+        front = next
+    }
+    front.sort_by { x, y => chk_order(x.far, y.far) }
+    front
+}
+
+/// Exact smallest distance between two surfaces, or nothing if it is more than `cap` (squared).
+fn ChkTree.gap(a: ChkTree, b: ChkTree, cap: f64) -> ChkGap needs { std.tasks.Tasks } {
+    if a.nodes.len() == 0 || b.nodes.len() == 0 { return CHK_NO_GAP }
+    // Any true distance is a good start.
+    let first = b.nearest(a.tris[0].a, CHK_FAR)
+    let shared = std.sync.Atomic.new(chk_min(cap, first.far * 1.000000001).to_bits())
+    let front = a.front(b, chk_min(cap, first.far * 1.000000001), 3000)
+    let found = std.tasks.par_map_dynamic(front, 8, { t => a.gap_under(b, t, shared) })
+    let best = CHK_NO_GAP
+    for f in found { if f.closer(best) { best = f } }
+    if best.far > cap { CHK_NO_GAP } else { best }
+}
+
+fn ChkTree.gap_under(a: ChkTree, b: ChkTree, start: ChkTwo, shared: std.sync.Atomic<u64>) -> ChkGap {
+    let best = CHK_NO_GAP
+    let todo: Vec<ChkTwo> = [start]
+    while todo.len() > 0 {
+        let t = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        // Equal distances are kept, so the lowest numbered pair wins whatever the timing.
+        let cap = std.f64.from_bits(shared.load(.Relaxed))
+        if t.far > cap { continue }
+        let p = a.nodes[t.a]
+        let q = b.nodes[t.b]
+        if p.count > 0 && q.count > 0 {
+            for i in p.first..(p.first + p.count) {
+                for j in q.first..(q.first + q.count) {
+                    let g = a.tris[i].gap(b.tris[j], cap)
+                    if g.closer(best) {
+                        best = g
+                        chk_tighten(shared, g.far)
+                    }
+                }
+            }
+        } else {
+            let left = t
+            let right = t
+            if q.count > 0 || (p.count == 0 && chk_square(p.lo, p.hi) >= chk_square(q.lo, q.hi)) {
+                left.a = t.a + 1
+                right.a = a.nodes[left.a].skip
+            } else {
+                left.b = t.b + 1
+                right.b = b.nodes[left.b].skip
+            }
+            left.far = a.nodes[left.a].gap(b.nodes[left.b])
+            right.far = a.nodes[right.a].gap(b.nodes[right.b])
+            if left.far <= right.far {
+                todo.push(right)
+                todo.push(left)
+            } else {
+                todo.push(left)
+                todo.push(right)
+            }
+        }
+    }
+    best
+}
+
+// ------------------------------------------------------------------ rays
+
+/// A ray that meets a triangle: how far along, whether it leaves the material there, and whether it passed
+/// so near an edge that a neighbour may count it too.
+@derive(Copy)
+struct ChkHit { t: f64, tri: u64, out: bool, edge: bool }
+
+const CHK_MISS: ChkHit = ChkHit { t: 1.0e300, tri: 0xffff_ffff_ffff_ffff, out: false, edge: false }
+
+/// `d` must have length 1. A ray through a shared edge meets both triangles and never slips between them.
+fn ChkTri.strike(t: ChkTri, o: V3, d: V3) -> Option<ChkHit> {
+    let a = t.a.sub(o)
+    let b = t.b.sub(o)
+    let c = t.c.sub(o)
+    let u = d.dot(b.cross(c))
+    let v = d.dot(c.cross(a))
+    let w = d.dot(a.cross(b))
+    if (u < 0.0 || v < 0.0 || w < 0.0) && (u > 0.0 || v > 0.0 || w > 0.0) { return .None }
+    let sum = u + v + w
+    let size = b.sub(a).cross(c.sub(a)).length()
+    // Seen edge on: its neighbours are met instead.
+    if sum.abs() <= 1e-12 * size || size == 0.0 { return .None }
+    let at = (u * a.dot(d) + v * b.dot(d) + w * c.dot(d)) / sum
+    let thin = 1e-9 * sum.abs()
+    let edge = u.abs() <= thin || v.abs() <= thin || w.abs() <= thin || sum.abs() <= 1e-7 * size
+    .Some(ChkHit { t: at, tri: t.id, out: sum > 0.0, edge })
+}
+
+/// Whether a ray meets a box anywhere between `from` and `to` along it. `inv` is one over its direction.
+fn ChkNode.hit(n: ChkNode, o: V3, inv: V3, grow: V3, from: f64, to: f64) -> bool {
+    let x0 = (n.lo.x - grow.x - o.x) * inv.x
+    let x1 = (n.hi.x + grow.x - o.x) * inv.x
+    let y0 = (n.lo.y - grow.y - o.y) * inv.y
+    let y1 = (n.hi.y + grow.y - o.y) * inv.y
+    let z0 = (n.lo.z - grow.z - o.z) * inv.z
+    let z1 = (n.hi.z + grow.z - o.z) * inv.z
+    let near = chk_max(chk_max(chk_min(x0, x1), chk_min(y0, y1)), chk_max(chk_min(z0, z1), from))
+    let far = chk_min(chk_min(chk_max(x0, x1), chk_max(y0, y1)), chk_min(chk_max(z0, z1), to))
+    near <= far
+}
+
+/// One over each part of a direction, with parts of zero nudged so that nothing divides by zero.
+fn chk_inverse(d: V3) -> V3 {
+    v3(chk_over(d.x), chk_over(d.y), chk_over(d.z))
+}
+fn chk_over(x: f64) -> f64 { if x.abs() < 1e-150 { 1e150 } else { 1.0 / x } }
+
+/// Slack around boxes, so that rounding never hides a triangle that lies flat in its box.
+fn ChkTree.slack(tree: ChkTree, o: V3) -> V3 {
+    let n = tree.nodes[0]
+    let far = chk_high(chk_high(n.hi, n.lo.scale(0.0 - 1.0)), v3(o.x.abs(), o.y.abs(), o.z.abs()))
+    let e = 1e-12 * (1.0 + chk_max(far.x, chk_max(far.y, far.z)))
+    v3(e, e, e)
+}
+
+/// The first triangle a ray meets beyond `from`.
+fn ChkTree.cast(tree: ChkTree, o: V3, d: V3, from: f64, to: f64) -> ChkHit {
+    let best = CHK_MISS
+    best.t = to
+    if tree.nodes.len() == 0 { return CHK_MISS }
+    let inv = chk_inverse(d)
+    let grow = tree.slack(o)
+    let at: u64 = 0
+    let end = tree.nodes.len()
+    while at < end {
+        let n = tree.nodes[at]
+        if !n.hit(o, inv, grow, from, best.t) {
+            at = n.skip
+            continue
+        }
+        for i in n.first..(n.first + n.count) {
+            if tree.tris[i].strike(o, d) is .Some(h) {
+                if h.t > from && h.t < best.t { best = h }
+            }
+        }
+        at += 1
+    }
+    if best.tri == CHK_NONE { CHK_MISS } else { best }
+}
+
+/// Directions with no special relation to any drawing, tried in turn.
+const CHK_ASKEW: [V3; 6] = [
+    V3 { x: 0.5311798126, y: 0.3479163481, z: 0.7725308817 },
+    V3 { x: 0.2718906513, y: 0.8839124077, z: 0.3805229514 },
+    V3 { x: -0.8124376021, y: 0.4177309822, z: 0.4067913330 },
+    V3 { x: 0.3390561243, y: -0.7212860127, z: 0.6040130041 },
+    V3 { x: -0.4425760019, y: -0.6151823307, z: -0.6524709181 },
+    V3 { x: 0.9023170211, y: 0.1412300173, z: -0.4072911206 },
+]
+
+/// How many times the surface wraps around a point: 1 in the material, 0 outside or in a void, negative
+/// inside a shell that faces the wrong way. `from` leaves out what is met at once, for points on a surface.
+fn ChkTree.wraps(tree: ChkTree, p: V3) -> i64 {
+    for way in CHK_ASKEW {
+        if tree.count(p, way.unit(), 0.0) is .Some(n) { return n }
+    }
+    // Every ray grazed an edge. Add up the solid angles instead: slow, but it cannot graze.
+    let sum: f64 = 0.0
+    for t in tree.tris { sum += t.angle_from(p) }
+    let turns = (sum / (4.0 * std.f64.PI)).round()
+    turns.to_i64()
+}
+
+/// Exits minus entries along a ray, or nothing when it passes too near an edge to be sure.
+fn ChkTree.count(tree: ChkTree, o: V3, d: V3, from: f64) -> Option<i64> {
+    if tree.nodes.len() == 0 { return .Some(0) }
+    let inv = chk_inverse(d)
+    let grow = tree.slack(o)
+    let sum: i64 = 0
+    let at: u64 = 0
+    let end = tree.nodes.len()
+    while at < end {
+        let n = tree.nodes[at]
+        if !n.hit(o, inv, grow, from, CHK_FAR) {
+            at = n.skip
+            continue
+        }
+        for i in n.first..(n.first + n.count) {
+            if tree.tris[i].strike(o, d) is .Some(h) {
+                if h.t > from {
+                    if h.edge { return .None }
+                    sum += if h.out { 1 } else { -1 }
+                }
+            }
+        }
+        at += 1
+    }
+    .Some(sum)
+}
+
+/// The solid angle of a triangle seen from `p`, positive when its back is towards `p`.
+fn ChkTri.angle_from(t: ChkTri, p: V3) -> f64 {
+    let a = t.a.sub(p)
+    let b = t.b.sub(p)
+    let c = t.c.sub(p)
+    let la = a.length()
+    let lb = b.length()
+    let lc = c.length()
+    let up = a.dot(b.cross(c))
+    let down = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb
+    2.0 * up.atan2(down)
+}
+
+fn ChkTree.holds(tree: ChkTree, p: V3) -> bool {
+    if tree.nodes.len() == 0 || tree.nodes[0].far(p) > 0.0 { return false }
+    tree.wraps(p) > 0
+}
+
+// ------------------------------------------------------------------ edges
+
+/// The sides of all triangles, sorted by the corner they start from and then by the corner they end at.
+/// Side k of triangle t, from its corner k to the next, has number 3t + k.
+struct ChkSides { start: Vec<u64>, list: Vec<(u64, u64)> }
+
+fn ChkSides.of(tris: Vec<Tri>, points: u64) -> ChkSides {
+    let start = chk_starts(tris, points)
+    let fill: Vec<u64> = start.clone()
+    let list: Vec<(u64, u64)> = Vec.filled<(u64, u64)>(3 * tris.len(), (0, 0))
+    for i in 0..tris.len() {
+        let c = chk_corners(tris[i])
+        for k in 0..3 {
+            list[fill[c[k]]] = (c[(k + 1) % 3], 3 * i + k)
+            fill[c[k]] += 1
+        }
+    }
+    for p in 0..points {
+        if start[p + 1] - start[p] > 12 {
+            let some = [list[i] for i in start[p]..start[p + 1]]
+            some.sort_by { a, b => a.0.cmp(b.0) }
+            for i in 0..some.len() { list[start[p] + i] = some[i] }
+        }
+    }
+    ChkSides { start, list }
+}
+
+/// How many triangles meet at each corner, summed up.
+fn chk_starts(tris: Vec<Tri>, points: u64) -> Vec<u64> {
+    let start: Vec<u64> = Vec.filled<u64>(points + 1, 0)
+    for t in tris {
+        start[t.a + 1] += 1
+        start[t.b + 1] += 1
+        start[t.c + 1] += 1
+    }
+    for i in 0..points { start[i + 1] += start[i] }
+    start
+}
+
+/// How many sides run from one corner to another, and the first of them.
+fn ChkSides.runs(s: ChkSides, from: u64, to: u64) -> (u64, u64) {
+    let lo = s.start[from]
+    let end = s.start[from + 1]
+    let count: u64 = 0
+    let first = CHK_NONE
+    if end - lo > 12 {
+        let hi = end
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if s.list[mid].0 < to { lo = mid + 1 } else { hi = mid }
+        }
+        while lo < end && s.list[lo].0 == to {
+            if count == 0 { first = s.list[lo].1 }
+            count += 1
+            lo += 1
+        }
+        return (count, first)
+    }
+    for i in lo..end {
+        if s.list[i].0 == to {
+            if count == 0 { first = s.list[i].1 }
+            count += 1
+        }
+    }
+    (count, first)
+}
+
+/// For every side, the same side as seen by the triangle across it, or `CHK_NONE` when it does not have
+/// exactly one neighbour that runs the other way.
+fn chk_mates(tris: Vec<Tri>, sides: ChkSides) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(3 * tris.len(), CHK_NONE)
+    for i in 0..tris.len() {
+        let c = chk_corners(tris[i])
+        for k in 0..3 {
+            let (same, _) = sides.runs(c[k], c[(k + 1) % 3])
+            let (back, mate) = sides.runs(c[(k + 1) % 3], c[k])
+            if same == 1 && back == 1 { out[3 * i + k] = mate }
+        }
+    }
+    out
+}
+
+fn chk_corners(t: Tri) -> [u64; 3] { [t.a, t.b, t.c] }
+
+/// Triangles around each corner: those of corner p are `list[start[p]..start[p + 1]]`.
+struct ChkFans { start: Vec<u64>, list: Vec<u64> }
+
+fn ChkFans.of(tris: Vec<Tri>, points: u64) -> ChkFans {
+    let start = chk_starts(tris, points)
+    let fill: Vec<u64> = start.clone()
+    let list: Vec<u64> = Vec.filled<u64>(3 * tris.len(), 0)
+    for i in 0..tris.len() {
+        for p in chk_corners(tris[i]) {
+            list[fill[p]] = i
+            fill[p] += 1
+        }
+    }
+    ChkFans { start, list }
+}

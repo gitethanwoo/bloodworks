@@ -1,0 +1,73 @@
+# What the sconce found in `bw.solid`
+
+Problems 1, 2, 3 and 8 are mended: `walls` lists every thin place, the camera no longer mirrors, white is a material and an
+unknown material is refused. They stay here as a record of what was found. 4 to 7 are open.
+
+## Wrong
+
+**1. `Solid.walls` leaves out thin places.** It joins places that are separate and tells of the thinnest only. That one
+is right, but on six parts of the sconce it lists 43 of the 59 thin places. Among the missing are the carrier's screw holes to
+its outside (2.742 mm) and the sleeve at its thread (1.893 mm). In case 1, a bar with two holes 50 mm apart, each 5 mm from the
+same side, gives one place that reaches from end to end.
+- Cause: `chk_same_place` (`checks_walls.blood`, line 389) lets two lines that start on edges join although they lie between
+  different faces, as long as they share one face and run about the same way. Along a round edge neighbour joins neighbour,
+  and so a screw hole ends up in the same place as the chamber beside it.
+- Tried: without that rule all 59 places are listed and the bar gives two. No test of the engine notices that it is gone. It
+  is there for the bottom of a groove, whose lines may belong to either flank, so such a place may now be listed twice.
+  Perhaps it should ask that the two faces that differ meet at that edge.
+- Related: `ChkShape.outside_edge` (`checks_wall_edges.blood`, line 304) gives a line the whole length of its edge as its
+  stretch, so the lower place on the bar still claims z 0 to 100.
+- Meanwhile: `thin_places` in `checks_solid.blood` gives every triangle a face of its own and gathers the pairs again. Two
+  places between the same two faces count as one there. It can go when this is mended.
+
+**2. `Camera.rig` mirrors left and right.** Seen from +y with z up, a point at x 10 comes out right of the middle.
+- Tried: `let right = v3(0.0 - k, 0.0 - s, 0.0)`. All three photos match exactly as well as before, with the camera on the
+  other side.
+- Meanwhile: `wall_on_left` in `photos.blood` asks the engine which way round it is, so the sconce works either way.
+
+**3. A material that the renderer does not know shines like the lamp.** "steel" and "white" both render as 254, 254, 254. A
+spelling mistake does the same. It should be refused.
+- White is missing, and the sleeve and lampholder are white. They are drawn as brass and look like a brown column in the
+  glass.
+- Tried: "white" as a fifth material that sends light in every direction alike. The column turns pale grey, as in the
+  photos. Its upper end can still be made out. The pictures are in `output/white-sleeve`. When the engine has it, `Part.finish`
+  in `pictures.blood` should give it to the sleeve and the lampholder.
+- The patch only adds white. A name that the renderer does not know still shines with it.
+- Dark rubber is missing too.
+
+**8. The floor of a fading groove missed its ramp.** Where the outline turns along a groove, the floor turns a little sooner or
+later. The floor was cut at the same fraction of its length as the outline, so on the arm it met the ramp in the wrong place,
+with a corner 0.002 mm off the ramp. The STEP export found it: the corner was not on both surfaces. Now the floor is cut at the
+point beside the outline, and the channel is 5.338 mm from the end of the flute instead of 5.349.
+
+## Falls short
+
+**4. A groove can fade only within its last edge, and only in a curve.** An outline traced from a photo has short edges, so
+a fade of 12 mm along 5 mm lines is refused. The message is clear. In the arm the last edge happens to be long enough. The
+curve costs brass: 5.35 mm over the channel where a straight end leaves 5.94, and the floor of the flute is up to 0.634 mm
+off the drawing. A choice between the two would do.
+
+**5. A smooth sweep swings out where the points are uneven.** After a step of 100 mm, steps of 50 mm make the bar dip
+1.1 mm below its path without a word. Steps of 15 mm or less are refused, because of a bend with a radius of less than 1 mm
+that nobody drew, so the message is hard to understand. Spacing the curve by the distance between the points should help
+(not tried). Meanwhile `wire_line` in `outlines.blood` puts points in between on the straight runs.
+
+**6. `passage` calls a blind hole not clear.** That is documented, but there is no short way to ask "does it fit all the way
+in?". The sconce looks at `tightest.reserve` and `enclosed` instead. `enclosed` is sampled every half millimetre, so as a
+length of thread it reads 10.389 where 10.2 is drawn.
+
+**7. The rest, seen but without a case of their own.**
+- `Health` does not count through holes. `holes_through` in `checks_solid.blood` does, from corners and triangles. It is the
+  quickest way to notice that a cut has missed.
+- A render `Face` does not know its part. To tell what a camera sees, the sconce builds one `Scene` per part.
+- Drawings have 8 colours. With 26 parts each comes up three times or more, and they cannot be chosen.
+- Marks on places that are hidden look the same as marks on places that can be seen.
+- `walls` leaves out the 2 mm front edge of the bracket's spigot, between two chamfers. That is within its documented limit of
+  50 degrees, but such an edge is worth a finding.
+- Lists of parts have to be written out at every call, 24 names each for the wire way. A list that can be kept would also
+  rule out that a part is forgotten in one of them.
+
+## Looked into, and not the engine
+
+The arm is up to 0.098 mm off the old drawing at its chamfers. The engine is right: at y 28 its chamfer measures 0.700 mm, as
+asked, and its side lies at x 25.4541, as the taper says. The old tool widens the chamfer with the taper, to 0.849 mm there.

@@ -1,0 +1,458 @@
+/// Fills flat outlines with triangles, for the boolean in `combine.blood`.
+///
+/// The outlines are directed lines between points of the plane with whole-number coordinates. How
+/// often a spot is covered is its winding number, so holes, islands, outlines that touch themselves
+/// and patches that are turned over all need no special care. Every decision about shape is exact;
+/// only the choice between two good diagonals uses rounded numbers.
+namespace bw.solid
+
+/// Added to the count of a line that must be an edge of the filling even if as many copies run one
+/// way as the other. Far more than any real count.
+const PLN_HELD: i64 = 1_099_511_627_776
+
+/// A line from point a to point b with `count` more copies one way than the other.
+@derive(Copy)
+struct PlnLine { a: u64, b: u64, count: i64 }
+
+/// A count without PLN_HELD: what is left of it in its lower forty bits.
+priv fn pln_net(count: i64) -> i64 { (count << 24) >> 24 }
+
+/// Something the caller must settle before the outlines can be filled.
+@derive(Copy, Eq)
+enum PlnFlaw {
+    /// Points a and b are the same spot.
+    Same { a: u64, b: u64 }
+    /// The line a-b runs through the point `by`.
+    Through { a: u64, b: u64, by: u64 }
+    /// The lines a-b and c-d cross, `share` of the way along a-b.
+    Cross { a: u64, b: u64, c: u64, d: u64, share: f64 }
+}
+
+/// A triangulation being built. Half-edges are numbered as in `PlnMesh`; PLN_NONE is outside.
+struct PlnWeb {
+    x: Vec<f64>
+    y: Vec<f64>
+    ends: Vec<u64>
+    twin: Vec<u64>
+    /// Copies of the outline running along each half-edge, less those running against it, with
+    /// PLN_HELD added along lines that are held.
+    mark: Vec<i64>
+    /// Some half-edge leaving each point.
+    spoke: Vec<u64>
+    stack: Vec<u64>
+}
+
+priv fn pln_new_web() -> PlnWeb { PlnWeb { x: [], y: [], ends: [], twin: [], mark: [], spoke: [], stack: [] } }
+
+priv fn pln_turn(w: PlnWeb, a: u64, b: u64, c: u64) -> f64 { pln_det2(w.x[b] - w.x[a], w.y[c] - w.y[a], w.y[b] - w.y[a], w.x[c] - w.x[a]) }
+
+/// Fills the outlines `lines` over the points in w.x and w.y. Adds triangles to `out`, or adds to
+/// `flaws` and leaves `out` alone. `way` is 1 where the outline should run round what it covers
+/// counter-clockwise, -1 where clockwise, and 0 when that is not known; spots less than `room` across
+/// where it does not are flaws.
+priv fn pln_fill(mut w: PlnWeb, lines: Vec<PlnLine>, way: i64, room: f64, mut out: Vec<Tri>, mut flaws: Vec<PlnFlaw>) fails { Error } {
+    let before = flaws.len()
+    let cover = pln_chart(mut w, lines, mut flaws)?
+    if flaws.len() > before { return }
+    if way != 0 { pln_doubt(w, cover, way, room, mut flaws) }
+    if flaws.len() > before { return }
+    for t in 0..cover.len() {
+        let (a, b, c) = (w.ends[3 * t], w.ends[3 * t + 1], w.ends[3 * t + 2])
+        // Turned over where the outline runs backwards round it.
+        for _ in 0..cover[t].unsigned_abs() { out.push(if cover[t] > 0 { Tri { a, b, c } } else { Tri { a, b: c, c: b } }) }
+    }
+}
+
+/// Triangulates the points with every line among the edges, and returns how often each triangle is
+/// covered. With new `flaws` the answer means nothing.
+priv fn pln_chart(mut w: PlnWeb, lines: Vec<PlnLine>, mut flaws: Vec<PlnFlaw>) -> Vec<i64> fails { Error } {
+    let n = w.x.len()
+    let before = flaws.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    let (xs, ys) = (w.x.clone(), w.y.clone())
+    order.sort_unstable_by { p, q =>
+        if xs[p] < xs[q] { .Less } else if xs[p] > xs[q] { .Greater } else if ys[p] < ys[q] { .Less } else if ys[p] > ys[q] { .Greater } else { p.cmp(q) }
+    }
+    for i in 1..n {
+        if xs[order[i]] == xs[order[i - 1]] && ys[order[i]] == ys[order[i - 1]] { flaws.push(.Same { a: least(order[i], order[i - 1]), b: most(order[i], order[i - 1]) }) }
+    }
+    if flaws.len() > before { return [] }
+    if !pln_web(mut w, order) {
+        // Every point is on one line, so a closed outline must double back over some point.
+        let place = Vec.filled<u64>(n, 0)
+        for i in 0..n { place[order[i]] = i }
+        for l in lines {
+            for i in least(place[l.a], place[l.b]) + 1..most(place[l.a], place[l.b]) { flaws.push(.Through { a: l.a, b: l.b, by: order[i] }) }
+        }
+        if flaws.len() == before && lines.any({ l => pln_net(l.count) != 0 }) { fail .Stuck("a flat patch has an open outline") }
+        return []
+    }
+    pln_relax(mut w)
+    for l in lines { pln_lay(mut w, l.a, l.b, l.count, mut flaws)? }
+    if flaws.len() > before { return [] }
+    pln_relax(mut w)
+    pln_cover(w)?
+}
+
+/// Crossings that were moved to where they belong can end up on the wrong side of each other. The
+/// outline then runs round a sliver backwards or twice. Such a sliver is asked to close up: its
+/// nearest corners become one, or its long side goes through the corner beside it.
+priv fn pln_doubt(w: PlnWeb, cover: Vec<i64>, way: i64, room: f64, mut flaws: Vec<PlnFlaw>) {
+    for t in 0..cover.len() {
+        if cover[t] == 0 || cover[t] == way { continue }
+        let short = 3 * t
+        for h in 3 * t + 1..3 * t + 3 {
+            if pln_length(w, h) < pln_length(w, short) { short = h }
+        }
+        if pln_length(w, short) <= room {
+            let (a, b) = (w.ends[short], w.ends[pln_next(short)])
+            flaws.push(.Same { a: least(a, b), b: most(a, b) })
+            continue
+        }
+        let double = pln_turn(w, w.ends[3 * t], w.ends[3 * t + 1], w.ends[3 * t + 2]).abs()
+        for h in 3 * t..3 * t + 3 {
+            let (a, b, by) = (w.ends[h], w.ends[pln_next(h)], w.ends[pln_prev(h)])
+            if w.mark[h] != 0 && double <= room * pln_length(w, h) && pln_onward(w, a, b, by) && pln_onward(w, b, a, by) {
+                flaws.push(.Through { a, b, by })
+                break
+            }
+        }
+    }
+}
+
+/// The length of a half-edge.
+priv fn pln_length(w: PlnWeb, h: u64) -> f64 {
+    let (a, b) = (w.ends[h], w.ends[pln_next(h)])
+    ((w.x[b] - w.x[a]) * (w.x[b] - w.x[a]) + (w.y[b] - w.y[a]) * (w.y[b] - w.y[a])).sqrt()
+}
+
+/// Triangulates the whole convex hull, adding points from left to right. False if they are all on
+/// one line.
+priv fn pln_web(mut w: PlnWeb, order: Vec<u64>) -> bool {
+    let n = order.len()
+    w.ends.clear()
+    w.twin.clear()
+    w.mark.clear()
+    w.spoke.clear()
+    for _ in 0..n { w.spoke.push(PLN_NONE) }
+    let k: u64 = 2
+    while k < n && pln_turn(w, order[0], order[1], order[k]) == 0.0 { k += 1 }
+    if k >= n { return false }
+    // The hull, counter-clockwise, as a linked ring. rim[v] is the half-edge from v to the next.
+    let after = Vec.filled<u64>(n, PLN_NONE)
+    let ahead = Vec.filled<u64>(n, PLN_NONE)
+    let rim = Vec.filled<u64>(n, PLN_NONE)
+    let apex = order[k]
+    let base: Vec<u64> = []
+    for i in 0..k { base.push(order[i]) }
+    if pln_turn(w, order[0], order[1], apex) < 0.0 { base.reverse() }
+    for i in 0..k - 1 {
+        let h = pln_add(mut w, base[i], base[i + 1], apex)
+        rim[base[i]] = h
+        after[base[i]] = base[i + 1]
+        ahead[base[i + 1]] = base[i]
+        if i == 0 { rim[apex] = h + 2 } else { pln_link(mut w.twin, h + 2, h - 2) }
+        rim[base[i + 1]] = h + 1
+    }
+    after[base[k - 1]] = apex
+    ahead[apex] = base[k - 1]
+    after[apex] = base[0]
+    ahead[base[0]] = apex
+    for i in k + 1..n {
+        let p = order[i]
+        let q = order[i - 1]
+        let left = q
+        let left_edge = PLN_NONE
+        let right_edge = PLN_NONE
+        while pln_turn(w, left, after[left], p) < 0.0 {
+            let far = after[left]
+            let h = pln_add(mut w, far, left, p)
+            pln_link(mut w.twin, h, rim[left])
+            if left_edge == PLN_NONE { right_edge = h + 1 } else { pln_link(mut w.twin, h + 1, left_edge) }
+            left_edge = h + 2
+            left = far
+        }
+        let right = q
+        while pln_turn(w, ahead[right], right, p) < 0.0 {
+            let far = ahead[right]
+            let h = pln_add(mut w, right, far, p)
+            pln_link(mut w.twin, h, rim[far])
+            if right_edge == PLN_NONE { left_edge = h + 2 } else { pln_link(mut w.twin, h + 2, right_edge) }
+            right_edge = h + 1
+            right = far
+        }
+        after[right] = p
+        ahead[p] = right
+        rim[right] = right_edge
+        after[p] = left
+        ahead[left] = p
+        rim[p] = left_edge
+    }
+    true
+}
+
+priv fn pln_add(mut w: PlnWeb, a: u64, b: u64, c: u64) -> u64 {
+    let h = w.ends.len()
+    let k = h
+    for v in [a, b, c] {
+        w.ends.push(v)
+        w.twin.push(PLN_NONE)
+        w.mark.push(0)
+        w.spoke[v] = k
+        k += 1
+    }
+    h
+}
+
+/// Swaps diagonals wherever that certainly gives rounder triangles. Lines of the outline stay.
+priv fn pln_relax(mut w: PlnWeb) {
+    w.stack.clear()
+    for h in 0..w.ends.len() {
+        if w.twin[h] != PLN_NONE && w.twin[h] > h { w.stack.push(h) }
+    }
+    while w.stack.try_pop() is .Some(h) {
+        let g = w.twin[h]
+        if g == PLN_NONE || w.mark[h] != 0 { continue }
+        let a = w.ends[h]
+        let b = w.ends[pln_next(h)]
+        let c = w.ends[pln_prev(h)]
+        let d = w.ends[pln_prev(g)]
+        if !pln_rounder(w, a, b, c, d) { continue }
+        if pln_turn(w, a, d, c) <= 0.0 || pln_turn(w, d, b, c) <= 0.0 { continue }
+        pln_swap(mut w, h, g)
+        for e in [h, pln_prev(h), g, pln_prev(g)] { w.stack.push(e) }
+    }
+}
+
+/// True only when d is certainly inside the circle through a, b, c.
+priv fn pln_rounder(w: PlnWeb, a: u64, b: u64, c: u64, d: u64) -> bool {
+    let (ax, ay) = (w.x[a] - w.x[d], w.y[a] - w.y[d])
+    let (bx, by) = (w.x[b] - w.x[d], w.y[b] - w.y[d])
+    let (cx, cy) = (w.x[c] - w.x[d], w.y[c] - w.y[d])
+    let aa = ax * ax + ay * ay
+    let bb = bx * bx + by * by
+    let cc = cx * cx + cy * cy
+    let det = aa * (bx * cy - cx * by) + bb * (cx * ay - ax * cy) + cc * (ax * by - bx * ay)
+    let size = aa * ((bx * cy).abs() + (cx * by).abs()) + bb * ((cx * ay).abs() + (ax * cy).abs()) + cc * ((ax * by).abs() + (bx * ay).abs())
+    det > size * 2e-15
+}
+
+/// Replaces the diagonal h of its two triangles with the other one.
+priv fn pln_swap(mut w: PlnWeb, h: u64, g: u64) {
+    let h1 = pln_next(h)
+    let g1 = pln_next(g)
+    let left = w.ends[pln_prev(h)]
+    let right = w.ends[pln_prev(g)]
+    let (ha, ga) = (w.twin[g1], w.twin[h1])
+    let (hm, gm) = (w.mark[g1], w.mark[h1])
+    w.ends[h1] = right
+    w.ends[g1] = left
+    w.twin[h] = ha
+    w.twin[g] = ga
+    if ha != PLN_NONE { w.twin[ha] = h }
+    if ga != PLN_NONE { w.twin[ga] = g }
+    w.mark[h] = hm
+    w.mark[g] = gm
+    w.mark[h1] = 0
+    w.mark[g1] = 0
+    pln_link(mut w.twin, h1, g1)
+    for e in [h, h1, pln_prev(h), g] {
+        let v = w.ends[e]
+        w.spoke[v] = e
+    }
+}
+
+/// One side of the gap opened for a new line: the half-edge that was there, its twin and its mark.
+@derive(Copy)
+struct PlnBank { point: u64, old: u64, outer: u64, mark: i64 }
+
+/// Makes the line u-v an edge of the triangulation.
+priv fn pln_lay(mut w: PlnWeb, from: u64, v: u64, count: i64, mut flaws: Vec<PlnFlaw>) fails { Error } {
+    let u = from
+    while u != v {
+        let start = pln_wedge(w, u, v)
+        if start.0 == PLN_NONE { fail .Stuck("a flat patch lost a line") }
+        let h = start.0
+        let by = start.1
+        if by != PLN_NONE {
+            // The edge u-by is already there; by is v itself or a point in the way.
+            let along = if w.ends[h] == u { count } else { 0 - count }
+            w.mark[h] += along
+            if w.twin[h] != PLN_NONE {
+                let g = w.twin[h]
+                w.mark[g] -= along
+            }
+            if by != v { flaws.push(.Through { a: from, b: v, by }) }
+            u = by
+            continue
+        }
+        // Walk through the triangles that u-v crosses, noting the outline of the gap on each side.
+        let gap: Vec<u64> = [h / 3]
+        let left: Vec<PlnBank> = [pln_bank(w, pln_prev(h), w.ends[pln_prev(h)])]
+        let right: Vec<PlnBank> = [pln_bank(w, h, w.ends[pln_next(h)])]
+        let e = pln_next(h)
+        let stop = PLN_NONE
+        loop {
+            if w.mark[e] != 0 {
+                let c = w.ends[e]
+                let d = w.ends[pln_next(e)]
+                let near = pln_turn(w, c, d, from).abs()
+                let far = pln_turn(w, c, d, v).abs()
+                let part = near / (near + far)
+                flaws.push(.Cross { a: from, b: v, c, d, share: part })
+                return
+            }
+            let g = w.twin[e]
+            if g == PLN_NONE { fail .Stuck("a flat patch lost a line") }
+            let r = w.ends[pln_prev(g)]
+            gap.push(g / 3)
+            let side = if r == v { 0.0 } else { pln_turn(w, u, v, r) }
+            if side >= 0.0 { left.push(pln_bank(w, pln_prev(g), r)) }
+            if side <= 0.0 { right.push(pln_bank(w, pln_next(g), r)) }
+            if side == 0.0 {
+                stop = r
+                break
+            }
+            e = if side > 0.0 { pln_next(g) } else { pln_prev(g) }
+        }
+        pln_refill(mut w, u, gap, left, right, count)?
+        if stop != v { flaws.push(.Through { a: from, b: v, by: stop }) }
+        u = stop
+    }
+}
+
+priv fn pln_bank(w: PlnWeb, old: u64, point: u64) -> PlnBank { PlnBank { point, old, outer: w.twin[old], mark: w.mark[old] } }
+
+/// Finds where the line u-v leaves u: an edge along it (either half) and the point that edge reaches,
+/// or the half-edge on its right and PLN_NONE when it goes through the inside of a triangle.
+priv fn pln_wedge(w: PlnWeb, u: u64, v: u64) -> (u64, u64) {
+    let first = w.spoke[u]
+    let h = first
+    let back = false
+    loop {
+        let p = w.ends[pln_next(h)]
+        let q = w.ends[pln_prev(h)]
+        let right = pln_turn(w, u, v, p)
+        let left = pln_turn(w, u, v, q)
+        if right == 0.0 && pln_onward(w, u, v, p) { return (h, p) }
+        if left == 0.0 && pln_onward(w, u, v, q) { return (pln_prev(h), q) }
+        if right < 0.0 && left > 0.0 { return (h, PLN_NONE) }
+        let g = if back { w.twin[h] } else { w.twin[pln_prev(h)] }
+        if g == PLN_NONE {
+            if back { return (PLN_NONE, PLN_NONE) }
+            back = true
+            h = first
+            continue
+        }
+        h = if back { pln_next(g) } else { g }
+        if h == first { return (PLN_NONE, PLN_NONE) }
+    }
+}
+
+priv fn pln_onward(w: PlnWeb, u: u64, v: u64, p: u64) -> bool { (w.x[v] - w.x[u]) * (w.x[p] - w.x[u]) + (w.y[v] - w.y[u]) * (w.y[p] - w.y[u]) > 0.0 }
+
+/// Fills the gap on both sides of the new edge from u to the last point of both banks. All of the
+/// left bank is strictly to its left and can be seen from it, so clipping corners in one pass is
+/// enough; the same goes for the right.
+priv fn pln_refill(mut w: PlnWeb, u: u64, gap: Vec<u64>, left: Vec<PlnBank>, right: Vec<PlnBank>, count: i64) fails { Error } {
+    // New half-edges and the old ones they stand in for.
+    let moved: Vec<(u64, PlnBank)> = []
+    let used: u64 = 0
+    let joint: Vec<u64> = []
+    for side in [1.0f64, -1.0f64] {
+        let points: Vec<u64> = [u]
+        let links: Vec<PlnBank> = []
+        let bank = if side > 0.0 { left } else { right }
+        for step in bank {
+            let link = step
+            while points.len() >= 2 {
+                let a = points[points.len() - 2]
+                let b = points[points.len() - 1]
+                if pln_turn(w, a, b, step.point) * side >= 0.0 { break }
+                if used >= gap.len() { fail .Stuck("a gap in a flat patch would not close") }
+                let h = 3 * gap[used]
+                used += 1
+                let .Some(last) = links.try_pop() else { fail .Stuck("a gap in a flat patch would not close") }
+                if side > 0.0 {
+                    pln_put(mut w, h, step.point, b, a)
+                    pln_heal(mut w, h, link, mut moved)
+                    pln_heal(mut w, h + 1, last, mut moved)
+                } else {
+                    pln_put(mut w, h, a, b, step.point)
+                    pln_heal(mut w, h, last, mut moved)
+                    pln_heal(mut w, h + 1, link, mut moved)
+                }
+                link = PlnBank { point: step.point, old: PLN_NONE, outer: h + 2, mark: 0 }
+                points.truncate(points.len() - 1)
+            }
+            points.push(step.point)
+            links.push(link)
+        }
+        if points.len() != 2 { fail .Stuck("a gap in a flat patch would not close") }
+        joint.push(links[0].outer)
+    }
+    if used != gap.len() { fail .Stuck("a gap in a flat patch would not close") }
+    // Both sides of a loose edge lie in the gap, so its old twin may have moved as well.
+    let place: Map<u64, u64> = Map.new()
+    for m in moved { place.insert(m.1.old, m.0) }
+    for m in moved {
+        let outer = place.lookup(m.1.outer) ?? m.1.outer
+        w.twin[m.0] = outer
+        w.mark[m.0] = m.1.mark
+        if outer != PLN_NONE { w.twin[outer] = m.0 }
+    }
+    pln_link(mut w.twin, joint[0], joint[1])
+    w.mark[joint[0]] = count
+    w.mark[joint[1]] = 0 - count
+}
+
+priv fn pln_put(mut w: PlnWeb, h: u64, a: u64, b: u64, c: u64) {
+    w.ends[h] = a
+    w.ends[h + 1] = b
+    w.ends[h + 2] = c
+    w.spoke[a] = h
+    w.spoke[b] = h + 1
+    w.spoke[c] = h + 2
+    w.mark[h + 2] = 0
+}
+
+priv fn pln_heal(mut w: PlnWeb, h: u64, link: PlnBank, mut moved: Vec<(u64, PlnBank)>) {
+    if link.old == PLN_NONE {
+        pln_link(mut w.twin, h, link.outer)
+        w.mark[h] = 0
+    } else {
+        moved.push((h, link))
+    }
+}
+
+/// Works out how often each triangle is covered: less than zero where the outline runs backwards
+/// round it.
+priv fn pln_cover(w: PlnWeb) -> Vec<i64> fails { Error } {
+    let n = w.ends.len() / 3
+    let cover = Vec.filled<i64>(n, 0)
+    let seen = Vec.filled<bool>(n, false)
+    let queue: Vec<u64> = []
+    for h in 0..w.ends.len() {
+        if w.twin[h] == PLN_NONE && !seen[h / 3] {
+            cover[h / 3] = pln_net(w.mark[h])
+            seen[h / 3] = true
+            queue.push(h / 3)
+        }
+    }
+    while queue.try_pop() is .Some(t) {
+        for h in 3 * t..3 * t + 3 {
+            let g = w.twin[h]
+            if g != PLN_NONE && !seen[g / 3] {
+                cover[g / 3] = cover[t] - pln_net(w.mark[h])
+                seen[g / 3] = true
+                queue.push(g / 3)
+            }
+        }
+    }
+    for h in 0..w.ends.len() {
+        let beyond = if w.twin[h] == PLN_NONE { 0 } else { cover[w.twin[h] / 3] }
+        if cover[h / 3] - beyond != pln_net(w.mark[h]) { fail .Stuck("a flat patch has an open outline") }
+    }
+    cover
+}

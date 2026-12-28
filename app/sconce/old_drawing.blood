@@ -1,0 +1,168 @@
+/// Reads the drawings of the first tool, one plain command per line, and builds their parts as plain meshes. The lamp was
+/// first traced from the photos in that form, so it is what the outside is compared with.
+namespace sconce
+
+pub struct DrawingError { pub line: u64, pub message: str }
+
+@derive(Copy, Eq)
+enum DrawnKind { Nothing, Revolve, Extrude, Stack }
+
+struct Drawn {
+    kind: DrawnKind = DrawnKind.Nothing
+    nums: Vec<f64> = []
+    path: Vec<bw.solid.Pt> = []
+    grooves: Vec<bw.solid.Groove> = []
+    sections: Vec<bw.solid.V3> = []
+    wall: Option<(f64, f64)> = .None
+}
+
+/// Reads `a+b*(c-1)` over numbers and named sizes, with no spaces.
+struct SumReader { text: str, at: u64, line: u64 }
+
+priv fn SumReader.wrong(r: SumReader, what: str) -> DrawingError { DrawingError { line: r.line, message: "$what in `${r.text}`" } }
+
+priv fn SumReader.peek(r: SumReader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+
+priv fn SumReader.sum(mut r: SumReader, sizes: Map<str, f64>) -> f64 fails { DrawingError } {
+    let x = r.product(sizes)?
+    while r.peek() == '+' || r.peek() == '-' {
+        let op = r.peek()
+        r.at += 1
+        let y = r.product(sizes)?
+        x = if op == '+' { x + y } else { x - y }
+    }
+    x
+}
+
+priv fn SumReader.product(mut r: SumReader, sizes: Map<str, f64>) -> f64 fails { DrawingError } {
+    let x = r.atom(sizes)?
+    while r.peek() == '*' {
+        r.at += 1
+        x = x * r.atom(sizes)?
+    }
+    x
+}
+
+priv fn SumReader.atom(mut r: SumReader, sizes: Map<str, f64>) -> f64 fails { DrawingError } {
+    let c = r.peek()
+    if c == '-' {
+        r.at += 1
+        return 0.0 - r.atom(sizes)?
+    }
+    if c == '(' {
+        r.at += 1
+        let x = r.sum(sizes)?
+        if r.peek() != ')' { fail r.wrong("missing `)`") }
+        r.at += 1
+        return x
+    }
+    let from = r.at
+    while is_word(r.peek()) { r.at += 1 }
+    let word: str = r.text[from..r.at]
+    if word.is_empty() { fail r.wrong("expected a number") }
+    if c >= '0' && c <= '9' || c == '.' { return std.num.parse_f64(word) catch { _ => fail r.wrong("`$word` is not a number") } }
+    match sizes.lookup(word) {
+        .Some(x) => x
+        .None => fail r.wrong("unknown size `$word`")
+    }
+}
+
+fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' }
+
+fn number(text: str, sizes: Map<str, f64>, line: u64) -> f64 fails { DrawingError } {
+    let r = SumReader { text: text.clone(), at: 0, line }
+    let x = r.sum(sizes)?
+    if r.at != text.len() { fail r.wrong("something left over") }
+    x
+}
+
+/// The words of a line without its comment.
+fn words_of(text: str) -> Vec<str> {
+    let bare = text.split("#")[0].clone()
+    [w.trim() for w in bare.split(" ") if !w.trim().is_empty()]
+}
+
+/// The parts of a drawing, in its own order, with the materials it names.
+pub fn read_drawing(source: str) -> Vec<bw.solid.Part> fails { DrawingError } {
+    let sizes: Map<str, f64> = Map.new()
+    let parts: Vec<bw.solid.Part> = []
+    let shape = Drawn {}
+    let (name, material) = ("", "")
+    let line: u64 = 0
+    for text in source.lines() {
+        line += 1
+        let w = words_of(text)
+        if w.is_empty() || w[0] == "photo" { continue }
+        let op = w[0].clone()
+        if op == "param" && w.len() == 3 {
+            sizes.insert(w[1].clone(), number(w[2], sizes, line)?)
+            continue
+        }
+        if op == "part" && w.len() == 3 {
+            if !name.is_empty() { parts.push(shape.built(name, material, line)?) }
+            shape = Drawn {}
+            name = w[1].clone()
+            material = w[2].clone()
+            continue
+        }
+        if op == "line" || op == "curve" || op == "grooved" {
+            let grooved = op == "grooved"
+            let curved = op == "curve" || grooved && w[1] == "curve"
+            let through: Vec<(f64, f64)> = []
+            let first: u64 = if grooved { 2 } else { 1 }
+            for i in first..w.len() {
+                let halves = w[i].split(",")
+                if halves.len() != 2 { fail DrawingError { line, message: "expected a point like `10,25` but got `${w[i]}`" } }
+                through.push((number(halves[0], sizes, line)?, number(halves[1], sizes, line)?))
+            }
+            if through.is_empty() { fail DrawingError { line, message: "`$op` needs points" } }
+            shape.go_through(if curved { smooth(through) } else { through }, grooved)
+            continue
+        }
+        let nums: Vec<f64> = []
+        for i in 1..w.len() { nums.push(number(w[i], sizes, line)?) }
+        match op {
+            "revolve" if nums.len() == 2 => {
+                shape.kind = .Revolve
+                shape.nums = nums
+            }
+            "extrude" if nums.len() == 3 => {
+                shape.kind = .Extrude
+                shape.nums = nums
+            }
+            "stack" if nums.len() == 2 => {
+                shape.kind = .Stack
+                shape.nums = nums
+            }
+            "wall" if nums.len() == 2 => { shape.wall = .Some((nums[0], nums[1])) }
+            "groove" if nums.len() == 3 => shape.grooves.push(bw.solid.Groove { at: nums[0], width: nums[1], depth: nums[2] })
+            "section" if nums.len() == 3 => shape.sections.push(bw.solid.v3(nums[0], nums[1], nums[2]))
+            _ => fail DrawingError { line, message: "cannot read `$text`" }
+        }
+    }
+    if name.is_empty() { fail DrawingError { line, message: "the drawing has no parts" } }
+    parts.push(shape.built(name, material, line)?)
+    parts
+}
+
+/// Adds points to the outline. A point given twice is kept once, with what the second says about grooves.
+priv fn Drawn.go_through(mut s: Drawn, points: Vec<(f64, f64)>, grooved: bool) {
+    for q in points {
+        let n = s.path.len()
+        if n > 0 && s.path[n - 1].a == q.0 && s.path[n - 1].b == q.1 { s.path[n - 1].grooved = grooved } else { s.path.push(bw.solid.Pt { a: q.0, b: q.1, grooved }) }
+    }
+}
+
+priv fn Drawn.built(s: Drawn, name: str, material: str, line: u64) -> bw.solid.Part fails { DrawingError } {
+    let made: Option<bw.solid.Mesh> = match s.kind {
+        .Nothing => .None
+        .Revolve => {
+            let path = if s.wall is .Some(t) { bw.solid.thicken(s.path, t.0, t.1) } else { s.path.clone() }
+            bw.solid.revolve(path, s.nums[0], s.nums[1])
+        }
+        .Extrude => bw.solid.extrude(s.path, s.nums[0], s.nums[1], s.nums[2], s.grooves)
+        .Stack => bw.solid.stack(s.sections, s.nums[0], s.nums[1])
+    }
+    let .Some(mesh) = made else { fail DrawingError { line, message: "`$name` has no shape, or its outline crosses itself" } }
+    bw.solid.Part { name: name.clone(), material: material.clone(), mesh }
+}

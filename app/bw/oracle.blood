@@ -1,0 +1,147 @@
+namespace bw
+
+/// Pure-Blood differential oracle for Bloodworks outputs.
+/// Independently verifies STEP AP214 manifold topology, binary STL volume/bbox,
+/// 3MF OPC/ZIP CRC-32 integrity, Roark's analytical FEA formulas, and (with `--live`)
+/// SolidWorks/Parasolid via `../astra-solidworks/code-mode/mcp`.
+pub fn run_oracle(report_path: str, live: bool, sw_mcp_dir: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let report_text = std.sys.Fs.read_text(report_path)?
+    let report_bytes = std.bytes.of_str(report_text)
+
+    // Extract fields from report.json using Blood's std.json.Cursor
+    let c = std.json.Cursor.new(report_bytes.view_of())
+    let artifacts = c.field("artifacts")?
+    let step_path = artifacts.field("step")?.as_str()?
+    let stl_path = artifacts.field("stl")?.as_str()?
+    let mf_path = artifacts.field("threemf")?.as_str()?
+
+    let topo = c.field("topology")?
+    let exp_faces = topo.field("faces")?.as_u64()?
+    let exp_edges = topo.field("edges")?.as_u64()?
+
+    let spec = c.field("spec")?
+    let width_mm = spec.field("width_mm")?.as_f64()?
+    let flange_len_mm = spec.field("flange_len_mm")?.as_f64()?
+    let web_height_mm = spec.field("web_height_mm")?.as_f64()?
+    let thickness_mm = spec.field("thickness_mm")?.as_f64()?
+
+    let mp = c.field("mass_properties")?
+    let mat_name = mp.field("material")?.as_str()?
+    let rep_vol = mp.field("volume_mm3")?.as_f64()?
+
+    let fea = c.field("fea")?
+    let tip_load_n = fea.field("tip_load_n")?.as_f64()?
+    let rep_defl = fea.field("tip_deflection_mm")?.as_f64()?
+    let rep_stress = fea.field("max_bending_stress_mpa")?.as_f64()?
+
+    // 1. STEP AP214 integrity & Parasolid manifoldness check
+    let step_text = std.sys.Fs.read_text(step_path)?
+    let step_audit = bw.io.audit_step_text(step_text, exp_faces, exp_edges)
+
+    // 2. Binary STL independent IEEE-754 decode + volume/bbox cross-check
+    let stl_bytes = std.sys.Fs.read(stl_path)?
+    let stl_audit = bw.io.audit_stl_binary(stl_bytes.view_of())
+    let stl_vol_err = if std.f64.abs(rep_vol) > 1e-9 {
+        std.f64.abs(stl_audit.volume_mm3 - rep_vol) / std.f64.abs(rep_vol)
+    } else {
+        0.0
+    }
+    let stl_ok = stl_audit.ok &&
+        stl_vol_err < 1e-4 &&
+        bw.math.approx_eq(stl_audit.size_x_mm, width_mm, 1e-3) &&
+        bw.math.approx_eq(stl_audit.size_y_mm, flange_len_mm, 1e-3) &&
+        bw.math.approx_eq(stl_audit.size_z_mm, web_height_mm, 1e-3)
+
+    // 3. 3MF OPC/ZIP + IEEE CRC-32 verification
+    let mf_bytes = std.sys.Fs.read(mf_path)?
+    let mf_audit = bw.io.audit_3mf_archive(mf_bytes.view_of())
+
+    // 4. Independent Roark's closed-form analytical beam oracle
+    let mat_opt = bw.fea.Material.by_name(mat_name)
+    let roark_ok = false
+    let defl_err = 1.0
+    let stress_err = 1.0
+    if mat_opt is .Some(mat) {
+        let eff_l = flange_len_mm - thickness_mm
+        let i_mm4 = (width_mm * thickness_mm * thickness_mm * thickness_mm) / 12.0
+        let want_defl = (tip_load_n * eff_l * eff_l * eff_l) / (3.0 * mat.youngs_modulus_mpa * i_mm4)
+        let want_stress = (tip_load_n * eff_l * (0.5 * thickness_mm)) / i_mm4
+        defl_err = std.f64.abs(rep_defl - want_defl) / std.f64.max(std.f64.abs(want_defl), 1e-12)
+        stress_err = std.f64.abs(rep_stress - want_stress) / std.f64.max(std.f64.abs(want_stress), 1e-12)
+        roark_ok = defl_err < 1e-5 && stress_err < 1e-5
+    }
+
+    // 5. Optional live SolidWorks / Parasolid differential oracle
+    let sw_ok = true
+    let sw_note = "skipped (pass --live to cross-check against SOLIDWORKS VM)"
+    if live {
+        let live_res = run_live_solidworks(sw_mcp_dir, width_mm, flange_len_mm, web_height_mm, thickness_mm)
+        sw_ok = live_res.0
+        sw_note = live_res.1
+    }
+
+    let all_ok = step_audit.ok && stl_ok && mf_audit.ok && roark_ok && sw_ok
+
+    let out = "{\n"
+    out.push("  \"verdict\": \""); out.push(if all_ok { "CLEAN" } else { "FAILED" }); out.push("\",\n")
+    out.push("  \"passed\": "); std.text.push_bool(mut out, all_ok); out.push(",\n")
+    out.push("  \"checks\": {\n")
+    out.push("    \"step_oracle\": { \"ok\": "); std.text.push_bool(mut out, step_audit.ok)
+    out.push(", \"entities\": ${step_audit.entity_count}, \"faces\": ${step_audit.advanced_face_count}, \"edges\": ${step_audit.edge_curve_count}, \"dangling_refs\": ${step_audit.dangling_refs}, \"non_manifold_edges\": ${step_audit.non_manifold_edges} },\n")
+    out.push("    \"stl_oracle\": { \"ok\": "); std.text.push_bool(mut out, stl_ok)
+    out.push(", \"triangles\": ${stl_audit.triangle_count}, \"volume_mm3\": "); push_f64_6(mut out, stl_audit.volume_mm3)
+    out.push(", \"volume_rel_error\": "); std.text.push_f64_sci(mut out, stl_vol_err, 4); out.push(" },\n")
+    out.push("    \"threemf_oracle\": { \"ok\": "); std.text.push_bool(mut out, mf_audit.ok)
+    out.push(", \"entries\": ${mf_audit.entry_count}, \"crc_mismatches\": ${mf_audit.crc_mismatches} },\n")
+    out.push("    \"roark_fea_oracle\": { \"ok\": "); std.text.push_bool(mut out, roark_ok)
+    out.push(", \"deflection_rel_error\": "); std.text.push_f64_sci(mut out, defl_err, 4)
+    out.push(", \"stress_rel_error\": "); std.text.push_f64_sci(mut out, stress_err, 4); out.push(" },\n")
+    out.push("    \"solidworks_live_oracle\": { \"ok\": "); std.text.push_bool(mut out, sw_ok)
+    out.push(", \"note\": "); std.text.push_quoted(mut out, sw_note); out.push(" }\n")
+    out.push("  }\n")
+    out.push("}\n")
+    std.sys.Stdio.write_out(out)?
+
+    if all_ok { 0 } else { 1 }
+}
+
+priv fn run_live_solidworks(
+    sw_mcp_dir: str,
+    width_mm: f64,
+    flange_len_mm: f64,
+    web_height_mm: f64,
+    thickness_mm: f64,
+) -> (bool, str) needs { std.sys.Process } {
+    let w = fmt_f64_3(width_mm)
+    let l = fmt_f64_3(flange_len_mm)
+    let h = fmt_f64_3(web_height_mm)
+    let t = fmt_f64_3(thickness_mm)
+
+    let js = "sw.cad.newPart();const s=sw.sketch,c=sw.cad;"
+    js.push("c.extrude('Bloodworks M1 L-Bracket',[s.line(0,0,${l},0),s.line(${l},0,${l},${t}),s.line(${l},${t},${t},${t}),s.line(${t},${t},${t},${h}),s.line(${t},${h},0,${h}),s.line(0,${h},0,0)],${w},{plane:'right'});")
+    js.push("sw.expect({solidBodies:1,sizeMm:[${w},${h},${l}],toleranceMm:0.01});")
+    js.push("return {validate:sw.validate(),measure:sw.measure()};")
+
+    let mcp_path = std.path.join(sw_mcp_dir, "mcp")
+    let cmd = std.sys.command(mcp_path)
+    cmd.cwd = sw_mcp_dir.clone()
+    cmd.args.push("execute")
+    cmd.args.push("--apply")
+    cmd.args.push(js)
+    cmd.timeout_ns = 60_000_000_000
+
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return (false, "failed to launch SolidWorks MCP at ${mcp_path}")
+        std.sys.Nonzero { .. } => return (false, "SolidWorks MCP returned non-zero status")
+    }
+    (true, output.stdout.trim())
+}
+
+priv fn fmt_f64_3(x: f64) -> str {
+    let s = ""
+    std.text.push_f64(mut s, x, 3)
+    s
+}

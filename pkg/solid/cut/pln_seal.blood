@@ -1,0 +1,503 @@
+/// The last step of the boolean in `combine.blood`: mends or refuses triangles that are there twice or
+/// have no height, gives every point of the result its own vertex, so that each directed edge is used
+/// exactly once, and checks the outcome. Skins without thickness are in `pln_fold.blood`.
+namespace bw.solid
+
+/// A triangle lower than this many grid steps has no height as far as the grid can tell.
+const PLN_LEVEL: f64 = 1.0
+
+/// Two corners of a triangle that has no height, or that is there twice, become one if they are at most
+/// this many grid steps apart.
+const PLN_CLOSE: f64 = 1024.0
+
+/// A triangle that is there twice goes to its neighbour if it is no higher than this many grid steps.
+const PLN_THIN: f64 = 64.0
+
+/// Where a triangle is there twice, skins up to this many grid steps thick are closed.
+const PLN_KNOT: f64 = 8192.0
+
+/// The first of all nodes in exactly the same place, for each node.
+priv fn pln_places(nodes: Vec<V3>) -> Vec<u64> {
+    let bits: u64 = 4
+    while (1 << bits) < 2 * nodes.len() { bits += 1 }
+    let last = (1 << bits) - 1
+    let slots = Vec.filled<u64>(last + 1, PLN_NONE)
+    let out: Vec<u64> = Vec.with_capacity(nodes.len())
+    for v in 0..nodes.len() {
+        // Adding zero turns -0 into 0.
+        let at = nodes[v].add(ORIGIN)
+        let mix = at.x.to_bits().wrapping_mul(0x9e3779b97f4a7c15) ^ at.y.to_bits().wrapping_mul(0xc2b2ae3d27d4eb4f).rotate_left(21) ^ at.z.to_bits().wrapping_mul(0x165667b19e3779f9).rotate_left(43)
+        let i = (mix ^ (mix >> 32)) & last
+        while slots[i] != PLN_NONE {
+            let other = nodes[slots[i]]
+            if other.x == at.x && other.y == at.y && other.z == at.z { break }
+            i = (i + 1) & last
+        }
+        if slots[i] == PLN_NONE { slots[i] = v }
+        out.push(slots[i])
+    }
+    out
+}
+
+/// Drops opposite triangles on the same three points, in pairs. They enclose nothing, and each edge of
+/// one runs against the same edge of the other, so what is left closes as before. `again` gets the
+/// triangles in the answer that are still there more than once, all but one of each.
+priv fn pln_cancel(pieces: Vec<PlnPiece>, n: u64, mut again: Vec<u64>) -> Vec<PlnPiece> {
+    again.clear()
+    // One bucket per lowest point. The key packs the other two; `over` tells which way round they go.
+    let first = Vec.filled<u64>(n + 1, 0)
+    let low: Vec<u64> = Vec.with_capacity(pieces.len())
+    let key: Vec<u64> = Vec.with_capacity(pieces.len())
+    let over: Vec<bool> = Vec.with_capacity(pieces.len())
+    for t in pieces {
+        let v = least(t.a, least(t.b, t.c))
+        let (b, c) = if v == t.a { (t.b, t.c) } else if v == t.b { (t.c, t.a) } else { (t.a, t.b) }
+        low.push(v)
+        key.push((least(b, c) << 32) | most(b, c))
+        over.push(b > c)
+        first[v + 1] += 1
+    }
+    for v in 0..n { first[v + 1] += first[v] }
+    let slots = Vec.filled<u64>(pieces.len(), 0)
+    let fill = first.clone()
+    for i in 0..pieces.len() {
+        slots[fill[low[i]]] = i
+        fill[low[i]] += 1
+    }
+    let gone = Vec.filled<bool>(pieces.len(), false)
+    let more: Vec<u64> = []
+    for v in 0..n {
+        let from = first[v]
+        let stop = first[v + 1]
+        if stop - from < 2 { continue }
+        let bucket = slots.slice_mut(from, stop)
+        bucket.sort_unstable_by { i, j => if key[i] != key[j] { key[i].cmp(key[j]) } else { i.cmp(j) } }
+        for i in from..stop {
+            let j = i + 1
+            while j < stop && key[slots[j]] == key[slots[i]] && !gone[slots[i]] {
+                if !gone[slots[j]] && over[slots[j]] != over[slots[i]] {
+                    gone[slots[i]] = true
+                    gone[slots[j]] = true
+                }
+                j += 1
+            }
+        }
+        let last = PLN_NONE
+        for i in from..stop {
+            if gone[slots[i]] { continue }
+            if key[slots[i]] == last { more.push(slots[i]) }
+            last = key[slots[i]]
+        }
+    }
+    more.sort_u64()
+    let next: u64 = 0
+    let out: Vec<PlnPiece> = Vec.with_capacity(pieces.len())
+    for i in 0..pieces.len() {
+        if gone[i] { continue }
+        if next < more.len() && more[next] == i {
+            again.push(out.len())
+            next += 1
+        }
+        out.push(pieces[i])
+    }
+    out
+}
+
+/// The square of the height of the triangle a-b-c over its longest side, and the square of that side.
+/// The same for the same three corners in any order. Next to nothing counts as nothing.
+priv fn pln_height_side(nodes: Vec<V3>, a: u64, b: u64, c: u64, low: f64) -> (f64, f64) {
+    let lo = least(a, least(b, c))
+    let hi = most(a, most(b, c))
+    let base = nodes[lo]
+    let p = nodes[hi].sub(base)
+    let q = nodes[a + b + c - lo - hi].sub(base)
+    let r = q.sub(p)
+    let long = p.dot(p).max(q.dot(q)).max(r.dot(r))
+    let double = p.cross(q)
+    let high = double.dot(double) / long
+    (if high <= low * low * 0.000001 { 0.0 } else { high }, long)
+}
+
+/// Of the triangles `picks` those no higher than `low`, the ones with the longest sides first.
+priv fn pln_low_ones(ends: Vec<u64>, nodes: Vec<V3>, picks: Vec<u64>, low: f64) -> Vec<(f64, u64)> {
+    let out: Vec<(f64, u64)> = []
+    for t in picks {
+        let (high, long) = pln_height_side(nodes, ends[3 * t], ends[3 * t + 1], ends[3 * t + 2], low)
+        if high <= low * low { out.push((long, t)) }
+    }
+    out.sort_unstable_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { x.1.cmp(y.1) } }
+    out
+}
+
+/// Turns the longest side of triangle t over, so that both halves of what it had in common with the
+/// triangle beyond are on that one's face. Returns the triangle beyond, or PLN_NONE when it is better
+/// left alone: a side turns only if that makes the lower of its two triangles higher, or if they stay
+/// as low but the side gets shorter.
+priv fn pln_turn_side(mut ends: Vec<u64>, mut twin: Vec<u64>, mut face: Vec<u64>, nodes: Vec<V3>, t: u64, low: f64) -> u64 {
+    let h = 3 * t
+    for i in 3 * t + 1..3 * t + 3 {
+        if pln_span(nodes, ends[i], ends[pln_next(i)]) > pln_span(nodes, ends[h], ends[pln_next(h)]) { h = i }
+    }
+    let g = twin[h]
+    let (a, b, m, c) = (ends[h], ends[g], ends[pln_prev(h)], ends[pln_prev(g)])
+    // Back to back: `pln_cancel` takes out both.
+    if m == c { return PLN_NONE }
+    let before = pln_height_side(nodes, a, b, m, low).0.min(pln_height_side(nodes, a, b, c, low).0)
+    let after = pln_height_side(nodes, a, c, m, low).0.min(pln_height_side(nodes, b, c, m, low).0)
+    if after < before || (after == before && pln_span(nodes, m, c) >= pln_span(nodes, a, b)) { return PLN_NONE }
+    pln_turn_over(mut ends, mut twin, h)
+    let same = face[g / 3]
+    face[t] = same
+    g / 3
+}
+
+/// Where triangle t has two corners close together on one side of a narrow strip, and nothing near them
+/// on the other side to make a proper triangle with, puts a new point there. The strip's other side is
+/// a side of the triangle beyond t's longest side. Changes `ends` and `face` but not `twin`, and notes
+/// the triangles it changed in `busy`. False when it cannot help.
+priv fn pln_add_foot(mut ends: Vec<u64>, twin: Vec<u64>, mut face: Vec<u64>, mut nodes: Vec<V3>, t: u64, low: f64, mut busy: Map<u64, bool>) -> bool {
+    let h = 3 * t
+    for i in 3 * t + 1..3 * t + 3 {
+        if pln_span(nodes, ends[i], ends[pln_next(i)]) > pln_span(nodes, ends[h], ends[pln_next(h)]) { h = i }
+    }
+    // Triangles a-b-m and b-a-c, with m close to b or to a. The new point s goes on a-c or c-b.
+    let g = twin[h]
+    let (a, b, m, c) = (ends[h], ends[g], ends[pln_prev(h)], ends[pln_prev(g)])
+    let by_b = pln_span(nodes, b, m) < pln_span(nodes, a, m)
+    let side = if by_b { pln_next(g) } else { pln_prev(g) }
+    let r = twin[side]
+    let x = ends[pln_prev(r)]
+    if busy.contains(t) || busy.contains(g / 3) || busy.contains(r / 3) || r / 3 == t { return false }
+    let from = nodes[ends[side]]
+    let run = nodes[ends[r]].sub(from)
+    let share = nodes[m].add(nodes[if by_b { b } else { a }]).scale(0.5).sub(from).dot(run) / run.dot(run)
+    if !(share > 0.0 && share < 1.0) { return false }
+    let s = nodes.len()
+    nodes.push(from.add(run.scale(share)))
+    let tris: [(u64, u64, u64); 5] = if by_b { [(a, s, m), (b, m, s), (s, a, x), (b, s, c), (c, s, x)] } else { [(a, s, m), (b, m, s), (s, c, x), (a, c, s), (b, s, x)] }
+    for (i, j, k) in tris {
+        if pln_height_side(nodes, i, j, k, low).0 == 0.0 {
+            let _ = nodes.try_pop()
+            return false
+        }
+    }
+    let (here, there) = (face[g / 3], face[r / 3])
+    for i in 0..5 {
+        let (p, q, v) = tris[i]
+        let tag = if i == 2 || i == 4 { there } else { here }
+        if i < 3 {
+            let u = if i == 0 { t } else if i == 1 { g / 3 } else { r / 3 }
+            ends[3 * u] = p
+            ends[3 * u + 1] = q
+            ends[3 * u + 2] = v
+            face[u] = tag
+            busy.insert(u, true)
+        } else {
+            busy.insert(face.len(), true)
+            ends.push(p)
+            ends.push(q)
+            ends.push(v)
+            face.push(tag)
+        }
+    }
+    true
+}
+
+/// Where a corner of a triangle lies on its longest side, splits the triangle beyond at that corner
+/// instead. Where that does not help, adds a point (`pln_add_foot`), or lets two close corners become
+/// one: `place` says so. True when anything changed. Refuses when a triangle without height is left.
+priv fn pln_even(mut ends: Vec<u64>, mut twin: Vec<u64>, mut face: Vec<u64>, mut nodes: Vec<V3>, low: f64, mut place: Vec<u64>) -> bool fails { Error } {
+    let picks: Vec<u64> = Vec.with_capacity(face.len())
+    for t in 0..face.len() { picks.push(t) }
+    let work = pln_low_ones(ends, nodes, picks, low)
+    let turns: u64 = 0
+    let most_turns = 64 * work.len()
+    while !work.is_empty() {
+        let before = turns
+        picks.clear()
+        for (_, t) in work {
+            picks.push(t)
+            let u = if turns < most_turns { pln_turn_side(mut ends, mut twin, mut face, nodes, t, low) } else { PLN_NONE }
+            if u != PLN_NONE {
+                turns += 1
+                picks.push(u)
+            }
+        }
+        if turns == before { break }
+        picks.sort_u64()
+        let n: u64 = 0
+        for i in 0..picks.len() {
+            if i == 0 || picks[i] != picks[n - 1] {
+                picks[n] = picks[i]
+                n += 1
+            }
+        }
+        picks.truncate(n)
+        work = pln_low_ones(ends, nodes, picks, low)
+    }
+    // Some may be back to back now, and cancel.
+    if turns > 0 { return true }
+    // What is merely low may stay.
+    let flat: Vec<u64> = []
+    let near: Vec<u64> = []
+    for (_, t) in work {
+        if pln_height_side(nodes, ends[3 * t], ends[3 * t + 1], ends[3 * t + 2], low).0 == 0.0 { flat.push(t) } else { near.push(t) }
+    }
+    if flat.is_empty() { return false }
+    if pln_add_feet(mut ends, twin, mut face, mut nodes, flat, low) { return true }
+    let shut = false
+    for t in flat {
+        if pln_shut(ends, nodes, t, PLN_CLOSE / PLN_LEVEL * low, mut place) { shut = true }
+    }
+    // A whole row of points in a line may need one beside it, next to a triangle that is almost flat.
+    if !shut && !pln_add_feet(mut ends, twin, mut face, mut nodes, near, low) { fail .Stuck("a triangle of the result has no height") }
+    true
+}
+
+/// Adds a point beside each of the triangles `picks` where that helps. True when it did anywhere.
+priv fn pln_add_feet(mut ends: Vec<u64>, twin: Vec<u64>, mut face: Vec<u64>, mut nodes: Vec<V3>, picks: Vec<u64>, low: f64) -> bool {
+    let busy: Map<u64, bool> = Map.new()
+    let any = false
+    for t in picks {
+        if !busy.contains(t) && pln_add_foot(mut ends, twin, mut face, mut nodes, t, low, mut busy) { any = true }
+    }
+    any
+}
+
+/// Lets the two closest corners of triangle t become one, unless they are more than `room` apart.
+priv fn pln_shut(ends: Vec<u64>, nodes: Vec<V3>, t: u64, room: f64, mut place: Vec<u64>) -> bool {
+    let h = 3 * t
+    for i in 3 * t + 1..3 * t + 3 {
+        if pln_span(nodes, ends[i], ends[pln_next(i)]) < pln_span(nodes, ends[h], ends[pln_next(h)]) { h = i }
+    }
+    let (a, b) = (pln_root(place, ends[h]), pln_root(place, ends[pln_next(h)]))
+    if pln_span(nodes, a, b) > room * room { return false }
+    // Lower numbers win, so corners of the original solids stay put.
+    place[most(a, b)] = least(a, b)
+    true
+}
+
+/// Gets rid of triangles that are there twice the same way up. That happens where outlines are in a
+/// tangle a few steps wide, and there the triangle is small or thin. Refuses when it is not: then the
+/// surface really runs round something twice.
+priv fn pln_single_out(mut ends: Vec<u64>, mut twin: Vec<u64>, mut face: Vec<u64>, nodes: Vec<V3>, again: Vec<u64>, step: f64, mut place: Vec<u64>) fails { Error } {
+    for t in again {
+        if pln_shut(ends, nodes, t, PLN_CLOSE * step, mut place) { continue }
+        let thin = pln_height_side(nodes, ends[3 * t], ends[3 * t + 1], ends[3 * t + 2], step).0 <= PLN_THIN * PLN_THIN * step * step
+        if !thin || pln_turn_side(mut ends, mut twin, mut face, nodes, t, step) == PLN_NONE { fail .Stuck("the result has the same triangle twice") }
+    }
+}
+
+/// Builds the solid from loose triangles. Walls without thickness are looked for in the box lo..hi.
+priv fn pln_seal(pieces: Vec<PlnPiece>, mut nodes: Vec<V3>, frame: PlnFrame, lo: V3, hi: V3, move faces: Vec<Surface>) -> Solid fails { Error } {
+    let step = 1.0 / frame.scale
+    let place = pln_places(nodes)
+    let full = 2 * nodes.len() + 1024
+    let loose = pieces.clone()
+    let ends: Vec<u64> = Vec.with_capacity(3 * loose.len())
+    let face: Vec<u64> = Vec.with_capacity(loose.len())
+    let twin: Vec<u64> = []
+    let again: Vec<u64> = []
+    for turn in 0..17 {
+        if turn == 16 { fail .Stuck("triangles without height keep coming back") }
+        if place.len() < nodes.len() {
+            // New points may be where others are already.
+            let fresh = pln_places(nodes)
+            for v in place.len()..nodes.len() { place.push(v) }
+            for v in 0..nodes.len() {
+                let (a, b) = (pln_root(place, v), pln_root(place, fresh[v]))
+                place[most(a, b)] = least(a, b)
+            }
+        }
+        let kept: Vec<PlnPiece> = Vec.with_capacity(loose.len())
+        for t in loose {
+            let (a, b, c) = (pln_root(place, t.a), pln_root(place, t.b), pln_root(place, t.c))
+            if a != b && b != c && c != a { kept.push(PlnPiece { a, b, c, tag: t.tag }) }
+        }
+        loose = pln_cancel(kept, nodes.len(), mut again)
+        if loose.is_empty() { fail Error.Empty }
+        ends.clear()
+        face.clear()
+        for t in loose {
+            ends.push(t.a)
+            ends.push(t.b)
+            ends.push(t.c)
+            face.push(t.tag)
+        }
+        let .Some(links) = pln_twins(ends, nodes) else { fail .Stuck("the result does not close") }
+        twin = move links
+        if !pln_even(mut ends, mut twin, mut face, mut nodes, PLN_LEVEL * step, mut place)? {
+            if again.is_empty() {
+                let folds = pln_folds(ends, twin, nodes, PLN_SKIN * step, PLN_BROAD * step)
+                let lifted = pln_lift(mut ends, twin, mut face, nodes, frame, folds, PLN_SKIN * step)?
+                if !lifted && !pln_unfold(mut ends, mut twin, mut face, mut nodes, PLN_SKIN * step, PLN_BROAD * step, full) {
+                    // All is well at the edges. Last, parts that touch without sharing any. A gap that is
+                    // really there, however thin, must stay, so these have to be closer.
+                    let walls = pln_walls(ends, nodes, lo, hi, PLN_LEVEL * step, PLN_BROAD * step / 2.0)
+                    if walls.is_empty() { break }
+                    if !pln_lift(mut ends, twin, mut face, nodes, frame, walls, PLN_SKIN * step)? { fail .Stuck("a part of the result has no thickness") }
+                }
+            } else if !pln_unfold(mut ends, mut twin, mut face, mut nodes, PLN_KNOT * step, 0.0, 0) {
+                pln_single_out(mut ends, mut twin, mut face, nodes, again, step, mut place)?
+            }
+        }
+        loose.clear()
+        for t in 0..face.len() { loose.push(PlnPiece { a: ends[3 * t], b: ends[3 * t + 1], c: ends[3 * t + 2], tag: face[t] }) }
+    }
+    if pln_folded(ends, twin, nodes, PLN_SKIN * step, PLN_BROAD * step) { fail .Stuck("a part of the result has no thickness") }
+    pln_share(ends, twin, mut face, nodes, move faces)?
+}
+
+/// Shares out vertices to triangles that are linked up. Where parts of the result touch along an edge
+/// or at a point, each part gets its own copy of the vertices there, so the parts stay separately
+/// closed.
+priv fn pln_share(ends: Vec<u64>, twin: Vec<u64>, mut face: Vec<u64>, nodes: Vec<V3>, move faces: Vec<Surface>) -> Solid fails { Error } {
+    // Lower nodes come first, so the first solid's own vertices keep their order.
+    let name = Vec.filled<u64>(nodes.len(), PLN_NONE)
+    for v in ends { name[v] = 0 }
+    let verts: Vec<V3> = []
+    for v in 0..nodes.len() {
+        if name[v] == 0 {
+            name[v] = verts.len()
+            verts.push(nodes[v])
+        }
+    }
+    let taken = Vec.filled<bool>(nodes.len(), false)
+    let corner = Vec.filled<u64>(ends.len(), PLN_NONE)
+    for h in 0..ends.len() {
+        if corner[h] != PLN_NONE { continue }
+        let v = ends[h]
+        let id = name[v]
+        if taken[v] {
+            id = verts.len()
+            verts.push(nodes[v])
+        }
+        taken[v] = true
+        let g = h
+        loop {
+            corner[g] = id
+            g = twin[pln_prev(g)]
+            if g == h { break }
+        }
+    }
+    pln_part_edges(mut corner, mut face, mut verts, twin)
+    let tris: Vec<Tri> = Vec.with_capacity(face.len())
+    for t in 0..face.len() { tris.push(Tri { a: corner[3 * t], b: corner[3 * t + 1], c: corner[3 * t + 2] }) }
+    if !pln_sealed(corner, verts.len()) { fail .Stuck("the result does not close") }
+    Solid { verts, tris, face: face.clone(), faces }
+}
+
+/// Two pairs of triangles can still share both ends of an edge when the surface meets itself there.
+/// All but one pair then get a vertex of their own in the middle. The new inner edges are all
+/// different, because no two triangles share more than one side after `pln_cancel`.
+priv fn pln_part_edges(mut ends: Vec<u64>, mut face: Vec<u64>, mut verts: Vec<V3>, twin: Vec<u64>) {
+    let crowded = pln_crowded(ends, verts.len())
+    if crowded.is_empty() { return }
+    // Work out every new middle first: a triangle may have more than one such edge.
+    let middle: Map<u64, u64> = Map.new()
+    for h in crowded {
+        let m = verts.len()
+        let mid = verts[ends[h]].add(verts[ends[pln_next(h)]]).scale(0.5)
+        verts.push(mid)
+        middle.insert(h, m)
+        middle.insert(twin[h], m)
+    }
+    let done: Map<u64, bool> = Map.new()
+    for h in crowded {
+        for t in [h / 3, twin[h] / 3] {
+            if done.contains(t) { continue }
+            done.insert(t, true)
+            pln_split_triangle(mut ends, mut face, t, middle)
+        }
+    }
+}
+
+/// Replaces a triangle by a fan over its corners and the new points on its sides.
+priv fn pln_split_triangle(mut ends: Vec<u64>, mut face: Vec<u64>, t: u64, middle: Map<u64, u64>) {
+    let corners = [ends[3 * t], ends[3 * t + 1], ends[3 * t + 2]]
+    let mids: Vec<u64> = []
+    for h in 3 * t..3 * t + 3 { mids.push(middle.lookup(h) ?? PLN_NONE) }
+    // Clip each corner between two new points; what is left is a fan.
+    let ring: Vec<u64> = []
+    let from: u64 = 0
+    for k in 0..3 {
+        if mids[k] != PLN_NONE { from = k }
+    }
+    for i in 0..3 {
+        let k = (from + i) % 3
+        if mids[k] != PLN_NONE { ring.push(mids[k]) }
+        ring.push(corners[(k + 1) % 3])
+    }
+    for i in 1..ring.len() - 1 {
+        if i == 1 {
+            ends[3 * t] = ring[0]
+            ends[3 * t + 1] = ring[1]
+            ends[3 * t + 2] = ring[2]
+        } else {
+            ends.push(ring[0])
+            ends.push(ring[i])
+            ends.push(ring[i + 1])
+            let same = face[t]
+            face.push(same)
+        }
+    }
+}
+
+/// One half-edge of every pair, after the first, that runs between the same two vertices.
+priv fn pln_crowded(ends: Vec<u64>, n: u64) -> Vec<u64> {
+    let first = Vec.filled<u64>(n + 1, 0)
+    for h in 0..ends.len() {
+        if ends[h] < ends[pln_next(h)] { first[ends[h] + 1] += 1 }
+    }
+    for v in 0..n { first[v + 1] += first[v] }
+    let slots = Vec.filled<u64>(first[n], 0)
+    let fill = first.clone()
+    for h in 0..ends.len() {
+        let a = ends[h]
+        if a < ends[pln_next(h)] {
+            slots[fill[a]] = (ends[pln_next(h)] << 32) | h
+            fill[a] += 1
+        }
+    }
+    let out: Vec<u64> = []
+    for v in 0..n {
+        if first[v + 1] - first[v] < 2 { continue }
+        let bucket = slots.slice_mut(first[v], first[v + 1])
+        bucket.sort_u64()
+        for i in first[v] + 1..first[v + 1] {
+            if slots[i] >> 32 == slots[i - 1] >> 32 { out.push(slots[i] & 0xffff_ffff) }
+        }
+    }
+    out
+}
+
+/// True when every directed edge is used exactly once and so is its reverse.
+priv fn pln_sealed(ends: Vec<u64>, n: u64) -> bool {
+    let first = Vec.filled<u64>(n + 1, 0)
+    for v in ends { first[v + 1] += 1 }
+    for v in 0..n { first[v + 1] += first[v] }
+    let out = Vec.filled<u64>(ends.len(), 0)
+    let back = Vec.filled<u64>(ends.len(), 0)
+    let out_fill = first.clone()
+    let back_fill = first.clone()
+    for h in 0..ends.len() {
+        let a = ends[h]
+        let b = ends[pln_next(h)]
+        if a == b { return false }
+        out[out_fill[a]] = b
+        out_fill[a] += 1
+        back[back_fill[b]] = a
+        back_fill[b] += 1
+    }
+    // The vertices reached from v must be exactly those that reach v, each once.
+    for v in 0..n {
+        let a = out.slice_mut(first[v], first[v + 1])
+        a.sort_u64()
+        let b = back.slice_mut(first[v], first[v + 1])
+        b.sort_u64()
+        for i in first[v]..first[v + 1] {
+            if out[i] != back[i] || (i > first[v] && out[i] == out[i - 1]) { return false }
+        }
+    }
+    true
+}

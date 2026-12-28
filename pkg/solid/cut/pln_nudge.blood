@@ -1,0 +1,305 @@
+/// Flat patches, and the nudge that settles flush faces, for the boolean in `combine.blood`.
+///
+/// In CAD most cuts are flush with something. Left alone, two faces in the same plane leave a skin
+/// of no thickness. So the exact tests run on a copy of the first solid whose every face has moved
+/// by a few grid steps: outwards for a join, inwards for a cut or a common part. That copy is an
+/// ordinary closed mesh, all decisions about it are exact, and it is thrown away afterwards: the
+/// result keeps the positions that were passed in.
+namespace bw.solid
+
+/// How far each face moves, in grid steps. It must beat the rounding onto the grid (under one step
+/// for each solid) and the slack allowed within a flat patch.
+const PLN_NUDGE: f64 = 16.0
+
+/// The furthest a corner may move, as a multiple of the nudge. Sharper corners are split instead.
+const PLN_STRETCH: f64 = 8.0
+
+/// No vertex moves further than this many grid steps.
+const PLN_MARGIN: f64 = 140.0
+
+/// The largest flat patch that is rebuilt as one piece, in triangles.
+const PLN_PATCH: u64 = 4096
+
+/// Triangles gathered into flat patches of one face each. `of` is PLN_NONE for the rest.
+struct PlnFlats {
+    of: Vec<u64>
+    normal: Vec<V3>
+    /// False when the patch is too thin for its normal to mean anything.
+    firm: Vec<bool>
+}
+
+priv fn pln_normal(m: PlnMesh, t: u64) -> V3 {
+    let a = m.at[m.ends[3 * t]]
+    pln_fine_cross(m.at[m.ends[3 * t + 1]].sub(a), m.at[m.ends[3 * t + 2]].sub(a))
+}
+
+/// Twice the area over the longest side.
+priv fn pln_height(a: V3, b: V3, c: V3) -> f64 {
+    let longest = b.sub(a).length().max(c.sub(b).length()).max(a.sub(c).length())
+    if longest > 0.0 { b.sub(a).cross(c.sub(a)).length() / longest } else { 0.0 }
+}
+
+priv fn pln_thin(m: PlnMesh, t: u64, slack: f64) -> bool {
+    pln_height(m.at[m.ends[3 * t]], m.at[m.ends[3 * t + 1]], m.at[m.ends[3 * t + 2]]) <= 4.0 * slack
+}
+
+/// Grows flat patches from `seeds`, largest triangle first, so slivers join a neighbour whose normal
+/// can be trusted. Every vertex of a patch is within `slack` mm of its plane.
+priv fn pln_flats(m: PlnMesh, seeds: Vec<u64>, slack: f64) -> PlnFlats {
+    let order: Vec<(f64, u64)> = Vec.with_capacity(seeds.len())
+    for t in seeds { order.push((pln_normal(m, t).length(), t)) }
+    order.sort_unstable_by { p, q => if p.0 > q.0 { .Less } else if p.0 < q.0 { .Greater } else { p.1.cmp(q.1) } }
+    let flats = PlnFlats { of: Vec.filled<u64>(m.tag.len(), PLN_NONE), normal: [], firm: [] }
+    let queue: Vec<u64> = []
+    for pick in order {
+        let seed = pick.1
+        if flats.of[seed] != PLN_NONE { continue }
+        let normal = pln_normal(m, seed).unit()
+        let level = normal.dot(m.at[m.ends[3 * seed]])
+        let patch = flats.normal.len()
+        let firm = !pln_thin(m, seed, slack)
+        flats.normal.push(normal)
+        flats.firm.push(firm)
+        flats.of[seed] = patch
+        if !firm { continue }
+        queue.clear()
+        queue.push(seed)
+        let head: u64 = 0
+        while head < queue.len() && queue.len() < PLN_PATCH {
+            let t = queue[head]
+            head += 1
+            for k in 0..3 {
+                let g = m.twin[3 * t + k]
+                let o = g / 3
+                if flats.of[o] == PLN_NONE && m.tag[o] == m.tag[seed] {
+                    let off = normal.dot(m.at[m.ends[pln_prev(g)]]) - level
+                    if off.abs() <= slack && (pln_normal(m, o).dot(normal) > 0.0 || pln_thin(m, o, slack)) {
+                        flats.of[o] = patch
+                        queue.push(o)
+                    }
+                }
+            }
+        }
+    }
+    flats
+}
+
+/// A short vector d with n.d >= 1 for every n, or None when there is none within PLN_STRETCH.
+/// Walks to the point of the normals' convex hull nearest the origin (Gilbert's method).
+priv fn pln_lean(normals: Vec<V3>) -> Option<V3> {
+    if normals.is_empty() { return .Some(ORIGIN) }
+    let z = ORIGIN
+    for n in normals { z = z.add(n) }
+    z = z.scale(1.0 / normals.len().to_f64())
+    for _ in 0..200 {
+        let size = z.length()
+        if size < 1e-6 { return .None }
+        let worst = normals[0]
+        for n in normals {
+            if n.dot(z) < worst.dot(z) { worst = n }
+        }
+        let low = worst.dot(z)
+        if low > 0.0 && size <= PLN_STRETCH * low { return .Some(z.scale(1.0 / low)) }
+        let gap = z.sub(worst)
+        let reach = gap.dot(gap)
+        if reach < 1e-18 { return .None }
+        z = z.sub(gap.scale((z.dot(gap) / reach).min(1.0).max(0.0)))
+    }
+    .None
+}
+
+/// The nudged copy. Vertices may be split in two or more; `home` gives the vertex each came from.
+/// Triangles past `whole` have no area in the real part: they only fill the gaps where a vertex was
+/// split.
+struct PlnNudged { mesh: PlnMesh, home: Vec<u64>, whole: u64 }
+
+/// Moves the corners of the triangles `near` so that every flat patch there moves by at least
+/// PLN_NUDGE along its normal (`way` = 1) or against it (`way` = -1).
+priv fn pln_nudge(m: PlnMesh, mut flats: PlnFlats, near: Vec<u64>, way: f64) -> PlnNudged fails { Error } {
+    let home: Vec<u64> = Vec.with_capacity(m.at.len())
+    for v in 0..m.at.len() { home.push(v) }
+    let out = PlnNudged { mesh: PlnMesh { at: m.at.clone(), grid: m.grid.clone(), ends: m.ends.clone(), twin: m.twin.clone(), tag: m.tag.clone() }, home, whole: m.tag.len() }
+    let done = Vec.filled<bool>(m.ends.len(), false)
+    let taken = Vec.filled<bool>(m.at.len(), false)
+    let fans: Vec<Vec<u64>> = []
+    let split = false
+    for t in near {
+        for k in 0..3 {
+            let h = 3 * t + k
+            if done[h] { continue }
+            // All corners around this vertex, in order, each with the patch it belongs to.
+            let ring: Vec<u64> = []
+            let patches: Vec<u64> = []
+            let g = h
+            loop {
+                done[g] = true
+                ring.push(g)
+                let p = flats.of[g / 3]
+                patches.push(if p != PLN_NONE && flats.firm[p] { p } else { PLN_NONE })
+                g = m.twin[pln_prev(g)]
+                if g == h { break }
+            }
+            let v = m.ends[h]
+            let arcs = pln_arcs(patches, flats)
+            let copies: Vec<u64> = []
+            for i in 0..arcs.len() {
+                let from = arcs[i].from
+                let count = if arcs.len() == 1 { ring.len() } else { (arcs[(i + 1) % arcs.len()].from + ring.len() - from) % ring.len() }
+                let id = v
+                if taken[v] {
+                    id = out.home.len()
+                    out.home.push(v)
+                    out.mesh.at.push(m.at[v])
+                    out.mesh.grid.push(m.grid[v])
+                }
+                taken[v] = true
+                let step = pln_arc_step(patches, flats, arcs[i], count).scale(PLN_NUDGE * way)
+                out.mesh.grid[id] = m.grid[v].add(v3(step.x.round(), step.y.round(), step.z.round()))
+                for j in 0..count { out.mesh.ends[ring[(from + j) % ring.len()]] = id }
+                copies.push(id)
+            }
+            if arcs.len() > 1 { split = true }
+            if arcs.len() > 2 {
+                copies.push(patches[arcs[0].from])
+                fans.push(move copies)
+            }
+        }
+    }
+    if split { pln_fill_gaps(m, mut flats, mut out, fans)? }
+    out
+}
+
+/// A run of corners around a vertex that can all lean one way: where it starts, and that way.
+@derive(Copy)
+struct PlnArc { from: u64, lean: V3 }
+
+/// Cuts the ring of patches around a vertex into as few runs as it can find.
+priv fn pln_arcs(patches: Vec<u64>, flats: PlnFlats) -> Vec<PlnArc> {
+    if pln_lean(pln_normals(patches, flats, 0, patches.len())) is .Some(d) { return [PlnArc { from: 0, lean: d }] }
+    let n = patches.len()
+    let best: Vec<PlnArc> = []
+    let tries: u64 = 0
+    for s in 0..n {
+        if patches[s] == PLN_NONE || patches[s] == patches[(s + n - 1) % n] { continue }
+        tries += 1
+        if tries > 12 { break }
+        let arcs: Vec<PlnArc> = []
+        let from = s
+        let run: Vec<V3> = []
+        let way = ORIGIN
+        for j in 0..n {
+            let p = patches[(s + j) % n]
+            if p == PLN_NONE { continue }
+            let normal = flats.normal[p]
+            run.push(normal)
+            // Most corners already suit the way the run leans so far.
+            if way.dot(normal) >= 1.0 { continue }
+            if pln_lean(run) is .Some(d) {
+                way = d
+            } else {
+                arcs.push(PlnArc { from, lean: way })
+                from = (s + j) % n
+                run.clear()
+                run.push(normal)
+                way = normal
+            }
+        }
+        arcs.push(PlnArc { from, lean: way })
+        if best.is_empty() || arcs.len() < best.len() { best = arcs.clone() }
+    }
+    best
+}
+
+/// The normals of `count` corners from `from` on, without repeats in a row.
+priv fn pln_normals(patches: Vec<u64>, flats: PlnFlats, from: u64, count: u64) -> Vec<V3> {
+    let out: Vec<V3> = []
+    let last = PLN_NONE
+    for j in 0..count {
+        let p = patches[(from + j) % patches.len()]
+        if p != PLN_NONE && p != last {
+            last = p
+            out.push(flats.normal[p])
+        }
+    }
+    out
+}
+
+/// The way one run of corners leans, also suiting the patches on either side of it if it can.
+priv fn pln_arc_step(patches: Vec<u64>, flats: PlnFlats, arc: PlnArc, count: u64) -> V3 {
+    let n = patches.len()
+    if count == n { return arc.lean }
+    let wide = pln_normals(patches, flats, arc.from, count)
+    for i in [(arc.from + n - 1) % n, (arc.from + count) % n] {
+        if patches[i] != PLN_NONE { wide.push(flats.normal[patches[i]]) }
+    }
+    pln_lean(wide) ?? arc.lean
+}
+
+/// Closes the slits left where neighbouring corners took different copies of a vertex.
+priv fn pln_fill_gaps(m: PlnMesh, mut flats: PlnFlats, mut out: PlnNudged, fans: Vec<Vec<u64>>) fails { Error } {
+    // Edges between two copies of one vertex, to be paired up at the end.
+    let links: Vec<u64> = []
+    for h in 0..m.ends.len() {
+        let t = m.twin[h]
+        if t < h { continue }
+        let a = out.mesh.ends[h]
+        let b = out.mesh.ends[pln_next(h)]
+        let c = out.mesh.ends[t]
+        let d = out.mesh.ends[pln_next(t)]
+        if a == d && b == c { continue }
+        let patch = if flats.of[h / 3] != PLN_NONE { flats.of[h / 3] } else { flats.of[t / 3] }
+        let tag = m.tag[h / 3]
+        let f = out.mesh.ends.len()
+        if a != d && b != c {
+            pln_add_filler(mut out, mut flats, b, a, d, tag, patch)
+            pln_add_filler(mut out, mut flats, b, d, c, tag, patch)
+            pln_link(mut out.mesh.twin, f, h)
+            links.push(f + 1)
+            pln_link(mut out.mesh.twin, f + 2, f + 3)
+            pln_link(mut out.mesh.twin, f + 4, t)
+            links.push(f + 5)
+        } else if a != d {
+            pln_add_filler(mut out, mut flats, b, a, d, tag, patch)
+            pln_link(mut out.mesh.twin, f, h)
+            links.push(f + 1)
+            pln_link(mut out.mesh.twin, f + 2, t)
+        } else {
+            pln_add_filler(mut out, mut flats, b, a, c, tag, patch)
+            pln_link(mut out.mesh.twin, f, h)
+            pln_link(mut out.mesh.twin, f + 1, t)
+            links.push(f + 2)
+        }
+    }
+    for fan in fans {
+        let n = fan.len() - 1
+        let patch = fan[n]
+        let f = out.mesh.ends.len()
+        for i in 1..n - 1 {
+            pln_add_filler(mut out, mut flats, fan[0], fan[i], fan[i + 1], 0, patch)
+            if i > 1 { pln_link(mut out.mesh.twin, f + 3 * (i - 1), f + 3 * (i - 1) - 1) }
+            links.push(f + 3 * (i - 1) + 1)
+        }
+        links.push(f)
+        links.push(f + 3 * (n - 2) - 1)
+    }
+    let ends: Map<u64, u64> = Map.new()
+    for h in links { ends.insert((out.mesh.ends[h] << 32) | out.mesh.ends[pln_next(h)], h) }
+    for h in links {
+        let .Some(partner) = ends.lookup((out.mesh.ends[pln_next(h)] << 32) | out.mesh.ends[h]) else { fail .Stuck("a split corner does not close") }
+        out.mesh.twin[h] = partner
+    }
+}
+
+priv fn pln_link(mut twin: Vec<u64>, g: u64, h: u64) {
+    twin[g] = h
+    twin[h] = g
+}
+
+priv fn pln_add_filler(mut out: PlnNudged, mut flats: PlnFlats, a: u64, b: u64, c: u64, tag: u64, patch: u64) {
+    for v in [a, b, c] {
+        out.mesh.ends.push(v)
+        out.mesh.twin.push(PLN_NONE)
+    }
+    out.mesh.tag.push(tag)
+    flats.of.push(patch)
+}

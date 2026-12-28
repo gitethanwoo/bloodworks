@@ -1,0 +1,526 @@
+/// Random trials of the boolean, each checked against an answer found another way. The same seed
+/// always gives the same shapes. The tests at the end run a few of each kind.
+namespace bw.solid
+
+/// How a run of trials went. `faults` names the seed of every failure, and is empty when all is well.
+struct PlnScore { done: u64, wrong: u64, refused: u64, most_tris: u64, worst: f64, faults: str }
+
+priv fn pln_new_score() -> PlnScore { PlnScore { done: 0, wrong: 0, refused: 0, most_tris: 0, worst: 0.0, faults: "" } }
+
+priv fn pln_mark(mut score: PlnScore, place: str, got: Result<Solid, Error>, fault: str) {
+    score.done += 1
+    if got is .Ok(r) { score.most_tris = most(score.most_tris, r.tris.len()) }
+    if fault.is_empty() { return }
+    if fault.contains("refused") { score.refused += 1 } else { score.wrong += 1 }
+    if score.wrong + score.refused <= 12 { score.faults.push("$place: $fault\n") }
+}
+
+priv fn pln_op_name(op: Op) -> str {
+    match op {
+        .Join => "join"
+        .Cut => "cut"
+        .Common => "common"
+    }
+}
+
+/// The cells that should be left after combining two sets of them.
+priv fn pln_mix(fa: Vec<bool>, fb: Vec<bool>, op: Op) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..fa.len() {
+        out.push(match op {
+            .Join => fa[i] || fb[i]
+            .Cut => fa[i] && !fb[i]
+            .Common => fa[i] && fb[i]
+        })
+    }
+    out
+}
+
+priv fn pln_count(full: Vec<bool>) -> u64 {
+    let cells: u64 = 0
+    for f in full { if f { cells += 1 } }
+    cells
+}
+
+/// Two random sets of cubes, checked cell by cell. Kind 0 sits on the lattice, 1 is shifted and
+/// scaled, 2 is also turned.
+priv fn pln_try_cells(seed: u64, count: u64, kind: u64) -> PlnScore {
+    let score = pln_new_score()
+    for trial in seed..seed + count {
+        let s = trial * 1_000_003 + kind
+        let n: u64 = 2 + pln_dice(mut s) % 4
+        let fa = pln_cells(mut s, n)
+        let fb = pln_cells(mut s, n)
+        let pose = pln_pose(mut s, kind)
+        let a = pln_moved(pln_cubes(fa, n), pose)
+        let b = pln_moved(pln_cubes(fb, n), pose)
+        if a.tris.is_empty() || b.tris.is_empty() { continue }
+        for op in [Op.Join, Op.Cut, Op.Common] {
+            let want = pln_mix(fa, fb, op)
+            let volume = pln_count(want).to_f64() * pose.size * pose.size * pose.size
+            let got = try combine(a, b, op)
+            let fault = pln_fault(got, volume, pln_cell_area(want, n) * pose.size * pose.size, 1e-7)
+            if kind == 0 && fault.is_empty() {
+                if got is .Ok(r) { fault = pln_misnamed(r, fa, fb, n, op) }
+            }
+            pln_mark(mut score, "seed $trial n $n ${pln_op_name(op)}", got, fault)
+        }
+    }
+    score
+}
+
+/// Like `pln_try_cells`, with cubes that are separate shells, so walls between neighbours are doubled.
+/// The middle of every cell must be covered exactly once or not at all.
+priv fn pln_try_loose(seed: u64, count: u64, kind: u64) -> PlnScore {
+    let score = pln_new_score()
+    for trial in seed..seed + count {
+        let s = trial * 1_000_003 + 23 * kind
+        let n: u64 = 2 + pln_dice(mut s) % 3
+        let fa = pln_cells(mut s, n)
+        let fb = pln_cells(mut s, n)
+        let pose = pln_pose(mut s, kind)
+        let a = pln_moved(pln_loose_cubes(fa, n), pose)
+        let b = pln_moved(if pln_dice(mut s) % 2 == 0 { pln_loose_cubes(fb, n) } else { pln_cubes(fb, n) }, pose)
+        if a.tris.is_empty() || b.tris.is_empty() { continue }
+        let f = pln_frame(pose.shift.sub(v3(200.0, 200.0, 200.0)), pose.shift.add(v3(200.0, 200.0, 200.0)))
+        for op in [Op.Join, Op.Cut, Op.Common] {
+            let want = pln_mix(fa, fb, op)
+            let volume = pln_count(want).to_f64() * pose.size * pose.size * pose.size
+            let got = try combine(a, b, op)
+            // How much of the doubled walls is left does not matter, only what is solid.
+            let area = if got is .Ok(r) { pln_volume_area(r).1 } else { 0.0 }
+            let fault = pln_fault(got, volume, area, 1e-7)
+            if got is .Ok(r) {
+                for i in 0..want.len() {
+                    let at = pln_place(pose, v3((i % n).to_f64() + 0.5, (i / n % n).to_f64() + 0.5, (i / n / n).to_f64() + 0.5))
+                    let cover = pln_inside(r, at, f)
+                    if cover != if want[i] { 1 } else { 0 } { fault = "cell $i is covered $cover times" }
+                }
+            }
+            pln_mark(mut score, "seed $trial n $n ${pln_op_name(op)}", got, fault)
+        }
+    }
+    score
+}
+
+/// Boxes in a row on a lattice, joined, cut or kept in common, each working on the last result and
+/// checked cell by cell. Kinds as in `pln_try_cells`. `worst` is the most triangles per unit of face.
+priv fn pln_try_chain(seed: u64, count: u64, kind: u64, steps: u64) -> PlnScore {
+    let score = pln_new_score()
+    for trial in seed..seed + count {
+        let s = trial * 1_000_003 + 31 * kind
+        let n: u64 = 6
+        let pose = pln_pose(mut s, kind)
+        let full = Vec.filled<bool>(n * n * n, true)
+        let part = pln_moved(pln_box(ORIGIN, v3(6.0, 6.0, 6.0), "block"), pose)
+        for step in 0..steps {
+            let lo: Vec<u64> = []
+            let hi: Vec<u64> = []
+            for _ in 0..3 {
+                let a = pln_dice(mut s) % n
+                lo.push(a)
+                hi.push(a + 1 + pln_dice(mut s) % least(3, n - a))
+            }
+            let roll = pln_dice(mut s) % 20
+            let op = if roll < 9 { Op.Cut } else if roll < 19 { Op.Join } else { Op.Common }
+            if op == .Common {
+                for i in 0..3 {
+                    lo[i] = 0
+                    hi[i] = 5 + pln_dice(mut s) % 2
+                }
+            }
+            let next = pln_mix(full, pln_box_cells(n, lo, hi), op)
+            if pln_count(next) == 0 { continue }
+            full = move next
+            let got = try combine(part, pln_moved(pln_corner_box(lo, hi, "tool $step"), pose), op)
+            let area = pln_cell_area(full, n)
+            let fault = pln_fault(got, pln_count(full).to_f64() * pose.size * pose.size * pose.size, area * pose.size * pose.size, 1e-7)
+            pln_mark(mut score, "seed $trial step $step", got, fault)
+            if !fault.is_empty() { break }
+            if got is .Ok(r) {
+                part = r.clone()
+                score.worst = score.worst.max(r.tris.len().to_f64() / area)
+            }
+        }
+    }
+    score
+}
+
+/// A cone or ball whose tip, where up to 400 triangles meet, lies from 1e-12 to 1e-3 beside a corner,
+/// an edge or a face of a box. Kind 1 turns the box, and kind 2 both together after that.
+priv fn pln_try_tips(seed: u64, count: u64, kind: u64) -> PlnScore {
+    let score = pln_new_score()
+    for trial in seed..seed + count {
+        let s = trial * 1_000_003 + 59 * kind
+        let n = [12u64, 48u64, 100u64, 400u64][pln_dice(mut s) % 4]
+        let r = [0.1f64, 1.0f64, 5.0f64, 30.0f64][pln_dice(mut s) % 4]
+        let tip = if pln_dice(mut s) % 3 == 0 {
+            pln_ball(v3(0.0, 0.0, 0.0 - r), r, n, 6, "tip")
+        } else {
+            Solid.of(pln_drum(0.0, 0.0, 0.0 - r, 0.0, r, 0.0, n, 0.0, "tip").mesh().weld(), "tip")
+        }
+        let tiny = pln_power(0 - (3 + pln_dice(mut s) % 10).to_i64())
+        let at = pln_spot(mut s, 1000).scale(0.001 * tiny)
+        let (x, y, z) = (pln_reach(mut s, at.x), pln_reach(mut s, at.y), pln_reach(mut s, at.z))
+        let other = pln_box(v3(x.0, y.0, z.0), v3(x.1, y.1, z.1), "box")
+        if kind > 0 {
+            let turn = pln_pose(mut s, 2)
+            turn.shift = ORIGIN
+            turn.size = 1.0
+            other = pln_moved(other, turn)
+        }
+        if kind == 2 {
+            let pose = pln_pose(mut s, 2)
+            tip = pln_moved(tip, pose)
+            other = pln_moved(other, pose)
+        }
+        let fault = pln_cross_check(tip, other, .Near, mut s, mut score.worst)
+        pln_mark(mut score, "seed $trial", .Err(.Empty), fault)
+    }
+    score
+}
+
+/// A stretch that starts at `at`, ends there, or reaches past it both ways.
+priv fn pln_reach(mut s: u64, at: f64) -> (f64, f64) {
+    let far = 0.5 + (pln_dice(mut s) % 40).to_f64()
+    let pick = pln_dice(mut s) % 3
+    if pick == 0 { (at, at + far) } else if pick == 1 { (at - far, at) } else { (at - far, at + 7.0) }
+}
+
+/// Takes two shapes apart and puts the pieces together again. What comes back must have the volume it
+/// started with, to the nudge over its whole surface, and after an exact fit the same surface too:
+/// otherwise skins thinner than the nudge may stay or go. Kinds as in `pln_try_shapes`.
+priv fn pln_try_puzzle(seed: u64, count: u64, kind: u64) -> PlnScore {
+    let score = pln_new_score()
+    for trial in seed..seed + count {
+        let s = trial * 1_000_003 + 41 * kind
+        let (a, b, fit) = pln_two_shapes(mut s, kind)
+        let step = pln_step_of(a, b)
+        let both = try combine(a, b, .Join)
+        let shared = try combine(a, b, .Common)
+        let rest = try combine(a, b, .Cut)
+        let other = try combine(b, a, .Cut)
+        let whole: Result<Solid, Error> = .Ok(a.clone())
+        let tool: Result<Solid, Error> = .Ok(b.clone())
+        let nothing: Result<Solid, Error> = .Err(.Empty)
+        let tries: Vec<(str, Result<Solid, Error>, Result<Solid, Error>, Op, Result<Solid, Error>)> = [
+            ("rest + shared", rest.clone(), shared.clone(), Op.Join, whole.clone())
+            ("shared + other", shared.clone(), other.clone(), Op.Join, tool.clone())
+            ("rest + b", rest.clone(), tool.clone(), Op.Join, both.clone())
+            ("both - b", both.clone(), tool.clone(), Op.Cut, rest.clone())
+            ("both - rest", both.clone(), rest.clone(), Op.Cut, tool.clone())
+            ("both & a", both.clone(), whole.clone(), Op.Common, whole.clone())
+            ("a - shared", whole.clone(), shared.clone(), Op.Cut, rest.clone())
+            ("rest & b", rest.clone(), tool.clone(), Op.Common, nothing.clone())
+            ("shared - a", shared.clone(), whole.clone(), Op.Cut, nothing.clone())
+        ]
+        for t in tries {
+            // Pieces that do not exist leave nothing to try.
+            if t.1 is .Ok(one) {
+                if t.2 is .Ok(two) {
+                    let got = try combine(one, two, t.3)
+                    let (v, area, fault) = pln_measure(got)
+                    let (want, surface, unknown) = pln_measure(t.4)
+                    // There is nothing to compare with when that was refused.
+                    if !unknown.is_empty() { continue }
+                    let (va, aa) = pln_volume_area(one)
+                    let (vb, ab) = pln_volume_area(two)
+                    let off = (v - want).abs() / (step * (aa + ab))
+                    if fault.is_empty() { score.worst = score.worst.max(off) }
+                    if fault.is_empty() && off > 2.0 * PLN_NUDGE + 1e-12 * (va + vb) / (step * (aa + ab)) { fault = "volume $v should be $want, $off steps off" }
+                    if fault.is_empty() && fit is .Flush && (area - surface).abs() > 1e-6 * (aa + ab) { fault = "area $area should be $surface" }
+                    pln_mark(mut score, "seed $trial ${t.0}", got, fault)
+                }
+            }
+        }
+    }
+    score
+}
+
+/// Boxes, balls, rings, cylinders and cones, checked in every way `pln_cross_check` knows. Kind 0 is
+/// general position; 1 puts them on a lattice so that they keep touching; 2 does the same and turns
+/// both by one random rotation; 3 turns and shifts only the second one, by anything from 1e-13 to
+/// 1e-2, so faces are nearly flush; 4 is like 1 with needless points and triangles without area; 5 is
+/// like 1 squashed to as little as a thousandth, 6 turns that as well, and 7 disturbs it like 3; 8 is
+/// like 2 with every coordinate rounded to a few decimals, as in a file, which bends flat faces; 9
+/// is like 4 with every vertex moved on its own by up to 1e-13 to 1e-6, and 10 turns that as well.
+priv fn pln_try_shapes(seed: u64, count: u64, kind: u64) -> PlnScore {
+    let score = pln_new_score()
+    for trial in seed..seed + count {
+        let s = trial * 1_000_003 + 77 * kind
+        let (a, b, fit) = pln_two_shapes(mut s, kind)
+        let fault = pln_cross_check(a, b, fit, mut s, mut score.worst)
+        pln_mark(mut score, "seed $trial", .Err(.Empty), fault)
+    }
+    score
+}
+
+priv fn pln_two_shapes(mut s: u64, kind: u64) -> (Solid, Solid, PlnFit) {
+    let a = pln_any(mut s, kind > 0, "a")
+    let b = pln_any(mut s, kind > 0, "b")
+    let turn = kind == 2 || kind == 8 || kind == 10
+    let pose = pln_pose(mut s, if turn { 2 } else { 0 })
+    if turn {
+        a = pln_moved(a, pose)
+        b = pln_moved(b, pose)
+    }
+    if kind == 8 {
+        let digits = pln_power((3 + pln_dice(mut s) % 5).to_i64())
+        pln_rounded(mut a, digits)
+        pln_rounded(mut b, digits)
+    }
+    if kind == 3 { pln_disturb(mut b, mut s) }
+    if kind == 4 || kind > 8 {
+        pln_roughen(mut a, mut s)
+        pln_roughen(mut b, mut s)
+    }
+    let fit = if kind == 3 || kind == 7 || kind == 8 { PlnFit.Near } else { PlnFit.Flush }
+    if kind > 8 {
+        let by = pln_power(0 - (6 + pln_dice(mut s) % 8).to_i64())
+        pln_jitter(mut a, by, mut s)
+        pln_jitter(mut b, by, mut s)
+        fit = .Bent { by }
+    }
+    if kind >= 5 && kind <= 7 {
+        let squash = v3(pln_power(0 - (pln_dice(mut s) % 4).to_i64()), pln_power(0 - (pln_dice(mut s) % 4).to_i64()), 1.0)
+        if pln_dice(mut s) % 2 == 0 { squash = v3(squash.z, squash.x, squash.y) }
+        let turned = pln_pose(mut s, if kind == 6 { 2 } else { 0 })
+        turned.size = 1.0
+        a = pln_squashed(a, squash, turned)
+        b = pln_squashed(b, squash, turned)
+        if kind == 7 { pln_disturb(mut b, mut s) }
+    }
+    (a, b, fit)
+}
+
+/// Random shapes in a row, cut from or joined to the last result. The volume is checked at every
+/// step, and at the end points are checked against the shapes themselves. Kinds as in
+/// `pln_try_shapes`, up to 3.
+priv fn pln_try_mixed(seed: u64, count: u64, kind: u64, steps: u64) -> PlnScore {
+    let score = pln_new_score()
+    for trial in seed..seed + count {
+        let s = trial * 1_000_003 + 59 * kind
+        let part = pln_box(v3(-4.0, -4.0, -4.0), v3(4.0, 4.0, 4.0), "block")
+        let pose = pln_pose(mut s, if kind == 2 { 2 } else { 0 })
+        if kind == 2 { part = pln_moved(part, pose) }
+        let tools: Vec<Solid> = []
+        let ops: Vec<Op> = []
+        let start = part.clone()
+        let fine = true
+        for step in 0..steps {
+            let tool = pln_any(mut s, kind > 0, "tool $step")
+            if kind == 2 { tool = pln_moved(tool, pose) }
+            if kind == 3 { pln_disturb(mut tool, mut s) }
+            let op = if pln_dice(mut s) % 5 < 3 { Op.Cut } else { Op.Join }
+            let before = pln_volume_area(part).0
+            let (shared, _, trouble) = pln_measure(try combine(part, tool, .Common))
+            let got = try combine(part, tool, op)
+            let (after, _, fault) = pln_measure(got)
+            let want = if op == .Cut { before - shared } else { before + pln_volume_area(tool).0 - shared }
+            if !trouble.is_empty() { fault = "common $trouble" }
+            if fault.is_empty() && (after - want).abs() > 1e-7 * (before + after) { fault = "volume $after should be $want" }
+            pln_mark(mut score, "seed $trial step $step", got, fault)
+            fine = fault.is_empty()
+            if !fine { break }
+            tools.push(tool)
+            ops.push(op)
+            if got is .Ok(r) { part = r.clone() } else { break }
+        }
+        if !fine || part.tris.is_empty() { continue }
+        let f = pln_frame(v3(-100.0, -100.0, -100.0), v3(100.0, 100.0, 100.0))
+        for _ in 0..60 {
+            let at = pln_spot(mut s, 1_000_000).scale(0.000008)
+            if kind == 2 { at = pln_place(pose, at) }
+            let inside = pln_inside(start, at, f) == 1
+            for i in 0..tools.len() {
+                let within = pln_inside(tools[i], at, f) == 1
+                inside = if ops[i] == .Cut { inside && !within } else { inside || within }
+            }
+            let got = pln_inside(part, at, f)
+            if got != if inside { 1 } else { 0 } {
+                pln_mark(mut score, "seed $trial", .Err(.Empty), "point ${at.x} ${at.y} ${at.z} is covered $got times, inside is $inside")
+                break
+            }
+        }
+    }
+    score
+}
+
+/// Like `pln_try_cells` with cells squashed to as little as 1 in 100,000. The answer must be right to
+/// two grid steps of surface, and `worst` says how far off it was.
+priv fn pln_try_thin(seed: u64, count: u64, kind: u64) -> PlnScore {
+    let score = pln_new_score()
+    for trial in seed..seed + count {
+        let s = trial * 1_000_003 + 17 * kind
+        let n: u64 = 2 + pln_dice(mut s) % 3
+        let fa = pln_cells(mut s, n)
+        let fb = pln_cells(mut s, n)
+        let cell = pln_squash(mut s)
+        let pose = pln_pose(mut s, kind)
+        pose.size = 1.0
+        let a = pln_squashed(pln_cubes(fa, n), cell, pose)
+        let b = pln_squashed(pln_cubes(fb, n), cell, pose)
+        if a.tris.is_empty() || b.tris.is_empty() { continue }
+        let step = pln_step_of(a, b)
+        for op in [Op.Join, Op.Cut, Op.Common] {
+            let got = try combine(a, b, op)
+            let fault = pln_thin_fault(got, pln_mix(fa, fb, op), n, cell, step, mut score.worst)
+            pln_mark(mut score, "seed $trial n $n cell ${cell.x} ${cell.y} ${cell.z} ${pln_op_name(op)}", got, fault)
+        }
+    }
+    score
+}
+
+/// Like `pln_try_chain` with squashed boxes, thirty in a row.
+priv fn pln_try_thin_chain(seed: u64, count: u64, kind: u64) -> PlnScore {
+    let score = pln_new_score()
+    for trial in seed..seed + count {
+        let s = trial * 1_000_003 + 19 * kind
+        let n: u64 = 5
+        let cell = pln_squash(mut s)
+        let pose = pln_pose(mut s, kind)
+        pose.size = 1.0
+        let full = Vec.filled<bool>(n * n * n, true)
+        let part = pln_squashed(pln_box(ORIGIN, v3(5.0, 5.0, 5.0), "block"), cell, pose)
+        for round in 0..30 {
+            let lo: Vec<u64> = []
+            let hi: Vec<u64> = []
+            for _ in 0..3 {
+                let a = pln_dice(mut s) % n
+                lo.push(a)
+                hi.push(a + 1 + pln_dice(mut s) % (n - a))
+            }
+            let op = if pln_dice(mut s) % 2 == 0 { Op.Cut } else { Op.Join }
+            let next = pln_mix(full, pln_box_cells(n, lo, hi), op)
+            if pln_count(next) == 0 { continue }
+            full = move next
+            let tool = pln_squashed(pln_corner_box(lo, hi, "tool"), cell, pose)
+            let step = pln_step_of(part, tool)
+            let got = try combine(part, tool, op)
+            let fault = pln_thin_fault(got, full, n, cell, step, mut score.worst)
+            pln_mark(mut score, "seed $trial round $round cell ${cell.x} ${cell.y} ${cell.z}", got, fault)
+            if !fault.is_empty() { break }
+            if got is .Ok(r) { part = r.clone() }
+        }
+    }
+    score
+}
+
+/// The cells of an n x n x n block that lie between two corners.
+priv fn pln_box_cells(n: u64, lo: Vec<u64>, hi: Vec<u64>) -> Vec<bool> {
+    let full: Vec<bool> = []
+    for i in 0..n * n * n {
+        let (x, y, z) = (i % n, i / n % n, i / n / n)
+        full.push(x >= lo[0] && x < hi[0] && y >= lo[1] && y < hi[1] && z >= lo[2] && z < hi[2])
+    }
+    full
+}
+
+priv fn pln_corner_box(lo: Vec<u64>, hi: Vec<u64>, name: str) -> Solid { pln_box(v3(lo[0].to_f64(), lo[1].to_f64(), lo[2].to_f64()), v3(hi[0].to_f64(), hi[1].to_f64(), hi[2].to_f64()), name) }
+
+test "random cubes match the answer cell by cell, names included" {
+    for kind in 0..3 {
+        let score = pln_try_cells(1, 40, kind)
+        assert score.faults == ""
+        assert score.done > 100
+    }
+}
+
+test "walls that are there twice do no harm" {
+    for kind in 0..3 {
+        let score = pln_try_loose(1, 40, kind)
+        assert score.faults == ""
+        assert score.done > 100
+    }
+}
+
+test "long chains of boxes match the answer cell by cell" {
+    for kind in 0..3 {
+        let score = pln_try_chain(1, 4, kind, 40)
+        assert score.faults == ""
+        assert score.done > 150 && score.most_tris < 400
+    }
+}
+
+test "round and square shapes agree with every independent check" {
+    for kind in 0..11 {
+        let score = pln_try_shapes(1, 12, kind)
+        assert score.faults == ""
+        assert score.done == 12
+    }
+}
+
+test "thirty mixed shapes in a row keep their volume" {
+    for kind in 0..4 {
+        let score = pln_try_mixed(1, 1, kind, 30)
+        assert score.faults == ""
+        assert score.done == 30
+    }
+}
+
+test "sheets and needles are right to a grid step" {
+    for kind in 0..3 {
+        let score = pln_try_thin(1, 40, kind)
+        assert score.faults == "" && score.worst < 1.0
+        assert score.done > 100
+        let chain = pln_try_thin_chain(1, 4, kind)
+        assert chain.faults == "" && chain.worst < 1.0
+    }
+}
+
+test "shapes that once went wrong stay right" {
+    // A crossing on a long thin filler triangle was placed far off: one refusal, one wrong area.
+    assert pln_try_cells(94507, 1, 2).faults == ""
+    assert pln_try_chain(2831, 1, 2, 40).faults == ""
+    // The normal of a needle was tilted by rounding: two wrong volumes, two refusals.
+    for seed in [8706879u64, 8706037, 8702289, 8705553] { assert pln_try_thin_chain(seed, 1, 2).faults == "" }
+    // Two opposite triangles were left on the same three points: three refusals.
+    for seed in [32u64, 60, 161] { assert pln_try_loose(seed, 1, 2).faults == "" }
+    // Nearly flush outlines tangle here, and settle only because close points merge.
+    assert pln_try_mixed(41000051, 1, 3, 30).faults == ""
+    // A point beside the tip of a fan took one pass per triangle, which counted as never settling.
+    assert pln_try_puzzle(50102032, 1, 7).faults == ""
+    // The diagonals of a square four grid steps wide took each other's place for ever.
+    assert pln_try_puzzle(210008901, 1, 10).faults == ""
+    // Lines of contact were straightened away on one of the two faces that need them: refused.
+    assert pln_try_puzzle(70000213, 1, 3).faults == "" && pln_try_puzzle(70000315, 1, 9).faults == ""
+    // Points in a line gave triangles without height: a short side, a narrow strip, and a whole row of
+    // points beside an edge.
+    for seed in [6u64, 80000090, 100000153, 100100323] { assert pln_try_shapes(seed, 1, 8).faults == "" }
+    for seed in [84000077u64, 84200015] { assert pln_try_puzzle(seed, 1, 4).faults == "" }
+    assert pln_try_puzzle(87100024, 1, 7).faults == ""
+}
+
+test "an input that passes through itself may be refused, but gives no wrong solid" {
+    // Moving every vertex by up to 1e-6 mm made these shapes fold over themselves near their needles.
+    let score = pln_new_score()
+    for (seed, kind) in [(358u64, 10u64), (50103904, 10), (89000006, 9), (89000026, 9), (90000054, 10)] {
+        let s = seed * 1_000_003 + 41 * kind
+        let (a, b, _) = pln_two_shapes(mut s, kind)
+        assert pln_self_cross(a).max(pln_self_cross(b)) > 1e-10
+        let one = pln_try_puzzle(seed, 1, kind)
+        assert one.wrong == 0
+        score.done += one.done
+        score.refused += one.refused
+    }
+    assert score.done > 20 && 2 * score.refused < score.done
+}
+
+test "a pile of needles that cannot be put right is refused" {
+    // Coordinates rounded so that four points are in one line, with two of them just too far apart to
+    // become one. A wrong solid would show in `wrong`.
+    let one = pln_try_shapes(80000188, 1, 8)
+    assert one.wrong == 0 && one.refused <= 1
+}
+
+test "taken apart and put together again, shapes are what they were" {
+    for kind in 0..11 {
+        let score = pln_try_puzzle(1, 5, kind)
+        assert score.faults == ""
+        assert score.done >= 15
+    }
+}
+
+test "a box beside the tip of a cone or ball is no trouble" {
+    for kind in 0..3 { assert pln_try_tips(1, 12, kind).faults == "" }
+}

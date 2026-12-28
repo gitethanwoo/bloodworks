@@ -1,0 +1,243 @@
+/// Random shapes: each must come out sound or be refused as bad input, never fail as a fault of the library. The seeds are fixed,
+/// so a run always makes the same shapes. `blood test -k "random" --seeds 0:100` makes many more.
+namespace bw.solid
+
+/// How many shapes of a kind each seed makes.
+priv const SHAPE_TRIES: u64 = 20
+
+priv fn shape_chance(mut r: std.rand.Rng, chance: f64) -> bool { r.unit() < chance }
+
+priv fn shape_random_facets(mut r: std.rand.Rng) -> Facets {
+    let k = r.below(3)
+    if k == 0 { .Under } else if k == 1 { .Over } else { .Even }
+}
+
+/// Mostly along x, y or z either way, sometimes in any direction.
+priv fn shape_random_axis(mut r: std.rand.Rng) -> V3 {
+    let k = r.below(8)
+    let sign = if k < 3 { 1.0 } else { -1.0 }
+    if k < 6 { return (if k % 3 == 0 { V3.X } else if k % 3 == 1 { V3.Y } else { V3.Z }).scale(sign) }
+    let x = r.range_f64(-1.0, 1.0)
+    let y = r.range_f64(-1.0, 1.0)
+    let z = r.range_f64(-1.0, 1.0)
+    v3(x, y, z)
+}
+
+/// An uneven outline of 3 to 8 lines, arcs and curves around the point `right` mm along, with some of its corners rounded.
+priv fn shape_random_sketch(mut r: std.rand.Rng, right: f64) -> Sketch {
+    let n = 3 + r.below(6)
+    let spin = r.range_f64(0.0, 6.0)
+    let pts: Vec<(f64, f64)> = []
+    for k in 0..n {
+        let turn = spin + std.f64.TAU * (k.to_f64() + r.range_f64(-0.3, 0.3)) / n.to_f64()
+        let far = r.range_f64(12.0, 30.0)
+        pts.push((right + far * turn.cos(), far * turn.sin()))
+    }
+    let s = Sketch.start(pts[0].0, pts[0].1)
+    let k: u64 = 1
+    while k <= n {
+        let round = if k < n && shape_chance(mut r, 0.3) { r.range_f64(0.2, 4.0) } else { 0.0 }
+        let kind = r.below(5)
+        let (x, y) = pts[k % n]
+        if kind == 0 {
+            let (from_x, from_y) = pts[k - 1]
+            let bow = r.range_f64(-0.3, 0.3)
+            s = s.arc(((from_x + x) * 0.5 + (y - from_y) * bow, (from_y + y) * 0.5 - (x - from_x) * bow), (x, y), round: round)
+        } else if kind == 1 && k < n {
+            s = s.curve([(x, y), pts[(k + 1) % n]], round: round)
+            k += 1
+        } else {
+            s = s.line(x, y, round: round)
+        }
+        k += 1
+    }
+    s
+}
+
+/// A hole of any ready kind near the middle.
+priv fn shape_random_hole(mut r: std.rand.Rng) -> Sketch {
+    let x = r.range_f64(-9.0, 9.0)
+    let y = r.range_f64(-9.0, 9.0)
+    let size = r.range_f64(0.5, 3.0)
+    let angle = r.range_f64(0.0, 360.0)
+    let k = r.below(4)
+    if k == 0 { return Sketch.circle(radius: size, at: (x, y)) }
+    if k == 1 { return Sketch.slot(length: size * 3.0, width: size, at: (x, y), angle: angle) }
+    if k == 2 { return Sketch.hex(across_flats: size * 2.0, at: (x, y), angle: angle) }
+    Sketch.rect(width: size * 2.0, depth: size, corner: size * 0.2, at: (x, y), angle: angle)
+}
+
+/// How to raise a random sketch: often with a chamfer, a taper or grooves, or all of them.
+priv fn shape_random_extrude(mut r: std.rand.Rng, tolerance: f64) -> Sketch.Extrude {
+    let height = r.range_f64(4.0, 50.0)
+    let o = Sketch.Extrude { height, at: v3(3.0, 4.0, 5.0), axis: shape_random_axis(mut r), centred: shape_chance(mut r, 0.3), tolerance }
+    if shape_chance(mut r, 0.4) { o.base_chamfer = r.range_f64(0.1, 1.5) }
+    if shape_chance(mut r, 0.4) { o.top_chamfer = r.range_f64(0.1, 1.5) }
+    if shape_chance(mut r, 0.4) {
+        let tilt = r.range_f64(-9.0, 9.0)
+        o.taper = Sketch.Taper { from: (-20.0, 3.0), to: (20.0, tilt), end: height * r.range_f64(0.4, 2.0) }
+    }
+    let middle_of = if o.centred { 0.5 } else { 0.0 }
+    let grooves = if shape_chance(mut r, 0.4) { 1 + r.below(2) } else { 0 }
+    for _ in 0..grooves {
+        let along = "side ${1 + r.below(4)}"
+        let width = r.range_f64(0.5, height * 0.3)
+        let at = height * (r.range_f64(0.2, 0.8) - middle_of)
+        let depth = r.range_f64(0.2, 4.0)
+        let fade = if shape_chance(mut r, 0.4) { r.range_f64(1.0, 10.0) } else { 0.0 }
+        o.grooves.push(Sketch.Groove { along, at, width, depth, fade })
+    }
+    o
+}
+
+/// Checks a shape that was built, and that one that was not built was refused as bad input. Says whether it was built.
+priv fn check_shape_attempt(attempt: Result<Solid, Error>, tolerance: f64) -> bool needs { std.test.Asserts } {
+    match attempt {
+        .Ok(s) => {
+            check_shape(s, tolerance * 1.001)
+            true
+        }
+        .Err(e) => {
+            if !(e is .BadInput { .. }) { std.test.fail_msg("not refused as bad input: $e") }
+            false
+        }
+    }
+}
+
+test "random extrusions are sound or refused" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let built: u64 = 0
+    for _ in 0..SHAPE_TRIES {
+        let s = shape_random_sketch(mut r, 0.0)
+        for _ in 0..r.below(3) { s = s.hole(shape_random_hole(mut r)) }
+        let tolerance = r.range_f64(0.01, 0.2)
+        let o = shape_random_extrude(mut r, tolerance)
+        o.facets = shape_random_facets(mut r)
+        if check_shape_attempt(try s.extrude(o), tolerance) { built += 1 }
+    }
+    assert built > 0
+}
+
+test "random plates with holes close to their long edges are filled exactly" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..SHAPE_TRIES {
+        let width = r.range_f64(60.0, 400.0)
+        let depth = r.range_f64(5.0, 25.0)
+        let plate = Sketch.rect(width: width, depth: depth)
+        let area = width * depth
+        for k in 0..1 + r.below(3) {
+            let long = r.range_f64(1.0, 15.0)
+            let short = depth * r.range_f64(0.1, 0.8)
+            // Between a tenth and a ten-thousandth of the plate away from the edge.
+            let gap = depth * 10.0f64.pow(r.range_f64(-4.0, -1.0))
+            let side = if shape_chance(mut r, 0.5) { 1.0 } else { -1.0 }
+            let x = (k.to_f64() - 1.0) * 18.0
+            plate = plate.hole(Sketch.rect(width: long, depth: short, at: (x, side * (0.5 * (depth - short) - gap))))
+            area -= long * short
+        }
+        let s = plate.extrude(height: 1.0)?
+        check_shape(s)
+        check_shape_volume(s, area, 1e-12)
+    }
+}
+
+test "random turnings are sound or refused" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let built: u64 = 0
+    for _ in 0..SHAPE_TRIES {
+        let right = r.range_f64(15.0, 45.0)
+        let s = shape_random_sketch(mut r, right)
+        if shape_chance(mut r, 0.4) {
+            // One that starts and ends on the axis instead.
+            s = Sketch.start(0.0, 0.0)
+            let up = 0.0
+            for _ in 0..2 + r.below(5) {
+                let round = if shape_chance(mut r, 0.3) { r.range_f64(0.1, 2.0) } else { 0.0 }
+                s = s.line(r.range_f64(2.0, 25.0), up, round: round)
+                up += r.range_f64(0.5, 9.0)
+            }
+            s = if shape_chance(mut r, 0.5) { s.line(0.0, up) } else { s.arc((r.range_f64(0.5, 3.0), up - 0.3), (0.0, up)) }
+        } else if shape_chance(mut r, 0.3) {
+            s = s.hole(Sketch.circle(radius: r.range_f64(0.5, 5.0), at: (right, 1.0)))
+        }
+        let tolerance = r.range_f64(0.05, 0.3)
+        let axis = shape_random_axis(mut r)
+        let facets = shape_random_facets(mut r)
+        if check_shape_attempt(try s.revolve(axis: axis, tolerance: tolerance, facets: facets), tolerance) { built += 1 }
+    }
+    assert built > 0
+}
+
+test "random stacks are sound or refused" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let built: u64 = 0
+    for _ in 0..SHAPE_TRIES {
+        let height = 0.0
+        let sections: Vec<Solid.Section> = []
+        for _ in 0..2 + r.below(4) {
+            let width = r.range_f64(2.0, 60.0)
+            let depth = if shape_chance(mut r, 0.3) { width } else { r.range_f64(2.0, 60.0) }
+            // Square corners, fully round ends, or anything between.
+            let share = if shape_chance(mut r, 0.4) { 0.0 } else if shape_chance(mut r, 0.4) { 0.5 } else { r.range_f64(0.01, 0.5) }
+            let x = r.range_f64(-3.0, 3.0)
+            let y = r.range_f64(-3.0, 3.0)
+            sections.push(Solid.Section { height, width, depth, corner: share * width.min(depth), shift: (x, y) })
+            if shape_chance(mut r, 0.7) { height += r.range_f64(0.5, 20.0) }
+        }
+        let tolerance = r.range_f64(0.01, 0.3)
+        let axis = shape_random_axis(mut r)
+        let facets = shape_random_facets(mut r)
+        if check_shape_attempt(try Solid.stack(sections: sections, axis: axis, tolerance: tolerance, facets: facets), tolerance) { built += 1 }
+    }
+    assert built > 0
+}
+
+test "random sweeps are sound or refused" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let built: u64 = 0
+    for _ in 0..SHAPE_TRIES {
+        // A path that wanders on in changing directions.
+        let at = v3(3.0, 4.0, 5.0)
+        let way = shape_random_axis(mut r).unit()
+        let path: Vec<V3> = [at]
+        for _ in 0..1 + r.below(5) {
+            at = at.add(way.scale(r.range_f64(5.0, 40.0)))
+            path.push(at)
+            let turn = shape_random_axis(mut r).unit()
+            way = way.add(turn.scale(r.range_f64(0.0, 0.9))).unit()
+        }
+        let size = r.range_f64(0.5, 5.0)
+        let k = r.below(3)
+        let s = if k == 0 {
+            Sketch.circle(radius: size).hole(Sketch.circle(radius: size * 0.7))
+        } else if k == 1 {
+            Sketch.rect(width: size, depth: size * 1.5)
+        } else {
+            Sketch.rect(width: size * 2.0, depth: size, corner: size * 0.3, at: (size, 0.0))
+        }
+        let bend = if shape_chance(mut r, 0.5) { size * r.range_f64(1.0, 5.0) } else { 0.0 }
+        let tolerance = r.range_f64(0.05, 0.3)
+        let facets = shape_random_facets(mut r)
+        if check_shape_attempt(try s.sweep(path: path, bend: bend, tolerance: tolerance, facets: facets), tolerance) { built += 1 }
+    }
+    assert built > 0
+}
+
+test "random shapes have most metal with Over and least with Under" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let compared: u64 = 0
+    for _ in 0..SHAPE_TRIES {
+        let s = shape_random_sketch(mut r, 0.0).hole(shape_random_hole(mut r))
+        let o = shape_random_extrude(mut r, 0.2)
+        let volumes: Vec<f64> = []
+        for facets in [Facets.Under, Facets.Even, Facets.Over] {
+            // One kind may be refused where another just fits, when an arc only just clears another edge.
+            let attempt = try s.extrude(Sketch.Extrude { facets, ..o.clone() })
+            if attempt is .Ok(x) { volumes.push(x.mesh().volume()) }
+        }
+        if volumes.len() < 3 { continue }
+        compared += 1
+        assert volumes[0] <= volumes[1] + 1e-9 && volumes[1] <= volumes[2] + 1e-9
+    }
+    assert compared > 0
+}

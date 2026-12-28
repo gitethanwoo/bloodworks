@@ -1,0 +1,262 @@
+/// Sweeping a sketch along a path, and pipes.
+namespace bw.solid
+
+/// How to sweep a sketch along a path. Its point (0, 0) runs along the path and its plane stays square to it, without
+/// twisting. The path is a smooth curve through all points, or, with `bend`, straight runs joined by bends of that
+/// radius, as in a bent tube. At the start the sketch lies as for an extrusion along the first run. `facets` holds for the
+/// sketch. Along the path every corner stays at its true place, so the outside of a bend falls up to `tolerance` short.
+pub struct Sketch.Sweep {
+    pub path: Vec<V3>
+    pub bend: f64 = 0.0
+    pub across: V3 = ORIGIN
+    pub name: str = "sweep"
+    pub tolerance: f64 = 0.01
+    pub facets: Facets = .Under
+}
+
+/// Refuses bends tighter than the sketch and paths that bring it back into itself.
+pub fn Sketch.sweep(s: Sketch, o: Sketch.Sweep) -> Solid fails { Error } {
+    let what = o.name.clone()
+    shapes_need([
+        shapes_tolerance_fault(what, o.tolerance), shapes_extra_fault(what, "bend", o.bend),
+        if o.path.len() < 2 { "$what: the path needs at least 2 points" } else { "" },
+    ])?
+    for k in 0..o.path.len() {
+        shapes_need([shapes_point_fault(what, "path point ${k + 1}", o.path[k])])?
+        if k > 0 && o.path[k].sub(o.path[k - 1]).length() < 1e-4 { fail shapes_bad("$what: path points $k and ${k + 1} are the same") }
+    }
+    if o.path[0].sub(o.path[o.path.len() - 1]).length() < 1e-4 {
+        fail shapes_bad("$what: the path comes back to its start; a sweep needs two ends. Use revolve for a ring")
+    }
+    let (flat, _, ring) = shapes_facet(what, shapes_edges(s, what)?, o.tolerance, o.facets)?
+    let reach: f64 = 0.0
+    for p in ring.pts { reach = reach.max(p.length()) }
+    let (stops, runs) = shapes_path(what, o.path, o.bend, reach, o.tolerance)?
+    shapes_need([shapes_crowd_fault(what, stops.len() * ring.pts.len(), "use a larger tolerance")])?
+    let start = shapes_frame(what, stops[0].at, stops[0].along, o.across)?
+    let frames = shapes_carry(stops, start)
+    // The inside of a bend must keep moving forward.
+    for k in 0..stops.len() {
+        for near in [if k > 0 { k - 1 } else { k }, k, if k + 1 < stops.len() { k + 1 } else { k }] {
+            for p in ring.pts {
+                let off = frames[k].u.scale(p.x).add(frames[k].v.scale(p.y))
+                if off.dot(stops[near].curve) > 0.998 {
+                    let radius = shapes_mm(1.0 / stops[near].curve.length())
+                    let inside = shapes_mm(off.dot(shapes_unit(stops[near].curve)))
+                    let place = "at ${shapes_place(stops[near].at)} the path bends with a radius of $radius mm"
+                    fail shapes_bad("$what: $place, too tight for a sketch that reaches $inside mm to the inside")
+                }
+            }
+        }
+    }
+    let out = Solid { verts: [], tris: [], face: [], faces: [] }
+    let count = ring.pts.len()
+    let rows: Vec<Vec<u64>> = [[shapes_vert(mut out, shapes_put(f, p)) for p in ring.pts] for f in frames]
+    let first = shapes_surface(mut out, "$what start", .Plane { normal: stops[0].along.scale(-1.0), offset: 0.0 })
+    let last = shapes_surface(mut out, "$what end", .Plane { normal: stops[stops.len() - 1].along, offset: 0.0 })
+    shapes_lid(mut out, ring.pts, ring.loops, rows[0], first, false)?
+    shapes_lid(mut out, ring.pts, ring.loops, rows[rows.len() - 1], last, true)?
+    let mirrored = start.u.cross(start.v).dot(start.w) < 0.0
+    let faces: Vec<u64> = []
+    for k in 0..stops.len() - 1 {
+        if k == 0 || stops[k].run != stops[k - 1].run {
+            let run = runs[stops[k].run].clone()
+            faces = []
+            for e in flat {
+                let name = if run.name.is_empty() { "$what ${shapes_title(e)}" } else { "$what ${run.name} ${shapes_title(e)}" }
+                faces.push(if e.piece { faces[faces.len() - 1] } else { shapes_surface(mut out, name, run.side(e, frames[k])) })
+            }
+            if run.kind != .Straight {
+                let end = k + 1
+                while end + 1 < stops.len() && stops[end].run == stops[k].run { end += 1 }
+                let part: Vec<ShapesFrame> = [frames[m].clone() for m in k..end + 1]
+                let curves: Vec<V3> = [run.curve(stops[m]) for m in k..end + 1]
+                for i in 0..flat.len() {
+                    if flat[i].piece || !(out.faces[faces[i]].kind is .Free) { continue }
+                    out.faces[faces[i]].patch = .Some(patch_swept(shapes_whole(flat, i), part, curves))
+                }
+            }
+        }
+        for i in 0..count {
+            let j = ring.next[i]
+            let (a, b, c, d) = (rows[k][i], rows[k][j], rows[k + 1][j], rows[k + 1][i])
+            let face = faces[ring.edge[i]]
+            if out.verts[c].sub(out.verts[a]).length() <= out.verts[d].sub(out.verts[b]).length() {
+                shapes_tri(mut out, a, b, c, face)
+                shapes_tri(mut out, a, c, d, face)
+            } else {
+                shapes_tri(mut out, a, b, d, face)
+                shapes_tri(mut out, b, c, d, face)
+            }
+        }
+    }
+    if mirrored {
+        for t in mut out.tris { t = Tri { a: t.a, b: t.c, c: t.b } }
+    }
+    shapes_measure(mut out)
+    if stops.len() > 2 { shapes_apart(what, out)? }
+    shapes_seal(what, out)?
+}
+
+// --------------------------------------------------------------------------------------------------------------- paths
+
+/// A stretch of a path: straight, a bend about `axis` through `centre`, or part of a smooth curve.
+@derive(Copy, Eq)
+priv enum ShapesRunKind { Straight, Bend, Smooth }
+priv struct ShapesRun { kind: ShapesRunKind, name: str, centre: V3 = ORIGIN, axis: V3 = ORIGIN }
+
+/// The surface that one edge of a sketch leaves along the run.
+priv fn ShapesRun.side(run: ShapesRun, e: ShapesEdge, f: ShapesFrame) -> SurfaceKind {
+    match run.kind {
+        .Smooth => .Free
+        .Straight => match shapes_raised(e) {
+            .Plane { normal } => .Plane { normal: shapes_aim(f, normal).add(ORIGIN), offset: 0.0 }
+            .Cylinder { radius } => .Cylinder { origin: shapes_put(f, e.centre), axis: f.w, radius }
+            .Cone { .. } | .Sphere { .. } | .Torus { .. } | .Free => .Free
+        }
+        .Bend => {
+            // The same as turning it about the bend's axis: distance from the axis and height along it.
+            if e.kind == .Curve { return .Free }
+            if e.kind == .Arc {
+                let c = shapes_put(f, e.centre).sub(run.centre)
+                let high = c.dot(run.axis)
+                return match shapes_ring(v3(c.sub(run.axis.scale(high)).length(), high, 0.0), e.radius) {
+                    .Torus { centre, spin, radius } => .Torus { centre: run.centre.add(run.axis.scale(centre.z)), spin: run.axis.scale(spin.z), radius }
+                    .Sphere { centre, radius } => .Sphere { centre: run.centre.add(run.axis.scale(centre.z)), radius }
+                    .Plane { .. } | .Cylinder { .. } | .Cone { .. } | .Free => .Free
+                }
+            }
+            let a = shapes_put(f, e.a).sub(run.centre)
+            let b = shapes_put(f, e.b).sub(run.centre)
+            let low = v3(a.sub(run.axis.scale(a.dot(run.axis))).length(), a.dot(run.axis), 0.0)
+            let high = v3(b.sub(run.axis.scale(b.dot(run.axis))).length(), b.dot(run.axis), 0.0)
+            let turned = shapes_spun(ShapesEdge { a: low, b: high })
+            match turned {
+                .Plane { normal } => {
+                    // Which way is out depends on the sketch, not on the bend.
+                    let out = shapes_aim(f, shapes_left(shapes_unit(e.b.sub(e.a))).scale(-1.0))
+                    .Plane { normal: run.axis.scale(run.axis.dot(out).signum()), offset: 0.0 }
+                }
+                .Cylinder { radius } => .Cylinder { origin: run.centre, axis: run.axis, radius }
+                .Cone { apex, axis, slope } => .Cone { apex: run.centre.add(run.axis.scale(apex.z)), axis: run.axis.scale(axis.z), slope }
+                .Sphere { .. } | .Torus { .. } | .Free => .Free
+            }
+        }
+    }
+}
+
+/// How the path bends at a stop of this run. The last stop belongs to the next run, which may bend otherwise.
+priv fn ShapesRun.curve(run: ShapesRun, at: ShapesStop) -> V3 {
+    if run.kind != .Bend { return at.curve }
+    let inward = run.centre.sub(at.at)
+    inward.scale(1.0 / inward.dot(inward))
+}
+
+/// A place on a path: where, which way it goes, how it curves there (towards the centre, in 1/mm) and the run that starts there.
+priv struct ShapesStop { at: V3, along: V3, curve: V3, run: u64 }
+
+/// Cuts a path into places close enough for the tolerance.
+priv fn shapes_path(
+    what: str, path: Vec<V3>, bend: f64, reach: f64, tolerance: f64
+) -> (Vec<ShapesStop>, Vec<ShapesRun>) fails { Error } {
+    let stops: Vec<ShapesStop> = []
+    let runs: Vec<ShapesRun> = []
+    let n = path.len()
+    let straight = true
+    for k in 1..n - 1 {
+        let a = shapes_unit(path[k].sub(path[k - 1]))
+        let b = shapes_unit(path[k + 1].sub(path[k]))
+        if a.cross(b).length() > 1e-9 || a.dot(b) < 0.0 { straight = false }
+    }
+    if straight {
+        let along = shapes_unit(path[n - 1].sub(path[0]))
+        for at in [path[0], path[n - 1]] { stops.push(ShapesStop { at, along, curve: ORIGIN, run: 0 }) }
+        return (stops, [ShapesRun { kind: .Straight, name: "" }])
+    }
+    if bend == 0.0 {
+        for (at, along, curve) in shapes_follow(path, reach, tolerance) { stops.push(ShapesStop { at, along, curve, run: 0 }) }
+        return (stops, [ShapesRun { kind: .Smooth, name: "" }])
+    }
+    let here = path[0]
+    let bends: u64 = 0
+    let used: f64 = 0.0
+    for k in 1..n {
+        let along = shapes_unit(path[k].sub(path[k - 1]))
+        let length = path[k].sub(path[k - 1]).length()
+        let next = if k + 1 < n { shapes_unit(path[k + 1].sub(path[k])) } else { along }
+        let turn = along.cross(next).length().atan2(along.dot(next))
+        if turn > std.f64.PI - 1e-6 { fail shapes_bad("$what: the path turns straight back at ${shapes_place(path[k])}") }
+        let back = if turn < 1e-9 { 0.0 } else { bend * (turn * 0.5).tan() }
+        if used + back > length + SHAPES_TINY {
+            let room = "they are ${shapes_mm(length)} mm apart and the bends take ${shapes_mm(used + back)} mm"
+            fail shapes_bad("$what: bends of ${shapes_mm(bend)} mm do not fit between path points $k and ${k + 1}: $room")
+        }
+        let end = path[k].sub(along.scale(back))
+        if length - used - back > SHAPES_TINY {
+            runs.push(ShapesRun { kind: .Straight, name: "run $k" })
+            stops.push(ShapesStop { at: here, along, curve: ORIGIN, run: runs.len() - 1 })
+        }
+        used = back
+        here = end
+        if back == 0.0 { continue }
+        let inward = shapes_unit(next.sub(along.scale(next.dot(along))))
+        let centre = end.add(inward.scale(bend))
+        bends += 1
+        runs.push(ShapesRun { kind: .Bend, name: "bend $bends", centre, axis: along.cross(inward) })
+        let steps = most((turn / shapes_step(bend + reach, tolerance) - 1e-9).ceil().to_u64(), 1)
+        for m in 0..steps {
+            let d = shapes_dir(turn * m.to_f64() / steps.to_f64())
+            let out = inward.scale(0.0 - d.x).add(along.scale(d.y))
+            let at = if m == 0 { end } else { centre.add(out.scale(bend)) }
+            stops.push(ShapesStop { at, along: along.scale(d.x).add(inward.scale(d.y)), curve: out.scale(-1.0 / bend), run: runs.len() - 1 })
+        }
+        here = path[k].add(next.scale(back))
+    }
+    let along = shapes_unit(path[n - 1].sub(path[n - 2]))
+    stops.push(ShapesStop { at: path[n - 1], along, curve: ORIGIN, run: runs.len() - 1 })
+    (stops, runs)
+}
+
+/// Carries the starting frame along the path without twisting it: each step is two reflections.
+priv fn shapes_carry(stops: Vec<ShapesStop>, start: ShapesFrame) -> Vec<ShapesFrame> {
+    let hand = if start.u.cross(start.v).dot(start.w) < 0.0 { -1.0 } else { 1.0 }
+    let out: Vec<ShapesFrame> = [start.clone()]
+    let u = start.u
+    for k in 1..stops.len() {
+        let along = stops[k].along
+        let step = stops[k].at.sub(stops[k - 1].at)
+        let half = 2.0 / step.dot(step)
+        let side = u.sub(step.scale(half * step.dot(u)))
+        let before = stops[k - 1].along
+        let ahead = before.sub(step.scale(half * step.dot(before)))
+        let fix = along.sub(ahead)
+        u = side.sub(fix.scale(2.0 / fix.dot(fix) * fix.dot(side)))
+        u = shapes_unit(u.sub(along.scale(u.dot(along))))
+        out.push(ShapesFrame { at: stops[k].at, u, v: along.cross(u).scale(hand), w: along })
+    }
+    out
+}
+
+// --------------------------------------------------------------------------------------------------------------- pipes
+
+/// A round bar along a path, or a tube when `inner_radius` is given. For a wire passage to cut out, sweep a bar with
+/// `facets: .Over`. See `Sketch.Sweep` for `path` and `bend`.
+pub struct Solid.Pipe {
+    pub path: Vec<V3>
+    pub radius: f64
+    pub inner_radius: f64 = 0.0
+    pub bend: f64 = 0.0
+    pub name: str = "pipe"
+    pub tolerance: f64 = 0.01
+    pub facets: Facets = .Under
+}
+
+pub fn Solid.pipe(o: Solid.Pipe) -> Solid fails { Error } {
+    shapes_need([shapes_size_fault(o.name, "radius", o.radius), shapes_extra_fault(o.name, "inner_radius", o.inner_radius)])?
+    if o.inner_radius >= o.radius {
+        fail shapes_bad("${o.name}: inner_radius ${shapes_mm(o.inner_radius)} must be less than radius ${shapes_mm(o.radius)}")
+    }
+    let s = Sketch.circle(radius: o.radius, name: "outside")
+    if o.inner_radius > 0.0 { s = s.hole(Sketch.circle(radius: o.inner_radius, name: "bore")) }
+    s.sweep(path: o.path.clone(), bend: o.bend, name: o.name.clone(), tolerance: o.tolerance, facets: o.facets)?
+}

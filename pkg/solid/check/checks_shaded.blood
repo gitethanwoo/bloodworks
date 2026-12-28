@@ -1,0 +1,202 @@
+/// Several parts seen from outside, shaded, whole or cut open.
+namespace bw.solid
+
+/// How to look at parts.
+pub struct Look {
+    pub title: str = ""
+    /// Names for the parts, in the order of the list.
+    pub names: Vec<str> = []
+    pub marks: Vec<Mark> = []
+    /// Where they are seen from. Only the direction counts, and there is no perspective.
+    pub from: V3 = V3 { x: 0.55, y: 1.0, z: 0.5 }
+    /// Cuts everything open: a point on a plane, and the direction in which everything is taken away.
+    pub cut: Option<(V3, V3)> = .None
+    /// Show only what lies around a place, this many mm across. Everything if left out.
+    pub zoom: Option<(V3, f64)> = .None
+    pub width: u64 = 1600
+    pub height: u64 = 1200
+}
+
+/// A picture of parts, each in its own colour. Cut faces are hatched as in a drawing, and solid red where
+/// two parts fill the same place.
+pub fn shaded(parts: [view Solid], look: Look = Look {}) -> Image needs { std.tasks.Tasks } fails { Error } {
+    if !chk_in_reach(look.from) || look.from.length() < 1e-12 { fail Error.BadInput { message: "a view needs a direction to look from" } }
+    let n = look.from.unit()
+    let pole = if n.z.abs() > 0.9999 { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
+    let up = pole.sub(n.scale(pole.dot(n))).unit()
+    let right = up.cross(n)
+    let bodies: Vec<ChkBody> = []
+    let lo = v3(CHK_FAR, CHK_FAR, CHK_FAR)
+    let hi = v3(0.0 - CHK_FAR, 0.0 - CHK_FAR, 0.0 - CHK_FAR)
+    for i in 0..parts.len() {
+        let _ = chk_gate(parts[i], "part $i")?
+        let loose = chk_loose(parts[i], parts[i].verts)
+        let normals = [t.n for t in loose]
+        bodies.push(ChkBody { tree: chk_plant(loose), normals })
+        for v in parts[i].verts {
+            lo = chk_low(lo, chk_flat(v, right, up, n))
+            hi = chk_high(hi, chk_flat(v, right, up, n))
+        }
+    }
+    if parts.len() == 0 {
+        lo = v3(-1.0, -1.0, -1.0)
+        hi = v3(1.0, 1.0, 1.0)
+    }
+    let entries: Vec<ChkEntry> = [ChkEntry { part: .Some(i), text: chk_part_name(look.names, i) } for i in 0..parts.len()]
+    let headline = "seen from ${chk_axis_of(n).0}"
+    let open: Option<(V3, V3)> = .None
+    if look.cut is .Some(c) {
+        if !chk_in_reach(c.0) || !chk_in_reach(c.1) || c.1.length() < 1e-12 { fail Error.BadInput { message: "a cut needs a point and a direction" } }
+        headline = "$headline, cut open ${chk_plane_name(c.0, c.1.unit())}"
+        open = .Some((c.0, c.1.unit()))
+    }
+    let (im, frame, size) = chk_paper(look.width, look.height, look.title, headline, entries)
+    im.legend(entries, size)
+    let page = ChkPage.fit(Pt { a: lo.x, b: lo.y, grooved: false }, Pt { a: hi.x, b: hi.y, grooved: false }, frame)
+    if look.zoom is .Some(z) {
+        page.a = z.0.dot(right)
+        page.b = z.0.dot(up)
+        page.scale = frame.width() / chk_max(1e-6, z.1)
+    }
+    let eye = ChkEye { right, up, n, far: hi.z + 1.0, page, cut: open }
+    im.shoot(eye, bodies, frame, size.to_f64())
+    let bottom = frame.bottom.to_f64()
+    im.scale_bar(page.scale, frame.left.to_f64(), bottom + (18 * size).to_f64(), 0.3 * frame.width(), size)
+    im.compass(eye, frame, size)
+    let pins: Vec<ChkPin> = []
+    for m in look.marks { pins.push(ChkPin { ends: [page.put(p.dot(right), p.dot(up)) for p in m.places()], text: m.words() }) }
+    im.pin_up(pins, frame, size)
+    im
+}
+
+/// A part and the direction of each of its triangles.
+struct ChkBody { tree: ChkTree, normals: Vec<V3> }
+
+/// Everything a ray needs to know: the directions of the view, how far off it starts, and what is cut away.
+struct ChkEye { right: V3, up: V3, n: V3, far: f64, page: ChkPage, cut: Option<(V3, V3)> }
+
+/// What a ray meets first. `shown` is 0 for nothing, 1 for a surface, 2 for the cut face of a part, 3 for a
+/// cut through more than one part.
+@derive(Copy)
+struct ChkSeen { shown: u64, part: u64, t: f64, n: V3 }
+
+fn ChkEye.look(eye: ChkEye, bodies: Vec<ChkBody>, x: f64, y: f64) -> ChkSeen {
+    let none = ChkSeen { shown: 0, part: 0, t: CHK_FAR, n: ORIGIN }
+    let a = eye.page.a + (x - eye.page.x) / eye.page.scale
+    let b = eye.page.b - (y - eye.page.y) / eye.page.scale
+    let o = eye.right.scale(a).add(eye.up.scale(b)).add(eye.n.scale(eye.far))
+    let d = eye.n.scale(-1.0)
+    // The stretch of the ray that is left when the cut has taken its side away.
+    let from: f64 = 0.0
+    let to = CHK_FAR
+    if eye.cut is .Some(c) {
+        let above = o.sub(c.0).dot(c.1)
+        let climb = d.dot(c.1)
+        if climb.abs() < 1e-12 {
+            if above > 0.0 { return none }
+        } else if climb < 0.0 {
+            from = chk_max(0.0, above / (0.0 - climb))
+        } else {
+            to = 0.0 - above / climb
+            if to <= 0.0 { return none }
+        }
+    }
+    let best = none
+    let within: u64 = 0
+    for i in 0..bodies.len() {
+        let hit = bodies[i].tree.cast(o, d, from, to)
+        if hit.tri == CHK_NONE { continue }
+        if hit.out && from > 0.0 {
+            // The first thing met is the way out, so the ray starts in the material: this is a cut face.
+            within += 1
+            best = ChkSeen { shown: if within > 1 { 3 } else { 2 }, part: i, t: from, n: ORIGIN }
+        } else if within == 0 && hit.t < best.t {
+            best = ChkSeen { shown: 1, part: i, t: hit.t, n: bodies[i].normals[hit.tri] }
+        }
+    }
+    best
+}
+
+/// Fills the frame, band by band on all cores, with two looks to a pixel each way.
+fn Image.shoot(mut im: Image, eye: ChkEye, bodies: Vec<ChkBody>, frame: ChkFrame, dot: f64) needs { std.tasks.Tasks } {
+    let bands: Vec<u64> = []
+    let y = frame.top
+    while y < frame.bottom {
+        bands.push(y)
+        y += 16
+    }
+    let done = std.tasks.par_map_dynamic(bands, 1, { top => eye.band(bodies, frame, top, least(top + 16, frame.bottom), dot) })
+    for i in 0..bands.len() {
+        let wide = 3 * (frame.right - frame.left)
+        for k in 0..done[i].len() { im.rgb[3 * ((bands[i] + k / wide) * im.width + frame.left) + k % wide] = done[i][k] }
+    }
+}
+
+/// Some rows of the picture. One more row and column of looks all round shows where the edges are.
+fn ChkEye.band(eye: ChkEye, bodies: Vec<ChkBody>, frame: ChkFrame, top: u64, bottom: u64, dot: f64) -> Vec<u8> {
+    let wide = 2 * (frame.right - frame.left) + 2
+    let high = 2 * (bottom - top) + 2
+    let looks: Vec<ChkSeen> = Vec.with_capacity(wide * high)
+    for j in 0..high {
+        for i in 0..wide { looks.push(eye.look(bodies, frame.left.to_f64() + (i.to_f64() - 0.5) / 2.0, top.to_f64() + (j.to_f64() - 0.5) / 2.0)) }
+    }
+    let key = eye.n.scale(0.62).add(eye.up.scale(0.66)).sub(eye.right.scale(0.42)).unit()
+    let out: Vec<u8> = Vec.with_capacity(3 * (wide / 2) * (bottom - top))
+    for j in 0..(bottom - top) {
+        for i in 0..(frame.right - frame.left) {
+            let sum = ORIGIN
+            for k in 0..4 {
+                let u = 2 * i + 1 + k % 2
+                let v = 2 * j + 1 + k / 2
+                let me = looks[v * wide + u]
+                let x = frame.left.to_f64() + (u.to_f64() - 0.5) / 2.0
+                let y = top.to_f64() + (v.to_f64() - 0.5) / 2.0
+                let c = CHK_PAPER
+                if me.shown == 1 {
+                    let light = 0.5 + 0.5 * chk_max(0.0, me.n.dot(key))
+                    c = chk_blend(CHK_COLOURS[me.part % 8], CHK_PAPER, 0.3).scale(light)
+                } else if me.shown == 2 {
+                    c = chk_hatch(me.part, x, y, dot)
+                } else if me.shown == 3 { c = CHK_RED }
+                // A dark line wherever this look and a neighbour are not on one smooth surface.
+                let right_of = looks[v * wide + u + 1]
+                let left_of = looks[v * wide + u - 1]
+                let below = looks[(v + 1) * wide + u]
+                let over = looks[(v - 1) * wide + u]
+                if eye.parted(me, right_of, 0.5, 0.0) || eye.parted(me, left_of, -0.5, 0.0) || eye.parted(me, below, 0.0, -0.5) || eye.parted(me, over, 0.0, 0.5) { c = CHK_INK }
+                sum = sum.add(c)
+            }
+            out.push(chk_level(sum.x / 4.0))
+            out.push(chk_level(sum.y / 4.0))
+            out.push(chk_level(sum.z / 4.0))
+        }
+    }
+    out
+}
+
+/// Whether an edge runs between two looks that are `dx`, `dy` pixels apart: another part, a bend of more
+/// than 20 degrees, or a step in depth.
+fn ChkEye.parted(eye: ChkEye, a: ChkSeen, b: ChkSeen, dx: f64, dy: f64) -> bool {
+    if a.shown != b.shown { return true }
+    if a.shown == 0 { return false }
+    if a.part != b.part { return true }
+    if a.shown != 1 { return false }
+    if a.n.dot(b.n) < 0.94 { return true }
+    let step = eye.right.scale(dx / eye.page.scale).add(eye.up.scale(dy / eye.page.scale)).add(eye.n.scale(a.t - b.t))
+    let room = 1.5 / eye.page.scale
+    step.dot(a.n).abs() > room && step.dot(b.n).abs() > room
+}
+
+/// Which way x, y and z run in the picture.
+fn Image.compass(mut im: Image, eye: ChkEye, frame: ChkFrame, size: u64) {
+    let dot = size.to_f64()
+    let c = (frame.right.to_f64() - 26.0 * dot, frame.bottom.to_f64() - 26.0 * dot)
+    let lines = ChkLayer.over(0, 0, im.width, im.height)
+    for k in 0..3 {
+        let axis = v3(if k == 0 { 1.0 } else { 0.0 }, if k == 1 { 1.0 } else { 0.0 }, if k == 2 { 1.0 } else { 0.0 })
+        let tip = (c.0 + 17.0 * dot * axis.dot(eye.right), c.1 - 17.0 * dot * axis.dot(eye.up))
+        lines.line(c, tip, 1.2 * dot)
+        im.write(tip.0 + 5.0 * dot * axis.dot(eye.right) - 2.5 * dot, tip.1 - 5.0 * dot * axis.dot(eye.up) - 3.5 * dot, if k == 0 { "x" } else if k == 1 { "y" } else { "z" }, size, CHK_INK)
+    }
+    im.stamp(lines, CHK_INK)
+}

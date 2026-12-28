@@ -1,0 +1,538 @@
+/// Turns what is left of two solids into one clean mesh, for the boolean in `combine.blood`.
+///
+/// Everything here only relabels points, cuts a shared line in the same place for everyone who uses
+/// it, lets opposite lines cancel, or fills an outline. None of those can open a closed surface, so
+/// the tolerances below decide how neat the result is, never what is solid.
+namespace bw.solid
+
+/// Points closer than this many grid steps become one.
+const PLN_WELD: f64 = 4.0
+
+/// Where surfaces are nearly flush, points can end up in a tangle a few dozen grid steps wide, where
+/// every filling finds new crossings. From filling number PLN_CALM on the merging distance doubles
+/// each time, until the tangle shrinks to a point. After PLN_ROUNDS fillings, when it has reached
+/// 1024 grid steps, the result is refused.
+const PLN_CALM: u64 = 5
+const PLN_ROUNDS: u64 = 13
+
+/// Making lines go through points comes to an end by itself, since every line gives way to shorter
+/// ones (`pln_shorter`). It rarely takes more than three passes over the outlines, but where
+/// thousands of triangles meet in a tip and a point lies a hair beside it, each pass gets only one
+/// triangle further. Such a result is refused after PLN_PASSES passes that together went over
+/// PLN_TOIL lines, which takes a few seconds.
+const PLN_PASSES: u64 = 40
+const PLN_TOIL: u64 = 10_000_000
+
+/// A stretch of outline of one patch between nodes a < b, with the net number of copies from a to b.
+/// With PLN_HELD added it is where another surface touches the patch, too (`pln_touch`).
+@derive(Copy)
+struct PlnSeam { patch: u64, a: u64, b: u64, count: i64 }
+
+/// A triangle of the result.
+@derive(Copy)
+struct PlnPiece { a: u64, b: u64, c: u64, tag: u64 }
+
+/// Both solids in one numbering, with the outlines of the patches being rebuilt.
+struct PlnParts {
+    nodes: Vec<V3>
+    /// The node each node was merged into.
+    alias: Vec<u64>
+    ends: Vec<u64>
+    /// Neighbours in the solids as they came in.
+    mate: Vec<u64>
+    kept: Vec<i64>
+    cut: Vec<bool>
+    tag: Vec<u64>
+    of: Vec<u64>
+    /// Triangles of patch p are list[first[p]] up to list[first[p + 1]].
+    first: Vec<u64>
+    list: Vec<u64>
+    normal: Vec<V3>
+    dirty: Vec<bool>
+    /// Patches whose outline changed since they were last searched for snags, and last filled.
+    unsearched: Vec<bool>
+    unfilled: Vec<bool>
+    seams: Vec<PlnSeam>
+    /// Stretches that some patch has as often one way as the other.
+    quiet: Vec<PlnSeam>
+    /// Triangles from this one on are used inside out.
+    turned: u64
+    /// Half-edges just outside the outlines, whose triangles may still be untouched.
+    fringe: Vec<u64>
+    frame: PlnFrame
+    /// One grid step in mm.
+    step: f64
+    /// Points closer than this many mm become one.
+    room: f64
+    bins: Map<u64, u64>
+    chain: Vec<u64>
+}
+
+priv fn pln_parts(before: PlnMesh, first: PlnNudged, one: PlnFlats, second: PlnMesh, two: PlnFlats, move c: PlnCarved, frame: PlnFrame, op: Op) -> PlnParts {
+    let whole = first.home.len()
+    let shift = first.mesh.tag.len()
+    let patches = one.normal.len()
+    let alias: Vec<u64> = Vec.with_capacity(c.nodes.len())
+    for v in 0..c.nodes.len() { alias.push(if v < whole { first.home[v] } else { v }) }
+    let ends: Vec<u64> = Vec.with_capacity(first.mesh.ends.len() + second.ends.len())
+    for v in first.mesh.ends { ends.push(first.home[v]) }
+    for v in second.ends { ends.push(v + whole) }
+    let mate = before.twin.clone()
+    mate.reserve(3 * shift - mate.len() + second.twin.len())
+    for _ in mate.len()..3 * shift { mate.push(PLN_NONE) }
+    for h in second.twin { mate.push(h + 3 * shift) }
+    let tag = first.mesh.tag.clone()
+    tag.append_copy(second.tag)
+    let of = one.of.clone()
+    for p in two.of { of.push(if p == PLN_NONE { p } else { p + patches }) }
+    let kept = c.kept.clone()
+    // Gap fillers have no area. They matter only where something cuts through them.
+    for t in first.whole..shift { kept[t] = 0 }
+    let normal = one.normal.clone()
+    normal.append_copy(two.normal)
+    let n = normal.len()
+    let starts = Vec.filled<u64>(n + 1, 0)
+    for p in of {
+        if p != PLN_NONE { starts[p + 1] += 1 }
+    }
+    for p in 0..n { starts[p + 1] += starts[p] }
+    let fill = starts.clone()
+    let list = Vec.filled<u64>(starts[n], 0)
+    for t in 0..of.len() {
+        let p = of[t]
+        if p != PLN_NONE {
+            list[fill[p]] = t
+            fill[p] += 1
+        }
+    }
+    let seams: Vec<PlnSeam> = Vec.with_capacity(c.rims.len())
+    for r in c.rims { pln_sew(mut seams, r.patch, r.a, r.b, 1) }
+    let parts = PlnParts {
+        nodes: c.nodes.clone(), alias, ends, mate, kept, cut: c.cut.clone(), tag, of, first: starts, list, normal
+        dirty: Vec.filled<bool>(n, false), unsearched: Vec.filled<bool>(n, true), unfilled: Vec.filled<bool>(n, true)
+        seams, quiet: [], turned: if op == .Cut { shift } else { PLN_NONE }, fringe: [], frame, step: 1.0 / frame.scale, room: PLN_WELD / frame.scale, bins: Map.new(), chain: []
+    }
+    for r in c.rims { pln_soil(mut parts, r.patch) }
+    parts
+}
+
+priv fn pln_sew(mut seams: Vec<PlnSeam>, patch: u64, a: u64, b: u64, count: i64) { seams.push(if a < b { PlnSeam { patch, a, b, count } } else { PlnSeam { patch, a: b, b: a, count: 0 - count } }) }
+
+/// Marks a patch for rebuilding: its untouched triangles give way to their outline.
+priv fn pln_soil(mut p: PlnParts, patch: u64) {
+    if p.dirty[patch] { return }
+    p.dirty[patch] = true
+    for i in p.first[patch]..p.first[patch + 1] {
+        let t = p.list[i]
+        for h in 3 * t..3 * t + 3 {
+            if !p.cut[t] && p.kept[t] != 0 { pln_sew(mut p.seams, patch, p.ends[h], p.ends[pln_next(h)], p.kept[t]) }
+            let g = p.mate[h]
+            if g != PLN_NONE && p.of[g / 3] != patch { p.fringe.push(g) }
+        }
+    }
+}
+
+/// Follows merges to the node that stands for v.
+priv fn pln_root(alias: Vec<u64>, v: u64) -> u64 {
+    let at = v
+    while alias[at] != at { at = alias[at] }
+    at
+}
+
+/// Applies merges, sorts the outlines by patch and sets aside whatever cancels.
+priv fn pln_compact(mut p: PlnParts) {
+    let live: Vec<PlnSeam> = Vec.with_capacity(p.seams.len())
+    for s in p.seams {
+        let a = pln_root(p.alias, s.a)
+        let b = pln_root(p.alias, s.b)
+        if a != b { pln_sew(mut live, s.patch, a, b, s.count) }
+    }
+    live.sort_unstable_by { x, y => if x.patch != y.patch { x.patch.cmp(y.patch) } else if x.a != y.a { x.a.cmp(y.a) } else { x.b.cmp(y.b) } }
+    p.seams.clear()
+    let i: u64 = 0
+    while i < live.len() {
+        let s = live[i]
+        i += 1
+        while i < live.len() && live[i].patch == s.patch && live[i].a == s.a && live[i].b == s.b {
+            s.count += live[i].count
+            i += 1
+        }
+        if s.count == 0 {
+            p.quiet.push(s)
+        } else {
+            if pln_net(s.count) == 0 { s.count = PLN_HELD }
+            p.seams.push(s)
+        }
+    }
+}
+
+/// The nearest earlier node within reach of `at`, or PLN_NONE.
+priv fn pln_neighbour(p: PlnParts, at: V3) -> u64 {
+    let room = p.room
+    let best = PLN_NONE
+    let least_gap = room
+    for i in 0..8 {
+        let x = at.x + if i & 1 == 0 { room } else { 0.0 - room }
+        let y = at.y + if i & 2 == 0 { room } else { 0.0 - room }
+        let z = at.z + if i & 4 == 0 { room } else { 0.0 - room }
+        let v = p.bins.lookup(pln_bin(p, v3(x, y, z))) ?? PLN_NONE
+        while v != PLN_NONE {
+            let gap = p.nodes[v].sub(at).length()
+            if gap < least_gap || (gap == least_gap && v < best) {
+                least_gap = gap
+                best = v
+            }
+            v = p.chain[v]
+        }
+    }
+    best
+}
+
+/// A number for the small cube around a point. Two cubes may share one; distances are checked anyway.
+priv fn pln_bin(p: PlnParts, at: V3) -> u64 {
+    let size = 2.5 * p.room
+    let x = ((at.x - p.frame.mid.x) / size).floor().to_i64().to_u64()
+    let y = ((at.y - p.frame.mid.y) / size).floor().to_i64().to_u64()
+    let z = ((at.z - p.frame.mid.z) / size).floor().to_i64().to_u64()
+    let mix = x.wrapping_mul(0x9e3779b97f4a7c15) ^ y.wrapping_mul(0xc2b2ae3d27d4eb4f).rotate_left(21) ^ z.wrapping_mul(0x165667b19e3779f9).rotate_left(43)
+    mix ^ (mix >> 29)
+}
+
+/// Merges v into a node it coincides with, or lets later nodes merge into v.
+priv fn pln_settle_node(mut p: PlnParts, v: u64) {
+    let near = pln_neighbour(p, p.nodes[v])
+    if near != PLN_NONE {
+        p.alias[v] = near
+        return
+    }
+    let bin = pln_bin(p, p.nodes[v])
+    if p.chain.len() <= v { p.chain.reserve(v + 1 - p.chain.len()) }
+    for _ in p.chain.len()..v + 1 { p.chain.push(PLN_NONE) }
+    p.chain[v] = p.bins.lookup(bin) ?? PLN_NONE
+    p.bins.insert(bin, v)
+}
+
+/// Merges coinciding outline nodes. Lower numbers win, so corners of the original solids stay put.
+/// Starts afresh each time, so it also takes in the nodes of patches pulled in since. True when any
+/// were merged.
+priv fn pln_weld_nodes(mut p: PlnParts) -> bool {
+    p.bins = Map.new()
+    p.chain.clear()
+    let used = Vec.filled<bool>(p.nodes.len(), false)
+    for s in p.seams {
+        used[pln_root(p.alias, s.a)] = true
+        used[pln_root(p.alias, s.b)] = true
+    }
+    let merged = false
+    for v in 0..used.len() {
+        if !used[v] { continue }
+        pln_settle_node(mut p, v)
+        if p.alias[v] != v { merged = true }
+    }
+    merged
+}
+
+/// Has every outline searched and filled again.
+priv fn pln_doubt_all(mut p: PlnParts) {
+    for i in 0..p.unfilled.len() {
+        p.unfilled[i] = true
+        p.unsearched[i] = true
+    }
+}
+
+/// Puts nodes into lines, for every patch that uses the line, pulling in untouched ones.
+priv fn pln_insert_stops(mut p: PlnParts, mut stops: Vec<PlnStop>) {
+    let pulled = false
+    pln_order_stops(mut stops)
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..stops.len() {
+        if i == 0 || stops[i - 1].key != stops[i].key { at.insert(stops[i].key, i) }
+    }
+    let i: u64 = 0
+    while i < p.fringe.len() {
+        let h = p.fringe[i]
+        i += 1
+        if p.of[h / 3] != PLN_NONE && p.dirty[p.of[h / 3]] { continue }
+        let a = pln_root(p.alias, p.ends[h])
+        let b = pln_root(p.alias, p.ends[pln_next(h)])
+        if !at.contains((least(a, b) << 32) | most(a, b)) { continue }
+        if p.of[h / 3] == PLN_NONE { pln_single(mut p, h / 3) }
+        let patch = p.of[h / 3]
+        pln_soil(mut p, patch)
+        pulled = true
+    }
+    let old = std.mem.take(mut p.seams)
+    let out: Vec<PlnSeam> = Vec.with_capacity(old.len() + stops.len())
+    for s in old {
+        if pln_part_seam(p.alias, stops, at, s, mut out) {
+            p.unsearched[s.patch] = true
+            p.unfilled[s.patch] = true
+        }
+    }
+    p.seams = move out
+    let idle = std.mem.take(mut p.quiet)
+    let rest: Vec<PlnSeam> = Vec.with_capacity(idle.len())
+    for s in idle { let _ = pln_part_seam(p.alias, stops, at, s, mut rest) }
+    p.quiet = move rest
+    if pulled && pln_weld_nodes(mut p) { pln_doubt_all(mut p) }
+}
+
+/// Copies a seam with the sorted stops of its line put in, if there are any. `at` gives the first
+/// stop of each line. True when there were some.
+priv fn pln_part_seam(alias: Vec<u64>, stops: Vec<PlnStop>, at: Map<u64, u64>, s: PlnSeam, mut out: Vec<PlnSeam>) -> bool {
+    let a = pln_root(alias, s.a)
+    let b = pln_root(alias, s.b)
+    if a == b { return false }
+    let count = if a < b { s.count } else { 0 - s.count }
+    let key = (least(a, b) << 32) | most(a, b)
+    let k = at.lookup(key) ?? stops.len()
+    let parted = k < stops.len()
+    let from = least(a, b)
+    while k < stops.len() && stops[k].key == key {
+        pln_sew(mut out, s.patch, from, stops[k].node, count)
+        from = stops[k].node
+        k += 1
+    }
+    pln_sew(mut out, s.patch, from, most(a, b), count)
+    parted
+}
+
+/// Gives a triangle that is in no patch one of its own.
+priv fn pln_single(mut p: PlnParts, t: u64) {
+    let a = p.nodes[p.ends[3 * t]]
+    p.of[t] = p.normal.len()
+    p.normal.push(pln_fine_cross(p.nodes[p.ends[3 * t + 1]].sub(a), p.nodes[p.ends[3 * t + 2]].sub(a)))
+    p.list.push(t)
+    p.first.push(p.list.len())
+    p.dirty.push(false)
+    p.unsearched.push(true)
+    p.unfilled.push(true)
+}
+
+/// Where each patch's outline begins and ends in the sorted seams.
+priv fn pln_runs(seams: Vec<PlnSeam>) -> Vec<(u64, u64)> {
+    let runs: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 1..seams.len() + 1 {
+        if i == seams.len() || seams[i].patch != seams[from].patch {
+            runs.push((from, i))
+            from = i
+        }
+    }
+    runs
+}
+
+/// The nodes of one outline, each once, in order.
+priv fn pln_run_nodes(p: PlnParts, from: u64, stop: u64) -> Vec<u64> {
+    let all: Vec<u64> = Vec.with_capacity(2 * (stop - from))
+    for i in from..stop {
+        all.push(p.seams[i].a)
+        all.push(p.seams[i].b)
+    }
+    all.sort_u64()
+    let n: u64 = 0
+    for i in 0..all.len() {
+        if i == 0 || all[i] != all[n - 1] {
+            all[n] = all[i]
+            n += 1
+        }
+    }
+    all.truncate(n)
+    all
+}
+
+/// Fills one outline. Adds its triangles to `out`, or what is in the way to `stops`. True when nodes
+/// had to be merged, which may change any outline.
+priv fn pln_fill_run(mut p: PlnParts, from: u64, stop: u64, doubt: f64, mut w: PlnWeb, mut out: Vec<PlnPiece>, mut stops: Vec<PlnStop>) -> bool fails { Error } {
+    let patch = p.seams[from].patch
+    let tag = p.tag[p.list[p.first[patch]]]
+    let normal = p.normal[patch]
+    // Triangles that are used inside out should face against the normal.
+    let used: f64 = if p.list[p.first[patch]] >= p.turned { -1.0 } else { 1.0 }
+    if stop - from == 3 {
+        let (s, t, u) = (p.seams[from], p.seams[from + 1], p.seams[from + 2])
+        if s.a == t.a && s.b == u.a && t.b == u.b && s.count.unsigned_abs() == 1 && s.count == u.count && t.count == 0 - s.count {
+            let piece = if s.count > 0 { PlnPiece { a: s.a, b: s.b, c: t.b, tag } } else { PlnPiece { a: s.a, b: t.b, c: s.b, tag } }
+            let a = p.nodes[piece.a]
+            if pln_fine_cross(p.nodes[piece.b].sub(a), p.nodes[piece.c].sub(a)).dot(normal) * used > 0.0 || normal.dot(normal) == 0.0 {
+                out.push(piece)
+                return false
+            }
+        }
+    }
+    let nodes = pln_run_nodes(p, from, stop)
+    // Look along the axis nearest the normal. From which side does not matter: an outline that then
+    // runs clockwise is covered minus once, which turns its triangles back over.
+    let n = pln_facing(p, normal, nodes)
+    let toward = if n.z >= n.x && n.z >= n.y { normal.z } else if n.x >= n.y { normal.x } else { normal.y }
+    let way: i64 = if toward == 0.0 { 0 } else if toward * used > 0.0 { 1 } else { -1 }
+    w.x.clear()
+    w.y.clear()
+    for v in nodes {
+        let g = pln_to_grid(p.frame, p.nodes[v])
+        w.x.push(if n.z >= n.x && n.z >= n.y { g.x } else if n.x >= n.y { g.y } else { g.z })
+        w.y.push(if n.z >= n.x && n.z >= n.y { g.y } else if n.x >= n.y { g.z } else { g.x })
+    }
+    let lines: Vec<PlnLine> = Vec.with_capacity(stop - from)
+    for i in from..stop { lines.push(PlnLine { a: pln_rank(nodes, p.seams[i].a), b: pln_rank(nodes, p.seams[i].b), count: p.seams[i].count }) }
+    let tris: Vec<Tri> = []
+    let flaws: Vec<PlnFlaw> = []
+    pln_fill(mut w, lines, way, doubt, mut tris, mut flaws)?
+    for t in tris { out.push(PlnPiece { a: nodes[t.a], b: nodes[t.b], c: nodes[t.c], tag }) }
+    let merged = false
+    for f in flaws {
+        match f {
+            .Same { a, b } => {
+                let (keep, drop) = (least(nodes[a], nodes[b]), most(nodes[a], nodes[b]))
+                // Crossings lie within the nudge of the patch, on either side, so points that look the
+                // same are close. Far ones would mean that the patch is not flat.
+                if p.nodes[keep].sub(p.nodes[drop]).length() > 4.0 * (PLN_MARGIN * p.step + p.room) { fail .Stuck("a flat patch folds over itself") }
+                p.alias[drop] = pln_root(p.alias, keep)
+                merged = true
+            }
+            .Through { a, b, by } => stops.push(pln_stop(p, nodes[a], nodes[b], nodes[by]))
+            .Cross { a, b, c, d, share } => {
+                let start = p.nodes[nodes[a]]
+                let v = p.nodes.len()
+                p.nodes.push(start.add(p.nodes[nodes[b]].sub(start).scale(share)))
+                p.alias.push(v)
+                pln_settle_node(mut p, v)
+                let x = pln_root(p.alias, v)
+                if x != nodes[a] && x != nodes[b] { stops.push(pln_stop(p, nodes[a], nodes[b], x)) }
+                if x != nodes[c] && x != nodes[d] { stops.push(pln_stop(p, nodes[c], nodes[d], x)) }
+            }
+        }
+    }
+    if merged { pln_doubt_all(mut p) }
+    merged
+}
+
+/// How squarely a patch faces each axis. A patch with no area of its own is seen from the side that
+/// shows its nodes spread out best.
+priv fn pln_facing(p: PlnParts, normal: V3, nodes: Vec<u64>) -> V3 {
+    if normal.dot(normal) > 0.0 { return v3(normal.x.abs(), normal.y.abs(), normal.z.abs()) }
+    let lo = p.nodes[nodes[0]]
+    let hi = lo
+    for v in nodes {
+        lo = pln_low(lo, p.nodes[v])
+        hi = pln_high(hi, p.nodes[v])
+    }
+    v3(lo.x - hi.x, lo.y - hi.y, lo.z - hi.z)
+}
+
+/// The position of v in a sorted list that holds it.
+priv fn pln_rank(sorted: Vec<u64>, v: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if sorted[mid] < v { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// A triangle made for a patch in a given round; a later round may replace it.
+@derive(Copy)
+struct PlnMade { patch: u64, round: u64, piece: PlnPiece }
+
+/// Rebuilds every patch that was touched and returns the triangles of the whole result.
+priv fn pln_tidy(mut p: PlnParts) -> Vec<PlnPiece> fails { Error } {
+    pln_weld_nodes(mut p)
+    let made: Vec<PlnMade> = []
+    // The round in which each patch was last filled.
+    let filled = Vec.filled<u64>(p.normal.len(), 0)
+    let web = pln_new_web()
+    let pieces: Vec<PlnPiece> = []
+    let straight = false
+    // Whether any outline has changed since the last time they were straightened.
+    let bent = false
+    let round: u64 = 0
+    let passes: u64 = 0
+    let toil: u64 = 0
+    loop {
+        pln_compact(mut p)
+        while filled.len() < p.normal.len() { filled.push(0) }
+        let runs = pln_runs(p.seams)
+        let stops: Vec<PlnStop> = []
+        for r in runs {
+            if p.unsearched[p.seams[r.0].patch] { pln_snags(p, r.0, r.1, mut stops) }
+        }
+        pln_shorter(p.nodes, mut stops)
+        if !stops.is_empty() {
+            passes += 1
+            toil += p.seams.len()
+            if passes > PLN_PASSES && toil > PLN_TOIL { fail .Stuck("too many triangles meet a hair beside a point") }
+            pln_insert_stops(mut p, mut stops)
+            continue
+        }
+        for r in runs {
+            let patch = p.seams[r.0].patch
+            p.unsearched[patch] = false
+        }
+        if !straight {
+            straight = true
+            let _ = pln_touch(mut p)
+            let _ = pln_straighten(mut p)
+            continue
+        }
+        round += 1
+        let merged = false
+        // Slivers that are covered the wrong way are as wide as a crossing may have moved, at most. The
+        // last few fillings accept them.
+        let doubt = if round + 3 < PLN_ROUNDS { PLN_MARGIN } else { 0.0 }
+        for r in runs {
+            let patch = p.seams[r.0].patch
+            if !p.unfilled[patch] { continue }
+            pieces.clear()
+            let before = stops.len()
+            if pln_fill_run(mut p, r.0, r.1, doubt, mut web, mut pieces, mut stops)? { merged = true }
+            if merged || stops.len() > before { continue }
+            p.unfilled[patch] = false
+            filled[patch] = round
+            for q in pieces { made.push(PlnMade { patch, round, piece: q }) }
+        }
+        if merged || !stops.is_empty() {
+            if round == PLN_ROUNDS { fail .Stuck("a flat patch keeps crossing itself") }
+            bent = true
+            pln_insert_stops(mut p, mut stops)
+            if round >= PLN_CALM {
+                p.room *= 2.0
+                pln_weld_nodes(mut p)
+                pln_doubt_all(mut p)
+            }
+            continue
+        }
+        if round < PLN_CALM && pln_touch(mut p) { continue }
+        // What was merged and cut meanwhile may have left corners that nobody needs.
+        if bent && round + 2 < PLN_ROUNDS {
+            bent = false
+            if pln_straighten(mut p) { continue }
+        }
+        // Everything still in use is filled. Drop triangles that were made for an older outline.
+        let live = Vec.filled<bool>(p.normal.len(), false)
+        for r in runs {
+            let patch = p.seams[r.0].patch
+            live[patch] = true
+        }
+        let out = pln_untouched(p)
+        for m in made {
+            if live[m.patch] && filled[m.patch] == m.round { out.push(m.piece) }
+        }
+        return out
+    }
+}
+
+/// The surviving triangles outside the rebuilt patches.
+priv fn pln_untouched(p: PlnParts) -> Vec<PlnPiece> {
+    let out: Vec<PlnPiece> = Vec.with_capacity(p.of.len())
+    for t in 0..p.of.len() {
+        if p.kept[t] == 0 || (p.of[t] != PLN_NONE && p.dirty[p.of[t]]) { continue }
+        let a = pln_root(p.alias, p.ends[3 * t])
+        let b = pln_root(p.alias, p.ends[3 * t + 1])
+        let c = pln_root(p.alias, p.ends[3 * t + 2])
+        // Merging two corners squashes a triangle; its other two sides then cancel.
+        if a == b || b == c || c == a { continue }
+        for _ in 0..p.kept[t].unsigned_abs() { out.push(if p.kept[t] > 0 { PlnPiece { a, b, c, tag: p.tag[t] } } else { PlnPiece { a, b: c, c: b, tag: p.tag[t] } }) }
+    }
+    out
+}

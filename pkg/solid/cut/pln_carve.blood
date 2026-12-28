@@ -1,0 +1,346 @@
+/// Where two surfaces cross and which parts survive, for the boolean in `combine.blood`.
+///
+/// Only edges are tested against triangles, exactly. Everything else follows by counting: a vertex's
+/// winding number changes by one at each crossing, and a cut triangle keeps the stretches of its
+/// outline with a non-zero count plus the crossing lines that join them up. The outlines therefore
+/// always close, whatever the shapes do.
+namespace bw.solid
+
+/// An edge of one solid passing through a triangle of the other. `edge` is the lower half-edge of the
+/// pair, and `way` and `share` are measured along it.
+@derive(Copy)
+struct PlnCross { edge: u64, tri: u64, way: i64, share: f64, node: u64 }
+
+/// How many copies of a point survive: `base + gain * w`, where w is its winding number in the other
+/// solid. Minus one means it survives with its surface turned over.
+@derive(Copy)
+struct PlnRule { base: i64, gain: i64 }
+
+/// A directed piece of outline from node a to node b, bounding what is kept of `patch` on its left.
+/// `side` is the uncut half-edge it came from, if any.
+@derive(Copy)
+struct PlnRim { a: u64, b: u64, patch: u64, side: u64 }
+
+/// What is left of both solids. Nodes are the first solid's vertices, then the second's, then the
+/// crossings. Triangles and half-edges of the second are numbered after those of the first.
+struct PlnCarved {
+    nodes: Vec<V3>
+    rims: Vec<PlnRim>
+    /// Copies kept of each triangle that is not cut.
+    kept: Vec<i64>
+    cut: Vec<bool>
+}
+
+/// Triangles whose box comes near the box lo..hi.
+priv fn pln_near(m: PlnMesh, lo: V3, hi: V3) -> Vec<u64> {
+    let room = v3(PLN_MARGIN + 2.0, PLN_MARGIN + 2.0, PLN_MARGIN + 2.0)
+    let low = lo.sub(room)
+    let high = hi.add(room)
+    let near: Vec<u64> = []
+    for t in 0..m.tag.len() {
+        let a = m.grid[m.ends[3 * t]]
+        let b = m.grid[m.ends[3 * t + 1]]
+        let c = m.grid[m.ends[3 * t + 2]]
+        if !pln_apart(low, high, pln_low(a, pln_low(b, c)), pln_high(a, pln_high(b, c))) { near.push(t) }
+    }
+    near
+}
+
+priv fn pln_grid_box(m: PlnMesh) -> (V3, V3) {
+    let lo = v3(1e30, 1e30, 1e30)
+    let hi = v3(-1e30, -1e30, -1e30)
+    for v in m.ends {
+        lo = pln_low(lo, m.grid[v])
+        hi = pln_high(hi, m.grid[v])
+    }
+    (lo, hi)
+}
+
+/// Every edge of the triangles `near` in m against every triangle of `other` in the tree, sorted
+/// along each edge.
+priv fn pln_crossings(m: PlnMesh, near: Vec<u64>, other: PlnMesh, tree: PlnTree, slide: f64) -> Vec<PlnCross> {
+    let out: Vec<PlnCross> = []
+    if tree.items.is_empty() { return out }
+    let listed = Vec.filled<bool>(m.tag.len(), false)
+    for t in near { listed[t] = true }
+    let stack: Vec<u64> = []
+    let found: Vec<u64> = []
+    for t in near {
+        for k in 0..3 {
+            let h = 3 * t + k
+            let g = m.twin[h]
+            if g < h && listed[g / 3] { continue }
+            let edge = least(h, g)
+            let a = m.grid[m.ends[edge]]
+            let b = m.grid[m.ends[pln_next(edge)]]
+            let lo = pln_low(a, b)
+            let hi = pln_high(a, b)
+            pln_find(tree, lo, hi, mut stack, mut found)
+            for o in found {
+                let p = other.grid[other.ends[3 * o]]
+                let q = other.grid[other.ends[3 * o + 1]]
+                let r = other.grid[other.ends[3 * o + 2]]
+                if pln_apart(lo, hi, pln_low(p, pln_low(q, r)), pln_high(p, pln_high(q, r))) { continue }
+                let hit = pln_pierce(a, b, p, q, r, slide)
+                if hit.way != 0 { out.push(PlnCross { edge, tri: o, way: hit.way, share: hit.share, node: 0 }) }
+            }
+        }
+    }
+    out.sort_unstable_by { p, q =>
+        if p.edge != q.edge { p.edge.cmp(q.edge) } else if p.share < q.share { .Less } else if p.share > q.share { .Greater } else { p.tri.cmp(q.tri) }
+    }
+    out
+}
+
+/// A solid of more separate shells than this gets a box tree to cast its rays through.
+const PLN_RAYS: u64 = 4
+
+/// The winding number of every vertex of m inside `other`. One ray per separate shell; the crossings
+/// carry it along the edges. None if any edge disagrees, which would mean a bug, never a hard shape.
+priv fn pln_windings(m: PlnMesh, crossings: Vec<PlnCross>, other: PlnMesh, slide: f64) -> Option<Vec<i64>> {
+    let gain = Vec.filled<i64>(m.ends.len(), 0)
+    for c in crossings {
+        gain[c.edge] += c.way
+        gain[m.twin[c.edge]] -= c.way
+    }
+    let wind = Vec.filled<i64>(m.at.len(), 0)
+    let seen = Vec.filled<bool>(m.tag.len(), false)
+    let (lo, hi) = pln_grid_box(other)
+    // The triangles a ray may hit: all of them at first, then those the tree picks for each ray.
+    let hits: Vec<u64> = []
+    for t in 0..other.tag.len() { hits.push(t) }
+    let tree: Option<PlnTree> = .None
+    let rays: u64 = 0
+    let stack: Vec<u64> = []
+    let queue: Vec<u64> = []
+    for s in 0..m.tag.len() {
+        if seen[s] { continue }
+        let v = m.ends[3 * s]
+        let at = m.grid[v]
+        if !pln_apart(at, at, lo, hi) {
+            rays += 1
+            if rays == PLN_RAYS { tree = .Some(pln_tree(other.grid, other.ends, hits.clone())) }
+            if tree is .Some(boxes) { pln_find(boxes, at, v3(hi.x, at.y, at.z), mut stack, mut hits) }
+            wind[v] = pln_wind_at(at, other, hits, slide)
+        }
+        seen[s] = true
+        queue.clear()
+        // The queue holds half-edges whose start is settled, one per triangle.
+        queue.push(3 * s)
+        while queue.try_pop() is .Some(h) {
+            let g = pln_next(h)
+            let w = wind[m.ends[h]]
+            wind[m.ends[g]] = w + gain[h]
+            wind[m.ends[pln_next(g)]] = w + gain[h] + gain[g]
+            for e in [h, g, pln_next(g)] {
+                let o = m.twin[e]
+                if !seen[o / 3] {
+                    seen[o / 3] = true
+                    queue.push(o)
+                }
+            }
+        }
+    }
+    for h in 0..m.ends.len() {
+        if wind[m.ends[pln_next(h)]] != wind[m.ends[h]] + gain[h] { return .None }
+    }
+    .Some(wind)
+}
+
+priv fn pln_wind_at(at: V3, other: PlnMesh, hits: Vec<u64>, slide: f64) -> i64 {
+    let w: i64 = 0
+    for t in hits { w += pln_ray(at, other.grid[other.ends[3 * t]], other.grid[other.ends[3 * t + 1]], other.grid[other.ends[3 * t + 2]], slide) }
+    w
+}
+
+/// Where the edge a-b really meets the triangle p, q, r, in mm. `share` is where it met the nudged
+/// copy. The answer is the point of the edge nearest the triangle, so points that ought to coincide
+/// do, however shallow the angle and however far along the edge that is from `share`.
+priv fn pln_meet(a: V3, b: V3, p: V3, q: V3, r: V3, share: f64, slack: f64) -> V3 {
+    let run = b.sub(a)
+    let point = a.add(run.scale(pln_nearest(a, run, p, q, r, share, slack)))
+    // A face square to an axis stays exactly flat.
+    if p.x == q.x && q.x == r.x && (point.x - p.x).abs() <= slack { point.x = p.x }
+    if p.y == q.y && q.y == r.y && (point.y - p.y).abs() <= slack { point.y = p.y }
+    if p.z == q.z && q.z == r.z && (point.z - p.z).abs() <= slack { point.z = p.z }
+    point
+}
+
+/// How far along a + run it comes nearest to the triangle p, q, r. Where that is a matter of less
+/// than `slack`, the answer nearest to `share` wins.
+priv fn pln_nearest(a: V3, run: V3, p: V3, q: V3, r: V3, share: f64, slack: f64) -> f64 {
+    let best = share
+    let best_gap = std.f64.INFINITY
+    if pln_height(p, q, r) > slack {
+        let n = pln_fine_cross(q.sub(p), r.sub(p)).unit()
+        let above = n.dot(a.sub(p))
+        let fall = n.dot(run)
+        let cross = if fall != 0.0 { (0.0 - above / fall).max(0.0).min(1.0) } else { share }
+        for along in [cross, 0.0, 1.0] {
+            let at = a.add(run.scale(along))
+            let over = true
+            for side in [(p, q), (q, r), (r, p)] {
+                if n.cross(side.1.sub(side.0)).unit().dot(at.sub(side.0)) < 0.0 { over = false }
+            }
+            if !over { continue }
+            let gap = (above + fall * along).abs()
+            if along == cross && gap <= slack { return along }
+            if gap < best_gap {
+                best = along
+                best_gap = gap
+            }
+        }
+    }
+    for side in [(p, q), (q, r), (r, p)] {
+        let along = pln_beside(a, run, side.0, side.1.sub(side.0), share, slack)
+        let gap = pln_gap(a.add(run.scale(along)), side.0, side.1.sub(side.0))
+        if gap < best_gap - slack || (gap < best_gap + slack && (along - share).abs() < (best - share).abs()) {
+            best = along
+            best_gap = gap
+        }
+    }
+    best
+}
+
+/// How far along a + run it passes closest to the segment p + arm. Where they run side by side, to
+/// within half of `slack`, that is the part they share, and the answer nearest to `share` wins.
+priv fn pln_beside(a: V3, run: V3, p: V3, arm: V3, share: f64, slack: f64) -> f64 {
+    let rr = run.dot(run)
+    if rr == 0.0 { return share }
+    let gap = p.sub(a)
+    let across = pln_fine_cross(run, arm)
+    let size = across.dot(across)
+    if size <= 0.25 * slack * slack * arm.dot(arm) {
+        let from = gap.dot(run) / rr
+        let stop = gap.add(arm).dot(run) / rr
+        return share.max(from.min(stop)).min(from.max(stop)).max(0.0).min(1.0)
+    }
+    let place = (pln_fine_cross(gap, run).dot(across) / size).max(0.0).min(1.0)
+    (gap.add(arm.scale(place)).dot(run) / rr).max(0.0).min(1.0)
+}
+
+/// The distance from a point to the segment p + arm.
+priv fn pln_gap(at: V3, p: V3, arm: V3) -> f64 {
+    let size = arm.dot(arm)
+    let place = if size > 0.0 { (at.sub(p).dot(arm) / size).max(0.0).min(1.0) } else { 0.0 }
+    at.sub(p.add(arm.scale(place))).length()
+}
+
+/// One end of the line where a triangle of the first solid crosses one of the second.
+@derive(Copy)
+struct PlnTip { pair: u64, node: u64, start: bool }
+
+priv fn pln_carve(first: PlnNudged, one: PlnFlats, second: PlnMesh, two: PlnFlats, op: Op, near: Vec<u64>, facing: Vec<u64>, slack: f64) -> PlnCarved fails { Error } {
+    let m = first.mesh
+    let own = near.clone()
+    for t in first.whole..m.tag.len() { own.push(t) }
+    let through = pln_crossings(m, own, second, pln_tree(second.grid, second.ends, facing.clone()), 1.0)
+    let back = pln_crossings(second, facing, m, pln_tree(m.grid, m.ends, own.clone()), -1.0)
+    let .Some(wind) = pln_windings(m, through, second, 1.0) else { fail .Stuck("the first solid's inside and outside do not agree") }
+    let .Some(counter) = pln_windings(second, back, m, -1.0) else { fail .Stuck("the second solid's inside and outside do not agree") }
+
+    let whole = first.home.len()
+    let nodes: Vec<V3> = Vec.with_capacity(whole + second.at.len() + through.len() + back.len())
+    nodes.append_copy(m.at)
+    nodes.append_copy(second.at)
+    let tips: Vec<PlnTip> = Vec.with_capacity(2 * (through.len() + back.len()))
+    for i in 0..through.len() {
+        let c = through[i]
+        through[i].node = nodes.len()
+        let a = m.at[m.ends[c.edge]]
+        let b = m.at[m.ends[pln_next(c.edge)]]
+        let e = 3 * c.tri
+        let spot = pln_meet(a, b, second.at[second.ends[e]], second.at[second.ends[e + 1]], second.at[second.ends[e + 2]], c.share, slack)
+        tips.push(PlnTip { pair: ((c.edge / 3) << 32) | c.tri, node: nodes.len(), start: c.way > 0 })
+        tips.push(PlnTip { pair: ((m.twin[c.edge] / 3) << 32) | c.tri, node: nodes.len(), start: c.way < 0 })
+        nodes.push(spot)
+    }
+    for i in 0..back.len() {
+        let c = back[i]
+        back[i].node = nodes.len()
+        let a = second.at[second.ends[c.edge]]
+        let b = second.at[second.ends[pln_next(c.edge)]]
+        let e = 3 * c.tri
+        let spot = pln_meet(a, b, m.at[m.ends[e]], m.at[m.ends[e + 1]], m.at[m.ends[e + 2]], c.share, slack)
+        tips.push(PlnTip { pair: (c.tri << 32) | (c.edge / 3), node: nodes.len(), start: c.way < 0 })
+        tips.push(PlnTip { pair: (c.tri << 32) | (second.twin[c.edge] / 3), node: nodes.len(), start: c.way > 0 })
+        nodes.push(spot)
+    }
+
+    let rule = if op == .Common { PlnRule { base: 0, gain: 1 } } else { PlnRule { base: 1, gain: -1 } }
+    let rival = match op {
+        .Join => PlnRule { base: 1, gain: -1 }
+        .Cut => PlnRule { base: 0, gain: -1 }
+        .Common => PlnRule { base: 0, gain: 1 }
+    }
+    let shift = m.tag.len()
+    let patches = one.normal.len()
+    let out = PlnCarved { nodes, rims: [], kept: Vec.filled<i64>(shift + second.tag.len(), 0), cut: Vec.filled<bool>(shift + second.tag.len(), false) }
+    for c in through {
+        out.cut[c.edge / 3] = true
+        out.cut[m.twin[c.edge] / 3] = true
+        out.cut[shift + c.tri] = true
+    }
+    for c in back {
+        out.cut[shift + c.edge / 3] = true
+        out.cut[shift + second.twin[c.edge] / 3] = true
+        out.cut[c.tri] = true
+    }
+    for t in 0..out.cut.len() {
+        if out.cut[t] && (if t < shift { one.of[t] } else { two.of[t - shift] }) == PLN_NONE { fail .Stuck("a crossing lies outside the box where the solids meet") }
+    }
+    pln_outline(m, one, through, wind, rule, 0, 0, 0, mut out)
+    pln_outline(second, two, back, counter, rival, whole, shift, patches, mut out)
+
+    // The crossing lines. Seen from the first solid's triangle, the part outside the second lies to
+    // the left going from start to end; the second solid's triangle has the same line backwards.
+    tips.sort_unstable_by { p, q => if p.pair != q.pair { p.pair.cmp(q.pair) } else { p.node.cmp(q.node) } }
+    if tips.len() % 2 != 0 { fail .Stuck("a crossing line has only one end") }
+    for i in 0..tips.len() / 2 {
+        let p = tips[2 * i]
+        let q = tips[2 * i + 1]
+        if p.pair != q.pair || p.start == q.start { fail .Stuck("a crossing line does not have two ends") }
+        let forward = p.start != (op == .Common)
+        let from = if forward { p.node } else { q.node }
+        let stop = if forward { q.node } else { p.node }
+        out.rims.push(PlnRim { a: from, b: stop, patch: one.of[p.pair >> 32], side: PLN_NONE })
+        out.rims.push(PlnRim { a: stop, b: from, patch: patches + two.of[p.pair & 0xffff_ffff], side: PLN_NONE })
+    }
+    out
+}
+
+/// Records which uncut triangles of m survive, and the surviving stretches along the edges of the cut
+/// ones.
+priv fn pln_outline(m: PlnMesh, flats: PlnFlats, crossings: Vec<PlnCross>, wind: Vec<i64>, rule: PlnRule, node: u64, shift: u64, patch: u64, mut out: PlnCarved) {
+    let first: Map<u64, u64> = Map.new()
+    for i in 0..crossings.len() {
+        if i == 0 || crossings[i - 1].edge != crossings[i].edge { first.insert(crossings[i].edge, i) }
+    }
+    for t in 0..m.tag.len() {
+        if !out.cut[shift + t] {
+            out.kept[shift + t] = rule.base + rule.gain * wind[m.ends[3 * t]]
+            continue
+        }
+        for k in 0..3 {
+            let h = 3 * t + k
+            let edge = least(h, m.twin[h])
+            let at = node + m.ends[edge]
+            let stop = node + m.ends[pln_next(edge)]
+            let count = rule.base + rule.gain * wind[m.ends[edge]]
+            let i = first.lookup(edge) ?? crossings.len()
+            let side = if i == crossings.len() { 3 * shift + h } else { PLN_NONE }
+            while i < crossings.len() && crossings[i].edge == edge {
+                pln_push_rim(mut out.rims, at, crossings[i].node, count, h == edge, patch + flats.of[t], side)
+                count += rule.gain * crossings[i].way
+                at = crossings[i].node
+                i += 1
+            }
+            pln_push_rim(mut out.rims, at, stop, count, h == edge, patch + flats.of[t], side)
+        }
+    }
+}
+
+priv fn pln_push_rim(mut rims: Vec<PlnRim>, a: u64, b: u64, count: i64, along: bool, patch: u64, side: u64) {
+    let forward = along == (count > 0)
+    for _ in 0..count.unsigned_abs() { rims.push(PlnRim { a: if forward { a } else { b }, b: if forward { b } else { a }, patch, side }) }
+}

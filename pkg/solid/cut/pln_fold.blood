@@ -1,0 +1,429 @@
+/// Skins without thickness: where the surface of a result turns back at an edge and lies on itself.
+namespace bw.solid
+
+/// Two sides of the surface at most this many grid steps apart have nothing between them. The nudge of
+/// `pln_nudge` is that far, so nothing thinner can be told from nothing.
+const PLN_SKIN: f64 = 16.0
+
+/// Skins narrower than this many grid steps are part of an edge.
+const PLN_BROAD: f64 = 1024.0
+
+/// How the triangles on both sides of an edge a-b lie to each other, with p the third corner of the one
+/// at the edge that is asked about, and q that of the other.
+@derive(Copy)
+enum PlnFold {
+    /// They do not lie on each other.
+    Open
+    /// They do. Turning the edge over takes away what they have in common, and leaves the rest on the
+    /// face of the first triangle, or of the second.
+    Here
+    There
+    /// They do, but turning the edge over does not help: the side a-p crosses the side b-q at x, or b-p
+    /// crosses a-q.
+    Left { x: V3 }
+    Right { x: V3 }
+}
+
+/// Looks at the edge h: are its triangles back to back, with a stretch at least `broad` wide in common,
+/// and the far corner of the smaller one no more than `room` from the plane of the other? If `strict`,
+/// that must hold the other way round too: otherwise it may be the tip of a wedge, which is in order.
+priv fn pln_fold_at(ends: Vec<u64>, twin: Vec<u64>, nodes: Vec<V3>, h: u64, room: f64, broad: f64, strict: bool) -> PlnFold {
+    let g = twin[h]
+    let a = nodes[ends[h]]
+    let ab = nodes[ends[g]].sub(a)
+    let p = nodes[ends[pln_prev(h)]].sub(a)
+    let q = nodes[ends[pln_prev(g)]].sub(a)
+    let m = ab.cross(p)
+    let n = q.cross(ab)
+    if m.dot(n) >= 0.0 { return .Open }
+    let (dm, dn, long) = (m.length(), n.length(), ab.length())
+    if dm == 0.0 || dn == 0.0 { return .Open }
+    // Seen from above, with the edge as base line: what both cover is a triangle on the same base.
+    // These are the slopes of its sides, away from upright.
+    let (ap, aq) = (ab.dot(p) / dm, ab.dot(q) / dn)
+    let (bp, bq) = (ab.dot(ab.sub(p)) / dm, ab.dot(ab.sub(q)) / dn)
+    let left = ap.max(aq)
+    let right = bp.max(bq)
+    let high = long / (left + right)
+    let (p_far, q_far) = (p.dot(n).abs() > room * dn, q.dot(m).abs() > room * dm)
+    if (if dm > dn { q_far } else { p_far }) || (strict && (p_far || q_far)) { return .Open }
+    let round = long + high * ((1.0 + left * left).sqrt() + (1.0 + right * right).sqrt())
+    if high * long < broad * round { return .Open }
+    if q.cross(p).length() + ab.sub(q).cross(p.sub(q)).length() < (dm + dn) * 0.999999999 { return if dm > dn { .Here } else { .There } }
+    // As parts of the heights of p and q.
+    let (up, uq) = (high * long / dm, high * long / dn)
+    if ap > aq {
+        .Left { x: a.add(p.scale(up).add(ab.add(q.sub(ab).scale(uq))).scale(0.5)) }
+    } else {
+        .Right { x: a.add(q.scale(uq).add(ab.add(p.sub(ab).scale(up))).scale(0.5)) }
+    }
+}
+
+/// Turns the edge h over: from triangles a-b-m and b-a-c to a-c-m and b-m-c.
+priv fn pln_turn_over(mut ends: Vec<u64>, mut twin: Vec<u64>, h: u64) {
+    let g = twin[h]
+    let m = ends[pln_prev(h)]
+    let c = ends[pln_prev(g)]
+    let beyond = twin[pln_next(g)]
+    let behind = twin[pln_next(h)]
+    ends[pln_next(h)] = c
+    ends[pln_next(g)] = m
+    pln_link(mut twin, h, beyond)
+    pln_link(mut twin, g, behind)
+    pln_link(mut twin, pln_next(h), pln_next(g))
+}
+
+/// Takes out what the triangles a-b-p and b-a-q at the edge h have in common, where the side a-p
+/// crosses b-q at the node x: that leaves x-b-p and x-a-q. The triangles beyond those two sides are
+/// split at x.
+priv fn pln_part_left(mut ends: Vec<u64>, mut twin: Vec<u64>, mut face: Vec<u64>, h: u64, x: u64) {
+    let g = twin[h]
+    for (i, other) in [(h, g), (g, h)] {
+        // From s-p-r to x-p-r and s-x-r, where s is a or b.
+        let u = twin[pln_prev(i)]
+        let k = ends.len()
+        let (s, r, tag) = (ends[u], ends[pln_prev(u)], face[u / 3])
+        for v in [s, x, r] { ends.push(v) }
+        for _ in 0..3 { twin.push(PLN_NONE) }
+        face.push(tag)
+        let beyond = twin[pln_prev(u)]
+        pln_link(mut twin, k + 2, beyond)
+        pln_link(mut twin, k + 1, pln_prev(u))
+        pln_link(mut twin, k, other)
+        ends[u] = x
+    }
+    ends[h] = x
+    ends[g] = x
+}
+
+/// The same where the side b-p crosses a-q: that leaves a-x-p and b-x-q.
+priv fn pln_part_right(mut ends: Vec<u64>, mut twin: Vec<u64>, mut face: Vec<u64>, h: u64, x: u64) {
+    let g = twin[h]
+    for (i, other) in [(h, g), (g, h)] {
+        // From p-s-r to p-x-r and x-s-r, where s is b or a.
+        let u = twin[pln_next(i)]
+        let k = ends.len()
+        let (s, r, tag) = (ends[pln_next(u)], ends[pln_prev(u)], face[u / 3])
+        for v in [x, s, r] { ends.push(v) }
+        for _ in 0..3 { twin.push(PLN_NONE) }
+        face.push(tag)
+        let beyond = twin[pln_next(u)]
+        pln_link(mut twin, k + 1, beyond)
+        pln_link(mut twin, k + 2, pln_next(u))
+        pln_link(mut twin, k, other)
+        ends[pln_next(u)] = x
+    }
+    ends[pln_next(h)] = x
+    ends[pln_next(g)] = x
+}
+
+/// Pairs of triangles that share an edge and lie on each other there.
+priv fn pln_folds(ends: Vec<u64>, twin: Vec<u64>, nodes: Vec<V3>, room: f64, broad: f64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for h in 0..twin.len() {
+        if h < twin[h] && !(pln_fold_at(ends, twin, nodes, h, room, broad, false) is .Open) { out.push((h / 3, twin[h] / 3)) }
+    }
+    out
+}
+
+/// Takes out whole the skins that the triangles in `pairs` are on: both sides, as far as each goes in
+/// one plane and on one face. What is left of their two outlines together is filled again, so where the
+/// sides lie on each other nothing remains. Leaves skins whose outlines cross. Changes `ends` and `face`
+/// but not `twin`. True when anything changed.
+priv fn pln_lift(mut ends: Vec<u64>, twin: Vec<u64>, mut face: Vec<u64>, nodes: Vec<V3>, frame: PlnFrame, pairs: Vec<(u64, u64)>, room: f64) -> bool fails { Error } {
+    if pairs.is_empty() { return false }
+    // Zero for triangles not looked at yet.
+    let seen = Vec.filled<u64>(face.len(), 0)
+    let gone = Vec.filled<bool>(face.len(), false)
+    let fresh: Vec<PlnPiece> = []
+    let any = false
+    for (h, g) in pairs {
+        if seen[h] > 0 || seen[g] > 0 { continue }
+        let (one, two) = (pln_normal_at(ends, nodes, h), pln_normal_at(ends, nodes, g))
+        let up = if one.dot(one) > two.dot(two) { one.unit() } else { two.unit().scale(-1.0) }
+        let spots = pln_sheet(ends, twin, face, nodes, h, up, room, 1, mut seen)
+        for t in pln_sheet(ends, twin, face, nodes, g, up.scale(-1.0), room, 2, mut seen) { spots.push(t) }
+        let left: Vec<PlnPiece> = []
+        if !pln_refit(ends, nodes, frame, spots, up, face[h], face[g], mut left)? { continue }
+        any = true
+        for t in spots { gone[t] = true }
+        for q in left { fresh.push(q) }
+    }
+    if !any { return false }
+    pln_drop(mut ends, mut face, gone)
+    for q in fresh {
+        for v in [q.a, q.b, q.c] { ends.push(v) }
+        face.push(q.tag)
+    }
+    true
+}
+
+priv fn pln_normal_at(ends: Vec<u64>, nodes: Vec<V3>, t: u64) -> V3 {
+    let a = nodes[ends[3 * t]]
+    nodes[ends[3 * t + 1]].sub(a).cross(nodes[ends[3 * t + 2]].sub(a))
+}
+
+/// The triangles around `from` that are on the same face and look along `up`, with every corner within
+/// `room` of the plane there. Marks them in `seen`.
+priv fn pln_sheet(ends: Vec<u64>, twin: Vec<u64>, face: Vec<u64>, nodes: Vec<V3>, from: u64, up: V3, room: f64, mark: u64, mut seen: Vec<u64>) -> Vec<u64> {
+    let base = nodes[ends[3 * from]]
+    let out: Vec<u64> = [from]
+    seen[from] = mark
+    let next: u64 = 0
+    while next < out.len() {
+        let t = out[next]
+        next += 1
+        for h in 3 * t..3 * t + 3 {
+            let u = twin[h] / 3
+            let far = nodes[ends[pln_prev(twin[h])]].sub(base).dot(up).abs()
+            if seen[u] > 0 || face[u] != face[from] || far > room || pln_normal_at(ends, nodes, u).dot(up) < 0.0 { continue }
+            seen[u] = mark
+            out.push(u)
+        }
+    }
+    out
+}
+
+/// Fills the outline of the triangles `spots` again. Those that then look along `up` are on the face
+/// `over`, the others on `under`. False when the outline crosses itself, or nothing is gained.
+priv fn pln_refit(ends: Vec<u64>, nodes: Vec<V3>, frame: PlnFrame, spots: Vec<u64>, up: V3, over: u64, under: u64, mut out: Vec<PlnPiece>) -> bool fails { Error } {
+    let sides: Vec<(u64, u64, i64)> = []
+    let before: f64 = 0.0
+    for t in spots {
+        before += pln_normal_at(ends, nodes, t).length()
+        for h in 3 * t..3 * t + 3 {
+            let (a, b) = (ends[h], ends[pln_next(h)])
+            sides.push(if a < b { (a, b, 1) } else { (b, a, -1) })
+        }
+    }
+    sides.sort_unstable_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 != y.1 { x.1.cmp(y.1) } else { x.2.cmp(y.2) } }
+    let lines: Vec<PlnLine> = []
+    for s in sides {
+        if lines.len() > 0 && lines[lines.len() - 1].a == s.0 && lines[lines.len() - 1].b == s.1 {
+            lines[lines.len() - 1].count += s.2
+        } else {
+            lines.push(PlnLine { a: s.0, b: s.1, count: s.2 })
+        }
+    }
+    lines.retain({ l => l.count != 0 })
+    // Both sides had the same outline.
+    if lines.is_empty() { return true }
+    let used: Vec<u64> = []
+    for l in lines {
+        used.push(l.a)
+        used.push(l.b)
+    }
+    used.sort_u64()
+    used.dedup()
+    let w = pln_new_web()
+    let (ax, ay, az) = (up.x.abs(), up.y.abs(), up.z.abs())
+    let toward = if az >= ax && az >= ay { up.z } else if ax >= ay { up.x } else { up.y }
+    for v in used {
+        let g = pln_to_grid(frame, nodes[v])
+        w.x.push(if az >= ax && az >= ay { g.x } else if ax >= ay { g.y } else { g.z })
+        w.y.push(if az >= ax && az >= ay { g.y } else if ax >= ay { g.z } else { g.x })
+    }
+    for i in 0..lines.len() { lines[i] = PlnLine { a: pln_rank(used, lines[i].a), b: pln_rank(used, lines[i].b), count: lines[i].count } }
+    let tris: Vec<Tri> = []
+    let flaws: Vec<PlnFlaw> = []
+    pln_fill(mut w, lines, 0, 0.0, mut tris, mut flaws)?
+    if !flaws.is_empty() { return false }
+    let after: f64 = 0.0
+    for t in tris {
+        let (a, b, c) = (used[t.a], used[t.b], used[t.c])
+        after += nodes[b].sub(nodes[a]).cross(nodes[c].sub(nodes[a])).length()
+        out.push(PlnPiece { a, b, c, tag: if (pln_turn(w, t.a, t.b, t.c) > 0.0) == (toward > 0.0) { over } else { under } })
+    }
+    after < before * 0.999999999
+}
+
+/// Drops the triangles in `gone`.
+priv fn pln_drop(mut ends: Vec<u64>, mut face: Vec<u64>, gone: Vec<bool>) {
+    let n: u64 = 0
+    for t in 0..face.len() {
+        if gone[t] { continue }
+        for k in 0..3 { ends[3 * n + k] = ends[3 * t + k] }
+        face[n] = face[t]
+        n += 1
+    }
+    ends.truncate(3 * n)
+    face.truncate(n)
+}
+
+/// Closes skins from their edges inwards, as one closes a zip. The surface gets smaller each time. Adds
+/// points until there are `full`. Changes `ends`, `twin` and `face`, but drops triangles without
+/// mending `twin`: when it returns true, `twin` has to be made anew.
+priv fn pln_unfold(mut ends: Vec<u64>, mut twin: Vec<u64>, mut face: Vec<u64>, mut nodes: Vec<V3>, room: f64, broad: f64, full: u64) -> bool {
+    let work: Vec<u64> = []
+    for h in 0..ends.len() {
+        if h < twin[h] && !(pln_fold_at(ends, twin, nodes, h, room, broad, true) is .Open) { work.push(h) }
+    }
+    if work.is_empty() { return false }
+    let gone = Vec.filled<bool>(face.len(), false)
+    let changes: u64 = 0
+    let limit = 8 * face.len() + 1024
+    while work.try_pop() is .Some(h) {
+        if changes == limit { break }
+        let g = twin[h]
+        if gone[h / 3] { continue }
+        if ends[pln_prev(h)] == ends[pln_prev(g)] {
+            // The two cancel. What was around them links up.
+            gone[h / 3] = true
+            gone[g / 3] = true
+            changes += 1
+            for (i, j) in [(pln_next(h), pln_prev(g)), (pln_prev(h), pln_next(g))] {
+                if twin[i] == j { continue }
+                let (x, y) = (twin[i], twin[j])
+                pln_link(mut twin, x, y)
+                work.push(x)
+            }
+            continue
+        }
+        let same = PLN_NONE
+        match pln_fold_at(ends, twin, nodes, h, room, broad, true) {
+            .Open => { continue }
+            .Here => { same = face[h / 3] }
+            .There => { same = face[g / 3] }
+            .Left(x) => {
+                if nodes.len() >= full { continue }
+                nodes.push(x)
+                pln_part_left(mut ends, mut twin, mut face, h, nodes.len() - 1)
+                gone.push(false)
+                gone.push(false)
+            }
+            .Right(x) => {
+                if nodes.len() >= full { continue }
+                nodes.push(x)
+                pln_part_right(mut ends, mut twin, mut face, h, nodes.len() - 1)
+                gone.push(false)
+                gone.push(false)
+            }
+        }
+        if same != PLN_NONE {
+            pln_turn_over(mut ends, mut twin, h)
+            face[h / 3] = same
+            face[g / 3] = same
+        }
+        changes += 1
+        for i in [h, pln_next(h), pln_prev(h), g, pln_next(g), pln_prev(g)] { work.push(i) }
+    }
+    if changes == 0 { return false }
+    pln_drop(mut ends, mut face, gone)
+    true
+}
+
+/// True when a skin is left.
+priv fn pln_folded(ends: Vec<u64>, twin: Vec<u64>, nodes: Vec<V3>, room: f64, broad: f64) -> bool {
+    for h in 0..ends.len() {
+        if h < twin[h] && !(pln_fold_at(ends, twin, nodes, h, room, broad, true) is .Open) { return true }
+    }
+    false
+}
+
+/// Cuts off the part of a flat outline that is beyond the plane through `at`, seen along `out`.
+priv fn pln_trim(mut shape: Vec<V3>, at: V3, out: V3) {
+    let old = std.mem.take(mut shape)
+    for i in 0..old.len() {
+        let (p, q) = (old[i], old[(i + 1) % old.len()])
+        let (x, y) = (p.sub(at).dot(out), q.sub(at).dot(out))
+        if x <= 0.0 { shape.push(p) }
+        if (x < 0.0 && y > 0.0) || (x > 0.0 && y < 0.0) { shape.push(p.add(q.sub(p).scale(x / (x - y)))) }
+    }
+}
+
+/// How wide the area is that the triangles t and u have in common, or zero unless they are back to
+/// back and each has all its corners within `room` of the other's plane.
+priv fn pln_common(ends: Vec<u64>, nodes: Vec<V3>, t: u64, u: u64, room: f64) -> f64 {
+    let (m, n) = (pln_normal_at(ends, nodes, t), pln_normal_at(ends, nodes, u))
+    if m.dot(n) >= 0.0 { return 0.0 }
+    let (one, two) = (room * m.length(), room * n.length())
+    let (a, b) = (nodes[ends[3 * t]], nodes[ends[3 * u]])
+    let shape: Vec<V3> = []
+    for k in 0..3 {
+        let (p, q) = (nodes[ends[3 * t + k]], nodes[ends[3 * u + k]])
+        if !(p.sub(b).dot(n).abs() <= two && q.sub(a).dot(m).abs() <= one) { return 0.0 }
+        shape.push(p)
+    }
+    for h in 3 * u..3 * u + 3 {
+        let at = nodes[ends[h]]
+        pln_trim(mut shape, at, nodes[ends[pln_next(h)]].sub(at).cross(n))
+        if shape.len() < 3 { return 0.0 }
+    }
+    let double = v3(0.0, 0.0, 0.0)
+    let long: f64 = 0.0
+    for i in 0..shape.len() {
+        double = double.add(shape[i].sub(shape[0]).cross(shape[(i + 1) % shape.len()].sub(shape[0])))
+        for p in shape { long = long.max(shape[i].sub(p).length()) }
+    }
+    if long == 0.0 { 0.0 } else { double.length() / long / 2.0 }
+}
+
+/// For each box of a tree, the smallest box around the middles of the triangles in it.
+priv fn pln_middles(tree: PlnTree, ends: Vec<u64>, nodes: Vec<V3>) -> (Vec<V3>, Vec<V3>) {
+    let los = Vec.filled<V3>(2 * tree.leaves, v3(1e30, 1e30, 1e30))
+    let his = Vec.filled<V3>(2 * tree.leaves, v3(-1e30, -1e30, -1e30))
+    for i in 0..tree.items.len() {
+        let t = tree.items[i]
+        let mid = nodes[ends[3 * t]].add(nodes[ends[3 * t + 1]]).add(nodes[ends[3 * t + 2]]).scale(1.0 / 3.0)
+        let leaf = tree.leaves + i / PLN_LEAF
+        los[leaf] = pln_low(los[leaf], mid)
+        his[leaf] = pln_high(his[leaf], mid)
+    }
+    for i in 1..tree.leaves {
+        let node = tree.leaves - i
+        los[node] = pln_low(los[2 * node], los[2 * node + 1])
+        his[node] = pln_high(his[2 * node], his[2 * node + 1])
+    }
+    (los, his)
+}
+
+/// Pairs of triangles anywhere that lie on each other back to back, with at most `room` between them on
+/// an area at least `broad` wide: where a small box stands on a large one, say, so that the two sides
+/// nowhere share an edge. Looks only at triangles that reach into the box lo..hi.
+priv fn pln_walls(ends: Vec<u64>, nodes: Vec<V3>, lo: V3, hi: V3, room: f64, broad: f64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    // By the axis they look along most, and which way. A triangle between two axes is in both groups.
+    let groups: [Vec<u64>; 6] = [[], [], [], [], [], []]
+    for t in 0..ends.len() / 3 {
+        let (a, b, c) = (nodes[ends[3 * t]], nodes[ends[3 * t + 1]], nodes[ends[3 * t + 2]])
+        if pln_apart(lo, hi, pln_low(a, pln_low(b, c)), pln_high(a, pln_high(b, c))) { continue }
+        let n = b.sub(a).cross(c.sub(a))
+        let main = n.x.abs().max(n.y.abs()).max(n.z.abs()) * 0.9
+        let ways = [n.x, n.y, n.z]
+        for k in 0..3u64 {
+            if ways[k] > 0.0 && ways[k] >= main { groups[2 * k].push(t) } else if ways[k] < 0.0 && 0.0 - ways[k] >= main { groups[2 * k + 1].push(t) }
+        }
+    }
+    let stack: Vec<u64> = []
+    for k in 0..3u64 {
+        if groups[2 * k].is_empty() || groups[2 * k + 1].is_empty() { continue }
+        let tree = pln_tree(nodes, ends, groups[2 * k + 1].clone())
+        let (mid_lo, mid_hi) = pln_middles(tree, ends, nodes)
+        for t in groups[2 * k] {
+            let a = nodes[ends[3 * t]]
+            let n = pln_normal_at(ends, nodes, t).unit()
+            let side = v3(n.x.abs(), n.y.abs(), n.z.abs())
+            let from = pln_low(a, pln_low(nodes[ends[3 * t + 1]], nodes[ends[3 * t + 2]])).sub(v3(room, room, room))
+            let to = pln_high(a, pln_high(nodes[ends[3 * t + 1]], nodes[ends[3 * t + 2]])).add(v3(room, room, room))
+            stack.clear()
+            stack.push(1)
+            while stack.try_pop() is .Some(node) {
+                if pln_apart(from, to, tree.lo[node], tree.hi[node]) { continue }
+                // The middle of a triangle that lies on this one is in its plane. At the tip of a cone every
+                // box is near and in every plane, but the middles are not.
+                let (low, high) = (mid_lo[node], mid_hi[node])
+                if low.add(high).scale(0.5).sub(a).dot(n).abs() > high.sub(low).scale(0.5).dot(side) + 2.0 * room { continue }
+                if node < tree.leaves {
+                    stack.push(2 * node + 1)
+                    stack.push(2 * node)
+                    continue
+                }
+                let first = (node - tree.leaves) * PLN_LEAF
+                for i in first..least(first + PLN_LEAF, tree.items.len()) {
+                    if pln_common(ends, nodes, t, tree.items[i], room) >= broad { out.push((t, tree.items[i])) }
+                }
+            }
+        }
+    }
+    out
+}

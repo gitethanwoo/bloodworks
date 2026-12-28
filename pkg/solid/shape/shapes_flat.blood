@@ -1,0 +1,476 @@
+/// Flat geometry for the shapes: exact side tests, checks on outlines, and filling them with triangles. Flat points are
+/// `V3` with z = 0.
+namespace bw.solid
+
+priv fn shapes_flat(p: (f64, f64)) -> V3 { v3(p.0, p.1, 0.0) }
+
+/// Exact for an axis, unlike `V3.unit`, which multiplies by a rounded 1 / length.
+priv fn shapes_unit(a: V3) -> V3 {
+    let n = a.length()
+    v3(a.x / n, a.y / n, a.z / n)
+}
+priv fn shapes_left(a: V3) -> V3 { v3(0.0 - a.y, a.x, 0.0) }
+priv fn shapes_cross(a: V3, b: V3) -> f64 { a.x * b.y - a.y * b.x }
+
+/// The direction at `angle` radians, exact at quarter turns.
+priv fn shapes_dir(angle: f64) -> V3 {
+    let (s, c) = angle.sin_cos()
+    if s.abs() < 1e-13 { return v3(c.signum(), 0.0, 0.0) }
+    if c.abs() < 1e-13 { return v3(0.0, s.signum(), 0.0) }
+    v3(c, s, 0.0)
+}
+
+/// The angle in radians, from 0 up to a full turn.
+priv fn shapes_radians(degrees: f64) -> f64 { degrees.rem_euclid(360.0) * (std.f64.PI / 180.0) }
+
+priv fn shapes_to_segment(p: V3, a: V3, b: V3) -> f64 {
+    let d = b.sub(a)
+    let t = (p.sub(a).dot(d) / d.dot(d)).clamp(0.0, 1.0)
+    p.sub(a.add(d.scale(t))).length()
+}
+
+/// Which side of the line from a to b the point c is on: more than 0 on the left, 0 exactly on it. The sign is exact.
+priv fn shapes_turn(a: V3, b: V3, c: V3) -> f64 {
+    let left = (a.x - c.x) * (b.y - c.y)
+    let right = (a.y - c.y) * (b.x - c.x)
+    let det = left - right
+    if det.abs() > 3.4e-16 * (left.abs() + right.abs()) { return det }
+    // Too close to call in one step: add the six products without rounding.
+    let sum: Vec<f64> = []
+    for (p, q) in [(a.x, b.y), (0.0 - a.y, b.x), (b.x, c.y), (0.0 - b.y, c.x), (c.x, a.y), (0.0 - c.y, a.x)] {
+        let high = p * q
+        sum = shapes_grow(shapes_grow(sum, std.f64.fma(p, q, 0.0 - high)), high)
+    }
+    if sum.is_empty() { 0.0 } else { sum[sum.len() - 1] }
+}
+
+/// Adds `x` to a sum kept as separate parts, smallest first, so that nothing is rounded away.
+priv fn shapes_grow(sum: Vec<f64>, x: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let carry = x
+    for part in sum {
+        let total = carry + part
+        let back = total - carry
+        let lost = (carry - (total - back)) + (part - back)
+        if lost != 0.0 { out.push(lost) }
+        carry = total
+    }
+    if carry != 0.0 { out.push(carry) }
+    out
+}
+
+priv fn shapes_opposed(x: f64, y: f64) -> bool { (x > 0.0 && y < 0.0) || (x < 0.0 && y > 0.0) }
+priv fn shapes_order(x: f64, y: f64) -> std.Ordering { if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+
+/// Whether two flat segments cross or come so close that they touch.
+priv fn shapes_segments_touch(a: V3, b: V3, c: V3, d: V3) -> bool {
+    if shapes_opposed(shapes_turn(a, b, c), shapes_turn(a, b, d)) && shapes_opposed(shapes_turn(c, d, a), shapes_turn(c, d, b)) { return true }
+    shapes_to_segment(a, c, d) < SHAPES_TINY || shapes_to_segment(b, c, d) < SHAPES_TINY
+        || shapes_to_segment(c, a, b) < SHAPES_TINY || shapes_to_segment(d, a, b) < SHAPES_TINY
+}
+
+/// Where two flat segments that touch meet.
+priv fn shapes_meeting(a: V3, b: V3, c: V3, d: V3) -> V3 {
+    let t = shapes_cross(c.sub(a), d.sub(c)) / shapes_cross(b.sub(a), d.sub(c))
+    if t >= 0.0 && t <= 1.0 { return a.add(b.sub(a).scale(t)) }
+    // They do not cross, so an end of one lies on the other.
+    let best = a
+    let near = shapes_to_segment(a, c, d)
+    for (p, far) in [(b, shapes_to_segment(b, c, d)), (c, shapes_to_segment(c, a, b)), (d, shapes_to_segment(d, a, b))] {
+        if far < near {
+            best = p
+            near = far
+        }
+    }
+    best
+}
+
+priv fn shapes_area(pts: Vec<V3>, loop_: Vec<u64>) -> f64 {
+    let twice: f64 = 0.0
+    let o = pts[loop_[0]]
+    for i in 1..loop_.len() { twice += shapes_cross(pts[loop_[i]].sub(o), pts[loop_[(i + 1) % loop_.len()]].sub(o)) }
+    twice * 0.5
+}
+
+/// Whether the point lies inside a loop that does not touch it.
+priv fn shapes_inside(pts: Vec<V3>, loop_: Vec<u64>, p: V3) -> bool {
+    let inside = false
+    for i in 0..loop_.len() {
+        let a = pts[loop_[i]]
+        let b = pts[loop_[(i + 1) % loop_.len()]]
+        if (a.y > p.y) != (b.y > p.y) {
+            let t = shapes_turn(a, b, p)
+            if (t > 0.0) == (b.y > a.y) { inside = !inside }
+        }
+    }
+    inside
+}
+
+/// Refuses loops that cross, touch or double back, and holes that are not inside the first loop. The first loop must run
+/// counter-clockwise and the holes clockwise.
+priv fn shapes_check_loops(what: str, pts: Vec<V3>, loops: Vec<Vec<u64>>) fails { Error } {
+    // Every segment with its loop, sorted by where it starts across the page.
+    let from: Vec<u64> = []
+    let to: Vec<u64> = []
+    let home: Vec<u64> = []
+    for k in 0..loops.len() {
+        let l = loops[k].clone()
+        if l.len() < 3 { fail shapes_bad("$what: an outline needs at least 3 corners") }
+        for i in 0..l.len() {
+            let a = l[(i + l.len() - 1) % l.len()]
+            let b = l[i]
+            let c = l[(i + 1) % l.len()]
+            if shapes_to_segment(pts[c], pts[a], pts[b]) < SHAPES_TINY || shapes_to_segment(pts[a], pts[b], pts[c]) < SHAPES_TINY {
+                fail shapes_bad("$what: the outline doubles back on itself at ${shapes_spot(pts[b])}")
+            }
+            from.push(b)
+            to.push(c)
+            home.push(k)
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..from.len() { order.push(i) }
+    let low = [pts[from[i]].x.min(pts[to[i]].x) for i in order]
+    order.sort_by { a, b => shapes_order(low[a], low[b]) }
+    for i in 0..order.len() {
+        let e = order[i]
+        let a = pts[from[e]]
+        let b = pts[to[e]]
+        let right = a.x.max(b.x) + SHAPES_TINY
+        for j in i + 1..order.len() {
+            let f = order[j]
+            if low[f] > right { break }
+            if from[f] == to[e] || from[e] == to[f] { continue }
+            let c = pts[from[f]]
+            let d = pts[to[f]]
+            if a.y.max(b.y) + SHAPES_TINY < c.y.min(d.y) || c.y.max(d.y) + SHAPES_TINY < a.y.min(b.y) { continue }
+            if shapes_segments_touch(a, b, c, d) {
+                let near = shapes_spot(shapes_meeting(a, b, c, d))
+                if home[e] == home[f] { fail shapes_bad("$what: ${shapes_loop_name(home[e])} crosses or touches itself near $near") }
+                fail shapes_bad("$what: ${shapes_loop_name(home[e])} crosses or touches ${shapes_loop_name(home[f])} near $near")
+            }
+        }
+    }
+    for k in 0..loops.len() {
+        // It ran the right way round when it was drawn, so its two sides have changed places.
+        if (shapes_area(pts, loops[k]) > 0.0) != (k == 0) {
+            fail shapes_bad("$what: ${shapes_loop_name(k)} crosses or touches itself near ${shapes_spot(pts[loops[k][0]])}")
+        }
+    }
+    for k in 1..loops.len() {
+        let p = pts[loops[k][0]]
+        if !shapes_inside(pts, loops[0], p) { fail shapes_bad("$what: hole $k near ${shapes_spot(p)} is outside the outline") }
+        for m in 1..loops.len() {
+            if m != k && shapes_inside(pts, loops[m], p) { fail shapes_bad("$what: hole $k near ${shapes_spot(p)} is inside hole $m") }
+        }
+    }
+}
+
+priv fn shapes_loop_name(k: u64) -> str { if k == 0 { "the outline" } else { "hole $k" } }
+
+// ------------------------------------------------------------------------------------------------------------- filling
+
+/// A flat net of triangles that keeps its triangles well shaped. Triangle t has the corners `tv[3t..3t+3]`; `tn[3t+k]`
+/// is the triangle across the edge from corner k to the next, if any, and `held[3t+k]` says that this edge must stay.
+priv struct ShapesNet {
+    pts: Vec<V3>
+    tv: Vec<u64>
+    tn: Vec<Option<u64>>
+    held: Vec<bool>
+    home: Vec<u64>
+}
+
+/// Fills the area inside `loops` (the first counter-clockwise, holes clockwise) with counter-clockwise triangles.
+/// The loops must have passed `shapes_check_loops`.
+priv fn shapes_fill(pts: Vec<V3>, loops: Vec<Vec<u64>>) -> Vec<Tri> fails { Error } {
+    // Work on the used points only, inside one large triangle.
+    let used: Vec<u64> = []
+    for l in loops {
+        for i in l { used.push(i) }
+    }
+    let lo = pts[used[0]]
+    let hi = lo
+    for i in used {
+        lo = v3(lo.x.min(pts[i].x), lo.y.min(pts[i].y), 0.0)
+        hi = v3(hi.x.max(pts[i].x), hi.y.max(pts[i].y), 0.0)
+    }
+    let mid = lo.add(hi).scale(0.5)
+    let far = hi.sub(lo).length() * 20.0
+    let net = ShapesNet {
+        pts: [v3(mid.x - far, mid.y - far, 0.0), v3(mid.x + far, mid.y - far, 0.0), v3(mid.x, mid.y + far, 0.0)],
+        tv: [0, 1, 2], tn: [.None, .None, .None], held: [false, false, false], home: [0, 0, 0],
+    }
+    for i in used {
+        if !net.insert(v3(pts[i].x, pts[i].y, 0.0)) { fail Error.Stuck { message: "two corners meet at ${shapes_spot(pts[i])}" } }
+    }
+    let start: u64 = 3
+    for l in loops {
+        for i in 0..l.len() {
+            if !net.hold(start + i, start + (i + 1) % l.len()) {
+                fail Error.Stuck { message: "could not fill the outline near ${shapes_spot(pts[l[i]])}" }
+            }
+        }
+        start += l.len()
+    }
+    net.relax()
+    let out: Vec<Tri> = []
+    let inside = net.inside()
+    for t in 0..inside.len() {
+        if !inside[t] { continue }
+        let (a, b, c) = (net.tv[3 * t], net.tv[3 * t + 1], net.tv[3 * t + 2])
+        // Triangles that all face the same way and leave only the loops open cover every spot inside exactly once.
+        if a < 3 || b < 3 || c < 3 || !(net.turn(a, b, c) > 0.0) {
+            fail Error.Stuck { message: "could not fill the outline near ${shapes_spot(net.pts[most(a, most(b, c))])}" }
+        }
+        out.push(Tri { a: used[a - 3], b: used[b - 3], c: used[c - 3] })
+    }
+    out
+}
+
+priv fn ShapesNet.turn(n: ShapesNet, a: u64, b: u64, c: u64) -> f64 { shapes_turn(n.pts[a], n.pts[b], n.pts[c]) }
+
+/// Which corner (0, 1, 2) of triangle `t` is point `p`. It must be one of them.
+priv fn ShapesNet.corner(n: ShapesNet, t: u64, p: u64) -> u64 {
+    if n.tv[3 * t] == p { 0 } else if n.tv[3 * t + 1] == p { 1 } else { 2 }
+}
+
+/// The triangle that holds the point, walking from the newest one.
+priv fn ShapesNet.find(n: ShapesNet, p: V3) -> u64 {
+    let count = n.tv.len() / 3
+    let t = count - 1
+    for _ in 0..4 * count + 16 {
+        let next: Option<u64> = .None
+        for k in 0..3 {
+            if shapes_turn(n.pts[n.tv[3 * t + k]], n.pts[n.tv[3 * t + (k + 1) % 3]], p) < 0.0 {
+                next = n.tn[3 * t + k]
+                break
+            }
+        }
+        let .Some(on) = next else { return t }
+        t = on
+    }
+    t
+}
+
+/// Adds a point and restores the good shape of the triangles around it. False when the point is already there.
+priv fn ShapesNet.insert(mut n: ShapesNet, at: V3) -> bool {
+    let t = n.find(at)
+    let p = n.pts.len()
+    for k in 0..3 {
+        if n.pts[n.tv[3 * t + k]].sub(at).length() == 0.0 { return false }
+    }
+    n.pts.push(at)
+    n.home.push(t)
+    let a = n.tv[3 * t]
+    let b = n.tv[3 * t + 1]
+    let c = n.tv[3 * t + 2]
+    let past_bc = n.tn[3 * t + 1]
+    let past_ca = n.tn[3 * t + 2]
+    let u = n.tv.len() / 3
+    let w = u + 1
+    // t becomes (a, b, p); u is (b, c, p); w is (c, a, p).
+    n.tv[3 * t + 2] = p
+    n.tn[3 * t + 1] = .Some(u)
+    n.tn[3 * t + 2] = .Some(w)
+    for x in [b, c, p, c, a, p] { n.tv.push(x) }
+    let around: Vec<Option<u64>> = [past_bc, .Some(w), .Some(t), past_ca, .Some(t), .Some(u)]
+    for x in around { n.tn.push(x) }
+    for _ in 0..6 { n.held.push(false) }
+    n.point_back(past_bc, t, u)
+    n.point_back(past_ca, t, w)
+    n.home[a] = t
+    n.home[b] = t
+    n.home[c] = u
+    let look: Vec<u64> = [t, u, w]
+    while look.try_pop() is .Some(x) {
+        let .Some(past) = n.tn[3 * x] else { continue }
+        if n.flips(x, 0) {
+            look.push(past)
+            n.swap(x, 0)
+            look.push(x)
+        }
+    }
+    true
+}
+
+/// Tells the triangle `past`, if there is one, that its neighbour `was` is now `is_now`.
+priv fn ShapesNet.point_back(mut n: ShapesNet, past: Option<u64>, was: u64, is_now: u64) {
+    let .Some(t) = past else { return }
+    for k in 0..3 {
+        if n.tn[3 * t + k] == .Some(was) {
+            n.tn[3 * t + k] = .Some(is_now)
+            return
+        }
+    }
+}
+
+/// Replaces edge k of triangle t by the other diagonal. With a-b the edge and c, d the corners across it,
+/// t becomes (a, d, c) and its neighbour (d, b, c).
+priv fn ShapesNet.swap(mut n: ShapesNet, t: u64, k: u64) {
+    let .Some(u) = n.tn[3 * t + k] else { return }
+    let .Some((a, b, c, d)) = n.diamond(t, k) else { return }
+    let m = (n.corner(u, d) + 1) % 3
+    let bc = 3 * t + (k + 1) % 3
+    let ca = 3 * t + (k + 2) % 3
+    let ad = 3 * u + (m + 1) % 3
+    let db = 3 * u + (m + 2) % 3
+    let past = [n.tn[ad], n.tn[ca], n.tn[db], n.tn[bc]]
+    let held = [n.held[ad], n.held[ca], n.held[db], n.held[bc]]
+    n.put(t, [a, d, c], [past[0], .Some(u), past[1]], [held[0], false, held[1]])
+    n.put(u, [d, b, c], [past[2], past[3], .Some(t)], [held[2], held[3], false])
+    n.point_back(past[0], u, t)
+    n.point_back(past[3], t, u)
+    n.home[a] = t
+    n.home[b] = u
+    n.home[c] = t
+    n.home[d] = t
+}
+
+priv fn ShapesNet.put(mut n: ShapesNet, t: u64, corners: [u64], past: [Option<u64>], held: [bool]) {
+    for k in 0..3 {
+        n.tv[3 * t + k] = corners[k]
+        n.tn[3 * t + k] = past[k]
+        n.held[3 * t + k] = held[k]
+    }
+}
+
+/// The corners a, b of edge k of triangle t, and c, d across it. None at the rim of the net.
+priv fn ShapesNet.diamond(n: ShapesNet, t: u64, k: u64) -> Option<(u64, u64, u64, u64)> {
+    let .Some(u) = n.tn[3 * t + k] else { return .None }
+    let m: u64 = if n.tn[3 * u] == .Some(t) { 0 } else if n.tn[3 * u + 1] == .Some(t) { 1 } else { 2 }
+    .Some((n.tv[3 * t + k], n.tv[3 * t + (k + 1) % 3], n.tv[3 * t + (k + 2) % 3], n.tv[3 * u + (m + 2) % 3]))
+}
+
+/// Whether the other diagonal of edge k also gives two real triangles.
+priv fn ShapesNet.can_swap(n: ShapesNet, t: u64, k: u64) -> bool {
+    let .Some((a, b, c, d)) = n.diamond(t, k) else { return false }
+    n.turn(a, d, c) > 0.0 && n.turn(d, b, c) > 0.0
+}
+
+/// Whether the other diagonal gives better shaped triangles: the two corners across add up to more than half a turn.
+priv fn ShapesNet.flips(n: ShapesNet, t: u64, k: u64) -> bool {
+    if n.held[3 * t + k] { return false }
+    let .Some((a, b, c, d)) = n.diamond(t, k) else { return false }
+    let ca = n.pts[a].sub(n.pts[c])
+    let cb = n.pts[b].sub(n.pts[c])
+    let da = n.pts[a].sub(n.pts[d])
+    let db = n.pts[b].sub(n.pts[d])
+    let lean = shapes_cross(ca, cb) * db.dot(da) + ca.dot(cb) * shapes_cross(db, da)
+    let flat = n.turn(a, b, c) <= 0.0
+    (flat || lean < -1e-12 * ca.length() * cb.length() * da.length() * db.length()) && n.can_swap(t, k)
+}
+
+/// A triangle and the number of its edge that joins points p and q. One of them must not be a corner of the large triangle.
+priv fn ShapesNet.edge(n: ShapesNet, p: u64, q: u64) -> Option<(u64, u64)> {
+    // Walk round a point with triangles on all sides. Round a corner of the large triangle the walk would stop at the rim.
+    let (hub, end) = if p < 3 { (q, p) } else { (p, q) }
+    let first = n.home[hub]
+    let t = first
+    loop {
+        let k = n.corner(t, hub)
+        if n.tv[3 * t + (k + 1) % 3] == end { return .Some((t, k)) }
+        if n.tv[3 * t + (k + 2) % 3] == end { return .Some((t, (k + 2) % 3)) }
+        let .Some(next) = n.tn[3 * t + (k + 2) % 3] else { return .None }
+        if next == first { return .None }
+        t = next
+    }
+}
+
+/// Makes the edge a-b part of the net and keeps it there. False when a point lies in its way.
+priv fn ShapesNet.hold(mut n: ShapesNet, a: u64, b: u64) -> bool {
+    let first = n.home[a]
+    let t = first
+    let p = a
+    let q = a
+    while p == a {
+        let k = n.corner(t, a)
+        let right = n.tv[3 * t + (k + 1) % 3]
+        let left = n.tv[3 * t + (k + 2) % 3]
+        if right == b || left == b { return n.mark(a, b) }
+        if n.turn(a, right, b) > 0.0 && n.turn(a, b, left) > 0.0 {
+            p = right
+            q = left
+        } else {
+            let .Some(next) = n.tn[3 * t + (k + 2) % 3] else { return false }
+            if next == first { return false }
+            t = next
+        }
+    }
+    // Every edge that crosses a-b, with p on its right and q on its left.
+    let crossing: Vec<(u64, u64)> = []
+    loop {
+        crossing.push((p, q))
+        let .Some(past) = n.tn[3 * t + n.corner(t, p)] else { return false }
+        let r = n.tv[3 * past + 3 - n.corner(past, p) - n.corner(past, q)]
+        t = past
+        if r == b { break }
+        let s = n.turn(a, b, r)
+        if s == 0.0 { return false }
+        if s > 0.0 { q = r } else { p = r }
+    }
+    let most_steps = 4 * crossing.len() * crossing.len() + 64
+    let i: u64 = 0
+    while i < crossing.len() {
+        if i > most_steps { return false }
+        let (from, to) = crossing[i]
+        i += 1
+        let .Some((x, k)) = n.edge(from, to) else { return false }
+        if n.can_swap(x, k) {
+            let .Some((_, _, c, d)) = n.diamond(x, k) else { return false }
+            n.swap(x, k)
+            if shapes_opposed(n.turn(a, b, c), n.turn(a, b, d)) { crossing.push((c, d)) }
+        } else {
+            crossing.push((from, to))
+        }
+    }
+    n.mark(a, b)
+}
+
+priv fn ShapesNet.mark(mut n: ShapesNet, a: u64, b: u64) -> bool {
+    let .Some((t, k)) = n.edge(a, b) else { return false }
+    n.held[3 * t + k] = true
+    if n.tn[3 * t + k] is .Some(u) {
+        for m in 0..3 {
+            if n.tn[3 * u + m] == .Some(t) { n.held[3 * u + m] = true }
+        }
+    }
+    true
+}
+
+/// Swaps edges until every triangle is as round as the held edges allow.
+priv fn ShapesNet.relax(mut n: ShapesNet) {
+    for _ in 0..40 {
+        let quiet = true
+        for t in 0..n.tv.len() / 3 {
+            for k in 0..3 {
+                if n.flips(t, k) {
+                    n.swap(t, k)
+                    quiet = false
+                }
+            }
+        }
+        if quiet { return }
+    }
+}
+
+/// Which triangles are inside: the ones reached from outside by crossing an odd number of held edges.
+priv fn ShapesNet.inside(n: ShapesNet) -> Vec<bool> {
+    let count = n.tv.len() / 3
+    let seen = Vec.filled<bool>(count, false)
+    let inside = Vec.filled<bool>(count, false)
+    let queue: Vec<u64> = [n.home[0]]
+    seen[queue[0]] = true
+    let i: u64 = 0
+    while i < queue.len() {
+        let t = queue[i]
+        i += 1
+        for k in 0..3 {
+            let .Some(u) = n.tn[3 * t + k] else { continue }
+            if seen[u] { continue }
+            seen[u] = true
+            inside[u] = inside[t] != n.held[3 * t + k]
+            queue.push(u)
+        }
+    }
+    inside
+}

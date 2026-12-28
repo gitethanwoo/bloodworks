@@ -1,0 +1,217 @@
+/// Lines shared by the outlines of flat patches, for the boolean in `combine.blood`: which nodes a line
+/// must go through, and which nodes in the middle of a line are not needed.
+namespace bw.solid
+
+/// A line passing a point more closely than this share of the merging distance is made to go
+/// through it.
+const PLN_SNAG: f64 = 0.75
+
+/// A point this close to the straight line between its only two neighbours is dropped.
+const PLN_STRAIGHT: f64 = 2.0
+
+/// A node to be put into the line a-b, `place` of the way along.
+@derive(Copy)
+struct PlnStop { key: u64, place: f64, node: u64 }
+
+priv fn pln_stop(p: PlnParts, a: u64, b: u64, node: u64) -> PlnStop {
+    let (lo, hi) = (least(a, b), most(a, b))
+    let run = p.nodes[hi].sub(p.nodes[lo])
+    PlnStop { key: (lo << 32) | hi, place: p.nodes[node].sub(p.nodes[lo]).dot(run), node }
+}
+
+priv fn pln_order_stops(mut stops: Vec<PlnStop>) {
+    stops.sort_unstable_by { x, y =>
+        if x.key != y.key { x.key.cmp(y.key) } else if x.place < y.place { .Less } else if x.place > y.place { .Greater } else { x.node.cmp(y.node) }
+    }
+}
+
+/// Drops stops that would bring in a line no shorter than the one it replaces. Two nodes on either
+/// side of a very short line can be further apart than its ends: without this the two diagonals of a
+/// tiny square would replace each other for ever.
+priv fn pln_shorter(nodes: Vec<V3>, mut stops: Vec<PlnStop>) {
+    pln_order_stops(mut stops)
+    let n: u64 = 0
+    let key = PLN_NONE
+    let from = PLN_NONE
+    for i in 0..stops.len() {
+        let s = stops[i]
+        let (a, b) = (s.key >> 32, s.key & 0xffff_ffff)
+        if s.key != key {
+            key = s.key
+            from = a
+        }
+        let size = pln_span(nodes, a, b)
+        if s.node == from || pln_span(nodes, from, s.node) >= size || pln_span(nodes, s.node, b) >= size { continue }
+        stops[n] = s
+        n += 1
+        from = s.node
+    }
+    stops.truncate(n)
+}
+
+/// The square of the distance between two nodes.
+priv fn pln_span(nodes: Vec<V3>, a: u64, b: u64) -> f64 {
+    let run = nodes[b].sub(nodes[a])
+    run.dot(run)
+}
+
+/// Finds lines of one outline that pass a node of the same outline too closely.
+priv fn pln_snags(p: PlnParts, from: u64, stop: u64, mut stops: Vec<PlnStop>) {
+    let nodes = pln_run_nodes(p, from, stop)
+    let lo = p.nodes[nodes[0]]
+    let hi = lo
+    for v in nodes {
+        lo = pln_low(lo, p.nodes[v])
+        hi = pln_high(hi, p.nodes[v])
+    }
+    let span = hi.sub(lo)
+    let axis: u64 = if span.x >= span.y && span.x >= span.z { 0 } else if span.y >= span.z { 1 } else { 2 }
+    let order: Vec<(f64, u64)> = Vec.with_capacity(nodes.len())
+    for v in nodes { order.push((pln_along(p.nodes[v], axis), v)) }
+    if order.len() > 8 { order.sort_unstable_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { x.1.cmp(y.1) } } }
+    let room = PLN_SNAG * p.room
+    for i in from..stop {
+        let s = p.seams[i]
+        let a = p.nodes[s.a]
+        let b = p.nodes[s.b]
+        let run = b.sub(a)
+        let size = run.dot(run)
+        let low = pln_along(a, axis).min(pln_along(b, axis)) - room
+        let high = pln_along(a, axis).max(pln_along(b, axis)) + room
+        let k: u64 = 0
+        if order.len() > 8 {
+            let top = order.len()
+            while k < top {
+                let mid = (k + top) / 2
+                if order[mid].0 < low { k = mid + 1 } else { top = mid }
+            }
+        }
+        while k < order.len() {
+            let (at, v) = order[k]
+            k += 1
+            if at > high {
+                if order.len() > 8 { break }
+                continue
+            }
+            if at < low || v == s.a || v == s.b { continue }
+            let arm = p.nodes[v].sub(a)
+            let along = arm.dot(run)
+            if along <= 0.0 || along >= size { continue }
+            let off = run.cross(arm)
+            if off.dot(off) <= room * room * size { stops.push(pln_stop(p, s.a, s.b, v)) }
+        }
+    }
+}
+
+priv fn pln_along(v: V3, axis: u64) -> f64 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+/// Drops nodes that only sit in the middle of a straight line, where every surface along that line is
+/// being rebuilt anyway. True when there were any.
+priv fn pln_straighten(mut p: PlnParts) -> bool {
+    let edges: Vec<(u64, i64)> = Vec.with_capacity(p.seams.len())
+    // Outlines go on through every node, but a line that is only held may end there.
+    let ends: Map<(u64, u64), u64> = Map.new()
+    for s in p.seams {
+        edges.push(((s.a << 32) | s.b, pln_net(s.count)))
+        if pln_net(s.count) == 0 {
+            for v in [s.a, s.b] { ends.insert((s.patch, v), (ends.lookup((s.patch, v)) ?? 0) + 1) }
+        }
+    }
+    edges.sort_unstable_by { x, y => x.0.cmp(y.0) }
+    let ways = Vec.filled<u64>(p.nodes.len(), 0)
+    let one = Vec.filled<u64>(p.nodes.len(), PLN_NONE)
+    let two = Vec.filled<u64>(p.nodes.len(), PLN_NONE)
+    let i: u64 = 0
+    while i < edges.len() {
+        let key = edges[i].0
+        let sum: i64 = 0
+        while i < edges.len() && edges[i].0 == key {
+            sum += edges[i].1
+            i += 1
+        }
+        let a = key >> 32
+        let b = key & 0xffff_ffff
+        // Lines that do not balance are also used by a triangle that stays as it is: hold both ends.
+        let weight: u64 = if sum == 0 { 1 } else { 3 }
+        ways[a] += weight
+        ways[b] += weight
+        if one[a] == PLN_NONE { one[a] = b } else { two[a] = b }
+        if one[b] == PLN_NONE { one[b] = a } else { two[b] = a }
+    }
+    for (at, count) in ends.entries() {
+        if count == 1 { ways[at.1] += 3 }
+    }
+    let swap: Map<u64, (u64, u64)> = Map.new()
+    for v in 0..ways.len() {
+        if ways[v] != 2 { continue }
+        // Walk to one end of the straight-through stretch, then list it to the other end.
+        let far = v
+        let at = one[v]
+        while ways[at] == 2 && at != v {
+            let next = if one[at] == far { two[at] } else { one[at] }
+            far = at
+            at = next
+        }
+        let path: Vec<u64> = [at]
+        let last = at
+        let here = far
+        if at == v { here = two[v] }
+        while ways[here] == 2 && here != at {
+            path.push(here)
+            let next = if one[here] == last { two[here] } else { one[here] }
+            last = here
+            here = next
+        }
+        path.push(here)
+        for node in path {
+            if ways[node] == 2 { ways[node] = 0 }
+        }
+        pln_shorten(p, path, mut swap)
+    }
+    if swap.is_empty() { return false }
+    let old = std.mem.take(mut p.seams)
+    for s in old {
+        if swap.lookup((s.a << 32) | s.b) is .Some(to) {
+            p.unsearched[s.patch] = true
+            p.unfilled[s.patch] = true
+            if to.0 != to.1 { pln_sew(mut p.seams, s.patch, to.0, to.1, if to.0 == s.a { s.count } else { 0 - s.count }) }
+        } else {
+            p.seams.push(s)
+        }
+    }
+    true
+}
+
+/// Picks the nodes of a path that matter, and records what each dropped line turns into: the first
+/// line of a stretch becomes the whole stretch and the rest vanish (both ends equal).
+priv fn pln_shorten(p: PlnParts, path: Vec<u64>, mut swap: Map<u64, (u64, u64)>) {
+    let room = PLN_STRAIGHT * p.step
+    let work: Vec<(u64, u64)> = [(0, path.len() - 1)]
+    while work.try_pop() is .Some(span) {
+        let (i, j) = span
+        if j < i + 2 { continue }
+        let a = p.nodes[path[i]]
+        let run = p.nodes[path[j]].sub(a)
+        let size = run.dot(run)
+        let worst: f64 = -1.0
+        let pick = i + 1
+        for k in i + 1..j {
+            let arm = p.nodes[path[k]].sub(a)
+            let along = if size > 0.0 { (arm.dot(run) / size).max(0.0).min(1.0) } else { 0.0 }
+            let off = arm.sub(run.scale(along)).length()
+            if off > worst {
+                worst = off
+                pick = k
+            }
+        }
+        if worst > room || path[i] == path[j] {
+            work.push((pick, j))
+            work.push((i, pick))
+            continue
+        }
+        for k in i..j {
+            let key = (least(path[k], path[k + 1]) << 32) | most(path[k], path[k + 1])
+            swap.insert(key, if k == i { (path[i], path[j]) } else { (path[i], path[i]) })
+        }
+    }
+}

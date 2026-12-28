@@ -1,0 +1,347 @@
+/// Can a round probe follow a path through several parts, and how much room is left around it?
+namespace bw.solid
+
+/// The tightest place for a probe along a path.
+pub struct Squeeze {
+    /// What is left between the probe and the wall, mm. Negative if the probe does not fit, or if the path
+    /// itself runs into the material: then it is how much would have to go.
+    pub reserve: f64
+    /// The point on the path, and how far along the path it is.
+    pub at: V3
+    pub along: f64
+    /// Which part is in the way, as its number in the list, and where on it.
+    pub part: u64
+    pub wall: Spot
+}
+
+/// Part of a path that runs through material, from and to as distances along the path.
+@derive(Copy)
+pub struct Stretch { pub part: u64, pub from: f64, pub to: f64 }
+
+/// What happens to a probe that goes straight on beyond an end of the path.
+@derive(Copy)
+pub enum Mouth {
+    /// It gets out into free space, past everything.
+    Open
+    /// It goes on for `free` mm and then meets the wall of a part.
+    Shut { free: f64, part: u64, wall: Spot }
+}
+
+/// How a round probe fares along a path.
+pub struct Passage {
+    /// The probe fits everywhere and both ends are open. Touching counts as fitting.
+    pub clear: bool
+    pub diameter: f64
+    pub tightest: Squeeze
+    /// The tightest place of each part, in the order of the list.
+    pub by_part: Vec<Squeeze>
+    /// The largest probe that can follow the path itself. 0 if the path runs into material.
+    pub largest: f64
+    pub blocked: Vec<Stretch>
+    pub start: Mouth
+    pub end: Mouth
+    /// Length of the path, and how much of it has a wall on every side. A path that misses the hole it was
+    /// meant for is clear but not enclosed, so check this too. Sampled: 16 directions, every half millimetre
+    /// or at 2000 places, whichever is fewer.
+    pub length: f64
+    pub enclosed: f64
+}
+
+/// Can a ball of this diameter follow a path through several parts at once? The path is a chain of straight
+/// lines, given by its corners. The distance to every wall is exact along the whole chain, not sampled.
+///
+/// A curve has to be given finely: lines of length L along a bend of radius R stray L * L / (8 * R) from it.
+/// A probe goes through a round hole of its own size only if the tolerance covers the facets: see
+/// `Solid.facet_error`. A stiff rod needs more room than a ball at every bend, and that is not looked at.
+/// An end is open if the ball can roll straight on until it is past everything. If a wall stands further
+/// along, take the path round it.
+pub fn passage(parts: [view Solid], path: [V3], diameter: f64, touch: f64 = TOUCH) -> Passage needs { std.tasks.Tasks } fails { Error } {
+    if !(diameter >= 0.0 && diameter < 1e6) { fail Error.BadInput { message: "the probe needs a diameter in mm" } }
+    if parts.len() == 0 { fail Error.BadInput { message: "there are no parts to pass through" } }
+    let route = ChkRoute.of(path)?
+    let trees: Vec<ChkTree> = []
+    for i in 0..parts.len() {
+        let _ = chk_gate(parts[i], "part $i")?
+        trees.push(chk_tree(parts[i]))
+    }
+    let r = 0.5 * diameter
+    let lines = route.tree()
+    let by_part: Vec<Squeeze> = []
+    let blocked: Vec<Stretch> = []
+    for i in 0..parts.len() {
+        let g = trees[i].gap(lines, CHK_FAR)
+        let inside = route.runs_through(trees[i], i, g.far > 0.0)
+        if inside.len() > 0 {
+            by_part.push(route.deepest(parts[i], trees[i], inside, r))
+        } else {
+            let along = route.marks[g.b] + g.on_b.sub(route.points[g.b]).length()
+            by_part.push(Squeeze { reserve: g.far.sqrt() - r, at: g.on_b, along, part: i, wall: chk_spot(parts[i], g.on_a, g.a) })
+        }
+        for x in inside { blocked.push(x) }
+    }
+    let worst: u64 = 0
+    for i in 0..by_part.len() { if by_part[i].reserve < by_part[worst].reserve { worst = i } }
+    blocked.sort_by { a, b => chk_order(a.from, b.from) }
+    let tightest = by_part[worst].clone()
+    let largest = if blocked.len() > 0 { 0.0 } else { 2.0 * (tightest.reserve + r) }
+    let n = route.points.len()
+    let start = chk_mouth(parts, trees, route.points[0], route.points[1], r, touch)
+    let end = chk_mouth(parts, trees, route.points[n - 1], route.points[n - 2], r, touch)
+    let clear = blocked.is_empty() && tightest.reserve >= 0.0 - touch && start is .Open && end is .Open
+    let enclosed = route.enclosed(trees)
+    Passage { clear, diameter, tightest, by_part, largest, blocked, start, end, length: route.length(), enclosed }
+}
+
+/// A path without repeated corners, and how far along it each corner is.
+struct ChkRoute { points: Vec<V3>, marks: Vec<f64> }
+
+fn ChkRoute.of(path: [V3]) -> ChkRoute fails { Error } {
+    let points: Vec<V3> = []
+    let marks: Vec<f64> = []
+    for p in path {
+        if !chk_in_reach(p) { fail Error.BadInput { message: "the path has a corner that is not a number or beyond 1000 km" } }
+        let n = points.len()
+        if n == 0 {
+            points.push(p)
+            marks.push(0.0)
+            continue
+        }
+        let step = p.sub(points[n - 1]).length()
+        if step > 1e-9 {
+            points.push(p)
+            marks.push(marks[n - 1] + step)
+        }
+    }
+    if points.len() < 2 { fail Error.BadInput { message: "a path needs at least two different points" } }
+    ChkRoute { points, marks }
+}
+
+fn ChkRoute.length(route: ChkRoute) -> f64 { route.marks[route.marks.len() - 1] }
+
+/// Each line of the path as a triangle without height, so that it can be measured like a surface.
+fn ChkRoute.tree(route: ChkRoute) -> ChkTree {
+    let lines: Vec<ChkTri> = []
+    for i in 0..(route.points.len() - 1) {
+        lines.push(ChkTri { a: route.points[i], b: route.points[i + 1], c: route.points[i + 1], n: ORIGIN, id: i })
+    }
+    chk_plant(lines)
+}
+
+/// Which line of the path a distance along it falls on.
+fn ChkRoute.leg(route: ChkRoute, along: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = route.marks.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if route.marks[mid] <= along { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+fn ChkRoute.at(route: ChkRoute, along: f64) -> V3 {
+    let i = route.leg(along)
+    let part = ((along - route.marks[i]) / (route.marks[i + 1] - route.marks[i])).clamp(0.0, 1.0)
+    route.points[i].add(route.points[i + 1].sub(route.points[i]).scale(part))
+}
+
+/// The stretches of the path that run through a solid. `apart` says that the path never meets its surface.
+fn ChkRoute.runs_through(route: ChkRoute, tree: ChkTree, part: u64, apart: bool) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    if apart {
+        if tree.holds(route.points[0]) { out.push(Stretch { part, from: 0.0, to: route.length() }) }
+        return out
+    }
+    // Everywhere the path meets the surface. Between two such places it is either all in or all out.
+    let cuts: Vec<f64> = [m for m in route.marks]
+    for i in 0..(route.points.len() - 1) {
+        let len = route.marks[i + 1] - route.marks[i]
+        let d = route.points[i + 1].sub(route.points[i]).scale(1.0 / len)
+        for t in tree.strikes(route.points[i], d, len) { cuts.push(route.marks[i] + t) }
+    }
+    cuts.sort_by { a, b => chk_order(a, b) }
+    let from = cuts[0]
+    for i in 1..cuts.len() {
+        // Too short to matter, or two triangles met at their common side.
+        if cuts[i] - from < 1e-6 { continue }
+        let to = cuts[i]
+        let p = route.at(0.5 * (from + to))
+        // A path that only slides along the surface is not in the material.
+        if tree.nearest(p, CHK_FAR).far > 1e-12 && tree.holds(p) {
+            let n = out.len()
+            if n > 0 && from - out[n - 1].to < 1e-6 { out[n - 1].to = to } else { out.push(Stretch { part, from, to }) }
+        }
+        from = to
+    }
+    out
+}
+
+/// How far along each triangle is that a line meets, in no order.
+fn ChkTree.strikes(tree: ChkTree, o: V3, d: V3, to: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let inv = chk_inverse(d)
+    let grow = tree.slack(o).add(v3(1e-9, 1e-9, 1e-9))
+    let at: u64 = 0
+    while at < tree.nodes.len() {
+        let n = tree.nodes[at]
+        if !n.hit(o, inv, grow, 0.0, to) {
+            at = n.skip
+            continue
+        }
+        for i in n.first..(n.first + n.count) {
+            if tree.tris[i].strike(o, d) is .Some(h) { if h.t > 0.0 && h.t < to { out.push(h.t) } }
+        }
+        at += 1
+    }
+    out
+}
+
+/// Where a path that runs through material is furthest from the surface, to within a hundredth of a mm. The
+/// distance cannot change faster than the path itself runs, so nothing is missed between two looks.
+fn ChkRoute.deepest(route: ChkRoute, s: Solid, tree: ChkTree, stretches: Vec<Stretch>, r: f64) -> Squeeze {
+    let first = stretches[0]
+    let best = Squeeze { reserve: 0.0 - r, at: route.at(first.from), along: first.from, part: first.part, wall: Spot { at: ORIGIN, tri: 0, face: 0 } }
+    let deep: f64 = -1.0
+    let todo: Vec<(f64, f64)> = [(x.from, x.to) for x in stretches]
+    while todo.len() > 0 {
+        let (from, to) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let along = 0.5 * (from + to)
+        let at = route.at(along)
+        let g = tree.nearest(at, CHK_FAR)
+        let far = g.far.sqrt()
+        if far > deep {
+            deep = far
+            best = Squeeze { reserve: 0.0 - far - r, at, along, part: first.part, wall: chk_spot(s, g.on_b, g.b) }
+        }
+        if far + 0.5 * (to - from) > deep + 0.01 {
+            todo.push((from, along))
+            todo.push((along, to))
+        }
+    }
+    best
+}
+
+/// Rolls a ball on from `p`, away from `before`, until it meets a wall or is past everything.
+fn chk_mouth(parts: [view Solid], trees: Vec<ChkTree>, p: V3, before: V3, r: f64, touch: f64) -> Mouth {
+    let d = p.sub(before).unit()
+    let first = CHK_MISS
+    let which: u64 = 0
+    for i in 0..trees.len() {
+        let hit = if trees[i].holds(p) { trees[i].touched(p) } else { trees[i].roll(p, d, chk_max(0.0, r - touch)) }
+        if hit.t < first.t {
+            first = hit
+            which = i
+        }
+    }
+    if first.tri == CHK_NONE { return .Open }
+    let near = trees[which].nearest(p.add(d.scale(first.t)), CHK_FAR)
+    .Shut { free: first.t, part: which, wall: chk_spot(parts[which], near.on_b, near.b) }
+}
+
+/// For a ball whose centre is already in the material: it is stuck where it is.
+fn ChkTree.touched(tree: ChkTree, p: V3) -> ChkHit { ChkHit { t: 0.0, tri: tree.nearest(p, CHK_FAR).b, out: false, edge: false } }
+
+/// The first triangle that a ball meets when it rolls along a line. Exact, like a ray against triangles
+/// that have been given the ball's radius in every direction.
+fn ChkTree.roll(tree: ChkTree, o: V3, d: V3, r: f64) -> ChkHit {
+    let best = CHK_MISS
+    let inv = chk_inverse(d)
+    let grow = tree.slack(o).add(v3(r, r, r))
+    let at: u64 = 0
+    while at < tree.nodes.len() {
+        let n = tree.nodes[at]
+        if !n.hit(o, inv, grow, 0.0, best.t) {
+            at = n.skip
+            continue
+        }
+        for i in n.first..(n.first + n.count) {
+            let t = tree.tris[i].rolled_into(o, d, r)
+            if t < best.t { best = ChkHit { t, tri: tree.tris[i].id, out: false, edge: false } }
+        }
+        at += 1
+    }
+    best
+}
+
+/// How far a ball can roll before it meets this triangle, CHK_FAR if it never does.
+fn ChkTri.rolled_into(t: ChkTri, o: V3, d: V3, r: f64) -> f64 {
+    if chk_square(t.nearest(o), o) <= r * r { return 0.0 }
+    let best = CHK_FAR
+    if !t.is_sliver() {
+        // Its flat side, from whichever side the ball comes.
+        let above = o.sub(t.a).dot(t.n)
+        let climb = d.dot(t.n)
+        let way = if above >= 0.0 { 1.0 } else { -1.0 }
+        let run = (above.abs() - r) / (0.0 - way * climb)
+        if above.abs() >= r && way * climb < 0.0 {
+            let q = o.add(d.scale(run)).sub(t.n.scale(way * r))
+            let ab = t.n.cross(t.b.sub(t.a)).dot(q.sub(t.a))
+            let bc = t.n.cross(t.c.sub(t.b)).dot(q.sub(t.b))
+            let ca = t.n.cross(t.a.sub(t.c)).dot(q.sub(t.c))
+            if ab >= 0.0 && bc >= 0.0 && ca >= 0.0 { return run }
+        }
+    }
+    let ends: [V3; 4] = [t.a, t.b, t.c, t.a]
+    for k in 0..3 {
+        // A corner is a ball of the same radius, a side is a rod.
+        let w = o.sub(ends[k])
+        let b = w.dot(d)
+        let drop = b * b - (w.dot(w) - r * r)
+        if b < 0.0 && drop >= 0.0 { best = chk_min(best, 0.0 - b - drop.sqrt()) }
+        let side = ends[k + 1].sub(ends[k])
+        let len = side.length()
+        if len <= 0.0 { continue }
+        let e = side.scale(1.0 / len)
+        let m = w.sub(e.scale(w.dot(e)))
+        let v = d.sub(e.scale(d.dot(e)))
+        let vv = v.dot(v)
+        let mv = m.dot(v)
+        let room = mv * mv - vv * (m.dot(m) - r * r)
+        if vv <= 1e-24 || mv >= 0.0 || room < 0.0 { continue }
+        let run = (0.0 - mv - room.sqrt()) / vv
+        let on = w.add(d.scale(run)).dot(e)
+        if run >= 0.0 && on >= 0.0 && on <= len { best = chk_min(best, run) }
+    }
+    best
+}
+
+/// How much of the path has a wall in every direction square to it.
+fn ChkRoute.enclosed(route: ChkRoute, trees: Vec<ChkTree>) -> f64 needs { std.tasks.Tasks } {
+    let steps = least(2000, most(10, (route.length() / 0.5).ceil().to_u64()))
+    let step = route.length() / steps.to_f64()
+    let places: Vec<u64> = [i for i in 0..steps]
+    let walled = std.tasks.par_map_dynamic(places, 16, { i =>
+        let along = (i.to_f64() + 0.5) * step
+        let p = route.at(along)
+        let k = route.leg(along)
+        let (u, v) = chk_across(route.points[k + 1].sub(route.points[k]).unit())
+        for j in 0..16 {
+            // Turned a little, so that no direction runs along the edges of a drawing.
+            let (s, c) = (std.f64.TAU * (j.to_f64() + 0.21) / 16.0).sin_cos()
+            let d = u.scale(c).add(v.scale(s))
+            if !trees.any({ t => t.cast(p, d, 0.0, CHK_FAR).tri != CHK_NONE }) { break false }
+        } else { true }
+    })
+    let sum: f64 = 0.0
+    for w in walled { if w { sum += step } }
+    sum
+}
+
+/// One line for a log.
+pub fn Passage.text(p: Passage, parts: [view Solid]) -> str {
+    let t: view Squeeze = p.tightest
+    let place = "${chk_num(t.along)} mm along at ${chk_say(t.at)}, against part ${t.part}: ${t.wall.text(parts[t.part])}"
+    let fit = if p.blocked.len() > 0 {
+        "the path runs into material, up to ${chk_num(0.0 - t.reserve - 0.5 * p.diameter)} mm deep"
+    } else {
+        "${chk_num(t.reserve)} mm to spare around a ${chk_num(p.diameter)} mm probe, largest ${chk_num(p.largest)} mm"
+    }
+    "$fit, tightest $place; start ${p.start.text(parts)}, end ${p.end.text(parts)}; ${chk_num(p.enclosed)} of ${chk_num(p.length)} mm walled in"
+}
+
+pub fn Mouth.text(m: Mouth, parts: [view Solid]) -> str {
+    match m {
+        .Open => "open"
+        .Shut { free, part, wall } => "shut after ${chk_num(free)} mm by part $part: ${wall.text(parts[part])}"
+    }
+}

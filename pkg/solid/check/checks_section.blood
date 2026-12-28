@@ -1,0 +1,140 @@
+/// What does a cut through several parts look like, and how large is it?
+namespace bw.solid
+
+/// One closed line of a cut.
+pub struct Loop {
+    /// Which part it belongs to, as its number in the list.
+    pub part: u64
+    /// mm2. Negative for a hole.
+    pub area: f64
+    /// The corners, `a` to the right and `b` up. They run anticlockwise round material and clockwise round a
+    /// hole, so a loop can be given to `extrude` or `revolve` again.
+    pub points: Vec<Pt>
+}
+
+/// A cut through parts, seen from the tip of `normal`. Places in it are distances from the origin along
+/// `right` and `up`: in a cut square to an axis they are simply the other two coordinates.
+pub struct Section {
+    pub at: V3
+    pub normal: V3
+    pub right: V3
+    pub up: V3
+    pub loops: Vec<Loop>
+    /// What is cut of each part, mm2, in the order of the list. 0 if the plane misses it.
+    pub areas: Vec<f64>
+}
+
+/// Cuts parts with a plane through `at`. What lies on the side of `normal` is thought away. Up in the cut is
+/// up in space, or y when looking straight down or up: a cut with normal -y shows x to the right and z up.
+///
+/// Exact for the triangles. A plane that runs along a face, or through a corner, cuts just behind it, so
+/// the cut at the very top of a box is the whole top and at its very bottom nothing.
+pub fn section(parts: [view Solid], at: V3, normal: V3) -> Section fails { Error } {
+    if !chk_in_reach(at) || !chk_in_reach(normal) || normal.length() < 1e-12 { fail Error.BadInput { message: "a cut needs a point and a direction" } }
+    let n = normal.unit()
+    let pole = if n.z.abs() > 0.9999 { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
+    let up = pole.sub(n.scale(pole.dot(n))).unit()
+    let out = Section { at, normal: n, right: up.cross(n), up, loops: [], areas: [] }
+    for i in 0..parts.len() {
+        let mates = chk_gate(parts[i], "part $i")?
+        let from = out.loops.len()
+        out.trace(parts[i], mates, i)
+        let sum: f64 = 0.0
+        for k in from..out.loops.len() { sum += out.loops[k].area }
+        out.areas.push(sum)
+    }
+    out
+}
+
+/// Where a point of space is in the cut, seen square on.
+pub fn Section.flat(s: Section, p: V3) -> Pt { Pt { a: p.dot(s.right), b: p.dot(s.up), grooved: false } }
+
+/// How far a point lies in front of the cut, towards the viewer. Negative behind it.
+pub fn Section.above(s: Section, p: V3) -> f64 { p.sub(s.at).dot(s.normal) }
+
+/// The point of space for a place in the cut.
+pub fn Section.place(s: Section, p: Pt) -> V3 { s.right.scale(p.a).add(s.up.scale(p.b)).add(s.normal.scale(s.at.dot(s.normal))) }
+
+/// Walks from triangle to triangle along the plane, all the way round each loop. A corner on the plane
+/// counts as in front of it. So every triangle the plane meets has just one side where the walk comes in
+/// and one where it goes out, and each walk ends where it began.
+fn Section.trace(mut cut: Section, s: Solid, mates: Vec<u64>, part: u64) {
+    let front: Vec<bool> = [cut.above(p) >= 0.0 for p in s.verts]
+    let done: Vec<bool> = Vec.filled<bool>(s.tris.len(), false)
+    for i in 0..s.tris.len() {
+        let first = s.tris[i]
+        if done[i] || (front[first.a] == front[first.b] && front[first.b] == front[first.c]) { continue }
+        let points: Vec<Pt> = []
+        let tri = i
+        while !done[tri] {
+            done[tri] = true
+            let c = chk_corners(s.tris[tri])
+            for k in 0..3 {
+                let from = c[k]
+                let to = c[(k + 1) % 3]
+                if front[from] || !front[to] { continue }
+                // Both neighbours must find the same point, so always measure from the lower corner number.
+                let p = s.verts[least(from, to)]
+                let q = s.verts[most(from, to)]
+                let x = cut.above(p)
+                points.push(cut.flat(p.add(q.sub(p).scale(x / (x - cut.above(q))))))
+                tri = mates[3 * tri + k] / 3
+                break
+            }
+        }
+        let clean = chk_straighten(points)
+        let area = outline_area(clean)
+        // A corner that only just touches the plane leaves a loop without area.
+        if area.abs() > 1e-9 { cut.loops.push(Loop { part, area, points: clean }) }
+    }
+}
+
+/// Leaves out corners that are given twice or that lie on the straight line between their neighbours.
+fn chk_straighten(points: Vec<Pt>) -> Vec<Pt> {
+    let out: Vec<Pt> = []
+    for p in points {
+        while out.len() > 1 && chk_needless(out[out.len() - 2], out[out.len() - 1], p) { out.truncate(out.len() - 1) }
+        out.push(p)
+    }
+    // Round the join.
+    let from: u64 = 0
+    let more = true
+    while more && out.len() - from > 2 {
+        more = false
+        let n = out.len()
+        if chk_needless(out[n - 2], out[n - 1], out[from]) {
+            out.truncate(n - 1)
+            more = true
+        } else if chk_needless(out[n - 1], out[from], out[from + 1]) {
+            from += 1
+            more = true
+        }
+    }
+    [out[i] for i in from..out.len()]
+}
+
+/// Whether `q` adds nothing between `p` and `r`, to a millionth of a thousandth of a mm.
+fn chk_needless(p: Pt, q: Pt, r: Pt) -> bool {
+    let a = r.a - p.a
+    let b = r.b - p.b
+    let c = q.a - p.a
+    let d = q.b - p.b
+    let len = a * a + b * b
+    if len <= 1e-18 { return c * c + d * d <= 1e-18 }
+    let along = (a * c + b * d) / len
+    let off = a * d - b * c
+    off * off <= 1e-18 * len && along >= 0.0 && along <= 1.0
+}
+
+/// The corners of the smallest upright rectangle around everything that is cut.
+pub fn Section.bounds(s: Section) -> Option<(Pt, Pt)> {
+    let lo = Pt { a: CHK_FAR, b: CHK_FAR, grooved: false }
+    let hi = Pt { a: 0.0 - CHK_FAR, b: 0.0 - CHK_FAR, grooved: false }
+    for l in s.loops {
+        for p in l.points {
+            lo = Pt { a: chk_min(lo.a, p.a), b: chk_min(lo.b, p.b), grooved: false }
+            hi = Pt { a: chk_max(hi.a, p.a), b: chk_max(hi.b, p.b), grooved: false }
+        }
+    }
+    if s.loops.is_empty() { .None } else { .Some((lo, hi)) }
+}

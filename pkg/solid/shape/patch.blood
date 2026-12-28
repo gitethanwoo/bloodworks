@@ -1,0 +1,205 @@
+/// Smooth surfaces that are not planes, rounds or cones: the side of a drawn curve, a bent pipe, a blown bulb. Each is a
+/// grid of cubic pieces that follows the true shape far more closely than the facets do.
+namespace bw.solid
+
+/// A surface of `us.len() - 1` by `vs.len() - 1` cubic pieces, smooth where they join. `us` and `vs` are where the pieces
+/// start and end. `net` holds the control points, 3 to a piece and one more, running along v first.
+pub struct Patch { pub us: Vec<f64>, pub vs: Vec<f64>, pub net: Vec<V3> }
+
+/// A point of the surface, how it moves with u and with v, and how the one changes with the other.
+priv struct PatchNode { p: V3, du: V3, dv: V3, twist: V3 = ORIGIN }
+
+/// A point on a patch and the two directions in which the patch leaves it.
+pub struct PatchSpot { pub p: V3, pub du: V3, pub dv: V3 }
+
+/// How many control points one row along v has.
+pub fn Patch.row(s: Patch) -> u64 { 3 * (s.vs.len() - 1) + 1 }
+
+/// The smooth surface through a grid of points. `nodes` runs along v first.
+priv fn Patch.through(us: Vec<f64>, vs: Vec<f64>, nodes: Vec<PatchNode>) -> Patch {
+    let net: Vec<V3> = []
+    for i in 0..3 * (us.len() - 1) + 1 {
+        let (at_u, by_u) = patch_handle(us, i)
+        for j in 0..3 * (vs.len() - 1) + 1 {
+            let (at_v, by_v) = patch_handle(vs, j)
+            let n = nodes[at_u * vs.len() + at_v].clone()
+            net.push(n.p.add(n.du.scale(by_u)).add(n.dv.scale(by_v)).add(n.twist.scale(by_u * by_v)))
+        }
+    }
+    Patch { us: us.clone(), vs: vs.clone(), net }
+}
+
+/// The node that control point `i` belongs to, and how far along it lies from there.
+priv fn patch_handle(at: Vec<f64>, i: u64) -> (u64, f64) {
+    let k = (i + 1) / 3
+    if i % 3 == 0 { return (k, 0.0) }
+    if i % 3 == 1 { (k, (at[k + 1] - at[k]) / 3.0) } else { (k, (at[k - 1] - at[k]) / 3.0) }
+}
+
+/// The four weights of a cubic piece at fraction `f`, and how they change.
+priv fn patch_weights(f: f64) -> ([f64; 4], [f64; 4]) {
+    let g = 1.0 - f
+    ([g * g * g, 3.0 * g * g * f, 3.0 * g * f * f, f * f * f], [-3.0 * g * g, 3.0 * g * (g - 2.0 * f), 3.0 * f * (2.0 * g - f), 3.0 * f * f])
+}
+
+/// Which piece holds `x`. The outer pieces go on past the ends.
+priv fn patch_piece(at: Vec<f64>, x: f64) -> u64 {
+    let k: u64 = 0
+    while k + 2 < at.len() && x >= at[k + 1] { k += 1 }
+    k
+}
+
+pub fn Patch.at(s: Patch, u: f64, v: f64) -> PatchSpot {
+    let i = patch_piece(s.us, u)
+    let j = patch_piece(s.vs, v)
+    let wide = s.us[i + 1] - s.us[i]
+    let long = s.vs[j + 1] - s.vs[j]
+    let (a, da) = patch_weights((u - s.us[i]) / wide)
+    let (b, db) = patch_weights((v - s.vs[j]) / long)
+    let out = PatchSpot { p: ORIGIN, du: ORIGIN, dv: ORIGIN }
+    for m in 0..4 {
+        for n in 0..4 {
+            let c = s.net[(3 * i + m) * s.row() + 3 * j + n]
+            out.p = out.p.add(c.scale(a[m] * b[n]))
+            out.du = out.du.add(c.scale(da[m] * b[n] / wide))
+            out.dv = out.dv.add(c.scale(a[m] * db[n] / long))
+        }
+    }
+    out
+}
+
+// -------------------------------------------------------------------------------------------------- patches from edges
+
+/// Cubic pieces of a circle this long stray less than a hundred millionth of its radius.
+priv const PATCH_TURN: f64 = std.f64.PI / 12.0
+
+/// Where to put the ends of the cubic pieces along an edge, as fractions of it. A curve that was not moved is cubic already.
+fn ShapesEdge.stations(e: ShapesEdge) -> Vec<f64> {
+    match e.kind {
+        .Line => [0.0, 1.0]
+        .Arc => {
+            let n = most((e.sweep.abs() / PATCH_TURN - 1e-9).ceil().to_u64(), 1)
+            [k.to_f64() / n.to_f64() for k in 0..n + 1]
+        }
+        .Curve => {
+            let spans = (if e.ring { e.knots.len() } else { e.knots.len() - 1 }).to_f64()
+            let parts: u64 = if e.shift == 0.0 { 1 } else { 8 }
+            let marks: Vec<f64> = [0.0]
+            let k = (e.t0 * spans + 1e-9).floor() + 1.0
+            while marks[marks.len() - 1] < 1.0 {
+                let to = ((k / spans - e.t0) / (e.t1 - e.t0)).min(1.0)
+                marks.push(if to > 1.0 - 1e-9 { 1.0 } else { to })
+                k += 1.0
+            }
+            let out: Vec<f64> = [0.0]
+            for m in 1..marks.len() {
+                for q in 1..parts + 1 { out.push(marks[m - 1] + (marks[m] - marks[m - 1]) * q.to_f64() / parts.to_f64()) }
+            }
+            out
+        }
+    }
+}
+
+/// A cubic piece follows an arc of `angle` best when it leaves this much faster than the arc itself.
+priv fn patch_haste(angle: f64) -> f64 { if angle.abs() < 1e-6 { 1.0 } else { 4.0 * (angle * 0.25).tan() / angle } }
+
+/// The slope to give a cubic piece at `t`, when the edge is cut at `ts`.
+fn ShapesEdge.pace(e: ShapesEdge, t: f64, ts: Vec<f64>) -> V3 {
+    e.slope(t).scale(if e.kind == .Arc { patch_haste(e.sweep * (ts[1] - ts[0])) } else { 1.0 })
+}
+
+/// An edge and the pieces split off after it, as the one edge they were.
+priv fn shapes_whole(edges: Vec<ShapesEdge>, k: u64) -> ShapesEdge {
+    let out = edges[k].clone()
+    let i = k + 1
+    while i < edges.len() && edges[i].piece {
+        out.b = edges[i].b
+        out.t1 = edges[i].t1
+        out.sweep += edges[i].sweep
+        i += 1
+    }
+    out
+}
+
+/// The straight-ruled surface between two rows of points: each a place and how it moves with `us`.
+priv fn patch_ruled(us: Vec<f64>, low: Vec<(V3, V3)>, high: Vec<(V3, V3)>) -> Patch {
+    let nodes: Vec<PatchNode> = []
+    for i in 0..us.len() {
+        let dv = high[i].0.sub(low[i].0)
+        let twist = high[i].1.sub(low[i].1)
+        nodes.push(PatchNode { p: low[i].0, du: low[i].1, dv, twist })
+        nodes.push(PatchNode { p: high[i].0, du: high[i].1, dv, twist })
+    }
+    Patch.through(us, [0.0, 1.0], nodes)
+}
+
+/// The side that an edge leaves when it is raised from height `low` to height `high`. Only a drawn curve needs it.
+priv fn patch_raised(e: ShapesEdge, low: f64, high: f64) -> Option<Patch> {
+    if e.kind != .Curve { return .None }
+    let ts = e.stations()
+    let row: Vec<(V3, V3)> = [(e.at(t), e.pace(t, ts)) for t in ts]
+    .Some(patch_ruled(ts, [(p.add(v3(0.0, 0.0, low)), d) for (p, d) in row], [(p.add(v3(0.0, 0.0, high)), d) for (p, d) in row]))
+}
+
+/// The straight-ruled surface between two level quarter circles, each a centre and a radius. Both start at the angle `from`.
+priv fn patch_between(low: (V3, f64), high: (V3, f64), from: f64) -> Patch {
+    let turns: Vec<f64> = [k.to_f64() * PATCH_TURN for k in 0..7]
+    let haste = patch_haste(PATCH_TURN)
+    let rows: Vec<Vec<(V3, V3)>> = []
+    for (centre, radius) in [low, high] {
+        let row: Vec<(V3, V3)> = []
+        for t in turns {
+            let out = shapes_dir(from + t)
+            row.push((centre.add(out.scale(radius)), shapes_left(out).scale(haste * radius)))
+        }
+        rows.push(row)
+    }
+    patch_ruled(turns, rows[0], rows[1])
+}
+
+/// The surface that an edge (distance from the axis, height) sweeps in a full turn about z.
+priv fn patch_spun(e: ShapesEdge) -> Patch {
+    let ts = e.stations()
+    let around: Vec<f64> = [k.to_f64() * PATCH_TURN for k in 0..25]
+    let haste = patch_haste(PATCH_TURN)
+    let nodes: Vec<PatchNode> = []
+    for k in 0..25 {
+        let out = shapes_dir((k % 24).to_f64() * PATCH_TURN)
+        let on = shapes_left(out).scale(haste)
+        for t in ts {
+            let p = e.at(t)
+            let d = e.pace(t, ts)
+            let r = if p.x.abs() < 1e-9 { 0.0 } else { p.x }
+            nodes.push(PatchNode { p: out.scale(r).add(v3(0.0, 0.0, p.y)), du: on.scale(r), dv: out.scale(d.x).add(v3(0.0, 0.0, d.y)), twist: on.scale(d.x) })
+        }
+    }
+    Patch.through(around, ts, nodes)
+}
+
+/// The surface that an edge of a sketch leaves along a stretch of a path. `curves` is how the path bends at each frame.
+priv fn patch_swept(e: ShapesEdge, frames: Vec<ShapesFrame>, curves: Vec<V3>) -> Patch {
+    let ts = e.stations()
+    let along: Vec<f64> = [0.0]
+    let hastes: Vec<f64> = []
+    for k in 1..frames.len() {
+        let chord = frames[k].at.sub(frames[k - 1].at).length()
+        let bend = (curves[k].length() + curves[k - 1].length()) * 0.5
+        along.push(along[k - 1] + chord * (1.0 + bend * bend * chord * chord / 24.0))
+        hastes.push(patch_haste(bend * chord))
+    }
+    let nodes: Vec<PatchNode> = []
+    for t in ts {
+        let p = e.at(t)
+        let d = e.pace(t, ts)
+        for k in 0..frames.len() {
+            let f = frames[k].clone()
+            let off = f.u.scale(p.x).add(f.v.scale(p.y))
+            let du = f.u.scale(d.x).add(f.v.scale(d.y))
+            let haste = if k == 0 { hastes[0] } else if k == hastes.len() { hastes[k - 1] } else { (hastes[k] + hastes[k - 1]) * 0.5 }
+            nodes.push(PatchNode {
+                p: f.at.add(off), du, dv: f.w.scale(haste * (1.0 - off.dot(curves[k]))), twist: f.w.scale(0.0 - haste * du.dot(curves[k])),
+            })
+        }
+    }
+    Patch.through(ts, along, nodes)
+}

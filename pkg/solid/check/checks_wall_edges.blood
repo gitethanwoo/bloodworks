@@ -1,0 +1,361 @@
+/// Wall thickness from the bottoms of grooves, the tips of pits and across flat ends.
+namespace bw.solid
+
+/// 1 for an inside edge that bends by more than 0.1 degrees, 2 for an outside one of 50 degrees or more,
+/// otherwise 0. Between nearly flat neighbours the faces themselves measure well enough: the line square to
+/// them is longer than the shortest one by less than a millionth.
+fn ChkShape.bend(shape: ChkShape, h: u64) -> u64 {
+    let a = shape.normals[h / 3]
+    let b = shape.normals[shape.across[h]]
+    if a.dot(a) == 0.0 || b.dot(b) == 0.0 { return 0 }
+    let c = chk_corners(shape.tris[h / 3])
+    let along = shape.verts[c[(h % 3 + 1) % 3]].sub(shape.verts[c[h % 3]]).unit()
+    // Turning from a to b about the side runs one way over an outside edge and the other over an inside one.
+    let turn = a.cross(b).dot(along).atan2(a.dot(b))
+    if turn < -0.0017 { 1 } else if turn > CHK_LEAN { 2 } else { 0 }
+}
+
+/// How far a direction is from the fan of directions between two normals.
+fn chk_lean_edge(a: V3, b: V3, d: V3) -> f64 {
+    let to_a = a.dot(d).clamp(-1.0, 1.0).acos()
+    let to_b = b.dot(d).clamp(-1.0, 1.0).acos()
+    let m = a.cross(b)
+    let size = m.length()
+    if size < 1e-9 { return chk_min(to_a, to_b) }
+    let k = m.scale(1.0 / size)
+    let s = d.dot(k)
+    let f = d.sub(k.scale(s))
+    if a.cross(f).dot(k) >= 0.0 && f.cross(b).dot(k) >= 0.0 { s.abs().min(1.0).asin() } else { chk_min(to_a, to_b) }
+}
+
+/// How far a direction is from the cone of all directions between the normals around a corner. Anything
+/// certain to be more than 50 degrees comes back as a right angle.
+fn ChkShape.lean_corner(shape: ChkShape, corner: u64, d: V3) -> f64 {
+    if shape.spread[corner] <= 1.5 && chk_angle_of(shape.axis[corner], d) > shape.spread[corner] + CHK_LEAN { return 0.5 * std.f64.PI }
+    let ns: Vec<V3> = []
+    for i in shape.fans.start[corner]..shape.fans.start[corner + 1] {
+        let n = shape.normals[shape.fans.list[i]]
+        if n.dot(n) > 0.0 { ns.push(n) }
+    }
+    let part: Vec<f64> = Vec.filled<f64>(ns.len(), 0.0)
+    // Take from d whatever the normals can make up between them. What is left is the distance to the cone.
+    let left = d
+    for _ in 0..400 {
+        let moved: f64 = 0.0
+        for i in 0..ns.len() {
+            let step = chk_max(left.dot(ns[i]), 0.0 - part[i])
+            part[i] += step
+            left = left.sub(ns[i].scale(step))
+            moved = chk_max(moved, step.abs())
+        }
+        if moved < 1e-10 { break }
+    }
+    left.length().min(1.0).asin()
+}
+
+/// How far off square a line that leaves the solid along `d` is at a point of triangle `tri`. On a side or
+/// corner, square is anything between the normals that meet there.
+fn ChkShape.lean_at(shape: ChkShape, tri: u64, at: V3, d: V3) -> f64 {
+    let c = chk_corners(shape.tris[tri])
+    let near: f64 = 1e-16
+    for k in 0..3 { if chk_square(shape.verts[c[k]], at) <= near { return shape.lean_corner(c[k], d) } }
+    for k in 0..3 {
+        let on = chk_near_line(at, shape.verts[c[k]], shape.verts[c[(k + 1) % 3]])
+        if chk_square(on, at) <= near { return chk_lean_edge(shape.normals[tri], shape.normals[shape.across[3 * tri + k]], d) }
+    }
+    shape.normals[tri].dot(d).clamp(-1.0, 1.0).acos()
+}
+
+/// The closest points of a line p-q and a triangle that it does not pass through.
+fn ChkTri.line_gap(t: ChkTri, p: V3, q: V3) -> (f64, V3, V3) {
+    let x = t.nearest(p)
+    let best = (chk_square(p, x), p, x)
+    let y = t.nearest(q)
+    let d = chk_square(q, y)
+    if d < best.0 { best = (d, q, y) }
+    let ends: [V3; 4] = [t.a, t.b, t.c, t.a]
+    for k in 0..3 {
+        if chk_pass(p, q, ends[k], ends[k + 1]) is .Some(m) {
+            let e = chk_square(m.0, m.1)
+            if e < best.0 { best = (e, m.0, m.1) }
+        }
+    }
+    best
+}
+
+/// Of the triangles that meet at a point of `tri`, the one that faces `d` best. Even ones are settled by
+/// face, so that the two flanks of a groove do not take turns.
+fn ChkShape.facing_at(shape: ChkShape, tri: u64, at: V3, d: V3) -> u64 {
+    let c = chk_corners(shape.tris[tri])
+    let some: Vec<u64> = [tri]
+    let near: f64 = 1e-16
+    for k in 0..3 {
+        if chk_square(shape.verts[c[k]], at) <= near {
+            for i in shape.fans.start[c[k]]..shape.fans.start[c[k] + 1] { some.push(shape.fans.list[i]) }
+        } else if chk_square(chk_near_line(at, shape.verts[c[k]], shape.verts[c[(k + 1) % 3]]), at) <= near { some.push(shape.across[3 * tri + k]) }
+    }
+    let best = tri
+    for t in some {
+        let more = shape.normals[t].dot(d) - shape.normals[best].dot(d)
+        if more > 1e-9 || (more > -1e-9 && (shape.face[t] < shape.face[best] || (shape.face[t] == shape.face[best] && t < best))) { best = t }
+    }
+    best
+}
+
+/// Whether a very short line, less than twice as long as slivers are high, only runs along the surface, from
+/// one side of a sliver to the other, instead of through material.
+fn ChkTree.skims(tree: ChkTree, x: V3, y: V3) -> bool {
+    if chk_square(x, y) > 4e-12 { return false }
+    let at_x = false
+    let at_y = false
+    let at: u64 = 0
+    while at < tree.nodes.len() {
+        let n = tree.nodes[at]
+        if n.far(x) > 5e-12 {
+            at = n.skip
+            continue
+        }
+        for j in n.first..(n.first + n.count) {
+            let t = tree.tris[j]
+            if !t.is_sliver() { continue }
+            if chk_square(t.nearest(x), x) < 1e-18 { at_x = true }
+            if chk_square(t.nearest(y), y) < 1e-18 { at_y = true }
+        }
+        at += 1
+    }
+    at_x && at_y
+}
+
+/// The shortest line from an edge to a surface that it points at.
+fn ChkShape.from_edge(shape: ChkShape, h: u64, limit: f64, shared: std.sync.Atomic<u64>, mut out: ChkFound) {
+    let tree = shape.tree
+    let inside = shape.bend(h) == 1
+    let c = chk_corners(shape.tris[h / 3])
+    let start = c[h % 3]
+    let end = c[(h % 3 + 1) % 3]
+    let p = shape.verts[start]
+    let q = shape.verts[end]
+    let na = shape.normals[h / 3]
+    let nb = shape.normals[shape.across[h]]
+    let middle = na.add(nb).unit()
+    // Whatever this edge points at must face it, give or take its own bend and those at the other end.
+    let bend = CHK_LEAN + 0.5 * chk_angle_of(na, nb)
+    let box = ChkNode { lo: chk_low(p, q), hi: chk_high(p, q), skip: 0, first: 0, count: 0 }
+    let best = CHK_NO_PINCH
+    let todo: [u64; 256] = [0; 256]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let at = todo[top]
+        let n = tree.nodes[at]
+        let reach = chk_min(best.thick, chk_max(limit, std.f64.from_bits(shared.load(.Relaxed))))
+        if box.gap(n) > reach * reach { continue }
+        if n.count == 0 {
+            // Nearest first.
+            let left = at + 1
+            let right = tree.nodes[left].skip
+            let swap = box.gap(tree.nodes[right]) < box.gap(tree.nodes[left])
+            todo[top] = if swap { left } else { right }
+            todo[top + 1] = if swap { right } else { left }
+            top += 2
+            continue
+        }
+        for j in n.first..(n.first + n.count) {
+            let t = tree.tris[j]
+            if t.is_sliver() { continue }
+            if !inside {
+                shape.outside_edge(h, p, q, t, reach, mut best)
+                continue
+            }
+            if chk_angle_of(middle, t.n.scale(-1.0)) > bend + shape.loose[t.id] { continue }
+            let k = shape.tris[t.id]
+            let at_start = k.a == start || k.b == start || k.c == start
+            let at_end = k.a == end || k.b == end || k.c == end
+            if at_start && at_end { continue }
+            if !at_start && !at_end {
+                // The ends of the edge are looked at on their own.
+                let short = q.sub(p).scale(1e-9)
+                shape.inside_edge(h, p.add(short), q.sub(short), t, limit, reach, 0, mut best)
+                continue
+            }
+            // The edge runs into this triangle at a corner. If the material between them tapers out there,
+            // its thickness is nothing.
+            let tip = CHK_NO_PINCH
+            let from = if at_start { p } else { q }
+            let to = if at_start { q } else { p }
+            shape.inside_edge(h, from.add(to.sub(from).scale(1e-3)), to, t, limit, CHK_FAR, 0, mut tip)
+            if tip.thick < CHK_FAR && best.thick > 0.0 {
+                best = tip
+                best.thick = 0.0
+                best.from = from
+                best.to = from
+                best.sharp = true
+            }
+        }
+    }
+    if best.thick < CHK_FAR { out.note(best, limit, shared) }
+}
+
+fn ChkShape.inside_edge(shape: ChkShape, h: u64, p: V3, q: V3, t: ChkTri, limit: f64, reach: f64, depth: u64, mut best: ChkPinch) {
+    let (far, x, y) = t.line_gap(p, q)
+    let thick = far.sqrt()
+    if thick >= chk_min(reach, best.thick) || thick < 1e-12 { return }
+    if shape.tree.skims(x, y) { return }
+    let d = y.sub(x).scale(1.0 / thick)
+    let lean = shape.lean_at(h / 3, x, d.scale(-1.0))
+    if lean > CHK_LEAN || lean + shape.lean_at(t.id, y, d) > CHK_LEAN { return }
+    if shape.tree.cast(x, d, 0.01 * chk_min(thick, 1e-4), thick - 0.01 * chk_min(thick, 1e-4)).tri != CHK_NONE {
+        // Something is in the way at this point of the edge. It may not be elsewhere along it.
+        if depth < 4 {
+            let m = chk_even(p, q)
+            shape.inside_edge(h, p, m, t, limit, reach, depth + 1, mut best)
+            shape.inside_edge(h, m, q, t, limit, reach, depth + 1, mut best)
+        }
+        return
+    }
+    // The stretch of the edge that is this close to the triangle's plane.
+    let lo = chk_low(x, y)
+    let hi = chk_high(x, y)
+    let dp = p.sub(t.a).dot(t.n).abs()
+    let dq = q.sub(t.a).dot(t.n).abs()
+    let level = chk_max(limit, x.sub(t.a).dot(t.n).abs())
+    for (e, de, other, d_other) in [(p, dp, q, dq), (q, dq, p, dp)] {
+        let z = if de <= level { e } else if d_other < level { other.add(e.sub(other).scale((level - d_other) / (de - d_other))) } else { x }
+        lo = chk_low(lo, z)
+        hi = chk_high(hi, z)
+    }
+    let a = shape.facing_at(h / 3, x, d.scale(-1.0))
+    let b = shape.facing_at(t.id, y, d)
+    best = ChkPinch { thick, from: x, to: y, way: d.scale(-1.0), a, b, sharp: false, area: 0.0, lo, hi }
+}
+
+/// The shortest line from a corner at the end of an inside edge, such as the tip of a pit.
+fn ChkShape.from_corner(shape: ChkShape, v: u64, limit: f64, shared: std.sync.Atomic<u64>, mut out: ChkFound) {
+    let tree = shape.tree
+    let p = shape.verts[v]
+    let axis = shape.axis[v]
+    // The directions between normals that spread a right angle or more can be anything.
+    let bend = if shape.spread[v] > 1.5 { 9.0 } else { CHK_LEAN + shape.spread[v] }
+    let best = CHK_NO_PINCH
+    let todo: [u64; 256] = [0; 256]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let at = todo[top]
+        let n = tree.nodes[at]
+        let reach = chk_min(best.thick, chk_max(limit, std.f64.from_bits(shared.load(.Relaxed))))
+        if n.far(p) > reach * reach { continue }
+        if n.count == 0 {
+            let left = at + 1
+            let right = tree.nodes[left].skip
+            let swap = tree.nodes[right].far(p) < tree.nodes[left].far(p)
+            todo[top] = if swap { left } else { right }
+            todo[top + 1] = if swap { right } else { left }
+            top += 2
+            continue
+        }
+        for j in n.first..(n.first + n.count) {
+            let t = tree.tris[j]
+            if t.is_sliver() || chk_angle_of(axis, t.n.scale(-1.0)) > bend + shape.loose[t.id] { continue }
+            let c = shape.tris[t.id]
+            if c.a == v || c.b == v || c.c == v { continue }
+            let y = t.nearest(p)
+            let thick = chk_square(p, y).sqrt()
+            if thick >= chk_min(reach, best.thick) || thick < 1e-12 { continue }
+            if tree.skims(p, y) { continue }
+            let d = y.sub(p).scale(1.0 / thick)
+            if chk_angle_of(axis, d.scale(-1.0)) > bend { continue }
+            let lean = shape.lean_at(t.id, y, d)
+            if lean > CHK_LEAN || lean + shape.lean_corner(v, d.scale(-1.0)) > CHK_LEAN { continue }
+            let skin = 0.01 * chk_min(thick, 1e-4)
+            if tree.cast(p, d, skin, thick - skin).tri != CHK_NONE { continue }
+            let a = shape.facing_at(shape.fans.list[shape.fans.start[v]], p, d.scale(-1.0))
+            best = ChkPinch { thick, from: p, to: y, way: d.scale(-1.0), a, b: shape.facing_at(t.id, y, d), sharp: false, area: 0.0, lo: chk_low(p, y), hi: chk_high(p, y) }
+        }
+    }
+    if best.thick < CHK_FAR { out.note(best, limit, shared) }
+}
+
+/// How far off square a line across a flat end may be, for rounding, in radians.
+const CHK_SQUARE: f64 = 0.002
+
+/// Whether a line that starts at `at` on the edge a-b of a flat and runs along `d` is a chord: the outline of that flat
+/// passes its start at a slant, ahead on one side and back on the other. Where the line is a width, both sides go the same
+/// way or square to it. Past a corner of 50 degrees or more the outline is another side and does not count.
+fn ChkShape.is_chord(shape: ChkShape, flat: V3, a: u64, b: u64, side: V3, at: V3, d: V3) -> bool {
+    let (least, most) = (0.0f64, 0.0f64)
+    for (v, w) in [(a, b), (b, a)] {
+        let here = shape.verts[v]
+        let along = shape.verts[w].sub(at)
+        if along.length() > 1e-8 {
+            least = chk_min(least, along.unit().dot(d))
+            most = chk_max(most, along.unit().dot(d))
+        }
+        if chk_square(here, at) > 1e-16 { continue }
+        for i in shape.fans.start[v]..shape.fans.start[v + 1] {
+            let t = shape.fans.list[i]
+            if shape.normals[t].dot(flat) < 0.999999 { continue }
+            let c = chk_corners(shape.tris[t])
+            for k in 0..3 {
+                let (from, to) = (c[k], c[(k + 1) % 3])
+                if from != v && to != v { continue }
+                let next = shape.normals[shape.across[3 * t + k]]
+                if next.dot(flat) >= 0.999999 || chk_angle_of(next, side) > CHK_LEAN { continue }
+                let slant = shape.verts[if from == v { to } else { from }].sub(here).unit().dot(d)
+                least = chk_min(least, slant)
+                most = chk_max(most, slant)
+            }
+        }
+    }
+    least < 0.0 - CHK_SQUARE && most > CHK_SQUARE
+}
+
+/// Across the flat end of a tapering wall: from this outside edge to another one that bounds the same flat,
+/// where the sides beyond the two edges face each other.
+fn ChkShape.outside_edge(shape: ChkShape, h: u64, p: V3, q: V3, t: ChkTri, reach: f64, mut best: ChkPinch) {
+    for (side, flat) in [(h / 3, shape.across[h]), (shape.across[h], h / 3)] {
+        let ns = shape.normals[side]
+        let nf = shape.normals[flat]
+        if t.n.dot(ns) > 0.0 - CHK_OPPOSED { continue }
+        let c = chk_corners(shape.tris[t.id])
+        for k in 0..3 {
+            let across = shape.across[3 * t.id + k]
+            if shape.normals[across].dot(nf) < 0.999999 { continue }
+            let r = shape.verts[c[k]]
+            let s = shape.verts[c[(k + 1) % 3]]
+            if r.sub(p).dot(nf).abs() > 1e-6 || s.sub(p).dot(nf).abs() > 1e-6 { continue }
+            let (far, x, y) = chk_two_lines(p, q, r, s)
+            let thick = far.sqrt()
+            if thick >= chk_min(reach, best.thick) || thick < 1e-9 { continue }
+            let d = y.sub(x).scale(1.0 / thick)
+            if chk_lean_edge(ns, nf, d.scale(-1.0)) + chk_lean_edge(t.n, nf, d) > CHK_LEAN { continue }
+            // Across a round end only the diameter counts, not a chord.
+            let own = chk_corners(shape.tris[h / 3])
+            if shape.is_chord(nf, own[h % 3], own[(h % 3 + 1) % 3], ns, x, d) || shape.is_chord(nf, c[k], c[(k + 1) % 3], t.n, y, d.scale(-1.0)) { continue }
+            // Just under the flat it must be material all the way.
+            let sink = nf.scale(-1e-6 - 1e-5 * thick)
+            let from = x.add(sink)
+            if shape.tree.cast(from, d, 0.01 * thick, 0.99 * thick).tri != CHK_NONE { continue }
+            if shape.tree.skims(x, y) { continue }
+            if !shape.tree.holds(from.add(d.scale(0.5 * thick))) { continue }
+            best = ChkPinch { thick, from: x, to: y, way: d.scale(-1.0), a: side, b: t.id, sharp: false, area: 0.0, lo: chk_low(chk_low(p, q), chk_low(r, s)), hi: chk_high(chk_high(p, q), chk_high(r, s)) }
+        }
+    }
+}
+
+/// The closest points of two lines, ends included.
+fn chk_two_lines(p: V3, q: V3, r: V3, s: V3) -> (f64, V3, V3) {
+    let best = (CHK_FAR, p, r)
+    if chk_pass(p, q, r, s) is .Some(m) { best = (chk_square(m.0, m.1), m.0, m.1) }
+    for a in [p, q] {
+        let b = chk_near_line(a, r, s)
+        let d = chk_square(a, b)
+        if d < best.0 { best = (d, a, b) }
+    }
+    for b in [r, s] {
+        let a = chk_near_line(b, p, q)
+        let d = chk_square(a, b)
+        if d < best.0 { best = (d, a, b) }
+    }
+    best
+}

@@ -1,0 +1,617 @@
+/// What two solids share: volume, contact area and how deep one is buried in the other, without booleans.
+namespace bw.solid
+
+// ------------------------------------------------------------------ flat polygons
+
+/// A small convex polygon in x and y. The z of its corners is carried along when it is cut.
+struct ChkPoly { n: u64, p: [V3; 16] }
+
+/// Twice the area of a flat triangle, positive when it runs anticlockwise.
+fn chk_turn(a: V3, b: V3, c: V3) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+fn ChkPoly.of(t: [V3; 3]) -> ChkPoly {
+    let out = ChkPoly { n: 3, p: [ORIGIN; 16] }
+    out.p[0] = t[0]
+    out.p[1] = t[1]
+    out.p[2] = t[2]
+    out
+}
+
+/// The part of a polygon where a quantity, given at its corners and running straight between them, is not
+/// negative.
+fn ChkPoly.keep(q: ChkPoly, v: [f64; 16]) -> ChkPoly {
+    let out = ChkPoly { n: 0, p: [ORIGIN; 16] }
+    for i in 0..q.n {
+        let j = if i + 1 == q.n { 0 } else { i + 1 }
+        if v[i] >= 0.0 && out.n < 16 {
+            out.p[out.n] = q.p[i]
+            out.n += 1
+        }
+        if ((v[i] > 0.0 && v[j] < 0.0) || (v[i] < 0.0 && v[j] > 0.0)) && out.n < 16 {
+            out.p[out.n] = q.p[i].add(q.p[j].sub(q.p[i]).scale(v[i] / (v[i] - v[j])))
+            out.n += 1
+        }
+    }
+    out
+}
+
+/// The part of a polygon to the left of the line from a to b.
+fn ChkPoly.left(q: ChkPoly, a: V3, b: V3) -> ChkPoly {
+    let v: [f64; 16] = [0.0; 16]
+    let any = false
+    let all = true
+    for i in 0..q.n {
+        v[i] = chk_turn(a, b, q.p[i])
+        if v[i] > 0.0 { any = true }
+        if v[i] < 0.0 { all = false }
+    }
+    if all { return q }
+    if !any { return ChkPoly { n: 0, p: q.p } }
+    q.keep(v)
+}
+
+/// What two anticlockwise triangles have in common.
+fn ChkPoly.common(p: [V3; 3], q: [V3; 3]) -> ChkPoly {
+    let out = ChkPoly.of(p)
+    for k in 0..3 {
+        out = out.left(q[k], q[(k + 1) % 3])
+        if out.n < 3 { return out }
+    }
+    out
+}
+
+fn ChkPoly.area(q: ChkPoly) -> f64 {
+    let sum: f64 = 0.0
+    if q.n < 3 { return 0.0 }
+    for i in 1..(q.n - 1) { sum += chk_turn(q.p[0], q.p[i], q.p[i + 1]) }
+    sum * 0.5
+}
+
+/// The integral over a polygon of a quantity that is `v` at its corners and flat in between.
+fn ChkPoly.sum(q: ChkPoly, v: [f64; 16]) -> f64 {
+    let sum: f64 = 0.0
+    if q.n < 3 { return 0.0 }
+    for i in 1..(q.n - 1) { sum += chk_turn(q.p[0], q.p[i], q.p[i + 1]) * (v[0] + v[i] + v[i + 1]) }
+    sum / 6.0
+}
+
+/// The height of a slanted triangle above a flat point, never beyond its own corners.
+fn chk_height(t: [V3; 3], twice: f64, at: V3) -> f64 {
+    let u = chk_turn(t[0], at, t[2]) / twice
+    let w = chk_turn(t[0], t[1], at) / twice
+    let z = t[0].z + u * (t[1].z - t[0].z) + w * (t[2].z - t[0].z)
+    chk_max(chk_min(z, chk_max(t[0].z, chk_max(t[1].z, t[2].z))), chk_min(t[0].z, chk_min(t[1].z, t[2].z)))
+}
+
+/// A triangle with its corners in anticlockwise order seen from above, and whether they were so before.
+fn ChkTri.faceup(t: ChkTri) -> ([V3; 3], bool) {
+    if chk_turn(t.a, t.b, t.c) >= 0.0 { ([t.a, t.b, t.c], true) } else { ([t.a, t.c, t.b], false) }
+}
+
+/// Turns the axes so that `axis` points up. The handedness stays.
+fn chk_roll(p: V3, axis: u64) -> V3 { if axis == 2 { p } else if axis == 0 { v3(p.y, p.z, p.x) } else { v3(p.z, p.x, p.y) } }
+fn chk_unroll(p: V3, axis: u64) -> V3 { if axis == 2 { p } else if axis == 0 { v3(p.z, p.x, p.y) } else { v3(p.y, p.z, p.x) } }
+
+fn chk_rolled(tris: Vec<ChkTri>, axis: u64) -> Vec<ChkTri> {
+    [ChkTri { a: chk_roll(t.a, axis), b: chk_roll(t.b, axis), c: chk_roll(t.c, axis), n: chk_roll(t.n, axis), id: t.id } for t in tris]
+}
+
+fn ChkTri.box(t: ChkTri) -> ChkNode {
+    ChkNode { lo: chk_low(t.a, chk_low(t.b, t.c)), hi: chk_high(t.a, chk_high(t.b, t.c)), skip: 0, first: 0, count: 0 }
+}
+
+/// Whether two boxes overlap when seen from above.
+fn ChkNode.over(a: ChkNode, b: ChkNode) -> bool { a.lo.x < b.hi.x && b.lo.x < a.hi.x && a.lo.y < b.hi.y && b.lo.y < a.hi.y }
+
+// ------------------------------------------------------------------ shared volume
+
+/// The volume two solids share, without a boolean. Seen from above, a solid is the sum over its triangles
+/// of the column of space below each, counted plus when the triangle faces up and minus when it faces down.
+/// The product of two such sums is a sum over pairs of triangles, and what a pair shares is the column below
+/// the lower of the two. Exact but for rounding.
+fn ChkTree.shared_volume(a: ChkTree, b: ChkTree) -> f64 needs { std.tasks.Tasks } {
+    let p = a.nodes[0]
+    let q = b.nodes[0]
+    let both = ChkNode { lo: chk_high(p.lo, q.lo), hi: chk_low(p.hi, q.hi), skip: 0, first: 0, count: 0 }
+    if both.lo.x >= both.hi.x || both.lo.y >= both.hi.y || both.lo.z >= both.hi.z { return 0.0 }
+    // Look along whichever axis stacks up the fewest pairs.
+    let axis: u64 = 0
+    let fewest: f64 = CHK_FAR
+    for k in 0..3 {
+        let guess = a.guess_pairs(b, both, k)
+        if guess < fewest {
+            fewest = guess
+            axis = k
+        }
+    }
+    let area = ChkNode { lo: chk_roll(both.lo, axis), hi: chk_roll(both.hi, axis), skip: 0, first: 0, count: 0 }
+    let base = 0.5 * (area.lo.z + area.hi.z)
+    let mine: Vec<ChkTri> = []
+    for t in move chk_rolled(a.tris, axis) { if t.box().over(area) { mine.push(move t) } }
+    let theirs = chk_plant(chk_rolled(b.tris, axis))
+    let from: Vec<u64> = []
+    let i: u64 = 0
+    while i < mine.len() {
+        from.push(i)
+        i += 64
+    }
+    let sums = std.tasks.par_map_dynamic(from, 1, { at =>
+        let sum: f64 = 0.0
+        for i in at..least(at + 64, mine.len()) { sum += theirs.columns(mine[i], base) }
+        sum
+    })
+    let sum: f64 = 0.0
+    for x in sums { sum += x }
+    sum
+}
+
+/// Roughly how many triangle pairs lie over each other along an axis, from a few hundred triangles.
+fn ChkTree.guess_pairs(a: ChkTree, b: ChkTree, both: ChkNode, axis: u64) -> f64 {
+    let stride = most(1, a.tris.len() / 300)
+    let count: u64 = 0
+    let i: u64 = 0
+    let area = ChkNode { lo: chk_roll(both.lo, axis), hi: chk_roll(both.hi, axis), skip: 0, first: 0, count: 0 }
+    while i < a.tris.len() {
+        let t = a.tris[i]
+        let box = t.box()
+        box.lo = chk_roll(box.lo, axis)
+        box.hi = chk_roll(box.hi, axis)
+        i += stride
+        if !box.over(area) { continue }
+        let at: u64 = 0
+        while at < b.nodes.len() {
+            let n = b.nodes[at]
+            let seen = ChkNode { lo: chk_roll(n.lo, axis), hi: chk_roll(n.hi, axis), skip: 0, first: 0, count: 0 }
+            if box.over(seen) {
+                count += n.count
+                at += 1
+            } else { at = n.skip }
+        }
+    }
+    count.to_f64() * stride.to_f64()
+}
+
+fn ChkTree.columns(theirs: ChkTree, t: ChkTri, base: f64) -> f64 {
+    let (p, up) = t.faceup()
+    let twice = chk_turn(p[0], p[1], p[2])
+    if twice <= 1e-30 { return 0.0 }
+    let box = t.box()
+    let sum: f64 = 0.0
+    let at: u64 = 0
+    while at < theirs.nodes.len() {
+        let n = theirs.nodes[at]
+        if !box.over(n) {
+            at = n.skip
+            continue
+        }
+        for j in n.first..(n.first + n.count) {
+            let u = theirs.tris[j]
+            if !box.over(u.box()) { continue }
+            let (q, up_too) = u.faceup()
+            let twice_too = chk_turn(q[0], q[1], q[2])
+            if twice_too <= 1e-30 { continue }
+            let common = ChkPoly.common(p, q)
+            if common.n < 3 { continue }
+            let column = common.lower(p, twice, q, twice_too, base)
+            sum += if up == up_too { column } else { 0.0 - column }
+        }
+        at += 1
+    }
+    sum
+}
+
+/// The volume over a flat polygon from `base` up to the lower of two slanted triangles.
+fn ChkPoly.lower(poly: ChkPoly, p: [V3; 3], p2: f64, q: [V3; 3], q2: f64, base: f64) -> f64 {
+    let zp: [f64; 16] = [0.0; 16]
+    let zq: [f64; 16] = [0.0; 16]
+    let over: [f64; 16] = [0.0; 16]
+    let some = false
+    let all = true
+    for i in 0..poly.n {
+        zp[i] = chk_height(p, p2, poly.p[i]) - base
+        zq[i] = chk_height(q, q2, poly.p[i]) - base
+        over[i] = zp[i] - zq[i]
+        if over[i] > 0.0 { some = true } else { all = false }
+    }
+    if !some { return poly.sum(zp) }
+    if all { return poly.sum(zq) }
+    // They cross: take away what the first rises above the second.
+    let marked = poly
+    for i in 0..poly.n { marked.p[i].z = over[i] }
+    let high = marked.keep(over)
+    let extra: [f64; 16] = [0.0; 16]
+    for i in 0..high.n { extra[i] = high.p[i].z }
+    poly.sum(zp) - high.sum(extra)
+}
+
+/// How much of two surfaces lies flat against each other, within `touch` and 3 degrees.
+fn ChkTree.contact_area(a: ChkTree, b: ChkTree, touch: f64) -> f64 needs { std.tasks.Tasks } {
+    let from: Vec<u64> = []
+    let i: u64 = 0
+    while i < a.tris.len() {
+        from.push(i)
+        i += 256
+    }
+    let sums = std.tasks.par_map_dynamic(from, 1, { at =>
+        let sum: f64 = 0.0
+        for i in at..least(at + 256, a.tris.len()) { sum += b.pressed(a.tris[i], touch) }
+        sum
+    })
+    let sum: f64 = 0.0
+    for x in sums { sum += x }
+    sum
+}
+
+fn ChkTree.pressed(b: ChkTree, t: ChkTri, touch: f64) -> f64 {
+    if t.is_sliver() { return 0.0 }
+    let box = t.box()
+    let sum: f64 = 0.0
+    let at: u64 = 0
+    let (u, v) = chk_across(t.n)
+    let p: [V3; 3] = [ORIGIN, chk_flat(t.b.sub(t.a), u, v, t.n), chk_flat(t.c.sub(t.a), u, v, t.n)]
+    while at < b.nodes.len() {
+        let n = b.nodes[at]
+        if box.gap(n) > touch * touch {
+            at = n.skip
+            continue
+        }
+        for j in n.first..(n.first + n.count) {
+            let o = b.tris[j]
+            if o.n.dot(t.n) > -0.9986 { continue }
+            // Seen from in front of t, the other triangle runs clockwise.
+            let q: [V3; 3] = [chk_flat(o.a.sub(t.a), u, v, t.n), chk_flat(o.c.sub(t.a), u, v, t.n), chk_flat(o.b.sub(t.a), u, v, t.n)]
+            let twice = chk_turn(q[0], q[1], q[2])
+            if twice <= 1e-30 { continue }
+            let common = ChkPoly.common(p, q)
+            if common.n < 3 { continue }
+            let above: [f64; 16] = [0.0; 16]
+            for i in 0..common.n { above[i] = touch + chk_height(q, twice, common.p[i]) }
+            common = common.keep(above)
+            let below: [f64; 16] = [0.0; 16]
+            for i in 0..common.n { below[i] = touch - chk_height(q, twice, common.p[i]) }
+            sum += common.keep(below).area()
+        }
+        at += 1
+    }
+    sum
+}
+
+/// Two directions square to `n` and to each other, so that u, v and n are right-handed.
+fn chk_across(n: V3) -> (V3, V3) {
+    let start = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() { v3(1.0, 0.0, 0.0) } else if n.y.abs() <= n.z.abs() { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
+    let u = start.cross(n).unit()
+    (u, n.cross(u))
+}
+fn chk_flat(p: V3, u: V3, v: V3, n: V3) -> V3 { v3(p.dot(u), p.dot(v), p.dot(n)) }
+
+// ------------------------------------------------------------------ how deep
+
+/// A piece of a surface, and the most any point of it can be buried.
+struct ChkPatch { a: V3, b: V3, c: V3, tri: u64, top: f64 }
+
+/// What looking at one patch taught: a point this deep exists and none is deeper than `top`. `near` is the
+/// triangle it faces and `cross` one that it passes through, both as places in the body's tree.
+@derive(Copy)
+struct ChkDig { low: f64, at: V3, top: f64, near: u64, cross: u64 }
+
+/// The deepest that any point of one surface lies inside another solid.
+@derive(Copy)
+struct ChkDepth { low: f64, top: f64, at: V3, tri: u64 }
+
+/// Starts from the corners, where the deepest point often is, then splits the patches that could still hold
+/// a deeper one until the answer is known to 1%.
+fn ChkTree.burial(body: ChkTree, verts: Vec<V3>, surface: ChkTree) -> ChkDepth needs { std.tasks.Tasks } {
+    let patches: Vec<ChkPatch> = []
+    for t in surface.tris {
+        if !t.is_sliver() && t.box().gap(body.nodes[0]) == 0.0 { patches.push(ChkPatch { a: t.a, b: t.b, c: t.c, tri: t.id, top: CHK_FAR }) }
+    }
+    let best = ChkDepth { low: 0.0, top: 0.0, at: ORIGIN, tri: CHK_NONE }
+    let corners = [p for p in verts if body.nodes[0].far(p) == 0.0]
+    let depths = std.tasks.par_map_dynamic(corners, 64, { p => if body.holds(p) { body.nearest(p, CHK_FAR).far.sqrt() } else { 0.0 } })
+    for i in 0..corners.len() {
+        if depths[i] > best.low {
+            best.low = depths[i]
+            best.at = corners[i]
+        }
+    }
+    if best.low > 0.0 { best.tri = surface.nearest(best.at, CHK_FAR).b }
+    // Where each triangle of the body ended up in its tree.
+    let place: Vec<u64> = Vec.filled<u64>(body.tris.len(), 0)
+    for i in 0..body.tris.len() { place[body.tris[i].id] = i }
+    let spare: f64 = 0.0
+    let budget: u64 = 2500000
+    while patches.len() > 0 {
+        if patches.len() > budget {
+            for p in patches { spare = chk_max(spare, p.top) }
+            break
+        }
+        budget -= patches.len()
+        let known = best.low
+        let digs = std.tasks.par_map_dynamic(patches, 32, { p => body.dig(p, place, known) })
+        for i in 0..patches.len() {
+            if digs[i].low > best.low {
+                best.low = digs[i].low
+                best.at = digs[i].at
+                best.tri = patches[i].tri
+            }
+        }
+        let next: Vec<ChkPatch> = []
+        for i in 0..patches.len() {
+            let top = digs[i].top
+            if top <= best.low { continue }
+            if top <= best.low * 1.01 + 1e-5 {
+                spare = chk_max(spare, top)
+                continue
+            }
+            let p = patches[i]
+            p.top = top
+            p.split(digs[i], body, mut next)
+        }
+        patches = next
+    }
+    best.top = chk_max(best.low, spare)
+    best
+}
+
+fn chk_long(a: V3, b: V3, c: V3) -> f64 { chk_max(chk_square(a, b), chk_max(chk_square(b, c), chk_square(c, a))) }
+
+/// Splits a patch in a way that settles something: along the plane of a triangle it passes through, so that
+/// each piece is on one side of it; or where the nearest point moves from one part of the triangle it faces
+/// to another, because over a single part the bound is exact. Otherwise, or when those triangles are much
+/// smaller than it is, into four.
+fn ChkPatch.split(p: ChkPatch, d: ChkDig, body: ChkTree, mut into: Vec<ChkPatch>) {
+    let whole = ChkPoly.of([p.a, p.b, p.c])
+    let size = chk_long(p.a, p.b, p.c)
+    if d.cross != CHK_NONE {
+        let t = body.tris[d.cross]
+        if size <= 9.0 * chk_long(t.a, t.b, t.c) {
+            let _ = whole.split_at(t.a, t.n, p, mut into)
+            return
+        }
+    } else if d.near != CHK_NONE {
+        let t = body.tris[d.near]
+        if !t.is_sliver() && size <= 9.0 * chk_long(t.a, t.b, t.c) {
+            let rest = whole
+            let cut = false
+            let beyond = CHK_NONE
+            let ends: [V3; 4] = [t.a, t.b, t.c, t.a]
+            for k in 0..3 {
+                let square = t.n.cross(ends[k + 1].sub(ends[k])).unit()
+                match rest.split_at(ends[k], square, p, mut into) {
+                    .Some(kept) => {
+                        cut = true
+                        rest = kept
+                    }
+                    .None => { if rest.p[0].add(rest.p[1]).add(rest.p[2]).scale(1.0 / 3.0).sub(ends[k]).dot(square) < 0.0 { beyond = k } }
+                }
+            }
+            if !cut && beyond != CHK_NONE {
+                // Next to a side, square to its ends.
+                let along = ends[beyond + 1].sub(ends[beyond]).unit()
+                for (at, way) in [(ends[beyond], along), (ends[beyond + 1], along.scale(-1.0))] {
+                    if rest.split_at(at, way, p, mut into) is .Some(kept) {
+                        cut = true
+                        rest = kept
+                    }
+                }
+            }
+            if cut {
+                rest.fan_out(p, mut into)
+                return
+            }
+        }
+    }
+    let ab = chk_even(p.a, p.b)
+    let bc = chk_even(p.b, p.c)
+    let ca = chk_even(p.c, p.a)
+    into.push(ChkPatch { a: p.a, b: ab, c: ca, tri: p.tri, top: p.top })
+    into.push(ChkPatch { a: ab, b: p.b, c: bc, tri: p.tri, top: p.top })
+    into.push(ChkPatch { a: ca, b: bc, c: p.c, tri: p.tri, top: p.top })
+    into.push(ChkPatch { a: ab, b: bc, c: ca, tri: p.tri, top: p.top })
+}
+
+/// Cuts a polygon at a plane, if it reaches well to both sides. What lies behind goes `into` the list, what
+/// lies in front is returned.
+fn ChkPoly.split_at(q: ChkPoly, at: V3, square: V3, p: ChkPatch, mut into: Vec<ChkPatch>) -> Option<ChkPoly> {
+    let v: [f64; 16] = [0.0; 16]
+    let w: [f64; 16] = [0.0; 16]
+    let front = false
+    let behind = false
+    for i in 0..q.n {
+        v[i] = q.p[i].sub(at).dot(square)
+        w[i] = 0.0 - v[i]
+        if v[i] > 1e-9 { front = true }
+        if v[i] < -1e-9 { behind = true }
+    }
+    if !(front && behind) { return .None }
+    q.keep(w).fan_out(p, mut into)
+    .Some(q.keep(v))
+}
+
+fn ChkPoly.fan_out(q: ChkPoly, p: ChkPatch, mut into: Vec<ChkPatch>) {
+    if q.n < 3 { return }
+    for i in 1..(q.n - 1) {
+        let u = q.p[i].sub(q.p[0])
+        let v = q.p[i + 1].sub(q.p[0])
+        // A piece without area has no point that its neighbours do not have.
+        if u.cross(v).length() > 1e-12 { into.push(ChkPatch { a: q.p[0], b: q.p[i], c: q.p[i + 1], tri: p.tri, top: p.top }) }
+    }
+}
+
+fn ChkTree.dig(body: ChkTree, p: ChkPatch, place: Vec<u64>, known: f64) -> ChkDig {
+    let c = p.a.add(p.b).add(p.c).scale(1.0 / 3.0)
+    let reach = chk_max(chk_square(c, p.a), chk_max(chk_square(c, p.b), chk_square(c, p.c))).sqrt()
+    let near = body.nearest(c, CHK_FAR)
+    let far = near.far.sqrt()
+    // Distance to one flat triangle bulges outwards only, so over a patch it is greatest at a corner.
+    let top = chk_min(p.top, chk_min(far + reach, body.all_near(p).sqrt()))
+    let out = ChkDig { low: 0.0, at: c, top, near: place[near.b], cross: CHK_NONE }
+    if top <= known { return out }
+    if far <= reach {
+        out.cross = body.passes(chk_tri(p.a, p.b, p.c, 0))
+        if out.cross != CHK_NONE { return out }
+    }
+    // Nowhere through the surface, so all of the patch is on the same side. Ask at a point well off it.
+    let at = c
+    let off = far
+    if far < 1e-6 {
+        for q in [chk_even(c, p.a), chk_even(c, p.b), chk_even(c, p.c)] {
+            let d = body.nearest(q, CHK_FAR).far.sqrt()
+            if d > off {
+                off = d
+                at = q
+            }
+        }
+        // Flat against the surface as far as can be told: the bound will settle it.
+        if off < 1e-6 { return out }
+    }
+    if body.holds(at) {
+        out.low = off
+        out.at = at
+    } else { out.top = 0.0 }
+    out
+}
+
+/// A triangle of the body that cuts right through `p`, the one that does so the most.
+fn ChkTree.passes(body: ChkTree, p: ChkTri) -> u64 {
+    let box = p.box()
+    let blur = 1e-9 + 4.0 * p.blur()
+    let worst: f64 = 0.0
+    let which = CHK_NONE
+    let at: u64 = 0
+    while at < body.nodes.len() {
+        let n = body.nodes[at]
+        if box.gap(n) > 0.0 {
+            at = n.skip
+            continue
+        }
+        for i in n.first..(n.first + n.count) {
+            let t = body.tris[i]
+            if t.is_sliver() { continue }
+            let bite = p.bite(t)
+            if bite > blur + 4.0 * t.blur() && bite > worst {
+                worst = bite
+                which = i
+            }
+        }
+        at += 1
+    }
+    which
+}
+
+/// Over all triangles of a body, the least of the greatest squared distance to the corners of a patch.
+fn ChkTree.all_near(body: ChkTree, p: ChkPatch) -> f64 {
+    let best = CHK_FAR
+    let todo: [u64; 256] = [0; 256]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let at = todo[top]
+        let n = body.nodes[at]
+        if n.all_far(p) >= best { continue }
+        if n.count > 0 {
+            for i in n.first..(n.first + n.count) {
+                let t = body.tris[i]
+                let a = chk_square(p.a, t.nearest(p.a))
+                if a >= best { continue }
+                let b = chk_square(p.b, t.nearest(p.b))
+                if b >= best { continue }
+                let c = chk_square(p.c, t.nearest(p.c))
+                best = chk_min(best, chk_max(a, chk_max(b, c)))
+            }
+        } else {
+            let left = at + 1
+            let right = body.nodes[left].skip
+            if body.nodes[left].all_far(p) <= body.nodes[right].all_far(p) {
+                todo[top] = right
+                todo[top + 1] = left
+            } else {
+                todo[top] = left
+                todo[top + 1] = right
+            }
+            top += 2
+        }
+    }
+    best
+}
+fn ChkNode.all_far(n: ChkNode, p: ChkPatch) -> f64 { chk_max(n.far(p.a), chk_max(n.far(p.b), n.far(p.c))) }
+
+/// For parts whose surfaces coincide, so that neither has a point inside the other: the roomiest place
+/// found in the material that both fill. It starts halfway through and moves to where there is more room.
+fn ChkTree.roomiest(a: ChkTree, b: ChkTree) -> (f64, V3) needs { std.tasks.Tasks } {
+    let stride = most(1, a.tris.len() / 4000)
+    let some: Vec<ChkTri> = []
+    let i: u64 = 0
+    while i < a.tris.len() {
+        some.push(a.tris[i].clone())
+        i += stride
+    }
+    // Halfway through there can be no more room than half the way.
+    let halves = std.tasks.par_map_dynamic(some, 8, { t =>
+        let c = t.centre()
+        let d = t.n.scale(-1.0)
+        let nowhere = (0.0f64, c)
+        if t.is_sliver() { return nowhere }
+        let out = chk_min(a.cast(c, d, 1e-9, CHK_FAR).t, b.cast(c, d, 1e-9, CHK_FAR).t)
+        if out < CHK_FAR { (0.5 * out, c.add(d.scale(0.5 * out))) } else { nowhere }
+    })
+    let rooms = std.tasks.par_map_dynamic(chk_best_places(halves, 1000), 4, { h =>
+        let room: f64 = if a.holds(h.1) && b.holds(h.1) { a.room(b, h.1) } else { 0.0 }
+        (room, h.1)
+    })
+    let climbed = std.tasks.par_map_dynamic(chk_best_places(rooms, 24), 1, { r => a.climb(b, r) })
+    let best = (0.0f64, ORIGIN)
+    for r in climbed { if r.0 > best.0 { best = r } }
+    best
+}
+
+/// The roomiest few of some places, none of them close to a roomier one.
+fn chk_best_places(rooms: Vec<(f64, V3)>, few: u64) -> Vec<(f64, V3)> {
+    let all = [r for r in rooms if r.0 > 0.0]
+    all.sort_by { p, q => chk_order(q.0, p.0) }
+    let out: Vec<(f64, V3)> = []
+    for r in all {
+        if out.len() == few { break }
+        if !out.any({ o => o.1.sub(r.1).length() < 0.25 * o.0 }) { out.push(r) }
+    }
+    out
+}
+
+/// How far a place is from the surfaces of both parts.
+fn ChkTree.room(a: ChkTree, b: ChkTree, p: V3) -> f64 { chk_min(a.nearest(p, CHK_FAR).far, b.nearest(p, CHK_FAR).far).sqrt() }
+
+/// Whether any of the surface is nearer to a place than `room`.
+fn ChkTree.crowds(tree: ChkTree, p: V3, room: f64) -> bool {
+    let at: u64 = 0
+    while at < tree.nodes.len() {
+        let n = tree.nodes[at]
+        if n.far(p) >= room * room {
+            at = n.skip
+            continue
+        }
+        for i in n.first..(n.first + n.count) { if chk_square(tree.tris[i].nearest(p), p) < room * room { return true } }
+        at += 1
+    }
+    false
+}
+
+/// Moves a place about for as long as that gives it more room. A step is never longer than the room there
+/// already is, so it cannot leave the material.
+fn ChkTree.climb(a: ChkTree, b: ChkTree, start: (f64, V3)) -> (f64, V3) {
+    let best = start
+    let step = 0.5 * start.0
+    for _ in 0..400 {
+        if step <= 0.001 * best.0 { break }
+        let better = false
+        for k in 0..27 {
+            if k == 13 { continue }
+            let way = v3((k % 3).to_f64() - 1.0, (k / 3 % 3).to_f64() - 1.0, (k / 9).to_f64() - 1.0)
+            let p = best.1.add(way.unit().scale(step))
+            if a.crowds(p, best.0 * 1.0001) || b.crowds(p, best.0 * 1.0001) { continue }
+            best = (a.room(b, p), p)
+            better = true
+        }
+        if !better { step *= 0.5 }
+    }
+    best
+}

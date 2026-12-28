@@ -1,0 +1,161 @@
+# Bloodworks Master Plan
+
+**Mission:** Replace the single-instance, human-clicker desktop CAD paradigm (SolidWorks) with a fast, deterministic, pure-Blood 3D CAD, engineering verification, and physics engine built **for and by agents** — verified continuously against mathematical/physics oracles, SolidWorks/Parasolid differential checks, and real physical hardware.
+
+---
+
+## 1. Where We Are Today (Verified Baseline)
+
+- **Codebase:** `26,540` lines of pure Blood across 9 workspace packages (`0` Python files).
+- **Gate status:** `blood check` (`ok`), `blood lint` (`0` findings under `{"lexicon": true, "allow": []}`), `blood test` (`238 / 238` passing, including randomized fuzz suites).
+- **Proven core architecture (`bw.solid` + `bw.step`):**
+  - `bw.solid.Solid` pairs a watertight oriented triangle mesh with exact analytic surface provenance (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`, `Free` + `Patch`) and semantic surface names (`Surface.name`).
+  - Full 3D Booleans (`Join`, `Cut`, `Common`), feature builders (`extrude`, `revolve`, `sweep`, `stack`, `groove`, `sketch`, `move`, `outline`, `patch`), automated engineering verifiers (manifold health, thin walls, exact contact areas, overlap/clearance, curved passage/wire-way checks, physical insertion paths, tool/finger access), and pure-Blood shaded/section/exploded rendering.
+  - `bw.step` reconstructs true analytic B-rep `MANIFOLD_SOLID_BREP` STEP AP214 single parts and multi-part assemblies (with curve tracing, surface settling, and sliver cleanup).
+- **Flagship proof already shipped (`app/sconce`):**
+  - 26-part cast-brass & frosted-glass wall sconce assembly exporting 27 STEP files, 26 STL files, annotated exploded/section/cutaway drawings, and shaded renders matching real product photos (**98.56% front**, **97.04% side**, **97.53% 3/4 angle**).
+  - **243 automated engineering findings → `0` faults**, `13` reference-estimate diffs, `0` left out ([output/sconce/report.txt](output/sconce/report.txt)).
+- **Parallel v0 packages to consolidate:**
+  - `pkg/math` (Shewchuk exact predicates, dense/CG solvers), `pkg/dfm` (3D-print bed/overhang audit), `pkg/fea` (materials + Roark-verified beam FEM), `pkg/io` (3MF 1.2.3 + STL/STEP auditors), `app/bw` (`--params --json`, `--set`, pure-Blood `bw oracle`), and `pkg/geom` (superseded by `pkg/solid`).
+
+---
+
+## 2. Target Package DAG (Post-Consolidation)
+
+One canonical geometry kernel (`bw.solid`) with pure `caps: []` libraries all the way down:
+
+```
+bw.math  (exact predicates, linear & nonlinear solvers, autodiff)
+   │
+bw.solid (analytic-provenance B-rep/mesh kernel, Booleans, shapes, engineering checks, renderer)
+   │
+   ├── bw.step (analytic STEP AP214/AP242 writer + reader + Parasolid manifold auditor)
+   ├── bw.dfm  (FDM/SLA/SLS, 3/5-axis CNC, sheet metal, fastener & bearing catalogs)
+   ├── bw.fea  (materials, 3D tet mesher, linear-static / modal / thermal FEM)
+   ├── bw.kin  (2D/3D constraint solver, semantic mates, swept motion envelopes, tolerance stack-up)
+   └── bw.io   (3MF 1.2.3, STL, DXF/SVG, structured JSON reports)
+   │
+app/bw     (unified CLI: build, verify, --params --json, --set, --pick, catalog, oracle [--live])
+app/sconce (26-part lighting assembly benchmark)
+app/<next> (robotic actuator & hardware benchmarks)
+```
+
+---
+
+## 3. Master Milestone Roadmap
+
+### Phase 0 — Kernel Consolidation & Hygiene *(Current Priority)*
+**Goal:** Eliminate the split between the early v0 prototype (`pkg/geom`, `pkg/io`) and the real kernel (`pkg/solid`, `pkg/step`), lock in version control, and resolve the open `bw.solid` findings discovered by `app/sconce`.
+
+- [ ] **Git baseline:** Create clean initial commit on `main`/`master` capturing the verified `238/238` green state.
+- [ ] **Resolve open items #4–#7 in [app/sconce/ENGINE_NOTES.md](app/sconce/ENGINE_NOTES.md):**
+  - [ ] `#4`: Add straight vs. curved groove fade mode and allow fading across multi-segment outlines.
+  - [ ] `#5`: Switch smooth sweep spline parameterization to chord-length spacing so uneven point intervals do not overshoot or spuriously refuse valid paths.
+  - [ ] `#6`: Add a direct blind-hole full-depth seating query alongside `passage`.
+  - [ ] `#7`: Add through-hole count to `Health`, per-part tags on render `Face`s, customizable drawing palettes, hidden-vs-visible mark styling, and reusable part-group lists.
+- [ ] **Unify onto `bw.solid` + `bw.step`:**
+  - [ ] Bridge `bw.dfm` (bed seating, overhang fraction, min wall/feature audit) onto `bw.solid.Solid`.
+  - [ ] Bridge `bw.io` (3MF 1.2.3 export + binary STL + STEP integrity audit) onto `bw.solid.Solid` / `bw.step`.
+  - [ ] Bridge `bw.fea` onto `bw.solid.Solid` (mass/CG/inertia from `Solid` + material library).
+  - [ ] Retire duplicate prototype code in `pkg/geom` once `bw.solid` owns all callers; update `ARCHITECTURE.md` and `README.md`.
+- [ ] **Live SolidWorks Differential Oracle (`bw oracle --live`):**
+  - [ ] Wire `bw oracle` to validate any `bw.step` export (including `app/sconce` parts + assemblies) against desktop SolidWorks/Parasolid via `../astra-solidworks/code-mode/mcp` (STEP import diagnostics, solid body count, bounding box, volume match `< 1e-4`, interference parity).
+
+**Exit Gate:** `blood check && blood lint && blood test` 100% green, 0 open items in `ENGINE_NOTES.md`, and ≥ 5 real `app/sconce` STEP parts verified cleanly through SolidWorks/Parasolid (`0` faulty faces, volume match `< 1e-4`).
+
+---
+
+### Phase 1 — True Structural Physics (`bw.fea`: 3D Tetrahedral Meshing & Linear-Static FEA)
+**Goal:** Graduate from 1D Euler-Bernoulli beam theory to arbitrary 3D solid structural verification directly on `bw.solid.Solid`.
+
+- [ ] **Exact mass properties & inertia tensor** on `bw.solid.Solid` (verified against SolidWorks mass properties `< 1e-5` on complex curved/hollow sconce parts).
+- [ ] **Watertight surface → 3D tetrahedral mesher** (constrained Delaunay / advancing-front tet mesh with quality/aspect-ratio guards, pure Blood `caps: []`).
+- [ ] **Sparse linear algebra (`bw.math`):** CSR sparse matrix storage + Jacobi / Incomplete Cholesky Preconditioned Conjugate Gradient (`PCG`) + sparse Cholesky for fast 10k–100k DOF solves.
+- [ ] **3D linear-elastic FEM solver (`bw.fea`):**
+  - [ ] 4-node (TET4) and 10-node quadratic (TET10) tetrahedral elements (essential to avoid shear locking in bending).
+  - [ ] Boundary conditions specified via **semantic surface selectors** (`Surface.name` — e.g. fixed on `"bracket.web_back"`, bearing/distributed load on `"bracket.flange_top"`).
+  - [ ] Outputs: nodal displacements, Cauchy stress tensor, Von Mises equivalent stress, principal stresses, safety factor, peak stress coordinates.
+- [ ] **Stress heatmap overlay** in `bw.solid/draw/render.blood` (headless PNG diagnostic output for agents & humans).
+
+**Exit Gate (Objective Physics Oracles):**
+- **Roark's cantilever beam** (3D solid) deflection & root stress within **2%** of closed-form solution.
+- **NAFEMS LE1 (elliptic membrane)** and **NAFEMS LE10 (thick plate pressure)** benchmarks within **2%** of published reference stresses.
+- Cross-check M1 Structural Bracket & Sconce Arm under load against CalculiX or SolidWorks Simulation.
+
+---
+
+### Phase 2 — Parametric Modeling, Fillets & Manufacturing DFM (`bw.solid` + `bw.dfm`)
+**Goal:** Close the remaining day-to-day SolidWorks modeling gaps needed for real CNC, 3D-printed, and sheet-metal hardware.
+
+- [ ] **True rolling-ball fillets & variable chamfers** on `bw.solid` edges (preserving `Torus`/`Cylinder`/`Free` analytic surface provenance in `bw.step`).
+- [ ] **Shell / offset-solid** operation (constant-thickness hollowing of arbitrary solids with open faces).
+- [ ] **2D Geometric Constraint Solver (`bw.kin` / `bw.solid`):** Levenberg-Marquardt / L-BFGS-B solver for coincident, tangent, concentric, parallel, perpendicular, distance, and angle constraints (with under/over-constrained diagnostics).
+- [ ] **Multi-process DFM rulebooks (`bw.dfm`):**
+  - [ ] **FDM/SLA/SLS:** overhangs, bridging spans, bed contact, min wall, clearance for print-in-place joints.
+  - [ ] **3-Axis CNC:** internal vertical corner radii vs. endmill diameter, deep pocket aspect ratio, tool accessibility / undercuts from setup directions (`+Z`, `-Z`, `±X`, `±Y`).
+  - [ ] **Fastener & Bearing Standard Library:** ISO metric (`M2`–`M12`) clearance/tap/counterbore/countersink holes, heat-set insert bosses, standard radial bearings (`608`, `6806`, `6708`, etc.) with H7/g6 press & slip fit tolerances.
+- [ ] **STEP AP242 reader (`bw.step`):** Round-trip import of STEP files (enabling off-the-shelf vendor models like motors/bearings AND automated STEP round-trip tests).
+
+**Exit Gate (M2 Artifact — Two-Piece Bolted Clamping Enclosure):**
+- Multi-part enclosure with alignment lip, heat-set inserts, PCB standoffs, counterbored bolts, and fillets — compiled for **both** FDM (`PETG-CF`) and 3-axis CNC (`6061-T6`) from one Blood source.
+- Zero interference across worst-case `±0.15 mm` tolerance stack, all DFM checks `CLEAN`, STEP passes SolidWorks `Import Diagnostics` with `0` faults.
+
+---
+
+### Phase 3 — Assemblies, Kinematics & Moving Tolerances (`bw.kin`)
+**Goal:** Prove Bloodworks handles precision moving mechanical assemblies where `0.15 mm` error causes binding or failure.
+
+- [ ] **3D Semantic Mate Solver (`bw.kin`):** Coincident, concentric, coaxial, distance, angle, gear ratio, and screw mates referencing semantic `Surface.name` selectors (zero fragile face IDs).
+- [ ] **Continuous Kinematic Sweep & Backlash Verification:** Evaluate assembly across full joint range (`0°..360°`), computing signed minimum clearance, swept collision envelopes, and worst-case contact backlash.
+- [ ] **Tolerance Stack-Up Engine:** Worst-case and Monte Carlo statistical stack-up across coupled dimensional tolerances (`blood test` / `verify` property shrinking to exact failing tolerance vector).
+- [ ] **Precision Gear & Mechanism Generators:** Exact involute spur/helical/internal ring gears (with profile shift & root fillets) and cycloidal disk/pin generators.
+
+**Exit Gate (M3 Artifact — Working Planetary Gear Stage on Prefab Bearings):**
+- Sun, planet, ring gears + carrier + bearing seats (`608` / `6806`) generated 100% in Blood.
+- **Digital Oracle:** Zero collision & valid backlash (`0.08–0.20 mm`) across full 360° kinematic sweep; tooth-root bending stress FEA safety factor `≥ 2.5`; STEP passes SolidWorks differential check.
+- **Physical Reality Oracle:** Export 3MF/STL → 3D print → press in real bearings → spins smoothly by hand with zero binding or post-processing.
+
+---
+
+### Phase 4 — The Hero Hardware Benchmark (M4: Full Robotic Actuator Module)
+**Goal:** Deliver an undeniable, load-bearing, multi-process electromechanical assembly built and verified end-to-end in Bloodworks.
+
+- [ ] **Complete ~18-part parametric actuator (`app/actuator`):**
+  - Motor mount (NEMA 17 / 5010 BLDC), planetary or cycloidal reduction stage, dual-bearing output carrier, bolted split housing, encoder cap, cable exit channel, full standard fastener & bearing BOM.
+- [ ] **Coupled engineering verification suite:**
+  - All 11 `app/sconce`-grade assembly checks (manifoldness, thin walls, contacts, clearances, wire path, assembly insertion order, tool access, thread engagement) **plus** 3D structural FEA under rated output torque (e.g., `15 N·m`) + radial cantilever load **plus** process-specific DFM (`FDM` and `3-axis CNC` targets).
+- [ ] **Automated deliverable bundle:** Multi-part STEP assembly, per-part STEP/STL/3MF, BOM JSON/CSV, orthographic/section/exploded/stress-heatmap drawings, and full `CLEAN` verification report.
+- [ ] **Physical Reality Oracle:** Print/machine the parts, bolt together with off-the-shelf bearings & fasteners, and torque-test under load.
+
+---
+
+### Phase 5 — The SolidWorks-Killer Loop (M5: Autonomous Agent Optimization & Redesign)
+**Goal:** Demonstrate what desktop GUI CAD fundamentally cannot do: massive parallel headless exploration and self-correcting hardware redesign.
+
+- [ ] **Unified Agent CLI (`app/bw`):**
+  - `--params --json` & `--set KEY=VALUE` live sweeps without recompiling.
+  - `bw catalog "<query>" --json` self-discoverable API/material/fastener/DFM search.
+  - `bw pick <x,y,z>` spatial probe returning semantic face tag, local wall thickness, clearance, and Von Mises stress at any point.
+  - `bw verify` returning `CLEAN` or structured, machine-actionable defect diagnostics (exact violating feature, delta to fix, affected parameter).
+- [ ] **Closed-loop optimization benchmark:**
+  - Given a cold spec change (*"switch motor from NEMA 17 to 5010 BLDC, increase gear ratio from 5:1 to 12:1, switch housing from PETG-CF to 6061-T6 3-axis CNC, minimize mass while keeping SF ≥ 2.5 and 0 DFM/assembly violations"*), agents sweep candidates in parallel, converge automatically via structured diagnostics, and output manufacturing-ready STEP + BOM + FEA + drawings in minutes with zero human clicking.
+- [ ] **Optional GPU acceleration (`pkg/gpu` / Metal):** Accelerate high-res shaded/heatmap renders and parallel SDF/ray queries when desired while keeping all CPU verifiers 100% deterministic.
+
+---
+
+## 4. Dual-Oracle Verification Rule (Applies to Every Phase)
+
+No phase is complete on internal tests alone:
+
+1. **Internal Oracles (`blood test`):** Exact Shewchuk predicates, Euler-Poincaré invariants, randomized fuzz suites, analytical Roark/NAFEMS physics benchmarks, and STEP/3MF/STL format round-trips.
+2. **External Digital Oracle (`bw oracle --live`):** SolidWorks/Parasolid differential verification on STEP import health, volume/mass/inertia, bounding boxes, and assembly interference.
+3. **Physical Reality Oracle (M3+):** Real 3D-printed and/or CNC-machined parts assembled with real off-the-shelf bearings and fasteners and tested under real load.
+
+---
+
+## 5. Parallel Agent Workstream Guide
+
+When fanning out parallel agents on Bloodworks:
+- Follow [AGENTS.md](AGENTS.md) and [GLOSSARY.md](GLOSSARY.md): pure `caps: []` in all `pkg/*` crates, `≤ 750` lines/file, `≤ 25` files/folder, zero Python, and `blood check && blood lint && blood test` green (`0` lint findings) before merging.
+- Keep workstreams cleanly partitioned by package (`pkg/solid`, `pkg/step`, `pkg/fea`, `pkg/dfm`, `pkg/kin`, `pkg/io`, `app/bw`, `app/<benchmark>`) so parallel branches rarely conflict.
+- Every new kernel primitive or solver ships with both unit tests and an objective oracle test (randomized fuzzing, analytical closed-form formula, or differential check).

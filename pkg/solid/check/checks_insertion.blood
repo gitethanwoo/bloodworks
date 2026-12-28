@@ -1,0 +1,202 @@
+/// Can a part be pushed straight home without running into the others?
+namespace bw.solid
+
+/// What a part runs into on its way in.
+pub struct Bump {
+    /// Which of the others, as its number in the list.
+    pub part: u64
+    /// Where on the moving part, as drawn in its seat, and where on the other.
+    pub on_moving: Spot
+    pub on_other: Spot
+}
+
+pub struct Insertion {
+    /// It goes all the way to its seat. Sliding along walls and resting on a shoulder do not stop it.
+    pub seats: bool
+    /// How far short of its seat it stops, mm. 0 if it gets there.
+    pub short: f64
+    /// What it runs into first.
+    pub bump: Option<Bump>
+    /// The place it sets off from is free. Always so when it comes from outside. If not, it has not moved:
+    /// `short` is the whole way and `bump` names a part it is stuck in.
+    pub starts_clear: bool
+}
+
+/// Can this part be pushed in a straight line to where it is drawn? `direction` is the way it moves, towards
+/// its seat. It comes from outside everything, or from `travel` mm back when that is given: for a part that
+/// is lowered into a slot first and then slid under a lip, ask once for each move.
+///
+/// The whole way is looked at, not a number of positions: whatever stops it is found, however thin. Pulling
+/// a part out is the same way backwards, so this also tells whether it can be withdrawn.
+///
+/// `touch` is how deep surfaces may bite on the way. With the default a press fit is stopped where it starts
+/// to bite. Give the depth of the fit to look past it. `short` says where the part stops once a skin of that
+/// thickness has been taken off it. That is exact against a flat stop. Running onto a slope the real part
+/// stops sooner, by a few times `touch`, and more the steeper it is: ask with a smaller one if it matters.
+pub fn Solid.insertion(moving: Solid, direction: V3, others: [view Solid], travel: Option<f64> = .None, touch: f64 = TOUCH) -> Insertion needs { std.tasks.Tasks } fails { Error } {
+    if !chk_in_reach(direction) || direction.length() < 1e-12 { fail Error.BadInput { message: "the direction to push in has no length" } }
+    let mates = chk_gate(moving, "the moving part")?
+    let skin = chk_max(touch, 1e-6)
+    let verts = chk_shave(moving, skin)
+    let back = direction.unit().scale(-1.0)
+    let from = CHK_FAR
+    if travel is .Some(way) {
+        if !(way >= 0.0 && way < 1e9) { fail Error.BadInput { message: "the part cannot travel $way mm" } }
+        from = way
+    }
+    for i in 0..others.len() {
+        let theirs = chk_gate(others[i], "part $i")?
+        if travel is .None { continue }
+        let there = [p.add(back.scale(from)) for p in verts]
+        let tree = chk_tree(others[i])
+        if !chk_clears(moving, there, mates, others[i], theirs, tree) {
+            let g = chk_plant(chk_loose(moving, there)).gap(tree, CHK_FAR)
+            let on_moving = chk_spot(moving, g.on_a.sub(back.scale(from)), g.a)
+            return Insertion { seats: false, short: from, bump: .Some(Bump { part: i, on_moving, on_other: chk_spot(others[i], g.on_b, g.b) }), starts_clear: false }
+        }
+    }
+    // Turn everything so that the part comes from above. Only its undersides can land on anything, and only
+    // on the tops of the others.
+    let (u, v) = chk_across(back)
+    let under: Vec<ChkTri> = []
+    for t in move chk_loose(moving, [chk_flat(p, u, v, back) for p in verts]) { if t.n.z < -1e-9 { under.push(move t) } }
+    let stop = ChkStop { up: 0.0, area: 0.0, x: 0.0, y: 0.0, mine: CHK_NONE, theirs: CHK_NONE }
+    let part: u64 = 0
+    for i in 0..others.len() {
+        let tops: Vec<ChkTri> = []
+        for t in move chk_loose(others[i], [chk_flat(p, u, v, back) for p in others[i].verts]) { if t.n.z > 1e-9 { tops.push(move t) } }
+        let next = chk_highest(under, chk_plant(tops), from, stop.up)
+        if next.theirs != CHK_NONE && next.up > stop.up {
+            stop = next
+            part = i
+        }
+    }
+    if stop.theirs == CHK_NONE { return Insertion { seats: true, short: 0.0, bump: .None, starts_clear: true } }
+    // Where the true surfaces meet, at the place where the shaved part was stopped.
+    let mine = chk_plumb(moving, stop.mine, stop, u, v, back)
+    let theirs = chk_plumb(others[part], stop.theirs, stop, u, v, back)
+    let bump = Bump { part, on_moving: chk_spot(moving, mine, stop.mine), on_other: chk_spot(others[part], theirs, stop.theirs) }
+    Insertion { seats: false, short: theirs.sub(mine).dot(back), bump: .Some(bump), starts_clear: true }
+}
+
+/// The highest place at which an underside lands on a top: how far above its seat the part is then, where
+/// that is seen from above, how much lands at once, and the two triangles.
+@derive(Copy)
+struct ChkStop { up: f64, area: f64, x: f64, y: f64, mine: u64, theirs: u64 }
+
+/// How high the lowest underside in a column sits below the highest top is how far the part must be lifted
+/// for that column to be clear. Over a pair of triangles that is greatest at a corner of what they share.
+fn chk_highest(under: Vec<ChkTri>, tops: ChkTree, from: f64, known: f64) -> ChkStop needs { std.tasks.Tasks } {
+    let none = ChkStop { up: known, area: 0.0, x: 0.0, y: 0.0, mine: CHK_NONE, theirs: CHK_NONE }
+    if tops.nodes.len() == 0 { return none }
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    while i < under.len() {
+        starts.push(i)
+        i += 64
+    }
+    // Once to learn how high, and once more to name the widest of all the pairs that land at that height.
+    let best = none
+    for round in 0..2 {
+        let shared = std.sync.Atomic.new((if round == 0 { known } else { chk_max(0.0, best.up - 1e-9) }).to_bits())
+        let found = std.tasks.par_map_dynamic(starts, 1, { at =>
+            let stop = none
+            for k in at..least(at + 64, under.len()) { tops.land(under[k], from, shared, mut stop) }
+            stop
+        })
+        for f in found { if f.theirs != CHK_NONE && (best.theirs == CHK_NONE || f.beats(best)) { best = f } }
+        if best.theirs == CHK_NONE { return none }
+    }
+    best
+}
+
+/// Higher wins. At the same height the pair that lands on the most wins, then the lower triangle numbers.
+fn ChkStop.beats(x: ChkStop, y: ChkStop) -> bool {
+    if (x.up - y.up).abs() > 1e-9 { return x.up > y.up }
+    if x.area != y.area { return x.area > y.area }
+    if x.mine != y.mine { return x.mine < y.mine }
+    x.theirs < y.theirs
+}
+
+/// Everything that one underside can land on.
+fn ChkTree.land(tops: ChkTree, t: ChkTri, from: f64, shared: std.sync.Atomic<u64>, mut best: ChkStop) {
+    let (p, _) = t.faceup()
+    let twice = chk_turn(p[0], p[1], p[2])
+    if twice <= 1e-30 { return }
+    let box = t.box()
+    let at: u64 = 0
+    while at < tops.nodes.len() {
+        let n = tops.nodes[at]
+        let known = std.f64.from_bits(shared.load(.Relaxed))
+        if !box.over(n) || n.hi.z - box.lo.z < known || n.lo.z - box.hi.z > from {
+            at = n.skip
+            continue
+        }
+        for j in n.first..(n.first + n.count) {
+            let o = tops.tris[j]
+            let (q, _) = o.faceup()
+            let twice_too = chk_turn(q[0], q[1], q[2])
+            if twice_too <= 1e-30 || !box.over(o.box()) { continue }
+            let common = ChkPoly.common(p, q)
+            // Side by side is not on top of each other.
+            if common.n < 3 || common.area() < 1e-12 { continue }
+            let up: [f64; 16] = [0.0; 16]
+            let top: f64 = 0.0 - CHK_FAR
+            for i in 0..common.n {
+                up[i] = chk_height(q, twice_too, common.p[i]) - chk_height(p, twice, common.p[i])
+                top = chk_max(top, up[i])
+            }
+            // Higher than where it sets off from: already behind it.
+            if top <= known || top > from { continue }
+            let stop = ChkStop { up: top, area: common.area(), x: 0.0, y: 0.0, mine: t.id, theirs: o.id }
+            let count: f64 = 0.0
+            for i in 0..common.n {
+                if up[i] >= top - 1e-9 {
+                    stop.x += common.p[i].x
+                    stop.y += common.p[i].y
+                    count += 1.0
+                }
+            }
+            stop.x = stop.x / count
+            stop.y = stop.y / count
+            if best.theirs == CHK_NONE || stop.beats(best) { best = stop }
+            chk_raise(shared, top - 1e-9)
+        }
+        at += 1
+    }
+}
+
+/// Raises a bound that all cores share. It is never negative, so its bits sort like the numbers.
+fn chk_raise(best: std.sync.Atomic<u64>, x: f64) {
+    let want = chk_max(0.0, x).to_bits()
+    let seen = best.load(.Relaxed)
+    while want > seen {
+        let (now, ok) = best.compare_exchange(seen, want, .Relaxed, .Relaxed)
+        if ok { return }
+        seen = now
+    }
+}
+
+/// The point on a triangle's plane straight below or above a place seen from above.
+fn chk_plumb(s: Solid, tri: u64, stop: ChkStop, u: V3, v: V3, up: V3) -> V3 {
+    let c = s.tris[tri]
+    let t = chk_tri(s.verts[c.a], s.verts[c.b], s.verts[c.c], tri)
+    let lo = chk_min(t.a.dot(up), chk_min(t.b.dot(up), t.c.dot(up)))
+    let hi = chk_max(t.a.dot(up), chk_max(t.b.dot(up), t.c.dot(up)))
+    let p = u.scale(stop.x).add(v.scale(stop.y))
+    let slope = t.n.dot(up)
+    // On edge, any height it has will do.
+    let height = if slope.abs() < 1e-9 { 0.5 * (lo + hi) } else { (t.a.sub(p).dot(t.n) / slope).clamp(lo, hi) }
+    p.add(up.scale(height))
+}
+
+/// One line for a log.
+pub fn Insertion.text(x: Insertion, moving: Solid, others: [view Solid]) -> str {
+    match x.bump {
+        .None => "goes all the way in"
+        .Some(b) => {
+            let where = "${b.on_moving.text(moving)} against part ${b.part}: ${b.on_other.text(others[b.part])}"
+            if x.starts_clear { "stops ${chk_num(x.short)} mm short, $where" } else { "is stuck before it sets off, ${chk_num(x.short)} mm back, $where" }
+        }
+    }
+}

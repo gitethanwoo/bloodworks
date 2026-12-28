@@ -1,0 +1,553 @@
+/// How thick is a solid, and where is it too thin?
+namespace bw.solid
+
+/// One distinct thin place.
+pub struct Thin {
+    /// mm
+    pub thickness: f64
+    pub from: Spot
+    pub to: Spot
+    /// Thins out to nothing at a sharp edge or tip, instead of being a wall with two sides.
+    pub sharp: bool
+    /// Roughly how much wall is thinner than the limit there, mm2, and the box around it.
+    pub area: f64
+    pub lo: V3
+    pub hi: V3
+}
+
+/// How thick a solid is.
+///
+/// Thickness is the length of a straight line through the material, measured in three ways:
+/// 1. from every point of every face, straight in and square to that face, to where it first comes out;
+/// 2. from every inside edge or pit, such as the bottom of a groove or the tip of a blind hole, to the
+///    nearest surface it points at;
+/// 3. across the flat tip of a wall that tapers, from edge to edge.
+/// The two ends must face each other: the angles by which the line is off square at its ends add up to 50
+/// degrees at most. Otherwise every ordinary corner would count as thin. A corner sharper than that does
+/// count, with thickness zero: see `Thin.sharp`.
+///
+/// This covers every point of the triangles, not a sample of them. What it does not see: a bar whose faces
+/// all lean more than 50 degrees from their opposites, such as a triangular one; and it reads a wall that
+/// tapers by an angle t, away from its tip, by up to 1/cos(t) more than its narrowest line. A round wall
+/// measures thinner than drawn by up to the facet error of both sides.
+pub struct Walls {
+    pub limit: f64
+    /// The thinnest place anywhere, even if it is thicker than the limit. Nothing only if no two faces face
+    /// each other at all.
+    pub thinnest: Option<Thin>
+    /// Every distinct place thinner than the limit, thinnest first. One place is one connected stretch
+    /// between the same two faces. A wall drawn exactly as thick as the limit is not thinner than it:
+    /// rounding of up to a millionth of a mm is let pass.
+    pub thin: Vec<Thin>
+    /// Pairs of triangles too cluttered to settle. They are counted as thin as they could be.
+    pub unsettled: u64
+}
+
+/// cos 50 degrees, and 50 degrees.
+const CHK_OPPOSED: f64 = 0.6427876096865393
+const CHK_LEAN: f64 = 0.8726646259971648
+
+/// A thin line between two triangles, its direction, and the stretch of wall it stands for.
+struct ChkPinch { thick: f64, from: V3, to: V3, way: V3, a: u64, b: u64, sharp: bool, area: f64, lo: V3, hi: V3 }
+
+const CHK_NO_PINCH: ChkPinch = ChkPinch {
+    thick: 1.0e300, from: V3 { x: 0.0, y: 0.0, z: 0.0 }, to: V3 { x: 0.0, y: 0.0, z: 0.0 }, way: V3 { x: 0.0, y: 0.0, z: 1.0 },
+    a: 0xffff_ffff_ffff_ffff, b: 0xffff_ffff_ffff_ffff, sharp: false, area: 0.0,
+    lo: V3 { x: 0.0, y: 0.0, z: 0.0 }, hi: V3 { x: 0.0, y: 0.0, z: 0.0 },
+}
+
+fn ChkPinch.thinner(x: ChkPinch, y: ChkPinch) -> bool {
+    if x.thick != y.thick { return x.thick < y.thick }
+    if x.a != y.a { return x.a < y.a }
+    x.b < y.b
+}
+
+struct ChkFound { pairs: Vec<ChkPinch>, best: ChkPinch, unsettled: u64 }
+
+/// What the wall search needs to know about a solid.
+struct ChkShape {
+    verts: Vec<V3>
+    tris: Vec<Tri>
+    face: Vec<u64>
+    tree: ChkTree
+    mates: Vec<u64>
+    /// The triangle across each side, or if that is a sliver, the first proper one behind it.
+    across: Vec<u64>
+    normals: Vec<V3>
+    fans: ChkFans
+    /// The middle of the normals around each corner, and the furthest that any of them is from it, in radians.
+    axis: Vec<V3>
+    spread: Vec<f64>
+    /// The furthest that any normal around the corners of each triangle can be from its own.
+    loose: Vec<f64>
+}
+
+fn ChkShape.of(s: Solid, mates: Vec<u64>) -> ChkShape {
+    let tree = chk_tree(s)
+    let normals: Vec<V3> = Vec.filled<V3>(s.tris.len(), ORIGIN)
+    for t in tree.tris { normals[t.id] = t.n }
+    let fans = ChkFans.of(s.tris, s.verts.len())
+    let axis: Vec<V3> = Vec.with_capacity(s.verts.len())
+    let spread: Vec<f64> = Vec.with_capacity(s.verts.len())
+    for v in 0..s.verts.len() {
+        let sum = ORIGIN
+        for i in fans.start[v]..fans.start[v + 1] { sum = sum.add(normals[fans.list[i]]) }
+        let mid = sum.unit()
+        let wide: f64 = 0.0
+        for i in fans.start[v]..fans.start[v + 1] {
+            let n = normals[fans.list[i]]
+            if n.dot(n) > 0.0 { wide = chk_max(wide, chk_angle_of(mid, n)) }
+        }
+        axis.push(mid)
+        spread.push(wide)
+    }
+    let across: Vec<u64> = Vec.with_capacity(mates.len())
+    for m in mates {
+        let to = m
+        for _ in 0..32 {
+            let t = to / 3
+            if normals[t].dot(normals[t]) > 0.0 { break }
+            // Leave a sliver by the longer of its other two sides.
+            let c = chk_corners(s.tris[t])
+            let k = (to % 3 + 1) % 3
+            let j = (to % 3 + 2) % 3
+            let long = chk_square(s.verts[c[k]], s.verts[c[(k + 1) % 3]]) >= chk_square(s.verts[c[j]], s.verts[c[(j + 1) % 3]])
+            to = mates[3 * t + (if long { k } else { j })]
+        }
+        across.push(to / 3)
+    }
+    let loose: Vec<f64> = Vec.with_capacity(s.tris.len())
+    for i in 0..s.tris.len() {
+        let wide: f64 = 0.0
+        for v in chk_corners(s.tris[i]) { wide = chk_max(wide, chk_angle_of(axis[v], normals[i]) + spread[v]) }
+        loose.push(wide)
+    }
+    ChkShape { verts: s.verts.clone(), tris: s.tris.clone(), face: s.face.clone(), tree, mates: mates.clone(), across, normals, fans, axis, spread, loose }
+}
+
+/// The angle between two unit vectors, or a right angle if one of them is zero.
+fn chk_angle_of(a: V3, b: V3) -> f64 { a.dot(b).clamp(-1.0, 1.0).acos() }
+
+/// Finds how thick a solid is, and every distinct place thinner than `limit` by more than a millionth.
+pub fn Solid.walls(s: Solid, limit: f64) -> Walls needs { std.tasks.Tasks } fails { Error } {
+    if !(limit >= 0.0 && limit < 1e9) { fail Error.BadInput { message: "the limit for walls must be a length in mm" } }
+    let mates = chk_gate(s, "the solid")?
+    let shape = ChkShape.of(s, mates)
+    // Lines straight in from the middle of some triangles give the search a first bound.
+    let stride = most(1, s.tris.len() / 2000)
+    let some: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.tris.len() {
+        some.push(i)
+        i += stride
+    }
+    let firsts = std.tasks.par_map_dynamic(some, 16, { i => shape.straight_in(i) })
+    let bound = CHK_FAR
+    for x in firsts { bound = chk_min(bound, x * 1.000001) }
+    let shared = std.sync.Atomic.new(bound.to_bits())
+    let found = shape.search(limit, shared)
+    let pairs: Vec<ChkPinch> = []
+    let best = CHK_NO_PINCH
+    let unsettled: u64 = 0
+    for f in move found {
+        unsettled += f.unsettled
+        if f.best.thinner(best) { best = f.best.clone() }
+        for p in f.pairs { pairs.push(p.clone()) }
+    }
+    let thin = [chk_place(s, p) for p in chk_places(shape.face, pairs)]
+    let thinnest: Option<Thin> = if thin.len() > 0 { .Some(thin[0]) } else if best.thick < CHK_FAR { .Some(chk_place(s, best)) } else { .None }
+    Walls { limit, thinnest, thin, unsettled }
+}
+
+fn chk_place(s: Solid, p: ChkPinch) -> Thin {
+    Thin { thickness: p.thick, from: chk_spot(s, p.from, p.a), to: chk_spot(s, p.to, p.b), sharp: p.sharp, area: p.area, lo: p.lo, hi: p.hi }
+}
+
+/// The length of a line straight in from the middle of a triangle, if its ends face each other.
+fn ChkShape.straight_in(shape: ChkShape, i: u64) -> f64 {
+    let t = shape.tree.tris[i]
+    if t.is_sliver() { return CHK_FAR }
+    let h = shape.tree.cast(t.centre(), t.n.scale(-1.0), 1e-9, CHK_FAR)
+    if h.tri != CHK_NONE && shape.normals[h.tri].dot(t.n) <= 0.0 - CHK_OPPOSED { h.t } else { CHK_FAR }
+}
+
+fn ChkShape.search(shape: ChkShape, limit: f64, shared: std.sync.Atomic<u64>) -> Vec<ChkFound> needs { std.tasks.Tasks } {
+    let from: Vec<u64> = []
+    let i: u64 = 0
+    while i < shape.tree.tris.len() {
+        from.push(i)
+        i += 32
+    }
+    let faces = std.tasks.par_map_dynamic(from, 1, { at =>
+        let out = ChkFound { pairs: [], best: CHK_NO_PINCH, unsettled: 0 }
+        for i in at..least(at + 32, shape.tree.tris.len()) {
+            let first = out.pairs.len()
+            shape.from_face(shape.tree.tris[i], limit, shared, mut out)
+            chk_gather(shape.face, mut out.pairs, first)
+        }
+        out
+    })
+    // Edges: inside ones and their ends, and sharp outside ones that may bound the tip of a taper.
+    let edges: Vec<u64> = []
+    let deep: Vec<bool> = Vec.filled<bool>(shape.verts.len(), false)
+    for h in 0..shape.mates.len() {
+        // Each edge once, unless there is a sliver in it: then both proper sides may take it.
+        if shape.mates[h] < h && shape.across[h] == shape.mates[h] / 3 { continue }
+        let kind = shape.bend(h)
+        if kind != 0 { edges.push(h) }
+        if kind == 1 {
+            let c = chk_corners(shape.tris[h / 3])
+            deep[c[h % 3]] = true
+            deep[c[(h % 3 + 1) % 3]] = true
+        }
+    }
+    let corners: Vec<u64> = []
+    for v in 0..deep.len() { if deep[v] { corners.push(v) } }
+    let more = std.tasks.par_map_dynamic(edges, 32, { h =>
+        let out = ChkFound { pairs: [], best: CHK_NO_PINCH, unsettled: 0 }
+        shape.from_edge(h, limit, shared, mut out)
+        out
+    })
+    for m in more { if m.pairs.len() > 0 || m.best.thick < CHK_FAR { faces.push(ChkFound { pairs: m.pairs.clone(), best: m.best, unsettled: m.unsettled }) } }
+    let more = std.tasks.par_map_dynamic(corners, 32, { v =>
+        let out = ChkFound { pairs: [], best: CHK_NO_PINCH, unsettled: 0 }
+        shape.from_corner(v, limit, shared, mut out)
+        out
+    })
+    for m in more { if m.pairs.len() > 0 || m.best.thick < CHK_FAR { faces.push(ChkFound { pairs: m.pairs.clone(), best: m.best, unsettled: m.unsettled }) } }
+    faces
+}
+
+fn ChkFound.note(mut out: ChkFound, p: ChkPinch, limit: f64, shared: std.sync.Atomic<u64>) {
+    if p.thick < limit - 1e-6 { out.pairs.push(p.clone()) }
+    if p.thinner(out.best) {
+        out.best = p.clone()
+        chk_tighten(shared, p.thick)
+    }
+}
+
+// Straight in from a face.
+
+fn ChkShape.from_face(shape: ChkShape, p: ChkTri, limit: f64, shared: std.sync.Atomic<u64>, mut out: ChkFound) {
+    if p.is_sliver() { return }
+    let tree = shape.tree
+    let (u, v) = chk_across(p.n)
+    let flat: [V3; 3] = [ORIGIN, chk_flat(p.b.sub(p.a), u, v, p.n), chk_flat(p.c.sub(p.a), u, v, p.n)]
+    let box = p.box()
+    let mid = chk_even(box.lo, box.hi)
+    let half = box.hi.sub(box.lo).scale(0.5).add(tree.slack(mid))
+    let inv = chk_inverse(p.n.scale(-1.0))
+    let at: u64 = 0
+    while at < tree.nodes.len() {
+        let n = tree.nodes[at]
+        let reach = chk_max(limit, std.f64.from_bits(shared.load(.Relaxed)))
+        // The box of the triangle, swept straight in, against the box of the node.
+        if !n.hit(mid, inv, half, 0.0, reach) {
+            at = n.skip
+            continue
+        }
+        for j in n.first..(n.first + n.count) {
+            let q = tree.tris[j]
+            if q.n.dot(p.n) > 0.0 - CHK_OPPOSED { continue }
+            shape.face_pair(p, flat, u, v, q, reach, limit, shared, mut out)
+        }
+        at += 1
+    }
+}
+
+/// Everything straight in from p that comes out through q.
+fn ChkShape.face_pair(shape: ChkShape, p: ChkTri, flat: [V3; 3], u: V3, v: V3, q: ChkTri, reach: f64, limit: f64, shared: std.sync.Atomic<u64>, mut out: ChkFound) {
+    // Seen from in front of p, q runs clockwise. Its z is its depth below p.
+    let far: [V3; 3] = [p.below(q.a, u, v), p.below(q.c, u, v), p.below(q.b, u, v)]
+    let twice = chk_turn(far[0], far[1], far[2])
+    if twice <= 1e-30 { return }
+    let poly = ChkPoly.common(flat, far)
+    if poly.n < 3 { return }
+    for i in 0..poly.n { poly.p[i].z = chk_height(far, twice, poly.p[i]) }
+    poly = poly.trim(-1e-12, 1.0)
+    poly = poly.trim(reach, -1.0)
+    if poly.n < 3 || poly.area() <= 1e-9 * poly.girth() { return }
+    let sharp = false
+    let pt = shape.tris[p.id]
+    let qt = shape.tris[q.id]
+    for x in [pt.a, pt.b, pt.c] { if x == qt.a || x == qt.b || x == qt.c { sharp = true } }
+    // The shortest line may be cut off by something in between. Then take away the shadow of whatever it
+    // is and look at what is left.
+    let pieces: Vec<ChkPoly> = [poly]
+    let tries: u64 = 0
+    while pieces.len() > 0 {
+        let which: u64 = 0
+        let low = CHK_FAR
+        let place: u64 = 0
+        for i in 0..pieces.len() {
+            for k in 0..pieces[i].n {
+                if pieces[i].p[k].z < low {
+                    low = pieces[i].p[k].z
+                    which = i
+                    place = k
+                }
+            }
+        }
+        if low >= reach { return }
+        let piece = pieces[which]
+        if piece.n > 12 {
+            // Room for the corners that cutting adds.
+            pieces[which] = piece.half(0)
+            pieces.push(piece.half(piece.n / 2))
+            continue
+        }
+        // Look just inside the piece, not along its very edge.
+        let x = piece.p[place].add(piece.middle().sub(piece.p[place]).scale(1e-4))
+        let o = p.a.add(u.scale(x.x)).add(v.scale(x.y))
+        let hit = shape.tree.cast(o, p.n.scale(-1.0), 1e-9, x.z)
+        let clear = hit.t >= x.z - 1e-7
+        tries += 1
+        if clear || tries > 2000 {
+            if !clear { out.unsettled += 1 }
+            let start = p.a.add(u.scale(piece.p[place].x)).add(v.scale(piece.p[place].y))
+            let thick = chk_max(low, 0.0)
+            let pinch = ChkPinch { thick, from: start, to: start.sub(p.n.scale(thick)), way: p.n, a: p.id, b: q.id, sharp: sharp && thick < 1e-9, area: 0.0, lo: start, hi: start }
+            for w in pieces {
+                let thin = w.trim(limit, -1.0)
+                pinch.area += thin.area()
+                for i in 0..thin.n {
+                    let a = p.a.add(u.scale(thin.p[i].x)).add(v.scale(thin.p[i].y))
+                    let b = a.sub(p.n.scale(thin.p[i].z))
+                    pinch.lo = chk_low(pinch.lo, chk_low(a, b))
+                    pinch.hi = chk_high(pinch.hi, chk_high(a, b))
+                }
+            }
+            out.note(pinch, limit, shared)
+            return
+        }
+        let r = shape.tris[hit.tri]
+        let shadow: [V3; 3] = [p.below(shape.verts[r.a], u, v), p.below(shape.verts[r.b], u, v), p.below(shape.verts[r.c], u, v)]
+        if chk_turn(shadow[0], shadow[1], shadow[2]) < 0.0 { shadow = [shadow[0], shadow[2], shadow[1]] }
+        pieces[which] = pieces[pieces.len() - 1]
+        pieces.truncate(pieces.len() - 1)
+        let rest = piece
+        for k in 0..3 {
+            let a = shadow[k]
+            let b = shadow[(k + 1) % 3]
+            let beside = rest.left(b, a)
+            if beside.n >= 3 && beside.area() > 1e-9 * beside.girth() { pieces.push(beside) }
+            rest = rest.left(a, b)
+            if rest.n < 3 { break }
+        }
+    }
+}
+
+/// Half of a polygon, from one corner on to the one opposite.
+fn ChkPoly.half(q: ChkPoly, from: u64) -> ChkPoly {
+    let to = if from == 0 { q.n / 2 } else { q.n }
+    let out = ChkPoly { n: 0, p: [ORIGIN; 16] }
+    for i in from..(to + 1) {
+        out.p[out.n] = q.p[i % q.n]
+        out.n += 1
+    }
+    out
+}
+
+/// A point in the frame of a triangle, with its depth below it as z.
+fn ChkTri.below(p: ChkTri, x: V3, u: V3, v: V3) -> V3 {
+    let d = x.sub(p.a)
+    v3(d.dot(u), d.dot(v), 0.0 - d.dot(p.n))
+}
+
+/// The part of a polygon whose z is above a level (`way` 1) or below it (`way` -1).
+fn ChkPoly.trim(q: ChkPoly, level: f64, way: f64) -> ChkPoly {
+    let v: [f64; 16] = [0.0; 16]
+    let all = true
+    for i in 0..q.n {
+        v[i] = (q.p[i].z - level) * way
+        if v[i] < 0.0 { all = false }
+    }
+    if all { q } else { q.keep(v) }
+}
+
+fn ChkPoly.girth(q: ChkPoly) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..q.n {
+        let d = q.p[(i + 1) % q.n].sub(q.p[i])
+        sum += (d.x * d.x + d.y * d.y).sqrt()
+    }
+    sum
+}
+
+fn ChkPoly.middle(q: ChkPoly) -> V3 {
+    let sum = ORIGIN
+    for i in 0..q.n { sum = sum.add(q.p[i]) }
+    sum.scale(1.0 / q.n.to_f64())
+}
+
+// Gathering pairs into places.
+
+/// Whether two thin lines belong to the same place: between the same two faces, in about the same direction,
+/// and their stretches of wall touch. The bottom of a groove may be listed once for each of its flanks.
+fn chk_same_place(face: Vec<u64>, p: ChkPinch, q: ChkPinch) -> bool {
+    let along = p.way.dot(q.way).abs()
+    if !((face[p.a] == face[q.a] && face[p.b] == face[q.b]) || (face[p.a] == face[q.b] && face[p.b] == face[q.a])) {
+        return false
+    }
+    // Seen from its two sides, one wall can differ by as much as its faces lean.
+    if along < CHK_OPPOSED - 1e-6 { return false }
+    (ChkNode { lo: p.lo, hi: p.hi, skip: 0, first: 0, count: 0 }).gap(ChkNode { lo: q.lo, hi: q.hi, skip: 0, first: 0, count: 0 }) <= 1e-12
+}
+
+fn ChkPinch.blend(p: ChkPinch, q: ChkPinch) -> ChkPinch {
+    let out = if q.thinner(p) { q } else { p }
+    out.area = p.area + q.area
+    out.lo = chk_low(p.lo, q.lo)
+    out.hi = chk_high(p.hi, q.hi)
+    out
+}
+
+/// Joins what one triangle has found, from `first` on, as long as that is little.
+fn chk_gather(face: Vec<u64>, mut pairs: Vec<ChkPinch>, first: u64) {
+    if pairs.len() > first + 64 { return }
+    let i = first
+    while i < pairs.len() {
+        let j = i + 1
+        while j < pairs.len() {
+            if chk_same_place(face, pairs[i], pairs[j]) {
+                pairs[i] = pairs[i].blend(pairs[j])
+                pairs[j] = pairs[pairs.len() - 1]
+                pairs.truncate(pairs.len() - 1)
+                // It has grown, so look at the others again.
+                j = i + 1
+            } else { j += 1 }
+        }
+        i += 1
+    }
+}
+
+/// The lowest number in the group that `i` belongs to. Groups are joined by all cores at once, always the
+/// higher to the lower, so the result does not depend on who comes first.
+fn chk_root(up: Vec<std.sync.Atomic<u64>>, i: u64) -> u64 {
+    let k = i
+    while true {
+        let next = up[k].load(.Relaxed)
+        if next == k { return k }
+        let after = up[next].load(.Relaxed)
+        // Shorten the way for the next one.
+        if after != next { up[k].store(after, .Relaxed) }
+        k = after
+    }
+    k
+}
+
+fn chk_unite(up: Vec<std.sync.Atomic<u64>>, i: u64, j: u64) {
+    let a = chk_root(up, i)
+    let b = chk_root(up, j)
+    while a != b {
+        let hi = most(a, b)
+        let lo = least(a, b)
+        let (_, ok) = up[hi].compare_exchange(hi, lo, .Relaxed, .Relaxed)
+        if ok { return }
+        a = chk_root(up, hi)
+        b = chk_root(up, lo)
+    }
+}
+
+/// Joins thin lines into places. Returns the thinnest line of each place, thinnest first.
+fn chk_places(face: Vec<u64>, pairs: Vec<ChkPinch>) -> Vec<ChkPinch> needs { std.tasks.Tasks } {
+    // A tree over the boxes of the stretches: each stands in as a triangle with the same box.
+    let boxes: Vec<ChkTri> = Vec.with_capacity(pairs.len())
+    for i in 0..pairs.len() { boxes.push(ChkTri { a: pairs[i].lo, b: pairs[i].hi, c: pairs[i].hi, n: ORIGIN, id: i }) }
+    let tree = chk_plant(boxes)
+    let up: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(pairs.len())
+    for i in 0..pairs.len() { up.push(std.sync.Atomic.new(i)) }
+    let from: Vec<u64> = []
+    let i: u64 = 0
+    while i < tree.tris.len() {
+        from.push(i)
+        i += 256
+    }
+    // First each with the next few in the order of the tree, which already joins most of every place. Then
+    // with everything it touches, passing over whatever has become one group with it.
+    let _ = std.tasks.par_map_dynamic(from, 1, { i => chk_join_next(face, pairs, tree, up, i, least(i + 256, tree.tris.len())) })
+    let whole = chk_whole(tree, up)
+    let _ = std.tasks.par_map_dynamic(from, 1, { i => chk_join_near(face, pairs, tree, up, whole, i, least(i + 256, tree.tris.len())) })
+    // One entry per place. Each wall was measured from both sides, so half the area counts.
+    let place: Vec<u64> = Vec.filled<u64>(pairs.len(), CHK_NONE)
+    let best: Vec<ChkPinch> = []
+    for i in 0..pairs.len() {
+        let r = chk_root(up, i)
+        let p = pairs[i]
+        p.area = 0.5 * p.area
+        if place[r] == CHK_NONE {
+            place[r] = best.len()
+            best.push(p)
+            continue
+        }
+        best[place[r]] = (best[place[r]]).blend(p)
+    }
+    best.sort_by { x, y => if x.thick != y.thick { chk_order(x.thick, y.thick) } else if x.a != y.a { x.a.cmp(y.a) } else { x.b.cmp(y.b) } }
+    best
+}
+
+fn chk_join_next(face: Vec<u64>, pairs: Vec<ChkPinch>, tree: ChkTree, up: Vec<std.sync.Atomic<u64>>, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let me = tree.tris[i].id
+        for j in (i + 1)..least(i + 9, tree.tris.len()) {
+            if chk_same_place(face, pairs[me], pairs[tree.tris[j].id]) { chk_unite(up, me, tree.tris[j].id) }
+        }
+    }
+    true
+}
+
+/// For each node of the tree, a member of the group that everything under it belongs to, if it is only one.
+/// Groups never come apart, so this stays true while more are joined.
+fn chk_whole(tree: ChkTree, up: Vec<std.sync.Atomic<u64>>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.filled<Option<u64>>(tree.nodes.len(), .None)
+    let at = tree.nodes.len()
+    while at > 0 {
+        at -= 1
+        let n = tree.nodes[at]
+        if n.count == 0 {
+            // Both children come later in the list, so they are done.
+            if out[at + 1] is .Some(a) && out[tree.nodes[at + 1].skip] is .Some(b) && a == b { out[at] = .Some(a) }
+            continue
+        }
+        let root = chk_root(up, tree.tris[n.first].id)
+        let one = true
+        for j in (n.first + 1)..(n.first + n.count) { if chk_root(up, tree.tris[j].id) != root { one = false } }
+        if one { out[at] = .Some(root) }
+    }
+    out
+}
+
+/// Joins each of some stretches with those after it in the tree that belong to the same place.
+fn chk_join_near(face: Vec<u64>, pairs: Vec<ChkPinch>, tree: ChkTree, up: Vec<std.sync.Atomic<u64>>, whole: Vec<Option<u64>>, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let me = tree.tris[i].id
+        let mine = chk_root(up, me)
+        let p = pairs[me]
+        let box = ChkNode { lo: p.lo, hi: p.hi, skip: 0, first: 0, count: 0 }
+        let at: u64 = 0
+        while at < tree.nodes.len() {
+            let n = tree.nodes[at]
+            let end = if n.skip < tree.nodes.len() { tree.nodes[n.skip].first } else { tree.tris.len() }
+            if end <= i || box.gap(n) > 1e-12 || (whole[at] is .Some(g) && chk_root(up, g) == mine) {
+                at = n.skip
+                continue
+            }
+            for j in n.first..(n.first + n.count) {
+                if j <= i { continue }
+                // Most neighbours are in the same group already, and that is quick to see.
+                let other = tree.tris[j].id
+                if chk_root(up, other) == mine || !chk_same_place(face, p, pairs[other]) { continue }
+                chk_unite(up, me, other)
+                mine = chk_root(up, me)
+            }
+            at += 1
+        }
+    }
+    true
+}
+
+/// One line for a log, with the names of the faces involved.
+pub fn Thin.text(t: Thin, s: Solid) -> str {
+    let what = if t.sharp { "sharp edge" } else { "${chk_num(t.thickness)} mm" }
+    "$what between ${t.from.text(s)} and ${t.to.text(s)}, about ${chk_num(t.area)} mm2"
+}

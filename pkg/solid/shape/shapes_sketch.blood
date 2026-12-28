@@ -1,0 +1,330 @@
+/// Sketches: flat outlines with holes, drawn edge by edge or taken ready-made.
+namespace bw.solid
+
+/// A flat outline in mm, with any number of holes. Draw it edge by edge from `Sketch.start`, or take a ready one such
+/// as `Sketch.rect`. The last edge back to the start is drawn for you. A mistake is reported when the sketch is made
+/// solid, so one `?` at the end of the chain is enough.
+///
+///     Sketch.start(0.0, 0.0).line(30.0, 0.0).line(30.0, 20.0, round: 5.0).line(0.0, 20.0, name: "rear").extrude(height: 8.0)?
+pub struct Sketch { priv loops: Vec<ShapesLoop>, priv fault: str }
+
+/// `pen` is where the next edge starts. A `done` loop is closed, rounded and has the metal on its left.
+priv struct ShapesLoop { edges: Vec<ShapesEdge>, from: V3, pen: V3, done: bool }
+
+/// Extras for one edge: `name` becomes the name of its face, and `round` rounds the corner where the edge ends. The two ends
+/// of an extrusion are called "base" and "top" already, and those of a sweep "start" and "end".
+pub struct Sketch.Edge { pub name: str = "", pub round: f64 = 0.0 }
+
+pub fn Sketch.start(x: f64, y: f64) -> Sketch {
+    let at = v3(x, y, 0.0)
+    Sketch { loops: [ShapesLoop { edges: [], from: at, pen: at, done: false }], fault: shapes_point_fault("start", "the point", at) }
+}
+
+/// A straight edge to (x, y).
+pub fn Sketch.line(move s: Sketch, x: f64, y: f64, o: Sketch.Edge = Sketch.Edge {}) -> Sketch {
+    let to = v3(x, y, 0.0)
+    let a = s.loops[0].pen
+    s.draw("line", [to], ShapesEdge { name: o.name.clone(), round: o.round, a, b: to })
+}
+
+/// An arc of a circle through `via` to `to`.
+pub fn Sketch.arc(move s: Sketch, via: (f64, f64), to: (f64, f64), o: Sketch.Edge = Sketch.Edge {}) -> Sketch {
+    let a = s.loops[0].pen
+    let m = shapes_flat(via)
+    let b = shapes_flat(to)
+    let p = m.sub(a)
+    let q = b.sub(a)
+    let twice = 2.0 * shapes_cross(p, q)
+    let by = v3((q.y * p.dot(p) - p.y * q.dot(q)) / twice, (p.x * q.dot(q) - q.x * p.dot(p)) / twice, 0.0)
+    let centre = a.add(by)
+    let from = a.sub(centre)
+    let turn = shapes_cross(from, b.sub(centre)).atan2(from.dot(b.sub(centre)))
+    let sweep = if twice > 0.0 && turn < 0.0 { turn + std.f64.TAU } else if twice < 0.0 && turn > 0.0 { turn - std.f64.TAU } else { turn }
+    if s.fault.is_empty() {
+        let points = "${shapes_spot(a)}, ${shapes_spot(m)} and ${shapes_spot(b)}"
+        if q.length() < 1e-4 {
+            s.fault = "arc: it ends where it starts, at ${shapes_spot(a)}; draw two arcs, or use Sketch.circle"
+        } else if twice.abs() < 1e-9 * p.length() * q.length() {
+            s.fault = "arc: $points are on one straight line; use line"
+        } else if from.length() * sweep.abs() > 10.0 * SHAPES_FAR {
+            let radius = shapes_mm(from.length())
+            s.fault = "arc: through $points it runs right round a circle with a radius of $radius mm; check the order of the points"
+        }
+    }
+    s.draw("arc", [m, b], ShapesEdge {
+        name: o.name.clone(), round: o.round, kind: .Arc, a, b, centre, radius: from.length(), from: from.y.atan2(from.x), sweep,
+    })
+}
+
+/// A smooth curve from here through all `points`, ending at the last. If it is the whole outline and comes back to
+/// the start, it is smooth there too. Space the points evenly: it can swing out where a short step follows a long one.
+pub fn Sketch.curve(move s: Sketch, points: Vec<(f64, f64)>, o: Sketch.Edge = Sketch.Edge {}) -> Sketch {
+    let a = s.loops[0].pen
+    let through: Vec<V3> = [shapes_flat(p) for p in points]
+    let knots: Vec<V3> = [a]
+    for p in through { knots.push(p) }
+    let b = knots[knots.len() - 1]
+    s.draw("curve", through, ShapesEdge { name: o.name.clone(), round: o.round, kind: .Curve, a, b, knots })
+}
+
+/// Adds an edge after checking the points that the caller gave for it.
+priv fn Sketch.draw(move s: Sketch, what: str, points: Vec<V3>, move e: ShapesEdge) -> Sketch {
+    if !s.fault.is_empty() { return s }
+    let n = s.loops[0].edges.len() + 1
+    if s.loops[0].done {
+        let hint = "To round one corner, write round: on the edge that ends there"
+        s.fault = "$what: this outline is already finished; hole, round and offset come after the last edge. $hint"
+        return s
+    }
+    if points.is_empty() { s.fault = "$what: edge $n has no points" }
+    let last = e.a
+    for p in points {
+        if s.fault.is_empty() { s.fault = shapes_point_fault("$what, edge $n", "the point", p) }
+        if s.fault.is_empty() && p.sub(last).length() < 1e-4 { s.fault = "$what: edge $n has the point ${shapes_spot(p)} twice" }
+        last = p
+    }
+    if s.fault.is_empty() { s.fault = shapes_extra_fault("$what, edge $n", "round", e.round) }
+    e.label = "side $n"
+    s.loops[0].pen = e.b
+    s.loops[0].edges.push(e)
+    s
+}
+
+/// Closes the outline, rounds its corners and turns it so that the metal is on its left.
+priv fn Sketch.end(mut s: Sketch) {
+    if !s.fault.is_empty() || s.loops[0].done { return }
+    match try s.loops[0].closed() {
+        .Ok(edges) => { s.loops[0].edges = edges.clone() }
+        .Err(e) => { s.fault = "$e" }
+    }
+    s.loops[0].done = true
+}
+
+/// Its edges closed into a ring, rounded, with the metal on the left.
+priv fn ShapesLoop.closed(l: ShapesLoop) -> Vec<ShapesEdge> fails { Error } {
+    let edges = l.edges.clone()
+    let n = edges.len()
+    if n == 0 { fail shapes_bad("the outline has no edges; draw them with line, arc and curve") }
+    if l.pen.sub(l.from).length() > 1e-4 {
+        edges.push(ShapesEdge { label: "side ${n + 1}", a: l.pen, b: l.from })
+    } else {
+        edges[n - 1].b = l.from
+        if n == 1 && edges[0].kind == .Curve {
+            let _ = edges[0].knots.try_pop()
+            if edges[0].knots.len() < 3 { fail shapes_bad("a closed curve needs at least 3 different points") }
+            edges[0].ring = true
+        } else if edges[n - 1].kind == .Curve {
+            let last = edges[n - 1].knots.len() - 1
+            edges[n - 1].knots[last] = l.from
+        }
+    }
+    let out = shapes_rounded(edges)?
+    let fine = shapes_fine([out.clone()])
+    if shapes_area(fine.pts, fine.loops[0]) >= 0.0 { out } else { shapes_reversed(out) }
+}
+
+/// The finished outline and holes, holes walked so that the metal is on their left as well.
+priv fn shapes_edges(s: Sketch, what: str) -> Vec<Vec<ShapesEdge>> fails { Error } {
+    let t = s.clone()
+    t.end()
+    if !t.fault.is_empty() { fail shapes_bad("$what: ${t.fault}") }
+    for l in t.loops { shapes_need([shapes_point_fault(what, "the outline's point", e.a) for e in l.edges])? }
+    [l.edges.clone() for l in t.loops]
+}
+
+/// Cuts a hole of any shape. Holes must lie inside the outline and apart from each other.
+pub fn Sketch.hole(move s: Sketch, hole: Sketch) -> Sketch {
+    s.end()
+    let h = hole.clone()
+    h.end()
+    if !s.fault.is_empty() { return s }
+    let n = s.loops.len()
+    if !h.fault.is_empty() {
+        s.fault = "hole $n: ${h.fault}"
+        return s
+    }
+    if h.loops.len() > 1 {
+        s.fault = "hole $n: a hole cannot have holes of its own"
+        return s
+    }
+    let edges = shapes_reversed(h.loops[0].edges)
+    let single = edges.len() == 1
+    for e in mut edges { e.label = if single { "hole $n" } else { "hole $n ${e.label}" } }
+    s.loops.push(ShapesLoop { edges, from: h.loops[0].from, pen: h.loops[0].from, done: true })
+    s
+}
+
+/// Rounds every corner of the finished outline that is not rounded yet. Holes stay as they are.
+pub fn Sketch.round(move s: Sketch, radius: f64) -> Sketch {
+    if s.fault.is_empty() { s.fault = shapes_size_fault("round", "radius", radius) }
+    s.end()
+    if !s.fault.is_empty() { return s }
+    for e in mut s.loops[0].edges { e.round = radius }
+    match try shapes_rounded(s.loops[0].edges) {
+        .Ok(edges) => { s.loops[0].edges = edges.clone() }
+        .Err(e) => { s.fault = "round: $e" }
+    }
+    s
+}
+
+/// Makes the sketch bigger all round by `distance` mm, or smaller when it is negative. Holes shrink when it grows.
+/// Corners stay sharp.
+pub fn Sketch.offset(move s: Sketch, distance: f64) -> Sketch {
+    if s.fault.is_empty() && !(distance.abs() < SHAPES_FAR) { s.fault = "offset: distance must be a length in mm, got ${shapes_mm(distance)}" }
+    s.end()
+    if !s.fault.is_empty() || distance == 0.0 { return s }
+    for k in 0..s.loops.len() {
+        match try shapes_moved(s.loops[k].edges, 0.0 - distance, true) {
+            .Ok(edges) => { s.loops[k].edges = edges.clone() }
+            .Err(e) => {
+                s.fault = "offset: $e"
+                return s
+            }
+        }
+    }
+    s
+}
+
+// ------------------------------------------------------------------------------------------------------ ready sketches
+
+priv const SHAPES_MIDDLE: (f64, f64) = (0.0, 0.0)
+
+pub struct Sketch.Circle { pub radius: f64, pub at: (f64, f64) = SHAPES_MIDDLE, pub name: str = "" }
+
+pub fn Sketch.circle(o: Sketch.Circle) -> Sketch {
+    let centre = shapes_flat(o.at)
+    let a = centre.add(v3(o.radius, 0.0, 0.0))
+    let edge = ShapesEdge { name: o.name.clone(), label: "side", kind: .Arc, a, b: a, centre, radius: o.radius, sweep: std.f64.TAU }
+    Sketch.ready([edge], [shapes_size_fault("circle", "radius", o.radius), shapes_point_fault("circle", "at", centre)])
+}
+
+/// `width` runs along the first coordinate and `depth` along the second, before turning it by `angle` degrees.
+/// `at` is the centre, and `corner` the radius of the corners.
+pub struct Sketch.Rect {
+    pub width: f64
+    pub depth: f64
+    pub corner: f64 = 0.0
+    pub at: (f64, f64) = SHAPES_MIDDLE
+    pub angle: f64 = 0.0
+    pub name: str = ""
+}
+
+pub fn Sketch.rect(o: Sketch.Rect) -> Sketch {
+    let w = o.width * 0.5
+    let d = o.depth * 0.5
+    let r = o.corner
+    let fault = shapes_extra_fault("rect", "corner", r)
+    if fault.is_empty() && r > w.min(d) {
+        fault = "rect: a corner radius of ${shapes_mm(r)} mm does not fit ${shapes_mm(o.width)} by ${shapes_mm(o.depth)} mm"
+    }
+    let edges: Vec<ShapesEdge> = []
+    // Each side with the corner at its end, starting along the bottom.
+    let sides: Vec<(V3, V3, V3)> = [
+        (v3(r - w, 0.0 - d, 0.0), v3(w - r, 0.0 - d, 0.0), v3(w - r, r - d, 0.0)),
+        (v3(w, r - d, 0.0), v3(w, d - r, 0.0), v3(w - r, d - r, 0.0)),
+        (v3(w - r, d, 0.0), v3(r - w, d, 0.0), v3(r - w, d - r, 0.0)),
+        (v3(0.0 - w, d - r, 0.0), v3(0.0 - w, r - d, 0.0), v3(r - w, r - d, 0.0)),
+    ]
+    let turn = ShapesTurn.of(o.angle)
+    for k in 0..4 {
+        let (a, b, centre) = sides[k]
+        if b.sub(a).length() > SHAPES_TINY {
+            edges.push(ShapesEdge { name: o.name.clone(), label: "side ${k + 1}", a: turn.put(a, o.at), b: turn.put(b, o.at) })
+        }
+        if r > 0.0 {
+            let next = sides[(k + 1) % 4].0
+            edges.push(ShapesEdge {
+                name: o.name.clone(), label: "corner ${k + 1}", fillet: true, kind: .Arc, a: turn.put(b, o.at), b: turn.put(next, o.at),
+                centre: turn.put(centre, o.at), radius: r, from: turn.angle + std.f64.PI * 0.5 * (k.to_f64() - 1.0), sweep: std.f64.PI * 0.5,
+            })
+        }
+    }
+    Sketch.ready(edges, [
+        shapes_size_fault("rect", "width", o.width), shapes_size_fault("rect", "depth", o.depth), fault,
+        shapes_point_fault("rect", "at", v3(o.at.0, o.at.1, o.angle)),
+    ])
+}
+
+/// A slot with round ends. `length` is the whole length, ends included, along the first coordinate before turning
+/// it by `angle` degrees. `at` is the centre.
+pub struct Sketch.Slot { pub length: f64, pub width: f64, pub at: (f64, f64) = SHAPES_MIDDLE, pub angle: f64 = 0.0, pub name: str = "" }
+
+pub fn Sketch.slot(o: Sketch.Slot) -> Sketch {
+    let r = o.width * 0.5
+    let half = o.length * 0.5 - r
+    let turn = ShapesTurn.of(o.angle)
+    let edges: Vec<ShapesEdge> = []
+    for k in 0..2 {
+        let x = if k == 0 { half } else { 0.0 - half }
+        let y = if k == 0 { 0.0 - r } else { r }
+        let a = turn.put(v3(0.0 - x, y, 0.0), o.at)
+        let b = turn.put(v3(x, y, 0.0), o.at)
+        edges.push(ShapesEdge { name: o.name.clone(), label: "side ${k + 1}", a, b })
+        edges.push(ShapesEdge {
+            name: o.name.clone(), label: "end ${k + 1}", kind: .Arc, a: b, b: turn.put(v3(x, 0.0 - y, 0.0), o.at),
+            centre: turn.put(v3(x, 0.0, 0.0), o.at), radius: r, from: turn.angle + std.f64.PI * (k.to_f64() - 0.5), sweep: std.f64.PI,
+        })
+    }
+    let sizes = "length ${shapes_mm(o.length)} mm must be more than width ${shapes_mm(o.width)} mm"
+    Sketch.ready(edges, [
+        shapes_size_fault("slot", "length", o.length), shapes_size_fault("slot", "width", o.width),
+        if half > SHAPES_TINY { "" } else { "slot: $sizes; it counts the round ends" },
+        shapes_point_fault("slot", "at", v3(o.at.0, o.at.1, o.angle)),
+    ])
+}
+
+/// A hexagon as on a nut. At angle 0 two flats face along the second coordinate and two corners along the first.
+pub struct Sketch.Hex { pub across_flats: f64, pub at: (f64, f64) = SHAPES_MIDDLE, pub angle: f64 = 0.0, pub name: str = "" }
+
+pub fn Sketch.hex(o: Sketch.Hex) -> Sketch {
+    let turn = ShapesTurn.of(o.angle)
+    let h = o.across_flats * 0.5
+    let r = o.across_flats / 3.0f64.sqrt()
+    let corners = [
+        v3(0.0 - r * 0.5, 0.0 - h, 0.0), v3(r * 0.5, 0.0 - h, 0.0), v3(r, 0.0, 0.0),
+        v3(r * 0.5, h, 0.0), v3(0.0 - r * 0.5, h, 0.0), v3(0.0 - r, 0.0, 0.0),
+    ]
+    let edges: Vec<ShapesEdge> = []
+    for k in 0..6 {
+        let next = corners[(k + 1) % 6]
+        edges.push(ShapesEdge { name: o.name.clone(), label: "side ${k + 1}", a: turn.put(corners[k], o.at), b: turn.put(next, o.at) })
+    }
+    let at = v3(o.at.0, o.at.1, o.angle)
+    Sketch.ready(edges, [shapes_size_fault("hex", "across_flats", o.across_flats), shapes_point_fault("hex", "at", at)])
+}
+
+/// A wall along a smooth curve through `points`, to revolve into a shade, cup or bowl. The metal lies to the left of the
+/// way the points run: inwards when they go up the outside. The far end is round. With `lip`, the wall is that thick at
+/// the far end and thins to `thickness` over `lip_length` mm. The edges are "face", "lip", "back" and "foot".
+pub struct Sketch.Wall { pub points: Vec<(f64, f64)>, pub thickness: f64, pub lip: f64 = 0.0, pub lip_length: f64 = 0.0 }
+
+pub fn Sketch.wall(o: Sketch.Wall) -> Sketch {
+    match try shapes_wall(o) {
+        .Ok(edges) => Sketch.ready(edges.clone(), [])
+        .Err(e) => Sketch.ready([], ["wall: $e"])
+    }
+}
+
+/// A closed, counter-clockwise sketch, or the first fault that says something.
+priv fn Sketch.ready(move edges: Vec<ShapesEdge>, faults: Vec<str>) -> Sketch {
+    let from = if edges.is_empty() { ORIGIN } else { edges[0].a }
+    let fault = ""
+    for f in faults {
+        if fault.is_empty() { fault = f.clone() }
+    }
+    Sketch { loops: [ShapesLoop { edges, from, pen: from, done: true }], fault }
+}
+
+/// A turn in the plane.
+@derive(Copy)
+priv struct ShapesTurn { angle: f64, dir: V3 }
+
+/// Exact for whole quarter turns.
+priv fn ShapesTurn.of(degrees: f64) -> ShapesTurn {
+    let angle = shapes_radians(degrees)
+    ShapesTurn { angle, dir: shapes_dir(angle) }
+}
+
+priv fn ShapesTurn.put(t: ShapesTurn, p: V3, at: (f64, f64)) -> V3 {
+    v3(at.0 + t.dir.x * p.x - t.dir.y * p.y, at.1 + t.dir.y * p.x + t.dir.x * p.y, 0.0)
+}

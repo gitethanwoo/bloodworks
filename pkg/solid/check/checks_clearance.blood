@@ -1,0 +1,134 @@
+/// Do two parts clear, touch or overlap, and where?
+namespace bw.solid
+
+@derive(Copy, Eq)
+pub enum Contact {
+    /// Clear of each other by `gap`.
+    Apart
+    /// In contact, or sharing no more than a skin as thick as the tolerance.
+    Touching
+    /// They fill the same space.
+    Overlapping
+}
+
+pub struct Clearance {
+    pub state: Contact
+    /// Exact smallest distance between the surfaces, mm. Zero when they overlap.
+    pub gap: f64
+    /// Where. Apart or touching: the two closest points. Overlapping: the deepest point of one surface
+    /// inside the other part, and the nearest point of the other's surface.
+    pub on_a: Spot
+    pub on_b: Spot
+    /// How far that deepest point is buried, mm. The true depth is between `depth` and `depth_limit`,
+    /// normally within 1%. When all surfaces that meet coincide, as with the same part twice, no point is
+    /// buried: then it is the radius of the largest ball found in what both fill.
+    pub depth: f64
+    pub depth_limit: f64
+    /// The volume both fill, mm3, exact for the triangles. Zero unless they overlap.
+    pub shared_volume: f64
+    /// How much of the surfaces lies flat against each other, within the tolerance and 3 degrees, mm2. Zero
+    /// for a contact at a point or edge. On a round fit, coarse facets that do not line up go uncounted.
+    pub contact_area: f64
+}
+
+/// The smallest distance between two parts, or how badly they overlap.
+///
+/// `touch` decides between touching and overlapping. A skin of that thickness is taken off one part: if it
+/// then clears the other, anything they shared lay within that skin, and they are touching. Faces in exact
+/// contact, the normal case in an assembly, are therefore touching. A press fit deeper than `touch` is
+/// overlapping. Round parts that just fit can overlap by their facets: see `Solid.facet_error`.
+///
+/// Shaving a sharp edge shortens it by more than the skin, so such an edge may go in by `touch` divided by
+/// the sine of half its angle and still count as touching: 0.011 mm for an edge of 10 degrees.
+pub fn Solid.clearance(a: Solid, b: Solid, touch: f64 = TOUCH) -> Clearance needs { std.tasks.Tasks } fails { Error } {
+    let a_mates = chk_gate(a, "the first part")?
+    let b_mates = chk_gate(b, "the second part")?
+    let skin = chk_max(touch, 1e-6)
+    let at = chk_tree(a)
+    let bt = chk_tree(b)
+    let g = at.gap(bt, CHK_FAR)
+    let gap = g.far.sqrt()
+    let out = Clearance {
+        state: .Apart, gap,
+        on_a: chk_spot(a, g.on_a, g.a), on_b: chk_spot(b, g.on_b, g.b),
+        depth: 0.0, depth_limit: 0.0, shared_volume: 0.0, contact_area: 0.0,
+    }
+    if gap > skin {
+        if !chk_nested(a, a_mates, at, b, b_mates, bt) { return out }
+    } else if chk_parts_when_shaved(a, a_mates, b, b_mates, bt, skin) || chk_parts_when_shaved(b, b_mates, a, a_mates, at, skin) {
+        out.state = .Touching
+        out.contact_area = at.contact_area(bt, skin)
+        return out
+    }
+    out.state = .Overlapping
+    out.gap = 0.0
+    out.shared_volume = at.shared_volume(bt)
+    out.contact_area = at.contact_area(bt, skin)
+    let mine = bt.burial(a.verts, at)
+    let theirs = at.burial(b.verts, bt)
+    if mine.low >= theirs.low && mine.low > 0.0 {
+        let other = bt.nearest(mine.at, CHK_FAR)
+        out.on_a = chk_spot(a, mine.at, mine.tri)
+        out.on_b = chk_spot(b, other.on_b, other.b)
+    } else if theirs.low > 0.0 {
+        let other = at.nearest(theirs.at, CHK_FAR)
+        out.on_a = chk_spot(a, other.on_b, other.b)
+        out.on_b = chk_spot(b, theirs.at, theirs.tri)
+    }
+    out.depth = chk_max(mine.low, theirs.low)
+    out.depth_limit = chk_max(mine.top, theirs.top)
+    if out.depth <= skin {
+        let (room, m) = at.roomiest(bt)
+        if room > out.depth {
+            let p = at.nearest(m, CHK_FAR)
+            let q = bt.nearest(m, CHK_FAR)
+            let span = chk_low(at.nodes[0].hi, bt.nodes[0].hi).sub(chk_high(at.nodes[0].lo, bt.nodes[0].lo))
+            out.on_a = chk_spot(a, p.on_b, p.b)
+            out.on_b = chk_spot(b, q.on_b, q.b)
+            out.depth = room
+            out.depth_limit = 0.5 * chk_min(span.x, chk_min(span.y, span.z))
+        }
+    }
+    out
+}
+
+/// One corner of every shell.
+fn chk_shell_points(s: Solid, verts: Vec<V3>, mates: Vec<u64>) -> Vec<V3> {
+    let (shell, count) = chk_shells(mates)
+    let out: Vec<V3> = []
+    for i in 0..shell.len() {
+        if shell[i] == out.len() && out.len() < count { out.push(verts[s.tris[i].a]) }
+    }
+    out
+}
+
+/// For two surfaces that do not meet: whether any shell of one lies in the material of the other.
+fn chk_nested(a: Solid, a_mates: Vec<u64>, at: ChkTree, b: Solid, b_mates: Vec<u64>, bt: ChkTree) -> bool {
+    for p in chk_shell_points(a, a.verts, a_mates) { if bt.holds(p) { return true } }
+    for p in chk_shell_points(b, b.verts, b_mates) { if at.holds(p) { return true } }
+    false
+}
+
+/// Whether a part clears another once a skin has been taken off it.
+fn chk_parts_when_shaved(a: Solid, a_mates: Vec<u64>, b: Solid, b_mates: Vec<u64>, bt: ChkTree, skin: f64) -> bool needs { std.tasks.Tasks } {
+    chk_clears(a, chk_shave(a, skin), a_mates, b, b_mates, bt)
+}
+
+/// Whether a part whose corners have been moved to `verts` neither meets another nor lies inside it.
+fn chk_clears(a: Solid, verts: Vec<V3>, a_mates: Vec<u64>, b: Solid, b_mates: Vec<u64>, bt: ChkTree) -> bool needs { std.tasks.Tasks } {
+    let thin = chk_plant(chk_loose(a, verts))
+    if thin.gap(bt, 1e-18).far <= 1e-18 { return false }
+    for p in chk_shell_points(a, verts, a_mates) { if bt.holds(p) { return false } }
+    for p in chk_shell_points(b, b.verts, b_mates) { if thin.holds(p) { return false } }
+    true
+}
+
+/// One line for a log, with the names of the faces involved.
+pub fn Clearance.text(c: Clearance, a: Solid, b: Solid) -> str {
+    let where = "${c.on_a.text(a)} and ${c.on_b.text(b)}"
+    match c.state {
+        .Apart => "${chk_num(c.gap)} mm apart, closest between $where"
+        .Touching => "touching over ${chk_num(c.contact_area)} mm2, for example $where"
+        .Overlapping => "overlapping by ${chk_num(c.depth)} mm and ${chk_num(c.shared_volume)} mm3, deepest between $where"
+    }
+}

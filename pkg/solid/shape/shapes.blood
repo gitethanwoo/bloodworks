@@ -1,0 +1,229 @@
+/// Shapes for parts written as Blood programs. Millimetres and degrees; every angle and radius is named.
+///
+/// Every shape stands on `at`, the centre of its base, and grows by `height` along `axis`. With `centred: true`,
+/// `at` is the middle instead. A sketch uses the world's own coordinates: (x, y) on axis Z, (x, z) on axis Y and
+/// (y, z) on axis X, whichever way the axis points; `across` turns it about the axis so that its first coordinate points
+/// that way instead. Bad input fails with `Error.BadInput` and says what to change.
+///
+///     let plate = Sketch.rect(width: 80.0, depth: 120.0, corner: 6.0)
+///         .hole(Sketch.circle(radius: 2.2, at: (0.0, 45.0)))
+///         .extrude(height: 5.0, axis: V3.Y, name: "plate")?
+///
+/// This file has the axes, the facets and the ready solids. Outlines are drawn in `shapes_sketch`, made solid in
+/// `shapes_extrude`, `shapes_revolve`, `shapes_stack` and `shapes_sweep`, and moved and repeated in `shapes_move`.
+/// `shapes_outline`, `shapes_flat` and `shapes_build` are what those are made with.
+namespace bw.solid
+
+pub const V3.X: V3 = V3 { x: 1.0, y: 0.0, z: 0.0 }
+pub const V3.Y: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+pub const V3.Z: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }
+
+/// How a circle becomes a polygon. All three stay within `tolerance` mm of the true circle. A smooth curve is not a circle:
+/// it always has its corners on the curve. On a surface that curves both ways, such as a ball or a bent pipe, the two errors
+/// add up to at most twice the `tolerance`.
+@derive(Copy, Eq)
+pub enum Facets {
+    /// Never more metal than the true shape: a rod has its corners on the circle, a hole has its flats on the
+    /// circle. So a 10 mm rod always enters a 10 mm hole. The default.
+    Under
+    /// Never less metal than the true shape. Use it for a solid that will be cut away: the hole it leaves is
+    /// nowhere smaller than asked.
+    Over
+    /// The same area as the true circle, so the volume and weight of round rods and holes come out exact.
+    Even
+}
+
+/// Points closer than this are one point, and surfaces closer than this touch. In mm.
+priv const SHAPES_TINY: f64 = 1e-6
+/// Nothing in a wall light is a hundred metres long: a larger number is a slip.
+priv const SHAPES_FAR: f64 = 1e5
+/// More corners than this take minutes to build and check. The usual cause is a tolerance far finer than the part needs.
+priv const SHAPES_CROWD: u64 = 1000000
+
+/// How many sides a full circle gets: enough to stay within `tolerance` mm, a multiple of 4, at least 8.
+pub fn Facets.count(radius: f64, tolerance: f64 = 0.01) -> u64 requires radius > 0.0 && radius < 1e6 && tolerance >= 1e-4 {
+    let quarters = (std.f64.TAU / shapes_step(radius, tolerance) / 4.0 - 1e-9).ceil().to_u64()
+    most(quarters * 4, 8)
+}
+
+/// The angle one facet may span on a circle, so that neither its middle nor its corners stray too far. Half of it has the
+/// cosine radius / (radius + tolerance), which would round to 1 on an arc that is nearly straight.
+priv fn shapes_step(radius: f64, tolerance: f64) -> f64 {
+    (2.0 * (tolerance * (2.0 * radius + tolerance)).sqrt().atan2(radius)).min(std.f64.PI * 0.25)
+}
+
+// ------------------------------------------------------------------------------------------------------------ messages
+
+priv fn shapes_bad(move message: str) -> Error { Error.BadInput { message } }
+
+/// So that `"$e"` gives the reason. A part's `main` has to print it: an error that leaves `main` only shows its type.
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .BadInput { message } | .Stuck { message } => out.push(message)
+            .Empty => out.push("nothing is left")
+        }
+    }
+}
+
+/// A number for a message: three decimals, more when it is very small.
+priv fn shapes_mm(x: f64) -> str {
+    let s = ""
+    s.push_f64_trimmed(x, if x.abs() < 0.01 { 7 } else { 3 })
+    s
+}
+
+priv fn shapes_spot(p: V3) -> str { "(${shapes_mm(p.x)}, ${shapes_mm(p.y)})" }
+priv fn shapes_place(p: V3) -> str { "(${shapes_mm(p.x)}, ${shapes_mm(p.y)}, ${shapes_mm(p.z)})" }
+
+/// Says what is wrong with a size, or nothing.
+priv fn shapes_size_fault(what: str, field: str, x: f64) -> str {
+    if x > SHAPES_TINY && x < SHAPES_FAR { return "" }
+    if x >= SHAPES_FAR { return "$what: $field is over 100 m; sizes are in mm" }
+    "$what: $field must be more than 0 mm, got ${shapes_mm(x)}"
+}
+
+/// The same for a size that may be 0, for something left out.
+priv fn shapes_extra_fault(what: str, field: str, x: f64) -> str {
+    if x == 0.0 { return "" }
+    if x < 0.0 { return "$what: $field must be 0 or more mm, got ${shapes_mm(x)}" }
+    shapes_size_fault(what, field, x)
+}
+
+priv fn shapes_point_fault(what: str, field: str, p: V3) -> str {
+    if p.x.abs() < SHAPES_FAR && p.y.abs() < SHAPES_FAR && p.z.abs() < SHAPES_FAR { return "" }
+    "$what: $field ${shapes_place(p)} is not a usable position in mm"
+}
+
+priv fn shapes_tolerance_fault(what: str, tolerance: f64) -> str {
+    if tolerance >= 1e-4 && tolerance <= 10.0 { "" } else { "$what: tolerance must be from 0.0001 to 10 mm, got ${shapes_mm(tolerance)}" }
+}
+
+priv fn shapes_crowd_fault(what: str, corners: u64, remedy: str) -> str {
+    if corners <= SHAPES_CROWD { "" } else { "$what: it would have $corners corners, more than the limit of $SHAPES_CROWD; $remedy" }
+}
+
+/// Fails with the first fault that says something.
+priv fn shapes_need(faults: Vec<str>) fails { Error } {
+    for f in faults {
+        if !f.is_empty() { fail shapes_bad(f.clone()) }
+    }
+}
+
+// -------------------------------------------------------------------------------------------------------- ready solids
+
+/// A box: `width` and `depth` are its size to the sides (x and y on axis Z, x and z on Y, y and z on X) and `height`
+/// its size along the axis. `corner` rounds the four edges along the axis.
+pub struct Solid.Block {
+    pub width: f64
+    pub depth: f64
+    pub height: f64
+    pub corner: f64 = 0.0
+    pub at: V3 = ORIGIN
+    pub axis: V3 = V3.Z
+    pub across: V3 = ORIGIN
+    pub centred: bool = false
+    pub name: str = "block"
+    pub tolerance: f64 = 0.01
+    pub facets: Facets = .Under
+}
+
+/// Its sides are named after the way they face, as in "block +x side", when they face along x, y or z.
+pub fn Solid.block(o: Solid.Block) -> Solid fails { Error } {
+    let s = Sketch.rect(width: o.width, depth: o.depth, corner: o.corner)
+    let f = shapes_frame(o.name, o.at, o.axis, o.across)?
+    for e in mut s.loops[0].edges {
+        if e.kind == .Line { e.label = shapes_way(shapes_aim(f, shapes_left(e.b.sub(e.a)).scale(-1.0)), e.label) }
+    }
+    s.extrude(
+        height: o.height, at: o.at, axis: o.axis, across: o.across, centred: o.centred, name: o.name.clone(),
+        tolerance: o.tolerance, facets: o.facets,
+    )?
+}
+
+/// A side's name from the way it faces, or `other` when that is not along x, y or z.
+priv fn shapes_way(d: V3, other: str) -> str {
+    let near = 1e-12 * d.length()
+    if d.y.abs() <= near && d.z.abs() <= near { return if d.x > 0.0 { "+x side" } else { "-x side" } }
+    if d.x.abs() <= near && d.z.abs() <= near { return if d.y > 0.0 { "+y side" } else { "-y side" } }
+    if d.x.abs() <= near && d.y.abs() <= near { return if d.z > 0.0 { "+z side" } else { "-z side" } }
+    other.clone()
+}
+
+/// A round rod.
+pub struct Solid.Cylinder {
+    pub radius: f64
+    pub height: f64
+    pub at: V3 = ORIGIN
+    pub axis: V3 = V3.Z
+    pub centred: bool = false
+    pub name: str = "cylinder"
+    pub tolerance: f64 = 0.01
+    pub facets: Facets = .Under
+}
+
+pub fn Solid.cylinder(o: Solid.Cylinder) -> Solid fails { Error } {
+    Sketch.circle(radius: o.radius)
+        .extrude(height: o.height, at: o.at, axis: o.axis, centred: o.centred, name: o.name.clone(), tolerance: o.tolerance, facets: o.facets)?
+}
+
+/// A round pipe. Its faces are "outside" and "bore".
+pub struct Solid.Tube {
+    pub outer_radius: f64
+    pub inner_radius: f64
+    pub height: f64
+    pub at: V3 = ORIGIN
+    pub axis: V3 = V3.Z
+    pub centred: bool = false
+    pub name: str = "tube"
+    pub tolerance: f64 = 0.01
+    pub facets: Facets = .Under
+}
+
+pub fn Solid.tube(o: Solid.Tube) -> Solid fails { Error } {
+    shapes_need([shapes_size_fault(o.name, "outer_radius", o.outer_radius), shapes_size_fault(o.name, "inner_radius", o.inner_radius)])?
+    if o.inner_radius >= o.outer_radius {
+        fail shapes_bad("${o.name}: inner_radius ${shapes_mm(o.inner_radius)} must be less than outer_radius ${shapes_mm(o.outer_radius)}")
+    }
+    Sketch.circle(radius: o.outer_radius, name: "outside")
+        .hole(Sketch.circle(radius: o.inner_radius, name: "bore"))
+        .extrude(height: o.height, at: o.at, axis: o.axis, centred: o.centred, name: o.name.clone(), tolerance: o.tolerance, facets: o.facets)?
+}
+
+/// A hexagonal bar, as for a nut. `across` points at a corner.
+pub struct Solid.Hex {
+    pub across_flats: f64
+    pub height: f64
+    pub at: V3 = ORIGIN
+    pub axis: V3 = V3.Z
+    pub across: V3 = ORIGIN
+    pub centred: bool = false
+    pub name: str = "hex"
+}
+
+pub fn Solid.hex(o: Solid.Hex) -> Solid fails { Error } {
+    Sketch.hex(across_flats: o.across_flats)
+        .extrude(height: o.height, at: o.at, axis: o.axis, across: o.across, centred: o.centred, name: o.name.clone())?
+}
+
+/// A bar with round ends, as for cutting a slot. `length` is the whole length, ends included, and runs along `across`.
+pub struct Solid.Slot {
+    pub length: f64
+    pub width: f64
+    pub height: f64
+    pub at: V3 = ORIGIN
+    pub axis: V3 = V3.Z
+    pub across: V3 = ORIGIN
+    pub centred: bool = false
+    pub name: str = "slot"
+    pub tolerance: f64 = 0.01
+    pub facets: Facets = .Under
+}
+
+pub fn Solid.slot(o: Solid.Slot) -> Solid fails { Error } {
+    Sketch.slot(length: o.length, width: o.width)
+        .extrude(
+            height: o.height, at: o.at, axis: o.axis, across: o.across, centred: o.centred, name: o.name.clone(),
+            tolerance: o.tolerance, facets: o.facets,
+        )?
+}

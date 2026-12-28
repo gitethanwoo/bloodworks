@@ -1,0 +1,379 @@
+/// Turns a solid made of facets into its true faces, edges and corners.
+///
+/// Triangles that lie on one surface and touch become one face. Where two faces meet there is one edge, on the curve in which
+/// their surfaces really meet, and every corner moves onto all the surfaces around it. Nothing is guessed: when a corner has to
+/// move further than facets can be off, or no curve fits, it fails and names the faces.
+namespace bw.step
+
+pub struct Edge { pub from: u64, pub to: u64, pub curve: Curve }
+
+/// An edge as one face walks it.
+@derive(Copy)
+pub struct Use { pub edge: u64, pub forward: bool }
+
+/// A face with the metal on its left along every loop. `flipped` when the surface itself faces into the metal, as in a bore.
+pub struct Face { pub surface: bw.solid.Surface, pub flipped: bool, pub loops: Vec<Vec<Use>> }
+
+/// One connected piece of metal: the faces around it and the faces around every closed hollow inside.
+pub struct Lump { pub outer: Vec<u64>, pub hollows: Vec<Vec<u64>> }
+
+pub struct Brep {
+    pub corners: Vec<bw.solid.V3>
+    pub edges: Vec<Edge>
+    pub faces: Vec<Face>
+    pub lumps: Vec<Lump>
+    /// The furthest any corner of the facets was from its true place, in mm.
+    pub moved: f64
+}
+
+/// What the triangles say about each other. Side `3 * t + k` of triangle t runs from its corner k to the next one.
+struct Net { solid: bw.solid.Solid, twin: Vec<u64>, skin: Vec<u64>, all: Vec<bw.solid.Surface>, rough: Vec<bool> }
+
+fn stuck(move message: str) -> bw.solid.Error { bw.solid.Error.Stuck { message } }
+
+fn spot(p: bw.solid.V3) -> str {
+    let s = "("
+    s.push_f64(p.x, 3)
+    s.push(", ")
+    s.push_f64(p.y, 3)
+    s.push(", ")
+    s.push_f64(p.z, 3)
+    s.push(")")
+    s
+}
+
+/// `slack` is the furthest a corner may move, in mm. Facets are off by up to twice the tolerance they were made with, and more
+/// where surfaces meet at a flat angle.
+pub fn trace(s: bw.solid.Solid, slack: f64 = 0.2) -> Brep fails { bw.solid.Error } {
+    let net = Net.of(s)?
+    net.absorb()
+    let sides = net.twin.len()
+    let starts = net.starts()
+    let place: Vec<Option<u64>> = Vec.filled<Option<u64>>(s.verts.len(), .None)
+    let around = net.around()
+    let out = Brep { corners: [], edges: [], faces: [], lumps: [], moved: 0.0 }
+    let owner = Vec.filled<Option<Use>>(sides, .None)
+    // First the edges between corners, then the rings that have none, which get one where they start.
+    for ringed in [false, true] {
+        for h in 0..sides {
+            if !net.is_border(h) || owner[h] is .Some(_) { continue }
+            if ringed { starts[net.ring_start(h)] = true }
+            if !starts[net.tail(h)] { continue }
+            let run: Vec<u64> = [h]
+            let next = net.next_border(h)
+            while !starts[net.tail(next)] {
+                run.push(next)
+                next = net.next_border(next)
+            }
+            let on: Vec<u64> = [net.skin[h / 3], net.skin[net.twin[h] / 3]]
+            let ends: Vec<u64> = []
+            for v in [net.tail(h), net.tail(next)] {
+                if place[v] is .None {
+                    place[v] = .Some(out.corners.len())
+                    let (p, far) = net.settled(v, around[v], slack)?
+                    out.corners.push(p)
+                    out.moved = out.moved.max(far)
+                }
+                ends.push(place[v] ?? 0)
+            }
+            let pts: Vec<bw.solid.V3> = [out.corners[ends[0]]]
+            for k in 1..run.len() {
+                let (p, far) = net.settled(net.tail(run[k]), on, slack)?
+                pts.push(p)
+                out.moved = out.moved.max(far)
+            }
+            pts.push(out.corners[ends[1]])
+            let .Some(curve) = curve_between(net.all, on, pts, ends[0] == ends[1]) else {
+                fail stuck("no curve fits where \"${net.all[on[0]].name}\" meets \"${net.all[on[1]].name}\" near ${spot(pts[0])}")
+            }
+            let edge = out.edges.len()
+            out.edges.push(Edge { from: ends[0], to: ends[1], curve })
+            for x in run {
+                owner[x] = .Some(Use { edge, forward: true })
+                owner[net.twin[x]] = .Some(Use { edge, forward: false })
+            }
+        }
+    }
+    out.moved = out.moved.max(net.strayed(slack)?)
+    out.faces = net.faces(owner, starts)
+    out.lumps = net.lumps()?
+    out
+}
+
+fn Net.of(s: bw.solid.Solid) -> Net fails { bw.solid.Error } {
+    let side: Map<u64, u64> = Map.new()
+    for t in 0..s.tris.len() {
+        let c = s.tris[t]
+        for (k, a, b) in [(0u64, c.a, c.b), (1u64, c.b, c.c), (2u64, c.c, c.a)] {
+            if side.lookup((a << 32) | b) is .Some(_) { fail bw.solid.Error.BadInput { message: "the solid has two facets in one place near ${spot(s.verts[a])}" } }
+            side.insert((a << 32) | b, 3 * t + k)
+        }
+    }
+    let twin: Vec<u64> = []
+    for c in s.tris {
+        for (a, b) in [(c.a, c.b), (c.b, c.c), (c.c, c.a)] {
+            let .Some(other) = side.lookup((b << 32) | a) else {
+                fail bw.solid.Error.BadInput { message: "the solid is open near ${spot(s.verts[a])}" }
+            }
+            twin.push(other)
+        }
+    }
+    // Every triangle lies on a surface: the one it names, or its own plane when that one is not known.
+    let all: Vec<bw.solid.Surface> = [tidied(f) for f in s.faces]
+    let rough = Vec.filled<bool>(all.len(), false)
+    let lies: Vec<u64> = []
+    for t in 0..s.tris.len() {
+        let f = s.face[t]
+        if !(all[f].kind is .Free) || all[f].patch is .Some(_) {
+            lies.push(f)
+            continue
+        }
+        let c = s.tris[t]
+        let normal = s.verts[c.b].sub(s.verts[c.a]).cross(s.verts[c.c].sub(s.verts[c.a])).unit()
+        lies.push(all.len())
+        rough.push(true)
+        all.push(bw.solid.Surface { name: s.faces[f].name.clone(), kind: .Plane { normal, offset: normal.dot(s.verts[c.a]) } })
+    }
+    // Surfaces that are the same become one where they touch.
+    let root: Vec<u64> = [k for k in 0..all.len()]
+    for h in 0..twin.len() {
+        let a = root_of(root, lies[h / 3])
+        let b = root_of(root, lies[twin[h] / 3])
+        if a != b && is_same(all[a].kind, all[b].kind) { root[bw.solid.most(a, b)] = bw.solid.least(a, b) }
+    }
+    let skin: Vec<u64> = [root_of(root, lies[t]) for t in 0..lies.len()]
+    Net { solid: s.clone(), twin, skin, all, rough }
+}
+
+fn root_of(root: Vec<u64>, k: u64) -> u64 {
+    let at = k
+    while root[at] != at { at = root[at] }
+    at
+}
+
+/// The corner where a side starts.
+fn Net.tail(n: Net, h: u64) -> u64 {
+    let t = n.solid.tris[h / 3]
+    if h % 3 == 0 { t.a } else if h % 3 == 1 { t.b } else { t.c }
+}
+
+/// Whether two different surfaces meet at this side.
+fn Net.is_border(n: Net, h: u64) -> bool { n.skin[h / 3] != n.skin[n.twin[h] / 3] }
+
+fn after(h: u64) -> u64 { if h % 3 == 2 { h - 2 } else { h + 1 } }
+
+/// The border side that follows this one along the same face.
+fn Net.next_border(n: Net, h: u64) -> u64 {
+    let k = after(h)
+    while !n.is_border(k) { k = after(n.twin[k]) }
+    k
+}
+
+/// Where to start a ring that has no corner: where the surfaces themselves start, so that programs that cut every round face
+/// along one line find a corner there.
+fn Net.ring_start(n: Net, h: u64) -> u64 {
+    let on: [u64; 2] = [n.skin[h / 3], n.skin[n.twin[h] / 3]]
+    let best = n.tail(h)
+    let most: f64 = -1e300
+    let k = h
+    loop {
+        let p = n.solid.verts[n.tail(k)]
+        let score = start_score(n.all[on[0]], n.all[on[1]], p)
+        if score > most + 1e-9 {
+            most = score
+            best = n.tail(k)
+        }
+        k = n.next_border(k)
+        if k == h { break }
+    }
+    best
+}
+
+/// How near a point is to where one of two surfaces starts. More is nearer.
+fn start_score(a: bw.solid.Surface, b: bw.solid.Surface, p: bw.solid.V3) -> f64 {
+    for s in [a.clone(), b.clone()] {
+        if s.patch is .Some(patch) {
+            let near: f64 = 1e300
+            for j in 0..patch.vs.len() { near = near.min(patch.net[3 * j].sub(p).length()) }
+            return 0.0 - near
+        }
+    }
+    if axis_of(a.kind) is .Some((_, axis)) { return sideways(axis).dot(p) }
+    if axis_of(b.kind) is .Some((_, axis)) { return sideways(axis).dot(p) }
+    p.x
+}
+
+/// The surfaces around every corner of the facets.
+fn Net.around(n: Net) -> Vec<Vec<u64>> {
+    let out = Vec.filled<Vec<u64>>(n.solid.verts.len(), [])
+    for h in 0..n.twin.len() {
+        let v = n.tail(h)
+        if !out[v].contains(n.skin[h / 3]) { out[v].push(n.skin[h / 3]) }
+    }
+    out
+}
+
+/// Which corners of the facets are true corners: where other than two borders meet, or a border comes to another surface, or
+/// the tip of a cone.
+fn Net.starts(n: Net) -> Vec<bool> {
+    let leaving = Vec.filled<Vec<u64>>(n.solid.verts.len(), [])
+    for h in 0..n.twin.len() {
+        if n.is_border(h) { leaving[n.tail(h)].push(h) }
+    }
+    let out: Vec<bool> = []
+    for v in 0..leaving.len() {
+        let l = leaving[v].clone()
+        if l.len() < 2 {
+            out.push(false)
+            continue
+        }
+        let plain = l.len() == 2 && n.skin[l[0] / 3] == n.skin[n.twin[l[1]] / 3] && n.skin[l[1] / 3] == n.skin[n.twin[l[0]] / 3]
+        let tip = false
+        for h in l {
+            if n.all[n.skin[h / 3]].kind is .Cone { apex, .. } && apex.sub(n.solid.verts[v]).length() < 1e-6 { tip = true }
+        }
+        out.push(!plain || tip)
+    }
+    out
+}
+
+/// The true place of a corner of the facets, and how far that is.
+fn Net.settled(n: Net, v: u64, on: Vec<u64>, slack: f64) -> (bw.solid.V3, f64) fails { bw.solid.Error } {
+    let from = n.solid.verts[v]
+    let true_: Vec<u64> = [k for k in on if !n.rough[k]]
+    if true_.is_empty() { return (from, 0.0) }
+    let (p, off) = settle(n.all, true_, from)
+    let far = p.sub(from).length()
+    if off > exact(n.all, true_) || !(far <= slack) {
+        let names = ""
+        for k in true_ { names.push("${if names.is_empty() { "" } else { ", " }}\"${n.all[k].name}\"") }
+        let why = if off > exact(n.all, true_) { "they do not meet in one point" } else { "their true corner is too far away" }
+        fail stuck("near ${spot(from)}, where $names meet: $why")
+    }
+    (p, far)
+}
+
+/// The furthest that any corner of a facet is off the surface it names. More than `slack` means that the surface is wrong.
+fn Net.strayed(n: Net, slack: f64) -> f64 fails { bw.solid.Error } {
+    let worst: f64 = 0.0
+    let seen: Set<u64> = Set.new()
+    for t in 0..n.solid.tris.len() {
+        let k = n.solid.face[t]
+        // Without a surface to hold it against, a facet is its own.
+        if n.all[k].kind is .Free && n.all[k].patch is .None { continue }
+        let c = n.solid.tris[t]
+        for v in [c.a, c.b, c.c] {
+            if !seen.insert((k << 32) | v) { continue }
+            let far = reading(n.all[k], n.solid.verts[v]).off.abs()
+            if !(far <= slack) { fail stuck("a facet of \"${n.all[k].name}\" is not on that surface near ${spot(n.solid.verts[v])}") }
+            worst = worst.max(far)
+        }
+    }
+    worst
+}
+
+/// Walks round every face. A surface may carry several, where they do not touch.
+fn Net.faces(n: Net, owner: Vec<Option<Use>>, starts: Vec<bool>) -> Vec<Face> {
+    let (part, parts) = n.patches(true)
+    let out: Vec<Face> = []
+    let facing = Vec.filled<f64>(parts, 0.0)
+    let first = Vec.filled<u64>(parts, 0)
+    for t in 0..part.len() {
+        let c = n.solid.tris[t]
+        let (a, b, d) = (n.solid.verts[c.a], n.solid.verts[c.b], n.solid.verts[c.c])
+        let middle = a.add(b).add(d).scale(1.0 / 3.0)
+        facing[part[t]] += b.sub(a).cross(d.sub(a)).dot(reading(n.all[n.skin[t]], middle).way)
+        first[part[t]] = t
+    }
+    for k in 0..parts {
+        let s = n.all[n.skin[first[k]]].kind
+        let surface = bw.solid.Surface { name: n.all[n.skin[first[k]]].name.clone(), kind: s, patch: n.all[n.skin[first[k]]].patch.clone() }
+        out.push(Face { surface, flipped: facing[k] < 0.0, loops: [] })
+    }
+    let done = Vec.filled<bool>(owner.len(), false)
+    for h in 0..owner.len() {
+        if done[h] || !n.is_border(h) || !starts[n.tail(h)] { continue }
+        let ring: Vec<Use> = []
+        let k = h
+        while !done[k] {
+            done[k] = true
+            if starts[n.tail(k)] && owner[k] is .Some(u) { ring.push(u) }
+            k = n.next_border(k)
+        }
+        out[part[h / 3]].loops.push(ring)
+    }
+    out
+}
+
+/// Numbers the connected pieces of the surface: pieces of one region with `apart`, whole shells without.
+fn Net.patches(n: Net, apart: bool) -> (Vec<u64>, u64) {
+    let part = Vec.filled<Option<u64>>(n.solid.tris.len(), .None)
+    let count: u64 = 0
+    for t in 0..part.len() {
+        if part[t] is .Some(_) { continue }
+        part[t] = .Some(count)
+        let todo: Vec<u64> = [t]
+        while !todo.is_empty() {
+            let x = todo.pop() ?? 0
+            for k in 0..3 {
+                let h = 3 * x + k
+                let y = n.twin[h] / 3
+                if part[y] is .Some(_) || (apart && n.is_border(h)) { continue }
+                part[y] = .Some(count)
+                todo.push(y)
+            }
+        }
+        count += 1
+    }
+    ([p ?? 0 for p in part], count)
+}
+
+/// Sorts the shells into pieces of metal and the hollows inside them.
+fn Net.lumps(n: Net) -> Vec<Lump> fails { bw.solid.Error } {
+    let (part, _) = n.patches(true)
+    let (shell, shells) = n.patches(false)
+    let volume = Vec.filled<f64>(shells, 0.0)
+    let sample = Vec.filled<bw.solid.V3>(shells, bw.solid.ORIGIN)
+    let faces = Vec.filled<Vec<u64>>(shells, [])
+    let seen: Set<u64> = Set.new()
+    for t in 0..shell.len() {
+        let c = n.solid.tris[t]
+        let k = shell[t]
+        volume[k] += n.solid.verts[c.a].dot(n.solid.verts[c.b].cross(n.solid.verts[c.c])) / 6.0
+        sample[k] = n.solid.verts[c.a]
+        if seen.insert(part[t]) { faces[k].push(part[t]) }
+    }
+    let out: Vec<Lump> = []
+    let shell_of: Vec<u64> = []
+    for k in 0..shells {
+        if volume[k] > 0.0 {
+            out.push(Lump { outer: faces[k].clone(), hollows: [] })
+            shell_of.push(k)
+        }
+    }
+    for k in 0..shells {
+        if volume[k] > 0.0 { continue }
+        let home: Option<u64> = .None
+        for m in 0..shell_of.len() {
+            if !n.is_inside(shell, shell_of[m], sample[k]) { continue }
+            let tighter = if home is .Some(x) { volume[shell_of[m]] < volume[shell_of[x]] } else { true }
+            if tighter { home = .Some(m) }
+        }
+        let .Some(m) = home else { fail bw.solid.Error.BadInput { message: "the solid has a hollow with no metal around it near ${spot(sample[k])}" } }
+        out[m].hollows.push(faces[k].clone())
+    }
+    out
+}
+
+/// Whether a point is inside one shell: the shell then fills the whole view from there.
+fn Net.is_inside(n: Net, shell: Vec<u64>, which: u64, p: bw.solid.V3) -> bool {
+    let view: f64 = 0.0
+    for t in 0..shell.len() {
+        if shell[t] != which { continue }
+        let c = n.solid.tris[t]
+        let (a, b, d) = (n.solid.verts[c.a].sub(p), n.solid.verts[c.b].sub(p), n.solid.verts[c.c].sub(p))
+        let (x, y, z) = (a.length(), b.length(), d.length())
+        view += 2.0 * a.dot(b.cross(d)).atan2(x * y * z + a.dot(b) * z + b.dot(d) * x + d.dot(a) * y)
+    }
+    view > std.f64.TAU
+}

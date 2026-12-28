@@ -1,0 +1,410 @@
+/// Extrusion: raising a sketch into a solid, with tapers, chamfers and grooves.
+namespace bw.solid
+
+/// How to raise a sketch into a solid. The top of `shapes.blood` explains `at`, `axis`, `across` and `centred`.
+pub struct Sketch.Extrude {
+    pub height: f64
+    pub at: V3 = ORIGIN
+    pub axis: V3 = V3.Z
+    pub across: V3 = ORIGIN
+    pub centred: bool = false
+    /// Bevels of 45 degrees around the outline at either end, in mm. Holes keep sharp edges.
+    pub base_chamfer: f64 = 0.0
+    pub top_chamfer: f64 = 0.0
+    pub taper: Sketch.Taper = SHAPES_LEVEL
+    pub grooves: Vec<Sketch.Groove> = []
+    pub name: str = "extrusion"
+    pub tolerance: f64 = 0.01
+    pub facets: Facets = .Under
+}
+
+/// Changes the height along the sketch: `height` at the sketch point `from`, `end` at `to`, straight in between and
+/// beyond. The top tilts; with `centred` both ends tilt by half, so the part stays symmetrical.
+@derive(Copy)
+pub struct Sketch.Taper { pub from: (f64, f64), pub to: (f64, f64), pub end: f64 }
+
+priv const SHAPES_LEVEL: Sketch.Taper = Sketch.Taper { from: (0.0, 0.0), to: (0.0, 0.0), end: 0.0 }
+
+/// A groove with a flat floor and square sides, cut `depth` mm into the edges called `along` and following their
+/// curve. `at` is the height of its middle over the base, or over the middle of a `centred` part. Where the outline
+/// turns outwards by more than 30 degrees, the groove runs out through the next face. Elsewhere it stops square, or rises
+/// to the surface over the last `fade` mm. On a tapered part, `at` and `width` hold where the taper starts and go with it.
+pub struct Sketch.Groove { pub along: str, pub at: f64, pub width: f64, pub depth: f64, pub fade: f64 = 0.0 }
+
+pub fn Sketch.extrude(s: Sketch, o: Sketch.Extrude) -> Solid fails { Error } {
+    let what = o.name.clone()
+    shapes_need([
+        shapes_size_fault(what, "height", o.height), shapes_extra_fault(what, "base_chamfer", o.base_chamfer),
+        shapes_extra_fault(what, "top_chamfer", o.top_chamfer), shapes_tolerance_fault(what, o.tolerance),
+    ])?
+    let frame = shapes_frame(what, o.at, o.axis, o.across)?
+    let loops = shapes_edges(s, what)?
+    let rise = ShapesRise.new(what, o.height, o.centred, o.taper)?
+    let grooves = shapes_plan(what, mut loops, o.grooves, rise)?
+    let (flat, cuts, ring) = shapes_facet(what, loops, o.tolerance, o.facets, o.base_chamfer.max(o.top_chamfer))?
+    let count = ring.pts.len()
+    let around = ring.loops[0].len()
+
+    let out = Solid { verts: [], tris: [], face: [], faces: [] }
+    let base = shapes_surface(mut out, "$what base", rise.level(0.0, -1.0))
+    let top = shapes_surface(mut out, "$what top", rise.level(1.0, 1.0))
+    // Every point of the outline is an upright row of corners, lowest first: its two ends, less any chamfer, and the
+    // sides of the grooves that pass it.
+    let low: Vec<u64> = []
+    let high: Vec<u64> = []
+    let rows: Vec<Vec<u64>> = []
+    for i in 0..count {
+        let p = ring.pts[i]
+        let bottom = if i < around { o.base_chamfer } else { 0.0 }
+        let ceiling = if i < around { o.top_chamfer } else { 0.0 }
+        if !(rise.at(p, 1.0) - ceiling - (rise.at(p, 0.0) + bottom) > SHAPES_TINY) {
+            fail shapes_bad("$what: nothing is left of its height at ${shapes_spot(p)} after the taper and chamfers")
+        }
+        low.push(shapes_vert(mut out, v3(p.x, p.y, rise.at(p, 0.0) + bottom)))
+        high.push(shapes_vert(mut out, v3(p.x, p.y, rise.at(p, 1.0) - ceiling)))
+        rows.push([low[i], high[i]])
+    }
+    let over = Vec.filled<Vec<ShapesGap>>(count, [])
+    for g in grooves { g.cut(mut out, mut rows, mut over, what, ring, grooves, rise, o.tolerance, o.facets)? }
+
+    let sides: Vec<u64> = []
+    for k in 0..flat.len() {
+        // The pieces of one edge share its face.
+        let same = k > 0 && flat[k].piece
+        sides.push(if same { sides[k - 1] } else { shapes_surface(mut out, "$what ${shapes_title(flat[k])}", shapes_raised(flat[k])) })
+    }
+    let (floor, ceiling) = rise.reach(ring.pts)
+    for k in 0..flat.len() {
+        if !(k > 0 && flat[k].piece) { out.faces[sides[k]].patch = patch_raised(shapes_whole(flat, k), floor, ceiling) }
+    }
+    for i in 0..count {
+        let j = ring.next[i]
+        let face = sides[ring.edge[i]]
+        let from = (low[i], low[j])
+        for gap in over[i] {
+            shapes_zip(mut out, shapes_between(rows[i], from.0, gap.low.0), shapes_between(rows[j], from.1, gap.low.1), face)
+            from = gap.high
+        }
+        shapes_zip(mut out, shapes_between(rows[i], from.0, high[i]), shapes_between(rows[j], from.1, high[j]), face)
+    }
+    for up in [false, true] {
+        let chamfer = if up { o.top_chamfer } else { o.base_chamfer }
+        let rim = if up { high.clone() } else { low.clone() }
+        let pts = ring.pts.clone()
+        if chamfer > 0.0 {
+            let inset = shapes_inset(what, loops[0], cuts, ring, chamfer)?
+            let which = if up { "top" } else { "base" }
+            let faces: Vec<u64> = []
+            for k in 0..loops[0].len() {
+                let e = loops[0][k].clone()
+                let same = k > 0 && e.piece
+                let name = "$what $which chamfer, ${shapes_title(e)}"
+                faces.push(if same { faces[k - 1] } else { shapes_surface(mut out, name, rise.bevel(e, chamfer, up)) })
+                if !same && (out.faces[faces[k]].kind is .Free) { out.faces[faces[k]].patch = rise.bevel_patch(shapes_whole(loops[0], k), chamfer, up) }
+            }
+            for i in 0..around {
+                pts[i] = inset[i]
+                rim[i] = shapes_vert(mut out, v3(inset[i].x, inset[i].y, rise.at(inset[i], if up { 1.0 } else { 0.0 })))
+            }
+            for i in 0..around {
+                let j = ring.next[i]
+                if up {
+                    shapes_zip(mut out, [high[i], rim[i]], [high[j], rim[j]], faces[ring.edge[i]])
+                } else {
+                    shapes_zip(mut out, [rim[i], low[i]], [rim[j], low[j]], faces[ring.edge[i]])
+                }
+            }
+            shapes_check_loops("$what: $which chamfer", pts, ring.loops)?
+        }
+        shapes_lid(mut out, pts, ring.loops, rim, if up { top } else { base }, up)?
+    }
+    shapes_settle(mut out, frame)
+    if o.base_chamfer > 0.0 || o.top_chamfer > 0.0 || !grooves.is_empty() { shapes_apart(what, out)? }
+    shapes_seal(what, out)?
+}
+
+/// The part of a row of corners from one of them to another.
+priv fn shapes_between(row: Vec<u64>, from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let on = false
+    for v in row {
+        if v == from { on = true }
+        if on { out.push(v) }
+        if v == to { return out }
+    }
+    out
+}
+
+// -------------------------------------------------------------------------------------------------------------- height
+
+/// The height of an extrusion over its sketch: `height` at `from`, changing by `lean` mm per mm, starting at `start` of itself.
+@derive(Copy)
+priv struct ShapesRise { height: f64, from: V3, lean: V3, start: f64 }
+
+priv fn ShapesRise.new(what: str, height: f64, centred: bool, t: Sketch.Taper) -> ShapesRise fails { Error } {
+    let from = shapes_flat(t.from)
+    let along = shapes_flat(t.to).sub(from)
+    let start = if centred { -0.5 } else { 0.0 }
+    if along.length() == 0.0 && t.end == 0.0 { return ShapesRise { height, from, lean: ORIGIN, start } }
+    shapes_need([
+        shapes_point_fault(what, "taper from", from), shapes_point_fault(what, "taper to", shapes_flat(t.to)),
+        shapes_size_fault(what, "taper end", t.end),
+    ])?
+    if along.length() < SHAPES_TINY { fail shapes_bad("$what: taper needs two different sketch points") }
+    ShapesRise { height, from, lean: along.scale((t.end - height) / along.dot(along)), start }
+}
+
+/// The height at fraction `part` over the flat point.
+priv fn ShapesRise.at(r: ShapesRise, p: V3, part: f64) -> f64 { (r.start + part) * (r.height + r.lean.dot(p.sub(r.from))) }
+
+/// The plane at fraction `part` of the height, facing up or down.
+priv fn ShapesRise.level(r: ShapesRise, part: f64, up: f64) -> SurfaceKind {
+    let k = 0.0 - (r.start + part)
+    .Plane { normal: shapes_unit(v3(r.lean.x * k, r.lean.y * k, 1.0)).scale(up), offset: 0.0 }
+}
+
+/// Heights a little below and above everything over the points.
+priv fn ShapesRise.reach(r: ShapesRise, pts: Vec<V3>) -> (f64, f64) {
+    let low = r.at(pts[0], 0.0)
+    let high = r.at(pts[0], 1.0)
+    for p in pts {
+        low = low.min(r.at(p, 0.0))
+        high = high.max(r.at(p, 1.0))
+    }
+    let past = (high - low) * 0.05
+    (low - past, high + past)
+}
+
+/// The same bevel along a drawn curve, or round a corner of a tapered part. It reaches past the ends of the edge, where the
+/// next bevel may meet it later. None when an arc is too tight for it.
+priv fn ShapesRise.bevel_patch(r: ShapesRise, e: ShapesEdge, chamfer: f64, up: bool) -> Option<Patch> {
+    let sign = if up { 1.0 } else { -1.0 }
+    let part = if up { 1.0 } else { 0.0 }
+    let more = 2.0 * chamfer / e.reach()
+    let .Some(inner) = e.shifted(chamfer) else { return .None }
+    // The inner row is moved, so it needs the finer pieces.
+    let ts = inner.stations()
+    if e.kind == .Curve {
+        let longer: Vec<f64> = [0.0 - more]
+        for t in ts { longer.push(t) }
+        longer.push(1.0 + more)
+        ts = longer
+    }
+    let steep = r.lean.scale(r.start + part)
+    let outside: Vec<(V3, V3)> = []
+    let inside: Vec<(V3, V3)> = []
+    let pace = if e.kind == .Arc { patch_haste(e.sweep * (ts[1] - ts[0])) } else { 1.0 }
+    for t in ts {
+        let (p, q) = (e.at(t), inner.at(t))
+        let (dp, dq) = (e.slope(t).scale(pace), inner.slope(t).scale(pace))
+        outside.push((v3(p.x, p.y, r.at(p, part) - sign * chamfer), v3(dp.x, dp.y, steep.dot(dp))))
+        inside.push((v3(q.x, q.y, r.at(q, part)), v3(dq.x, dq.y, steep.dot(dq))))
+    }
+    .Some(patch_ruled(ts, outside, inside))
+}
+
+/// The bevel along an edge at one end of an extrusion.
+priv fn ShapesRise.bevel(r: ShapesRise, e: ShapesEdge, chamfer: f64, up: bool) -> SurfaceKind {
+    let sign = if up { 1.0 } else { -1.0 }
+    let part = if up { 1.0 } else { 0.0 }
+    let level = r.lean.length() == 0.0
+    match e.kind {
+        .Line => {
+            let k = 0.0 - (r.start + part) * sign
+            let out = shapes_left(shapes_unit(e.b.sub(e.a))).scale(-1.0)
+            .Plane { normal: shapes_unit(v3(out.x + r.lean.x * k, out.y + r.lean.y * k, sign)), offset: 0.0 }
+        }
+        .Arc if level => {
+            // Inside a counter-clockwise arc the bevel narrows towards the end, outside a clockwise one it widens.
+            let grows = if e.sweep > 0.0 { 1.0 } else { -1.0 }
+            let end = r.at(e.a, part)
+            let apex = end + sign * grows * (e.radius - grows * chamfer)
+            .Cone { apex: v3(e.centre.x, e.centre.y, apex), axis: v3(0.0, 0.0, 0.0 - sign * grows), slope: 1.0 }
+        }
+        .Arc | .Curve => .Free
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------- grooves
+
+/// The opening that a groove leaves in one facet: the corners below and above it, at the facet's start and end.
+@derive(Copy)
+priv struct ShapesGap { low: (u64, u64), high: (u64, u64) }
+
+/// A groove laid out on the outline. It takes the place of the edges from piece `from` up to piece `to` (all of them with
+/// `whole`) between the parts `low` and `high` of the height, and follows `floor` instead.
+priv struct ShapesGroove { number: u64, low: f64, high: f64, whole: bool, from: u64, to: u64, floor: Vec<ShapesEdge> }
+
+/// Lays out every groove, and splits the edges of the outline where grooves run out through them.
+priv fn shapes_plan(
+    what: str, mut loops: Vec<Vec<ShapesEdge>>, grooves: Vec<Sketch.Groove>, rise: ShapesRise
+) -> Vec<ShapesGroove> fails { Error } {
+    let out: Vec<ShapesGroove> = []
+    let places: Vec<(u64, f64)> = []
+    for k in 0..grooves.len() {
+        let g = grooves[k].clone()
+        let name = "$what: groove ${k + 1}"
+        shapes_need([
+            shapes_size_fault(name, "width", g.width), shapes_size_fault(name, "depth", g.depth), shapes_extra_fault(name, "fade", g.fade),
+            shapes_point_fault(name, "at", v3(g.at, 0.0, 0.0)),
+        ])?
+        let (floor, from, to) = shapes_lay_groove(loops[0], g) catch { e => fail shapes_bad("$name: $e") }
+        places.push(from)
+        places.push(to)
+        let whole = from.0 == to.0 && from.1 == to.1
+        out.push(ShapesGroove {
+            number: k + 1, low: (g.at - g.width * 0.5) / rise.height - rise.start, high: (g.at + g.width * 0.5) / rise.height - rise.start,
+            whole, from: 0, to: 0, floor,
+        })
+    }
+    if out.is_empty() { return out }
+    let (pieces, starts) = shapes_split(loops[0], places)
+    loops[0] = pieces
+    for k in 0..out.len() {
+        out[k].from = starts[2 * k]
+        out[k].to = starts[2 * k + 1]
+    }
+    out
+}
+
+/// Adds the sides and floor of one groove, puts its corners into the rows it passes and leaves the facets open there.
+priv fn ShapesGroove.cut(
+    g: ShapesGroove, mut out: Solid, mut rows: Vec<Vec<u64>>, mut over: Vec<Vec<ShapesGap>>, what: str, ring: ShapesRings,
+    all: Vec<ShapesGroove>, rise: ShapesRise, tolerance: f64, facets: Facets
+) fails { Error } {
+    let name = "$what groove ${g.number}"
+    let passed = g.passed(ring)
+    // The corners where the sides of the groove meet the outline.
+    let lows: Vec<u64> = []
+    let highs: Vec<u64> = []
+    for i in passed {
+        let p = ring.pts[i]
+        let row = rows[i].clone()
+        let z0 = rise.at(p, g.low)
+        let z1 = rise.at(p, g.high)
+        let slot: u64 = 1
+        while slot < row.len() && out.verts[row[slot]].z < z0 { slot += 1 }
+        if slot % 2 == 0 || slot == row.len() || z0 - out.verts[row[slot - 1]].z < SHAPES_TINY || out.verts[row[slot]].z - z1 < SHAPES_TINY {
+            let span = "from ${shapes_mm(z0)} to ${shapes_mm(z1)} mm"
+            fail shapes_bad("$name: at ${shapes_spot(p)} it reaches $span, into an end, a chamfer or another groove")
+        }
+        let lower = shapes_vert(mut out, v3(p.x, p.y, z0))
+        let upper = shapes_vert(mut out, v3(p.x, p.y, z1))
+        lows.push(lower)
+        highs.push(upper)
+        let longer: Vec<u64> = []
+        for k in 0..row.len() {
+            if k == slot {
+                longer.push(lower)
+                longer.push(upper)
+            }
+            longer.push(row[k])
+        }
+        rows[i] = longer
+    }
+    let sides = passed.len()
+    for k in 0..(if g.whole { sides } else { sides - 1 }) {
+        let m = (k + 1) % sides
+        let gap = ShapesGap { low: (lows[k], lows[m]), high: (highs[k], highs[m]) }
+        // Keep the openings of a facet in order of height.
+        let open: Vec<ShapesGap> = []
+        let placed = false
+        for x in over[passed[k]] {
+            if !placed && out.verts[x.low.0].z > out.verts[gap.low.0].z {
+                open.push(gap)
+                placed = true
+            }
+            open.push(x)
+        }
+        if !placed { open.push(gap) }
+        over[passed[k]] = open
+    }
+    // The floor, as a row of points with their corners. The first and last are on the outline unless it goes all round.
+    let floor = shapes_rings([g.floor.clone()], [shapes_cuts(e, tolerance, facets) for e in g.floor])
+    let bed: Vec<V3> = []
+    let bed_low: Vec<u64> = []
+    let bed_high: Vec<u64> = []
+    for k in 0..floor.pts.len() {
+        let p = floor.pts[k]
+        bed.push(p)
+        if k == 0 && !g.whole {
+            bed_low.push(lows[0])
+            bed_high.push(highs[0])
+        } else {
+            bed_low.push(shapes_vert(mut out, v3(p.x, p.y, rise.at(p, g.low))))
+            bed_high.push(shapes_vert(mut out, v3(p.x, p.y, rise.at(p, g.high))))
+        }
+    }
+    bed_low.push(if g.whole { bed_low[0] } else { lows[sides - 1] })
+    bed_high.push(if g.whole { bed_high[0] } else { highs[sides - 1] })
+    let faces: Vec<u64> = []
+    let (under, above) = rise.reach(ring.pts)
+    for e in g.floor {
+        faces.push(shapes_surface(mut out, "$name ${e.label}", shapes_raised(e)))
+        out.faces[faces[faces.len() - 1]].patch = patch_raised(e, under, above)
+    }
+    for k in 0..bed.len() { shapes_zip(mut out, [bed_low[k], bed_high[k]], [bed_low[k + 1], bed_high[k + 1]], faces[floor.edge[k]]) }
+    // The two sides: the area between the outline and the floor.
+    let pts: Vec<V3> = [ring.pts[i] for i in passed]
+    let loops: Vec<Vec<u64>> = [[k for k in 0..sides]]
+    let back: Vec<u64> = []
+    for k in 0..bed.len() {
+        let at = bed.len() - 1 - k
+        if at == 0 && !g.whole { break }
+        back.push(pts.len())
+        pts.push(bed[at])
+        lows.push(bed_low[at])
+        highs.push(bed_high[at])
+    }
+    if g.whole { loops.push(back) } else { loops[0] = [k for k in 0..pts.len()] }
+    shapes_check_loops("$name is too deep, or too long for its stretch", pts, loops)?
+    let lower = shapes_surface(mut out, "$name lower side", rise.level(g.low, 1.0))
+    let upper = shapes_surface(mut out, "$name upper side", rise.level(g.high, -1.0))
+    shapes_lid(mut out, pts, loops, lows, lower, true)?
+    shapes_lid(mut out, pts, loops, highs, upper, false)?
+    g.check(name, ring, all, tolerance, facets)?
+}
+
+/// The outline's points that a groove passes, from where it leaves the outline to where it comes back.
+priv fn ShapesGroove.passed(g: ShapesGroove, ring: ShapesRings) -> Vec<u64> {
+    if g.whole { return ring.loops[0].clone() }
+    let i = ring.first[g.from]
+    let list: Vec<u64> = [i]
+    while i != ring.first[g.to] {
+        i = ring.next[i]
+        list.push(i)
+    }
+    list
+}
+
+/// Checks that what is left of the outline at the height of a groove is still a proper outline around its holes.
+priv fn ShapesGroove.check(
+    g: ShapesGroove, name: str, ring: ShapesRings, all: Vec<ShapesGroove>, tolerance: f64, facets: Facets
+) fails { Error } {
+    let pts = ring.pts.clone()
+    let gone = Vec.filled<bool>(pts.len(), false)
+    let into = Vec.filled<Vec<u64>>(pts.len(), [])
+    for x in all {
+        if x.high <= g.low || x.low >= g.high { continue }
+        let passed = x.passed(ring)
+        let floor = shapes_rings([x.floor.clone()], [shapes_cuts(e, tolerance, facets) for e in x.floor])
+        let bed: Vec<u64> = []
+        for k in 0..floor.pts.len() {
+            if k == 0 && !x.whole { continue }
+            bed.push(pts.len())
+            pts.push(floor.pts[k])
+        }
+        for k in 0..passed.len() {
+            if x.whole || (k > 0 && k + 1 < passed.len()) { gone[passed[k]] = true }
+        }
+        into[passed[0]] = bed
+    }
+    let loops = ring.loops.clone()
+    let left: Vec<u64> = []
+    for i in ring.loops[0] {
+        if !gone[i] { left.push(i) }
+        for b in into[i] { left.push(b) }
+    }
+    loops[0] = left
+    shapes_check_loops("$name is too deep", pts, loops)?
+}

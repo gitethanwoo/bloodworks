@@ -1,0 +1,141 @@
+/// Stacks: rectangles and circles of different sizes joined one above the other.
+namespace bw.solid
+
+/// One level of a stack: a rectangle `height` mm over the base point, with `corner` as the radius of its corners. With
+/// a corner of half its width it is a circle. `shift` moves its middle to the side.
+@derive(Copy)
+pub struct Solid.Section { pub height: f64, pub width: f64, pub depth: f64, pub corner: f64 = 0.0, pub shift: (f64, f64) = SHAPES_MIDDLE }
+
+/// Joins sections from the lowest to the highest with straight sides, as for a plate with a bevel or a foot that
+/// goes from square to round. Two sections at the same height, with others below and above, make a flat step.
+pub struct Solid.Stack {
+    pub sections: Vec<Solid.Section>
+    pub at: V3 = ORIGIN
+    pub axis: V3 = V3.Z
+    pub across: V3 = ORIGIN
+    pub name: str = "stack"
+    pub tolerance: f64 = 0.01
+    pub facets: Facets = .Under
+}
+
+pub fn Solid.stack(o: Solid.Stack) -> Solid fails { Error } {
+    let what = o.name.clone()
+    shapes_need([shapes_tolerance_fault(what, o.tolerance), if o.sections.len() < 2 { "$what: it needs at least 2 sections" } else { "" }])?
+    let frame = shapes_frame(what, o.at, o.axis, o.across)?
+    let widest: f64 = 0.0
+    for k in 0..o.sections.len() {
+        let q = o.sections[k]
+        let name = "$what: section ${k + 1}"
+        shapes_need([
+            shapes_size_fault(name, "width", q.width), shapes_size_fault(name, "depth", q.depth), shapes_extra_fault(name, "corner", q.corner),
+            shapes_point_fault(name, "shift and height", v3(q.shift.0, q.shift.1, q.height)),
+        ])?
+        if q.corner > 0.5 * q.width.min(q.depth) {
+            let size = "${shapes_mm(q.width)} by ${shapes_mm(q.depth)} mm"
+            fail shapes_bad("$name: a corner radius of ${shapes_mm(q.corner)} mm does not fit $size")
+        }
+        widest = widest.max(q.corner)
+        if k > 0 {
+            let below = o.sections[k - 1].height
+            let rise = q.height - below
+            if rise != 0.0 && !(rise > SHAPES_TINY) {
+                fail shapes_bad("$name: its height ${shapes_mm(q.height)} mm must not be less than ${shapes_mm(below)} mm, the one before it")
+            }
+            if rise == 0.0 && (k == 1 || k + 1 == o.sections.len() || o.sections[k - 2].height == q.height) {
+                fail shapes_bad("$name: it is as high as the one before it; such a step needs one section below it and one above it")
+            }
+        }
+    }
+    let out = Solid { verts: [], tris: [], face: [], faces: [] }
+    // Every section cuts its rounded corners at the same angles, to suit the widest: fractions of the quarter turn, and how
+    // far each point moves out. Points in one spot share a corner of the solid.
+    let cuts: Vec<(f64, f64)> = [(0.0, 1.0)]
+    if widest > 0.0 {
+        let corner = ShapesEdge { kind: .Arc, a: ORIGIN, b: ORIGIN, radius: widest, sweep: std.f64.PI * 0.5 }
+        let quarter = shapes_cuts(corner, o.tolerance, o.facets)
+        for t in quarter.ts { cuts.push((t, quarter.grow)) }
+        cuts.push((1.0, 1.0))
+    }
+    let per = cuts.len()
+    let rings: Vec<Vec<u64>> = []
+    for q in o.sections {
+        let ring: Vec<u64> = []
+        for c in 0..4 {
+            let x = (q.width * 0.5 - q.corner) * (if c == 0 || c == 1 { 1.0 } else { -1.0 })
+            let y = (q.depth * 0.5 - q.corner) * (if c == 1 || c == 2 { 1.0 } else { -1.0 })
+            let centre = v3(q.shift.0 + x, q.shift.1 + y, q.height)
+            for (part, grow) in cuts {
+                let p = centre.add(shapes_dir(std.f64.PI * 0.5 * (c.to_f64() - 1.0 + part)).scale(q.corner * grow))
+                let same = !ring.is_empty() && out.verts[ring[ring.len() - 1]].sub(p).length() < SHAPES_TINY
+                let closes = ring.len() + 1 == 4 * per && out.verts[ring[0]].sub(p).length() < SHAPES_TINY
+                ring.push(if same { ring[ring.len() - 1] } else if closes { ring[0] } else { shapes_vert(mut out, p) })
+            }
+        }
+        rings.push(ring)
+    }
+    let base = shapes_surface(mut out, "$what base", .Plane { normal: V3.Z.scale(-1.0), offset: 0.0 })
+    let top = shapes_surface(mut out, "$what top", .Plane { normal: V3.Z, offset: 0.0 })
+    let ways = [frame.v.scale(-1.0), frame.u, frame.v, frame.u.scale(-1.0)]
+    for l in 0..o.sections.len() - 1 {
+        let a = o.sections[l]
+        let b = o.sections[l + 1]
+        let name = if o.sections.len() == 2 { "$what" } else { "$what level ${l + 1}" }
+        if a.height == b.height {
+            // A flat step: one outline lies inside the other.
+            let grows = b.width > a.width
+            let (outer, inner) = if grows { (l + 1, l) } else { (l, l + 1) }
+            let loops: Vec<Vec<u64>> = [shapes_distinct(rings[outer]), shapes_distinct(rings[inner])]
+            loops[1].reverse()
+            let same = "sections ${l + 1} and ${l + 2} are at the same height, so one must lie inside the other without touching it"
+            shapes_check_loops(what, out.verts, loops) catch { e => fail shapes_bad("$e; $same") }
+            let step = shapes_surface(mut out, "$name step", .Plane { normal: V3.Z.scale(if grows { -1.0 } else { 1.0 }), offset: 0.0 })
+            let verts: Vec<u64> = [i for i in 0..out.verts.len()]
+            let pts = out.verts.clone()
+            shapes_lid(mut out, pts, loops, verts, step, !grows)?
+            continue
+        }
+        for c in 0..4 {
+            // The side that ends at this corner, then the corner itself.
+            let i = c * per
+            let before = (i + 4 * per - 1) % (4 * per)
+            let p = out.verts[rings[l][i]]
+            let q = out.verts[rings[l + 1][i]]
+            if rings[l][i] != rings[l][before] || rings[l + 1][i] != rings[l + 1][before] {
+                let along = shapes_dir(std.f64.PI * 0.5 * (c.to_f64()))
+                let way = shapes_way(ways[c], "side ${c + 1}")
+                let side = shapes_surface(mut out, "$name $way", .Plane { normal: shapes_unit(along.cross(q.sub(p))), offset: 0.0 })
+                shapes_zip(mut out, [rings[l][before], rings[l + 1][before]], [rings[l][i], rings[l + 1][i]], side)
+            }
+            if a.corner == 0.0 && b.corner == 0.0 { continue }
+            let from = p.sub(shapes_dir(std.f64.PI * 0.5 * (c.to_f64() - 1.0)).scale(a.corner))
+            let to = q.sub(shapes_dir(std.f64.PI * 0.5 * (c.to_f64() - 1.0)).scale(b.corner))
+            let upright = (from.x - to.x).abs() < 1e-9 && (from.y - to.y).abs() < 1e-9
+            let kind: SurfaceKind = if !upright {
+                .Free
+            } else if a.corner == b.corner {
+                .Cylinder { origin: from, axis: V3.Z, radius: a.corner }
+            } else {
+                let wider = (b.corner - a.corner) / (b.height - a.height)
+                .Cone { apex: v3(from.x, from.y, a.height - a.corner / wider), axis: v3(0.0, 0.0, wider.signum()), slope: wider.abs() }
+            }
+            let face = shapes_surface(mut out, "$name corner ${c + 1}", kind)
+            if !upright { out.faces[face].patch = .Some(patch_between((from, a.corner), (to, b.corner), std.f64.PI * 0.5 * (c.to_f64() - 1.0))) }
+            for k in i..i + per - 1 { shapes_zip(mut out, [rings[l][k], rings[l + 1][k]], [rings[l][k + 1], rings[l + 1][k + 1]], face) }
+        }
+    }
+    let verts: Vec<u64> = [i for i in 0..out.verts.len()]
+    let pts = out.verts.clone()
+    shapes_lid(mut out, pts, [shapes_distinct(rings[0])], verts, base, false)?
+    shapes_lid(mut out, pts, [shapes_distinct(rings[rings.len() - 1])], verts, top, true)?
+    shapes_settle(mut out, frame)
+    shapes_seal(what, out)?
+}
+
+/// A ring without the points that repeat the one before.
+priv fn shapes_distinct(ring: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in ring {
+        if out.is_empty() || (out[out.len() - 1] != v && out[0] != v) { out.push(v) }
+    }
+    out
+}

@@ -1,0 +1,577 @@
+/// Outlines: rings of exact edges, what reshapes them, and cutting them into facets. Whatever follows an outline at a
+/// distance is worked out here too: rounded corners, offsets, chamfers and walls. Grooves are in `shapes_groove`.
+namespace bw.solid
+
+@derive(Copy, Eq)
+enum ShapesKind { Line, Arc, Curve }
+
+/// One edge of an outline, kept exact until it is cut into facets. `name` was given by the caller, `label` was not.
+/// An arc sweeps `sweep` radians about `centre`, counter-clockwise when positive. A curve runs smoothly through
+/// `knots` (round again to the first with `ring`), moved `shift` mm to its left, from `t0` to `t1` of its length.
+struct ShapesEdge {
+    name: str = ""
+    label: str = ""
+    round: f64 = 0.0
+    /// An arc that rounds a corner.
+    fillet: bool = false
+    kind: ShapesKind = .Line
+    a: V3
+    b: V3
+    centre: V3 = ORIGIN
+    radius: f64 = 0.0
+    from: f64 = 0.0
+    sweep: f64 = 0.0
+    knots: Vec<V3> = []
+    ring: bool = false
+    shift: f64 = 0.0
+    t0: f64 = 0.0
+    t1: f64 = 1.0
+    /// Split off the edge before it, so it shares that one's face.
+    piece: bool = false
+}
+
+/// What the caller named it, or else what it is.
+priv fn shapes_title(e: ShapesEdge) -> str { if e.name.is_empty() { e.label.clone() } else { e.name.clone() } }
+
+/// The point at fraction `t`. Beyond 0 and 1 the edge goes on in the same way.
+fn ShapesEdge.at(e: ShapesEdge, t: f64) -> V3 {
+    match e.kind {
+        .Line => e.a.add(e.b.sub(e.a).scale(t))
+        .Arc => e.centre.add(shapes_dir(e.from + e.sweep * t).scale(e.radius))
+        .Curve => {
+            let (p, d, _) = e.local(t)
+            if e.shift == 0.0 { p } else { p.add(shapes_left(shapes_unit(d)).scale(e.shift)) }
+        }
+    }
+}
+
+/// How the point moves with `t`.
+fn ShapesEdge.slope(e: ShapesEdge, t: f64) -> V3 {
+    match e.kind {
+        .Line => e.b.sub(e.a)
+        .Arc => shapes_left(shapes_dir(e.from + e.sweep * t)).scale(e.radius * e.sweep)
+        .Curve => {
+            let (_, d, dd) = e.local(t)
+            if e.shift == 0.0 { d } else { d.scale(1.0 - shapes_bend(d, dd) * e.shift) }
+        }
+    }
+}
+
+/// The direction of travel at `t`.
+fn ShapesEdge.heading(e: ShapesEdge, t: f64) -> V3 {
+    match e.kind {
+        .Curve => {
+            let (_, d, _) = e.local(t)
+            shapes_unit(d)
+        }
+        .Line | .Arc => shapes_unit(e.slope(t))
+    }
+}
+
+/// Curvature to the left, in 1/mm.
+priv fn shapes_bend(d: V3, dd: V3) -> f64 {
+    let speed = d.length()
+    shapes_cross(d, dd) / (speed * speed * speed)
+}
+
+/// Position of an unshifted curve and its first and second derivative. Works in space too.
+/// Each stretch between two knots leaves in the direction between the knots on either side. Beyond its ends it goes straight on.
+priv fn ShapesEdge.local(e: ShapesEdge, t: f64) -> (V3, V3, V3) {
+    let n = e.knots.len()
+    let spans = if e.ring { n } else { n - 1 }
+    let u = (e.t0 + (e.t1 - e.t0) * t) * spans.to_f64()
+    let i = least(u.floor().max(0.0).to_u64(), spans - 1)
+    let f = (u - i.to_f64()).clamp(0.0, 1.0)
+    let beyond = u - i.to_f64() - f
+    let b = e.knots[i]
+    let c = e.knots[(i + 1) % n]
+    let a = if i > 0 || e.ring { e.knots[(i + n - 1) % n] } else { b.scale(2.0).sub(c) }
+    let d = if i + 2 < n || e.ring { e.knots[(i + 2) % n] } else { c.scale(2.0).sub(b) }
+    let one = c.sub(a)
+    let two = a.scale(2.0).sub(b.scale(5.0)).add(c.scale(4.0)).sub(d)
+    let three = b.scale(3.0).sub(a).sub(c.scale(3.0)).add(d)
+    let rate = (e.t1 - e.t0) * spans.to_f64()
+    let p = b.add(one.add(two.add(three.scale(f)).scale(f)).scale(f * 0.5))
+    let v = one.add(two.scale(2.0 * f)).add(three.scale(3.0 * f * f)).scale(0.5 * rate)
+    if beyond != 0.0 { return (p.add(v.scale(beyond / rate)), v, ORIGIN) }
+    let w = two.add(three.scale(3.0 * f)).scale(rate * rate)
+    (p, v, w)
+}
+
+/// The piece from `t0` to `t1`, which may reach beyond the edge.
+fn ShapesEdge.part(e: ShapesEdge, t0: f64, t1: f64) -> ShapesEdge {
+    let out = e.clone()
+    if t0 == 0.0 && t1 == 1.0 { return out }
+    if t0 != 0.0 { out.a = e.at(t0) }
+    if t1 != 1.0 { out.b = e.at(t1) }
+    match e.kind {
+        .Line => {}
+        .Arc => {
+            out.from = e.from + e.sweep * t0
+            out.sweep = e.sweep * (t1 - t0)
+        }
+        .Curve => {
+            out.t0 = e.t0 + (e.t1 - e.t0) * t0
+            out.t1 = e.t0 + (e.t1 - e.t0) * t1
+        }
+    }
+    out
+}
+
+/// The same edge walked the other way.
+fn ShapesEdge.reversed(e: ShapesEdge) -> ShapesEdge {
+    let out = e.clone()
+    out.a = e.b
+    out.b = e.a
+    out.from = e.from + e.sweep
+    out.sweep = 0.0 - e.sweep
+    out.knots.reverse()
+    out.shift = 0.0 - e.shift
+    out.t0 = 1.0 - e.t1
+    out.t1 = 1.0 - e.t0
+    out
+}
+
+/// The same outline walked the other way.
+priv fn shapes_reversed(edges: Vec<ShapesEdge>) -> Vec<ShapesEdge> { [edges[edges.len() - 1 - k].reversed() for k in 0..edges.len()] }
+
+/// The edge moved `d` mm to its left. None when an arc would shrink to nothing.
+fn ShapesEdge.shifted(e: ShapesEdge, d: f64) -> Option<ShapesEdge> {
+    let out = e.clone()
+    match e.kind {
+        .Line => {
+            let by = shapes_left(e.heading(0.0)).scale(d)
+            out.a = e.a.add(by)
+            out.b = e.b.add(by)
+        }
+        .Arc => {
+            out.radius = if e.sweep > 0.0 { e.radius - d } else { e.radius + d }
+            if out.radius < SHAPES_TINY { return .None }
+            out.a = e.centre.add(e.a.sub(e.centre).scale(out.radius / e.radius))
+            out.b = e.centre.add(e.b.sub(e.centre).scale(out.radius / e.radius))
+        }
+        .Curve => {
+            out.shift = e.shift + d
+            out.a = out.at(0.0)
+            out.b = out.at(1.0)
+        }
+    }
+    .Some(out)
+}
+
+/// Length in mm.
+fn ShapesEdge.reach(e: ShapesEdge) -> f64 {
+    match e.kind {
+        .Line => e.b.sub(e.a).length()
+        .Arc => e.radius * e.sweep.abs()
+        .Curve => {
+            let steps = 16 * e.knots.len()
+            let total: f64 = 0.0
+            for k in 0..steps {
+                let p = e.at(k.to_f64() / steps.to_f64())
+                total += e.at((k + 1).to_f64() / steps.to_f64()).sub(p).length()
+            }
+            total
+        }
+    }
+}
+
+/// The surface that the edge sweeps when it moves along z, with the metal on its left.
+priv fn shapes_raised(e: ShapesEdge) -> SurfaceKind {
+    match e.kind {
+        .Line => {
+            let n = shapes_left(e.heading(0.0)).scale(-1.0)
+            .Plane { normal: n, offset: n.dot(e.a) }
+        }
+        .Arc => .Cylinder { origin: e.centre, axis: V3.Z, radius: e.radius }
+        .Curve => .Free
+    }
+}
+
+/// The surface that an edge (distance from the axis, height) sweeps when it turns about z, with the metal on its left.
+priv fn shapes_spun(e: ShapesEdge) -> SurfaceKind {
+    if e.kind == .Curve { return .Free }
+    if e.kind == .Arc { return shapes_ring(e.centre, e.radius) }
+    let d = e.heading(0.0)
+    if d.y.abs() < 1e-12 { return .Plane { normal: v3(0.0, 0.0, 0.0 - d.x.signum()), offset: 0.0 } }
+    if d.x.abs() < 1e-12 { return .Cylinder { origin: ORIGIN, axis: V3.Z, radius: e.a.x } }
+    let wider = d.x / d.y
+    .Cone { apex: v3(0.0, 0.0, e.a.y - e.a.x / wider), axis: v3(0.0, 0.0, wider.signum()), slope: wider.abs() }
+}
+
+/// What a circle about `centre` (distance from the axis, height) sweeps about z. One that reaches the axis from the side runs
+/// into itself there, and is left to a patch.
+priv fn shapes_ring(centre: V3, radius: f64) -> SurfaceKind {
+    if centre.x.abs() < 1e-9 { return .Sphere { centre: v3(0.0, 0.0, centre.y), radius } }
+    if centre.x < radius * 1.001 { return .Free }
+    .Torus { centre: v3(0.0, 0.0, centre.y), spin: v3(0.0, 0.0, centre.x), radius }
+}
+
+// -------------------------------------------------------------------------------------------------------------- facets
+
+/// Where an edge is cut into facets: at fractions `ts` after its start. `grow` moves those points out from an arc's
+/// centre. `bare` leaves out the start itself, for a circle whose corners all lie off the true circle.
+priv struct ShapesCuts { ts: Vec<f64>, grow: f64 = 1.0, bare: bool = false }
+
+/// Where to cut an edge to stay within the tolerance. The facets also suit the edge moved `inset` mm into the metal, where a chamfer ends.
+priv fn shapes_cuts(e: ShapesEdge, tolerance: f64, facets: Facets, inset: f64 = 0.0) -> ShapesCuts {
+    let ts: Vec<f64> = []
+    match e.kind {
+        .Line => ShapesCuts { ts }
+        .Arc => {
+            // An arc so flat that it lies on its chord stays one facet. A corner in between would only make slivers.
+            let lift = (e.sweep * 0.25).sin()
+            if 2.0 * e.radius * lift * lift < SHAPES_TINY { return ShapesCuts { ts } }
+            let full = e.sweep.abs() > std.f64.TAU - 1e-9
+            let widest = if e.sweep < 0.0 { e.radius + inset } else { e.radius }
+            let needed = (e.sweep.abs() / shapes_step(widest, tolerance) - 1e-9).ceil().to_u64()
+            let n = if full { Facets.count(widest, tolerance) } else { most(needed, 1) }
+            let count = n.to_f64()
+            let step = e.sweep.abs() / count
+            // The metal is on the left: inside a counter-clockwise arc, outside a clockwise one.
+            let inscribed = (facets == .Under) == (e.sweep > 0.0)
+            if facets == .Even && full {
+                for k in 0..n { ts.push(k.to_f64() / count) }
+                return ShapesCuts { ts, grow: (step / step.sin()).sqrt(), bare: true }
+            }
+            if facets != .Even && inscribed {
+                for k in 1..n { ts.push(k.to_f64() / count) }
+                return ShapesCuts { ts }
+            }
+            // Corners half a step in, so that the flats touch the circle and the ends stay where they are.
+            for k in 0..n { ts.push((k.to_f64() + 0.5) / count) }
+            if facets != .Even { return ShapesCuts { ts, grow: 1.0 / (step * 0.5).cos(), bare: full } }
+            let between = 0.5 * (count - 1.0) * step.sin()
+            let ends = (step * 0.5).sin()
+            ShapesCuts { ts, grow: e.sweep.abs() / (ends + (ends * ends + 2.0 * between * e.sweep.abs()).sqrt()) }
+        }
+        .Curve => {
+            let spans = (if e.ring { e.knots.len() } else { e.knots.len() - 1 }).to_f64()
+            let from: f64 = 0.0
+            let k = (e.t0 * spans + 1e-9).floor() + 1.0
+            let other = e.clone()
+            other.shift += inset
+            while from < 1.0 {
+                let to = ((k / spans - e.t0) / (e.t1 - e.t0)).min(1.0)
+                if to > 1.0 - 1e-9 { to = 1.0 }
+                e.refine(other, from, to, tolerance, 0, mut ts)
+                if to < 1.0 { ts.push(to) }
+                from = to
+                k += 1.0
+            }
+            ShapesCuts { ts }
+        }
+    }
+}
+
+/// Cuts a stretch of a curve in halves until the chords of it and of `other` lie within `tolerance` and turn by less
+/// than 45 degrees.
+priv fn ShapesEdge.refine(e: ShapesEdge, other: ShapesEdge, from: f64, to: f64, tolerance: f64, depth: u64, mut ts: Vec<f64>) {
+    let far = e.sag(from, to).max(other.sag(from, to))
+    if depth >= 10 || (far <= tolerance && e.heading(from).dot(e.heading(to)) > 0.7) { return }
+    let mid = (from + to) * 0.5
+    e.refine(other, from, mid, tolerance, depth + 1, mut ts)
+    ts.push(mid)
+    e.refine(other, mid, to, tolerance, depth + 1, mut ts)
+}
+
+/// How far the edge strays from the chord between two of its points.
+priv fn ShapesEdge.sag(e: ShapesEdge, from: f64, to: f64) -> f64 {
+    let a = e.at(from)
+    let b = e.at(to)
+    let far: f64 = 0.0
+    for f in [0.25f64, 0.5, 0.75] {
+        let p = e.at(from + (to - from) * f)
+        far = far.max(if b.sub(a).length() > 0.0 { shapes_to_segment(p, a, b) } else { p.sub(a).length() })
+    }
+    far
+}
+
+/// The points of the edge without its end.
+priv fn ShapesEdge.spread(e: ShapesEdge, cuts: ShapesCuts) -> Vec<V3> {
+    let out: Vec<V3> = []
+    if !cuts.bare { out.push(e.a) }
+    for t in cuts.ts {
+        let p = e.at(t)
+        out.push(if cuts.grow == 1.0 { p } else { e.centre.add(p.sub(e.centre).scale(cuts.grow)) })
+    }
+    out
+}
+
+/// Outlines cut into facets. The facet from point i to point `next[i]` lies on edge `edge[i]`, and edge e starts at
+/// point `first[e]`.
+priv struct ShapesRings { pts: Vec<V3>, next: Vec<u64>, edge: Vec<u64>, first: Vec<u64>, loops: Vec<Vec<u64>> }
+
+priv fn shapes_rings(loops: Vec<Vec<ShapesEdge>>, cuts: Vec<ShapesCuts>) -> ShapesRings {
+    let out = ShapesRings { pts: [], next: [], edge: [], first: [], loops: [] }
+    let e: u64 = 0
+    for l in loops {
+        let start = out.pts.len()
+        let ring: Vec<u64> = []
+        for x in l {
+            out.first.push(out.pts.len())
+            for p in x.spread(cuts[e]) {
+                ring.push(out.pts.len())
+                out.next.push(out.pts.len() + 1)
+                out.pts.push(p)
+                out.edge.push(e)
+            }
+            e += 1
+        }
+        out.next[out.pts.len() - 1] = start
+        out.loops.push(ring)
+    }
+    out
+}
+
+/// Outlines cut finer than any tolerance asks for, every corner on the true edge: the shape itself rather than its facets.
+priv fn shapes_fine(loops: Vec<Vec<ShapesEdge>>) -> ShapesRings {
+    let cuts: Vec<ShapesCuts> = []
+    for l in loops {
+        for e in l { cuts.push(shapes_cuts(e, 1e-4, if e.sweep > 0.0 { .Under } else { .Over })) }
+    }
+    shapes_rings(loops, cuts)
+}
+
+/// Places along the smooth curve through the points, close enough together that a sketch reaching `reach` mm from it
+/// stays within the tolerance: each with its position, its direction and its curvature towards the centre in 1/mm.
+priv fn shapes_follow(path: Vec<V3>, reach: f64, tolerance: f64) -> Vec<(V3, V3, V3)> {
+    let n = path.len()
+    let line = ShapesEdge { kind: .Curve, a: path[0], b: path[n - 1], knots: path.clone() }
+    let ts: Vec<f64> = [0.0]
+    for k in 0..n - 1 {
+        let from = k.to_f64() / (n - 1).to_f64()
+        let to = if k + 2 == n { 1.0 } else { (k + 1).to_f64() / (n - 1).to_f64() }
+        line.refine_path(from, to, reach, tolerance, 0, mut ts)
+        ts.push(to)
+    }
+    let out: Vec<(V3, V3, V3)> = []
+    for t in ts {
+        let (p, d, dd) = line.local(t)
+        let along = shapes_unit(d)
+        out.push((p, along, dd.sub(along.scale(dd.dot(along))).scale(1.0 / d.dot(d))))
+    }
+    out
+}
+
+/// Halves a stretch of a path until a sketch that reaches `reach` mm from it stays within the tolerance.
+priv fn ShapesEdge.refine_path(e: ShapesEdge, from: f64, to: f64, reach: f64, tolerance: f64, depth: u64, mut ts: Vec<f64>) {
+    let far = e.sag(from, to)
+    let turn = e.heading(from).dot(e.heading(to)).clamp(-1.0, 1.0).acos()
+    if depth >= 11 || (far + reach * (1.0 - (turn * 0.5).cos()) <= tolerance && turn < 0.79) { return }
+    let mid = (from + to) * 0.5
+    e.refine_path(from, mid, reach, tolerance, depth + 1, mut ts)
+    ts.push(mid)
+    e.refine_path(mid, to, reach, tolerance, depth + 1, mut ts)
+}
+
+// ------------------------------------------------------------------------------------------------- corners and offsets
+
+/// Finds where two joined edges cross after `a` moves `da` mm and `b` moves `db` mm to their left: a fraction of each,
+/// 1 and 0 when nothing moves. Follows the crossing as the move grows, so it is always the one that belongs to this corner.
+fn ShapesEdge.meet(a: ShapesEdge, b: ShapesEdge, da: f64, db: f64) -> Option<(f64, f64)> {
+    let at: (f64, f64) = (1.0, 0.0)
+    let steps: u64 = if a.kind == .Line && b.kind == .Line { 1 } else { 24 }
+    for k in 1..steps + 1 {
+        let part = k.to_f64() / steps.to_f64()
+        let .Some(p) = a.shifted(da * part) else { return .None }
+        let .Some(q) = b.shifted(db * part) else { return .None }
+        let .Some(met) = p.crossing(q, at) else { return .None }
+        at = met
+    }
+    .Some(at)
+}
+
+/// The crossing of two edges nearest to the guess, as a fraction of each. It may lie beyond their ends.
+fn ShapesEdge.crossing(p: ShapesEdge, q: ShapesEdge, guess: (f64, f64)) -> Option<(f64, f64)> {
+    let (s, t) = guess
+    for _ in 0..40 {
+        let gap = q.at(t).sub(p.at(s))
+        if gap.length() < 1e-11 { return .Some((s, t)) }
+        let along_p = p.slope(s)
+        let along_q = q.slope(t)
+        let det = shapes_cross(along_p, along_q)
+        if det.abs() < 1e-9 * along_p.length() * along_q.length() { return .None }
+        s += shapes_cross(gap, along_q) / det
+        t += shapes_cross(gap, along_p) / det
+        if !(s.abs() < 1e3 && t.abs() < 1e3) { return .None }
+    }
+    .None
+}
+
+/// Whether the outline goes on without a corner from `a` to `b`. Fails when it turns right back.
+fn ShapesEdge.flows(a: ShapesEdge, b: ShapesEdge) -> bool fails { Error } {
+    let from = a.heading(1.0)
+    let to = b.heading(0.0)
+    if shapes_cross(from, to).abs() > 1e-7 { return false }
+    if from.dot(to) > 0.0 { return true }
+    fail shapes_bad("the outline doubles back on itself at ${shapes_spot(a.b)}")
+}
+
+/// Rounds the corners that asked for it.
+priv fn shapes_rounded(edges: Vec<ShapesEdge>) -> Vec<ShapesEdge> fails { Error } {
+    let n = edges.len()
+    let starts = Vec.filled<f64>(n, 0.0)
+    let ends = Vec.filled<f64>(n, 1.0)
+    let bends: Vec<Vec<ShapesEdge>> = [[] for _ in 0..n]
+    for j in 0..n {
+        let r = edges[j].round
+        if r == 0.0 { continue }
+        let next = (j + 1) % n
+        if edges[j].flows(edges[next])? { continue }
+        let left = shapes_cross(edges[j].heading(1.0), edges[next].heading(0.0)) > 0.0
+        let side = if left { r } else { 0.0 - r }
+        let misfit = "a radius of ${shapes_mm(r)} mm does not fit the corner at ${shapes_spot(edges[j].b)}"
+        let .Some((s, t)) = edges[j].meet(edges[next], side, side) else { fail shapes_bad(misfit) }
+        if s < -1e-9 || s > 1.0 + 1e-9 || t < -1e-9 || t > 1.0 + 1e-9 {
+            let short = if s < -1e-9 { j } else { next }
+            fail shapes_bad("$misfit: \"${shapes_title(edges[short])}\" is only ${shapes_mm(edges[short].reach())} mm long")
+        }
+        ends[j] = s
+        starts[next] = t
+        let from = edges[j].at(s)
+        let to = edges[next].at(t)
+        let centre = from.add(shapes_left(edges[j].heading(s)).scale(side))
+        let a = from.sub(centre)
+        let b = to.sub(centre)
+        bends[j].push(ShapesEdge {
+            label: "corner ${j + 1}", fillet: true, kind: .Arc, a: from, b: to, centre, radius: r,
+            from: a.y.atan2(a.x), sweep: shapes_cross(a, b).atan2(a.dot(b)),
+        })
+    }
+    let out: Vec<ShapesEdge> = []
+    for j in 0..n {
+        let e = edges[j].clone()
+        let length = e.reach()
+        if (starts[j] - ends[j]) * length > SHAPES_TINY {
+            fail shapes_bad("the rounded corners at both ends of \"${shapes_title(e)}\" overlap: it is only ${shapes_mm(length)} mm long")
+        }
+        if (ends[j] - starts[j]) * length > SHAPES_TINY { out.push(e.part(starts[j], ends[j])) }
+        for b in bends[j] { out.push(b.clone()) }
+    }
+    for e in mut out { e.round = 0.0 }
+    out
+}
+
+/// Moves every edge `d` mm to its left and joins them again. With `ring`, the last edge joins the first.
+priv fn shapes_moved(edges: Vec<ShapesEdge>, d: f64, ring: bool) -> Vec<ShapesEdge> fails { Error } {
+    let n = edges.len()
+    let moved: Vec<ShapesEdge> = []
+    for e in edges {
+        let .Some(m) = e.shifted(d) else {
+            let radius = shapes_mm(e.radius)
+            fail shapes_bad("\"${shapes_title(e)}\" has a radius of $radius mm, too tight to move it by ${shapes_mm(d.abs())} mm")
+        }
+        moved.push(m)
+    }
+    let starts = Vec.filled<f64>(n, 0.0)
+    let ends = Vec.filled<f64>(n, 1.0)
+    for j in 0..(if ring { n } else { n - 1 }) {
+        let next = (j + 1) % n
+        if edges[j].flows(edges[next])? { continue }
+        let .Some((s, t)) = edges[j].meet(edges[next], d, d) else {
+            fail shapes_bad("the corner at ${shapes_spot(edges[j].b)} cannot be moved by ${shapes_mm(d.abs())} mm")
+        }
+        ends[j] = s
+        starts[next] = t
+    }
+    let out: Vec<ShapesEdge> = []
+    for j in 0..n {
+        if (ends[j] - starts[j]) * moved[j].reach() < SHAPES_TINY {
+            fail shapes_bad("\"${shapes_title(edges[j])}\" is too short: it disappears when the outline moves by ${shapes_mm(d.abs())} mm")
+        }
+        out.push(moved[j].part(starts[j], ends[j]))
+    }
+    out
+}
+
+/// The cuts for an edge that was moved and trimmed, so that its points lie straight across from those of the first edge.
+/// Only near a trimmed end they close up or spread out.
+priv fn ShapesEdge.opposite(e: ShapesEdge, moved: ShapesEdge, cuts: ShapesCuts) -> ShapesCuts {
+    let out = ShapesCuts { ts: cuts.ts.clone(), grow: cuts.grow, bare: cuts.bare }
+    let (from, to): (f64, f64) = match e.kind {
+        .Line => (0.0, 1.0)
+        .Arc => ((moved.from - e.from) / e.sweep, (moved.from + moved.sweep - e.from) / e.sweep)
+        .Curve => ((moved.t0 - e.t0) / (e.t1 - e.t0), (moved.t1 - e.t0) / (e.t1 - e.t0))
+    }
+    let near = 4.0 * from.abs()
+    let far = 4.0 * (1.0 - to).abs()
+    if near > 0.5 || far > 0.5 { return out }
+    for t in mut out.ts {
+        let across = if t < near {
+            from + t * (near - from) / near
+        } else if 1.0 - t < far {
+            to - (1.0 - t) * (to - 1.0 + far) / far
+        } else {
+            t
+        }
+        t = (across - from) / (to - from)
+    }
+    out
+}
+
+/// The outline moved in by a chamfer, point for point.
+priv fn shapes_inset(
+    what: str, edges: Vec<ShapesEdge>, cuts: Vec<ShapesCuts>, ring: ShapesRings, chamfer: f64
+) -> Vec<V3> fails { Error } {
+    let moved = shapes_moved(edges, chamfer, true) catch { e => fail shapes_bad("$what: chamfer: $e") }
+    let inset = shapes_rings([moved.clone()], [edges[k].opposite(moved[k], cuts[k]) for k in 0..edges.len()]).pts
+    for i in 0..inset.len() {
+        let j = ring.next[i]
+        if inset[j].sub(inset[i]).dot(ring.pts[j].sub(ring.pts[i])) <= 0.0 {
+            fail shapes_bad("$what: a chamfer of ${shapes_mm(chamfer)} mm is too large for the tight bend at ${shapes_spot(ring.pts[i])}")
+        }
+    }
+    inset
+}
+
+priv fn shapes_wall(o: Sketch.Wall) -> Vec<ShapesEdge> fails { Error } {
+    shapes_need([
+        shapes_size_fault("the wall", "thickness", o.thickness), shapes_extra_fault("the wall", "lip", o.lip),
+        shapes_extra_fault("the wall", "lip_length", o.lip_length),
+    ])?
+    if o.points.len() < 2 { fail shapes_bad("it needs at least 2 points") }
+    let line = Sketch.start(o.points[0].0, o.points[0].1).curve([o.points[k] for k in 1..o.points.len()], name: "face")
+    if !line.fault.is_empty() { fail shapes_bad(line.fault.clone()) }
+    let face = line.loops[0].edges[0].clone()
+    let end = if o.lip == 0.0 { o.thickness } else { o.lip }
+    let steps = 32 * (o.points.len() - 1)
+    for k in 0..steps + 1 {
+        let (p, d, dd) = face.local(k.to_f64() / steps.to_f64())
+        let thickest = o.thickness.max(end)
+        if shapes_bend(d, dd) * thickest > 0.99 {
+            let place = "at ${shapes_spot(p)} the curve bends with a radius of ${shapes_mm(1.0 / shapes_bend(d, dd))} mm"
+            fail shapes_bad("$place, too tight for a wall of ${shapes_mm(thickest)} mm on that side")
+        }
+    }
+    let tip = shapes_left(face.heading(1.0))
+    let out: Vec<ShapesEdge> = [
+        face.clone(),
+        ShapesEdge {
+            name: "lip", kind: .Arc, a: face.b, b: face.b.add(tip.scale(end)), centre: face.b.add(tip.scale(end * 0.5)), radius: end * 0.5,
+            from: (0.0 - tip.y).atan2(0.0 - tip.x), sweep: std.f64.PI,
+        },
+    ]
+    // The back runs from the lip to the start: first where the wall thins, then at an even distance.
+    let even: f64 = 1.0
+    if end != o.thickness {
+        if o.lip_length == 0.0 { fail shapes_bad("a lip needs lip_length, the distance over which it thins to the wall") }
+        if o.lip_length > face.reach() * 0.999 {
+            fail shapes_bad("a lip_length of ${shapes_mm(o.lip_length)} mm is longer than the wall, which is ${shapes_mm(face.reach())} mm")
+        }
+        even = face.back(o.lip_length)?
+        let knots: Vec<V3> = []
+        for k in 0..13 {
+            let x = k.to_f64() / 12.0
+            let t = 1.0 - (1.0 - even) * x
+            knots.push(face.at(t).add(shapes_left(face.heading(t)).scale(end + (o.thickness - end) * x * x * (3.0 - 2.0 * x))))
+        }
+        out.push(ShapesEdge { name: "back", kind: .Curve, a: knots[0], b: knots[12], knots })
+    }
+    let .Some(back) = face.part(0.0, even).shifted(o.thickness) else { fail shapes_bad("it has no back") }
+    back.name = "back"
+    out.push(back.reversed())
+    out[out.len() - 1].piece = even < 1.0
+    out.push(ShapesEdge { name: "foot", a: back.a, b: face.a })
+    out
+}

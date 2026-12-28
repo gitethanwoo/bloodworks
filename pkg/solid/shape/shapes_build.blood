@@ -1,0 +1,278 @@
+/// Building solids: the facets of a sketch, the frame a shape stands in, its corners and faces, and the last checks on it.
+namespace bw.solid
+
+/// Why facets can cross where the true outline does not.
+priv const SHAPES_CLOSE: str = "the two sides are closer there than their facets stray; leave more room or use a smaller tolerance"
+
+/// Cuts outlines into facets and refuses them when they cross. Gives all their edges in one list, as the rings number them, and
+/// where each was cut. `bevel` is the widest chamfer around the first outline.
+priv fn shapes_facet(
+    what: str, loops: Vec<Vec<ShapesEdge>>, tolerance: f64, facets: Facets, bevel: f64 = 0.0
+) -> (Vec<ShapesEdge>, Vec<ShapesCuts>, ShapesRings) fails { Error } {
+    let edges: Vec<ShapesEdge> = []
+    let cuts: Vec<ShapesCuts> = []
+    for k in 0..loops.len() {
+        for e in loops[k] {
+            cuts.push(shapes_cuts(e, tolerance, facets, if k == 0 { bevel } else { 0.0 }))
+            edges.push(e.clone())
+        }
+    }
+    let ring = shapes_rings(loops, cuts)
+    let checked = try shapes_check_loops(what, ring.pts, ring.loops)
+    if checked is .Err(fault) {
+        // Only the facets are to blame when the outline itself is clear.
+        let fine = shapes_fine(loops)
+        shapes_check_loops(what, fine.pts, fine.loops)?
+        fail shapes_bad("$fault; $SHAPES_CLOSE")
+    }
+    (edges, cuts, ring)
+}
+
+/// Where a shape stands: `u` and `v` carry its first two coordinates and `w` its height.
+priv struct ShapesFrame { at: V3, u: V3, v: V3, w: V3 }
+
+/// Lays the sketch's coordinates along the world's: (x, y) for an axis nearest Z, (x, z) for Y and (y, z) for X,
+/// tilted the shortest way when the axis is oblique. `across` turns it about the axis to point the first one elsewhere.
+priv fn shapes_frame(what: str, at: V3, axis: V3, across: V3) -> ShapesFrame fails { Error } {
+    shapes_need([shapes_point_fault(what, "at", at), shapes_point_fault(what, "axis", axis), shapes_point_fault(what, "across", across)])?
+    if axis.length() < 1e-9 { fail shapes_bad("$what: axis has no direction; use V3.X, V3.Y, V3.Z or v3(x, y, z)") }
+    let w = shapes_unit(axis)
+    let upright = w.z.abs() >= w.x.abs() && w.z.abs() >= w.y.abs()
+    let sideways = !upright && w.x.abs() > w.y.abs()
+    let first = if sideways { V3.Y } else { V3.X }
+    let second = if upright { V3.Y } else { V3.Z }
+    let u = shapes_unit(first.sub(w.scale(first.dot(w))))
+    let v = w.cross(u)
+    let hand = if v.dot(second) < 0.0 { -1.0 } else { 1.0 }
+    if across.length() > 0.0 {
+        let turned = across.sub(w.scale(across.dot(w)))
+        if turned.length() < 1e-6 * across.length() {
+            fail shapes_bad("$what: across ${shapes_place(across)} points along the axis; it must point to the side")
+        }
+        u = shapes_unit(turned)
+        v = w.cross(u)
+    }
+    ShapesFrame { at, u, v: v.scale(hand), w }
+}
+
+/// A direction in the shape's own coordinates, as it points in the world.
+priv fn shapes_aim(f: ShapesFrame, p: V3) -> V3 { f.u.scale(p.x).add(f.v.scale(p.y)).add(f.w.scale(p.z)) }
+
+/// A point of the shape where it stands. Adding ORIGIN turns -0 into 0.
+priv fn shapes_put(f: ShapesFrame, p: V3) -> V3 { f.at.add(shapes_aim(f, p)).add(ORIGIN) }
+
+/// Moves a shape from its own coordinates to where it stands, and turns its triangles round if that mirrors it.
+priv fn shapes_settle(mut s: Solid, f: ShapesFrame) {
+    for p in mut s.verts { p = shapes_put(f, p) }
+    if f.u.cross(f.v).dot(f.w) < 0.0 {
+        for t in mut s.tris { t = Tri { a: t.a, b: t.c, c: t.b } }
+    }
+    for x in mut s.faces {
+        x.kind = match x.kind {
+            .Plane { normal, offset } => {
+                let n = shapes_aim(f, normal).add(ORIGIN)
+                .Plane { normal: n, offset: offset + n.dot(f.at) }
+            }
+            .Cylinder { origin, axis, radius } => .Cylinder { origin: shapes_put(f, origin), axis: shapes_aim(f, axis).add(ORIGIN), radius }
+            .Cone { apex, axis, slope } => .Cone { apex: shapes_put(f, apex), axis: shapes_aim(f, axis).add(ORIGIN), slope }
+            .Sphere { centre, radius } => .Sphere { centre: shapes_put(f, centre), radius }
+            .Torus { centre, spin, radius } => .Torus { centre: shapes_put(f, centre), spin: shapes_aim(f, spin).add(ORIGIN), radius }
+            .Free => .Free
+        }
+        if x.patch.clone() is .Some(patch) { x.patch = .Some(Patch { net: [shapes_put(f, p) for p in patch.net], us: patch.us.clone(), vs: patch.vs.clone() }) }
+    }
+    shapes_measure(mut s)
+}
+
+/// Sets every plane's offset from a corner that lies on it. A face that a cut has left without triangles keeps its own.
+priv fn shapes_measure(mut s: Solid) {
+    let done = Vec.filled<bool>(s.faces.len(), false)
+    for i in 0..s.tris.len() {
+        let f = s.face[i]
+        if done[f] { continue }
+        done[f] = true
+        if s.faces[f].kind is .Plane { normal } { s.faces[f].kind = .Plane { normal, offset: normal.dot(s.verts[s.tris[i].a]) } }
+    }
+}
+
+priv fn shapes_surface(mut s: Solid, move name: str, move kind: SurfaceKind) -> u64 {
+    s.faces.push(Surface { name, kind })
+    s.faces.len() - 1
+}
+
+priv fn shapes_vert(mut s: Solid, p: V3) -> u64 {
+    s.verts.push(p)
+    s.verts.len() - 1
+}
+
+/// Adds a triangle, unless two of its corners are the same.
+priv fn shapes_tri(mut s: Solid, a: u64, b: u64, c: u64, face: u64) {
+    if a == b || b == c || a == c { return }
+    s.tris.push(Tri { a, b, c })
+    s.face.push(face)
+}
+
+/// Fills the strip between two upright rows of corners, lowest first. Seen from outside, `left` is on the left.
+priv fn shapes_zip(mut s: Solid, left: Vec<u64>, right: Vec<u64>, face: u64) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i + 1 < left.len() || j + 1 < right.len() {
+        let climb_right = i + 1 == left.len() || (j + 1 < right.len() && s.verts[right[j + 1]].z <= s.verts[left[i + 1]].z)
+        if climb_right {
+            shapes_tri(mut s, left[i], right[j], right[j + 1], face)
+            j += 1
+        } else {
+            shapes_tri(mut s, left[i], right[j], left[i + 1], face)
+            i += 1
+        }
+    }
+}
+
+/// Fills flat loops. `verts[i]` is the corner of the solid at point i. `up` when the metal is below.
+priv fn shapes_lid(mut s: Solid, pts: Vec<V3>, loops: Vec<Vec<u64>>, verts: Vec<u64>, face: u64, up: bool) fails { Error } {
+    for t in shapes_fill(pts, loops)? {
+        let (second, third) = if up { (t.b, t.c) } else { (t.c, t.b) }
+        shapes_tri(mut s, verts[t.a], verts[second], verts[third], face)
+    }
+}
+
+// --------------------------------------------------------------------------------------------------------- last checks
+
+/// Closer than this, two triangles touch. Less than `SHAPES_TINY`, so that what the flat checks let through passes.
+priv const SHAPES_NEAR: f64 = 1e-7
+
+/// Refuses a shape that runs into itself.
+priv fn shapes_apart(what: str, s: Solid) fails { Error } {
+    if shapes_clash(s, []) is .Some((p, a, b)) {
+        fail shapes_bad("$what: it runs into itself near ${shapes_place(p)}, where \"${s.faces[a].name}\" meets \"${s.faces[b].name}\"")
+    }
+}
+
+/// A place where two triangles meet that should not, and the two faces they lie on. Triangles of the same
+/// `group` are not compared; with no groups, all are.
+priv fn shapes_clash(s: Solid, group: Vec<u64>) -> Option<(V3, u64, u64)> {
+    let (lo, hi) = s.mesh().bounds()
+    let span = hi.sub(lo)
+    // Sweep along the longest direction, so that few triangles are open at once.
+    let turn: u64 = if span.x >= span.y && span.x >= span.z { 0 } else if span.y >= span.z { 1 } else { 2 }
+    let least_of: Vec<V3> = []
+    let most_of: Vec<V3> = []
+    let order: Vec<u64> = []
+    for t in s.tris {
+        let box_ = [s.verts[t.a], s.verts[t.b], s.verts[t.c]]
+        let low = box_[0]
+        let high = box_[0]
+        for q in box_ {
+            low = v3(low.x.min(q.x), low.y.min(q.y), low.z.min(q.z))
+            high = v3(high.x.max(q.x), high.y.max(q.y), high.z.max(q.z))
+        }
+        order.push(order.len())
+        least_of.push(shapes_cycled(low, turn))
+        most_of.push(shapes_cycled(high, turn).add(v3(SHAPES_NEAR, SHAPES_NEAR, SHAPES_NEAR)))
+    }
+    order.sort_by { a, b => shapes_order(least_of[a].x, least_of[b].x) }
+    for i in 0..order.len() {
+        let a = order[i]
+        for j in i + 1..order.len() {
+            let b = order[j]
+            if least_of[b].x > most_of[a].x { break }
+            if least_of[b].y > most_of[a].y || least_of[a].y > most_of[b].y { continue }
+            if least_of[b].z > most_of[a].z || least_of[a].z > most_of[b].z { continue }
+            if !group.is_empty() && group[a] == group[b] { continue }
+            if s.face[a] == s.face[b] && (s.faces[s.face[a]].kind is .Plane { .. }) { continue }
+            if s.touches(s.tris[a], s.tris[b]) { return .Some((s.touching(s.tris[a], s.tris[b]), s.face[a], s.face[b])) }
+        }
+    }
+    .None
+}
+
+/// Where two triangles that touch meet: where an edge of one goes through the other.
+priv fn Solid.touching(s: Solid, t: Tri, u: Tri) -> V3 {
+    for (one, other) in [(t, u), (u, t)] {
+        let corners: Vec<u64> = [other.a, other.b, other.c]
+        for (i, j) in [(one.a, one.b), (one.b, one.c), (one.c, one.a)] {
+            // An edge that starts at a shared corner always touches there.
+            if corners.contains(i) || corners.contains(j) { continue }
+            let (p, q) = (s.verts[i], s.verts[j])
+            let part = shapes_pierces(p, q, s.verts[other.a], s.verts[other.b], s.verts[other.c])
+            if part is .Some(f) { return p.add(q.sub(p).scale(f)) }
+        }
+    }
+    // Folded onto each other along an edge.
+    s.verts[t.a].add(s.verts[t.b]).add(s.verts[t.c]).scale(1.0 / 3.0)
+}
+
+priv fn shapes_cycled(p: V3, turn: u64) -> V3 { if turn == 0 { p } else if turn == 1 { v3(p.y, p.z, p.x) } else { v3(p.z, p.x, p.y) } }
+
+/// Whether two triangles meet anywhere but at the corners and edges they share.
+priv fn Solid.touches(s: Solid, t: Tri, u: Tri) -> bool {
+    // Turn both so that shared corners come first.
+    let a = [t.a, t.b, t.c]
+    let b = [u.a, u.b, u.c]
+    let shared: Vec<u64> = []
+    for x in a {
+        if x == b[0] || x == b[1] || x == b[2] { shared.push(x) }
+    }
+    let rest_a: Vec<u64> = [x for x in a if !shared.contains(x)]
+    let rest_b: Vec<u64> = [x for x in b if !shared.contains(x)]
+    let (p, q, r) = (s.verts[a[0]], s.verts[a[1]], s.verts[a[2]])
+    let (x, y, z) = (s.verts[b[0]], s.verts[b[1]], s.verts[b[2]])
+    if shared.len() == 3 { return true }
+    if shared.len() == 2 {
+        // Folded flat onto each other.
+        let along = shapes_unit(s.verts[shared[1]].sub(s.verts[shared[0]]))
+        let up_a = s.verts[rest_a[0]].sub(s.verts[shared[0]])
+        let up_b = s.verts[rest_b[0]].sub(s.verts[shared[0]])
+        up_a = shapes_unit(up_a.sub(along.scale(up_a.dot(along))))
+        up_b = shapes_unit(up_b.sub(along.scale(up_b.dot(along))))
+        return up_a.sub(up_b).length() < 1e-6
+    }
+    if shared.len() == 1 {
+        return shapes_pierces(s.verts[rest_a[0]], s.verts[rest_a[1]], x, y, z) != .None
+            || shapes_pierces(s.verts[rest_b[0]], s.verts[rest_b[1]], p, q, r) != .None
+    }
+    shapes_pierces(p, q, x, y, z) != .None || shapes_pierces(q, r, x, y, z) != .None || shapes_pierces(r, p, x, y, z) != .None
+        || shapes_pierces(x, y, p, q, r) != .None || shapes_pierces(y, z, p, q, r) != .None || shapes_pierces(z, x, p, q, r) != .None
+}
+
+/// Where the segment p-q comes within `SHAPES_NEAR` of the triangle a, b, c, as a fraction of it.
+priv fn shapes_pierces(p: V3, q: V3, a: V3, b: V3, c: V3) -> Option<f64> {
+    let n = shapes_unit(b.sub(a).cross(c.sub(a)))
+    let d = q.sub(p)
+    let from: f64 = 0.0
+    let to: f64 = 1.0
+    // Keep the part of the segment that is on the right side of the triangle's plane, both ways, and of its edges.
+    let (ab, bc, ca) = (shapes_unit(n.cross(b.sub(a))), shapes_unit(n.cross(c.sub(b))), shapes_unit(n.cross(a.sub(c))))
+    for (m, at) in [(n, a), (n.scale(-1.0), a), (ab, a), (bc, b), (ca, c)] {
+        let here = m.dot(p.sub(at)) + SHAPES_NEAR
+        let change = m.dot(d)
+        if change == 0.0 {
+            if here < 0.0 { return .None }
+            continue
+        }
+        let t = 0.0 - here / change
+        if change > 0.0 { from = from.max(t) } else { to = to.min(t) }
+        if from > to { return .None }
+    }
+    .Some((from + to) * 0.5)
+}
+
+/// The last check on every shape: closed, facing outward, no flat triangles. A failure here is a fault in the shape's own code.
+priv fn shapes_seal(what: str, move s: Solid) -> Solid fails { Error } {
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        let a = s.verts[t.a]
+        let ab = s.verts[t.b].sub(a)
+        let ac = s.verts[t.c].sub(a)
+        let bc = ac.sub(ab)
+        let longest = ab.length().max(ac.length()).max(bc.length())
+        if !(ab.cross(ac).length() > longest * 1e-9) {
+            fail Error.Stuck { message: "$what: \"${s.faces[s.face[i]].name}\" has a flat triangle at ${shapes_place(a)}" }
+        }
+    }
+    let m = s.mesh()
+    let open = m.open_edges()
+    if open > 0 { fail Error.Stuck { message: "$what: the shape did not close; $open edges are open" } }
+    if !(m.volume() > 0.0) { fail Error.Stuck { message: "$what: the shape is inside out" } }
+    s
+}

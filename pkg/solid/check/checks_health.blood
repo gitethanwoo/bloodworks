@@ -1,0 +1,556 @@
+/// Is a solid sound, and what does it measure?
+namespace bw.solid
+
+// ------------------------------------------------------------------ is it a sound solid
+
+@derive(Copy, Eq)
+pub enum FlawKind {
+    /// A coordinate that is not a number or beyond 1000 km, or a triangle that names a corner or face that
+    /// does not exist.
+    Broken
+    /// A side with no neighbour: there is a hole in the surface.
+    Open
+    /// A side where more than two triangles meet.
+    Shared
+    /// Two neighbours that do not agree which way is out.
+    Reversed
+    /// Two neighbours folded flat onto each other: a wall or a crack with no thickness.
+    Folded
+    /// The surface passes through itself.
+    Crossing
+    /// A whole shell that faces inwards without being a void in something.
+    InsideOut
+    /// A whole shell inside the material of another, so that the material there counts twice.
+    Buried
+}
+
+/// Something wrong and where. `other` is the second triangle involved, or the same one if there is none.
+@derive(Copy)
+pub struct Flaw { pub kind: FlawKind, pub at: V3, pub tri: u64, pub other: u64 }
+
+/// One connected surface. A void is a hollow with no way out. The volume is always positive.
+pub struct Shell { pub void: bool, pub volume: f64, pub tris: u64, pub lo: V3, pub hi: V3 }
+
+pub struct Health {
+    /// Closed, facing outwards and not passing through itself: fit for every other check here.
+    pub sound: bool
+    /// What is wrong. Up to 20 of each kind are listed, `flaw_count` has them all.
+    pub flaws: Vec<Flaw>
+    pub flaw_count: u64
+    pub bodies: u64
+    pub voids: u64
+    pub shells: Vec<Shell>
+    /// Pairs of triangles from different places that touch without crossing, and one such place. Allowed,
+    /// but two bodies that touch this way are not joined.
+    pub touches: u64
+    pub touch_at: Option<V3>
+    /// Triangles less than a millionth of a millimetre high. Harmless, but signs of a rough boolean.
+    pub slivers: u64
+    /// mm3, mm2 and mm. Meaningless unless `sound`.
+    pub volume: f64
+    pub area: f64
+    pub centre: V3
+    pub lo: V3
+    pub hi: V3
+}
+
+/// Mass in grams for a density in g/cm3, such as 8.5 for brass, 2.7 for aluminium or 1.24 for PLA.
+pub fn Health.grams(h: Health, density: f64) -> f64 { h.volume * density / 1000.0 }
+
+pub fn Health.count(h: Health, kind: FlawKind) -> u64 {
+    let n: u64 = 0
+    for f in h.flaws { if f.kind == kind { n += 1 } }
+    n
+}
+
+const CHK_LISTED: u64 = 20
+
+/// Whether every coordinate is a number and within 1000 km. Beyond that rounding swallows the micrometres,
+/// and squares may overflow. False for a coordinate that is not a number.
+fn chk_in_reach(p: V3) -> bool { p.x.abs() < 1e9 && p.y.abs() < 1e9 && p.z.abs() < 1e9 }
+
+/// Corners, faces and coordinates that make no sense. Nothing else can be looked at until these are gone.
+fn chk_broken(s: Solid) -> Vec<Flaw> {
+    let out: Vec<Flaw> = []
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        let n = s.verts.len()
+        if t.a >= n || t.b >= n || t.c >= n || i >= s.face.len() || s.face[i] >= s.faces.len() {
+            out.push(Flaw { kind: .Broken, at: ORIGIN, tri: i, other: i })
+        } else if !(chk_in_reach(s.verts[t.a]) && chk_in_reach(s.verts[t.b]) && chk_in_reach(s.verts[t.c])) {
+            out.push(Flaw { kind: .Broken, at: ORIGIN, tri: i, other: i })
+        }
+    }
+    if s.face.len() > s.tris.len() { out.push(Flaw { kind: .Broken, at: ORIGIN, tri: s.tris.len(), other: s.tris.len() }) }
+    out
+}
+
+/// Sides that do not have exactly one neighbour running the other way.
+fn chk_ragged(s: Solid, sides: ChkSides, mates: Vec<u64>) -> Vec<Flaw> {
+    let out: Vec<Flaw> = []
+    for h in 0..mates.len() {
+        if mates[h] != CHK_NONE { continue }
+        let c = chk_corners(s.tris[h / 3])
+        let from = c[h % 3]
+        let to = c[(h % 3 + 1) % 3]
+        let (same, _) = sides.runs(from, to)
+        let (back, mate) = sides.runs(to, from)
+        let kind: FlawKind = if same == 1 && back == 0 { .Open } else if same == 2 && back == 0 { .Reversed } else { .Shared }
+        let other = if mate != CHK_NONE { mate / 3 } else { h / 3 }
+        out.push(Flaw { kind, at: chk_even(s.verts[from], s.verts[to]), tri: h / 3, other })
+    }
+    out
+}
+
+/// Which shell each triangle belongs to, numbered in order of appearance, and how many there are.
+fn chk_shells(mates: Vec<u64>) -> (Vec<u64>, u64) {
+    let n = mates.len() / 3
+    let shell: Vec<u64> = Vec.filled<u64>(n, CHK_NONE)
+    let count: u64 = 0
+    let todo: Vec<u64> = []
+    for i in 0..n {
+        if shell[i] != CHK_NONE { continue }
+        shell[i] = count
+        todo.push(i)
+        while todo.len() > 0 {
+            let t = todo[todo.len() - 1]
+            todo.truncate(todo.len() - 1)
+            for k in 0..3 {
+                let m = mates[3 * t + k]
+                if m != CHK_NONE && shell[m / 3] == CHK_NONE {
+                    shell[m / 3] = count
+                    todo.push(m / 3)
+                }
+            }
+        }
+        count += 1
+    }
+    (shell, count)
+}
+
+/// How far two triangles cut into each other: the shortest move that would part them. Zero when they only
+/// touch, negative when they are apart, by at least that much. Exact but for rounding: the shortest way out
+/// of two flat triangles is square to one of them or to a side of each.
+fn ChkTri.bite(p: ChkTri, q: ChkTri) -> f64 {
+    let ps: [V3; 3] = [ORIGIN, p.b.sub(p.a), p.c.sub(p.a)]
+    let qs: [V3; 3] = [q.a.sub(p.a), q.b.sub(p.a), q.c.sub(p.a)]
+    let best = chk_min(chk_shade(ps, qs, p.n), chk_shade(ps, qs, q.n))
+    for i in 0..3 {
+        let e = ps[(i + 1) % 3].sub(ps[i])
+        let f = qs[(i + 1) % 3].sub(qs[i])
+        // In the plane of each: these tell flat neighbours apart.
+        best = chk_min(best, chk_min(chk_shade(ps, qs, p.n.cross(e).unit()), chk_shade(ps, qs, q.n.cross(f).unit())))
+        for j in 0..3 {
+            let g = qs[(j + 1) % 3].sub(qs[j])
+            let c = e.cross(g)
+            let size = c.length()
+            if size > 1e-9 * (e.dot(e) * g.dot(g)).sqrt() { best = chk_min(best, chk_shade(ps, qs, c.scale(1.0 / size))) }
+        }
+    }
+    best
+}
+
+/// How far the shadows of two triangles overlap along a direction.
+fn chk_shade(ps: [V3; 3], qs: [V3; 3], d: V3) -> f64 {
+    let a = ps[1].dot(d)
+    let b = ps[2].dot(d)
+    let plo = chk_min(0.0, chk_min(a, b))
+    let phi = chk_max(0.0, chk_max(a, b))
+    let x = qs[0].dot(d)
+    let y = qs[1].dot(d)
+    let z = qs[2].dot(d)
+    let qlo = chk_min(x, chk_min(y, z))
+    let qhi = chk_max(x, chk_max(y, z))
+    chk_min(phi - qlo, qhi - plo)
+}
+
+/// What `chk_bite` can be off by: the direction of a long thin triangle is uncertain.
+fn ChkTri.blur(t: ChkTri) -> f64 {
+    let ab = t.b.sub(t.a)
+    let ac = t.c.sub(t.a)
+    let long = chk_max(ab.dot(ab), chk_max(ac.dot(ac), chk_square(t.b, t.c)))
+    // The longest side over the height, times the longest side.
+    1e-15 * long * long.sqrt() / chk_max(ab.cross(ac).length(), 1e-300)
+}
+
+struct ChkMess { crossings: Vec<Flaw>, count: u64, touches: u64, touch_at: Option<V3> }
+
+/// Everywhere a surface runs into itself.
+fn chk_tangle(s: Solid, tree: ChkTree) -> ChkMess needs { std.tasks.Tasks } {
+    let from: Vec<u64> = []
+    let i: u64 = 0
+    while i < tree.tris.len() {
+        from.push(i)
+        i += 256
+    }
+    let parts = std.tasks.par_map_dynamic(from, 1, { at => chk_tangle_part(s, tree, at, least(at + 256, tree.tris.len())) })
+    let out = ChkMess { crossings: [], count: 0, touches: 0, touch_at: .None }
+    for p in parts {
+        if out.touches == 0 { out.touch_at = p.touch_at }
+        out.count += p.count
+        out.touches += p.touches
+        for c in p.crossings { out.crossings.push(c) }
+    }
+    out
+}
+
+fn chk_tangle_part(s: Solid, tree: ChkTree, from: u64, to: u64) -> ChkMess {
+    let out = ChkMess { crossings: [], count: 0, touches: 0, touch_at: .None }
+    for i in from..to {
+        let p = tree.tris[i]
+        if p.is_sliver() { continue }
+        let box = ChkNode { lo: chk_low(p.a, chk_low(p.b, p.c)), hi: chk_high(p.a, chk_high(p.b, p.c)), skip: 0, first: 0, count: 0 }
+        let pc = chk_corners(s.tris[p.id])
+        let blur = p.blur()
+        let at: u64 = 0
+        while at < tree.nodes.len() {
+            let n = tree.nodes[at]
+            // Each pair once: skip what lies entirely before this triangle. The node after a subtree starts
+            // where the subtree's triangles end.
+            let end = if n.skip < tree.nodes.len() { tree.nodes[n.skip].first } else { tree.tris.len() }
+            if end <= i || box.gap(n) > 1e-18 {
+                at = n.skip
+                continue
+            }
+            for j in n.first..(n.first + n.count) {
+                if j <= i { continue }
+                let q = tree.tris[j]
+                if q.is_sliver() { continue }
+                let qc = chk_corners(s.tris[q.id])
+                let common: u64 = 0
+                for x in pc { for y in qc { if x == y { common += 1 } } }
+                if common >= 2 { continue }
+                let bite = p.bite(q)
+                if bite > 1e-6 + 4.0 * (blur + q.blur()) {
+                    out.count += 1
+                    if out.crossings.len() < CHK_LISTED {
+                        let g = p.gap(q, CHK_FAR)
+                        out.crossings.push(Flaw { kind: .Crossing, at: g.on_a, tri: least(p.id, q.id), other: most(p.id, q.id) })
+                    }
+                } else if common == 0 && bite > -1e-9 && p.gap(q, 1e-16).far <= 1e-16 {
+                    if out.touches == 0 { out.touch_at = .Some(p.gap(q, CHK_FAR).on_a) }
+                    out.touches += 1
+                }
+            }
+            at += 1
+        }
+    }
+    out
+}
+
+/// Looks a solid over: closed, outward, free of crossings, how many bodies and voids, and its measures.
+pub fn Solid.inspect(s: Solid) -> Health needs { std.tasks.Tasks } {
+    let flaws = chk_broken(s)
+    let (lo, hi) = s.mesh().bounds()
+    let out = Health { sound: false, flaws: [], flaw_count: 0, bodies: 0, voids: 0, shells: [], touches: 0, touch_at: .None, slivers: 0, volume: 0.0, area: 0.0, centre: ORIGIN, lo, hi }
+    if flaws.len() > 0 || s.tris.len() == 0 {
+        out.flaw_count = flaws.len()
+        flaws.truncate(CHK_LISTED)
+        out.flaws = flaws
+        return out
+    }
+    let tree = chk_tree(s)
+    let sides = ChkSides.of(s.tris, s.verts.len())
+    let mates = chk_mates(s.tris, sides)
+    let ragged = chk_ragged(s, sides, mates)
+    let closed = ragged.is_empty()
+    out.flaw_count += ragged.len()
+    let shown: [u64; 3] = [0, 0, 0]
+    for f in ragged {
+        let k: u64 = match f.kind { .Open => 0, .Reversed => 1, .Shared | .Broken | .Folded | .Crossing | .InsideOut | .Buried => 2 }
+        if shown[k] < CHK_LISTED { out.flaws.push(f) }
+        shown[k] += 1
+    }
+    // Measures, from the middle of the box so that a part far from the origin loses no precision.
+    let mid = chk_even(lo, hi)
+    let (shell, count) = chk_shells(mates)
+    let shells: Vec<Shell> = Vec.filled<Shell>(count, Shell { void: false, volume: 0.0, tris: 0, lo: v3(CHK_FAR, CHK_FAR, CHK_FAR), hi: v3(0.0 - CHK_FAR, 0.0 - CHK_FAR, 0.0 - CHK_FAR) })
+    let widest: Vec<u64> = Vec.filled<u64>(count, 0)
+    let widest_area: Vec<f64> = Vec.filled<f64>(count, -1.0)
+    let six: f64 = 0.0
+    let lean = ORIGIN
+    let folds: u64 = 0
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        let a = s.verts[t.a].sub(mid)
+        let b = s.verts[t.b].sub(mid)
+        let c = s.verts[t.c].sub(mid)
+        let size = b.sub(a).cross(c.sub(a)).length() * 0.5
+        let v = a.dot(b.cross(c))
+        six += v
+        lean = lean.add(a.add(b).add(c).scale(v))
+        out.area += size
+        let k = shell[i]
+        shells[k].volume += v / 6.0
+        shells[k].tris += 1
+        shells[k].lo = chk_low(shells[k].lo, chk_low(s.verts[t.a], chk_low(s.verts[t.b], s.verts[t.c])))
+        shells[k].hi = chk_high(shells[k].hi, chk_high(s.verts[t.a], chk_high(s.verts[t.b], s.verts[t.c])))
+        if size > widest_area[k] {
+            widest_area[k] = size
+            widest[k] = i
+        }
+        let me = chk_tri(s.verts[t.a], s.verts[t.b], s.verts[t.c], i)
+        if me.is_sliver() { out.slivers += 1 }
+        for j in 0..3 {
+            let m = mates[3 * i + j]
+            if m == CHK_NONE || m / 3 < i { continue }
+            let u = s.tris[m / 3]
+            let across = chk_tri(s.verts[u.a], s.verts[u.b], s.verts[u.c], m / 3)
+            if me.n.dot(across.n) < -0.999999999 {
+                folds += 1
+                if folds <= CHK_LISTED {
+                    let e = chk_corners(t)
+                    out.flaws.push(Flaw { kind: .Folded, at: chk_even(s.verts[e[j]], s.verts[e[(j + 1) % 3]]), tri: i, other: m / 3 })
+                }
+            }
+        }
+    }
+    out.flaw_count += folds
+    out.volume = six / 6.0
+    out.centre = if six != 0.0 { mid.add(lean.scale(0.25 / six)) } else { mid }
+    if closed {
+        for k in 0..count {
+            let i = widest[k]
+            let t = chk_tri(s.verts[s.tris[i].a], s.verts[s.tris[i].b], s.verts[s.tris[i].c], i)
+            let wraps = tree.wraps_behind(t)
+            if wraps != 1 {
+                out.flaw_count += 1
+                let kind: FlawKind = if wraps < 1 { .InsideOut } else { .Buried }
+                if k < CHK_LISTED { out.flaws.push(Flaw { kind, at: t.centre(), tri: i, other: i }) }
+            }
+            shells[k].void = shells[k].volume < 0.0
+            shells[k].volume = shells[k].volume.abs()
+            if shells[k].void { out.voids += 1 } else { out.bodies += 1 }
+        }
+    }
+    out.shells = shells
+    let mess = chk_tangle(s, tree)
+    out.flaw_count += mess.count
+    for i in 0..least(CHK_LISTED, mess.crossings.len()) { out.flaws.push(mess.crossings[i]) }
+    out.touches = mess.touches
+    out.touch_at = mess.touch_at
+    out.sound = out.flaw_count == 0
+    out
+}
+
+/// How many times the surface wraps around the point just behind a triangle. In a good solid that is 1:
+/// behind every triangle there is material, once.
+fn ChkTree.wraps_behind(tree: ChkTree, t: ChkTri) -> i64 {
+    let c = t.centre()
+    for way in CHK_ASKEW {
+        let d = way.unit()
+        if d.dot(t.n).abs() < 0.2 { continue }
+        if d.dot(t.n) > 0.0 { d = d.scale(-1.0) }
+        // The triangle itself, and anything that touches it here, is at distance zero and left out.
+        if tree.count(c, d, 1e-9) is .Some(n) { return n }
+    }
+    tree.wraps(c.sub(t.n.scale(1e-6)))
+}
+
+/// Refuses what the other checks cannot measure: a solid that is empty, broken, open or inside out. Returns
+/// the neighbour across every side. Does not look for crossings: `inspect` does.
+fn chk_gate(s: Solid, what: str) -> Vec<u64> fails { Error } {
+    if s.tris.len() == 0 { fail Error.BadInput { message: "$what is empty" } }
+    let broken = chk_broken(s)
+    if broken.len() > 0 { fail Error.BadInput { message: "$what has ${broken.len()} triangles with missing corners or faces, or senseless coordinates, the first is ${broken[0].tri}" } }
+    let sides = ChkSides.of(s.tris, s.verts.len())
+    let mates = chk_mates(s.tris, sides)
+    let ragged = chk_ragged(s, sides, mates)
+    if ragged.len() > 0 { fail Error.BadInput { message: "$what is not closed: ${ragged.len()} sides without one proper neighbour, the first at ${chk_say(ragged[0].at)}" } }
+    if s.mesh().volume() <= 0.0 { fail Error.BadInput { message: "$what is inside out" } }
+    mates
+}
+
+fn chk_num(x: f64) -> str {
+    if x.abs() >= 1e9 { return "far" }
+    std.text.fmt_f64_fixed(if x.abs() < 0.0005 { 0.0 } else { x }, 3)
+}
+fn chk_say(p: V3) -> str { "(${chk_num(p.x)}, ${chk_num(p.y)}, ${chk_num(p.z)})" }
+
+/// "bore at (1.000, 2.000, 3.000)"
+pub fn Spot.text(p: Spot, s: Solid) -> str {
+    if p.face < s.faces.len() { "${s.faces[p.face].name} at ${chk_say(p.at)}" } else { chk_say(p.at) }
+}
+
+/// Only for solids that have passed `chk_gate`: there every triangle has a face.
+fn chk_spot(s: Solid, at: V3, tri: u64) -> Spot { Spot { at, tri, face: s.face[tri] } }
+
+/// The corners of a triangle, the middles of its sides and its own middle.
+fn chk_samples(c: [V3; 3]) -> [V3; 7] {
+    [c[0], c[1], c[2], chk_even(c[0], c[1]), chk_even(c[1], c[2]), chk_even(c[2], c[0]), c[0].add(c[1]).add(c[2]).scale(1.0 / 3.0)]
+}
+
+/// The furthest that any triangle on a round face strays from the true surface, mm. Two round parts
+/// that should just fit can seem to overlap by the sum of both: add it to the tolerance in such checks.
+/// Faces that are `Free` are left out, because nothing says what they should be. If all of them are, as on
+/// a solid made straight from a mesh, the error is not known and the answer is nothing.
+pub fn Solid.facet_error(s: Solid) -> Option<f64> {
+    if !s.faces.any({ f => !(f.kind is .Free) }) { return .None }
+    let worst: f64 = 0.0
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        let c: [V3; 3] = [s.verts[t.a], s.verts[t.b], s.verts[t.c]]
+        match s.faces[s.face[i]].kind {
+            .Cylinder { origin, axis, radius } => {
+                let k = axis.unit()
+                for j in 0..3 {
+                    let p = c[j].sub(origin)
+                    let q = c[(j + 1) % 3].sub(origin)
+                    let near = chk_near_line(ORIGIN, p.sub(k.scale(p.dot(k))), q.sub(k.scale(q.dot(k)))).length()
+                    let far = p.sub(k.scale(p.dot(k))).length()
+                    worst = chk_max(worst, chk_max((radius - near).abs(), (radius - far).abs()))
+                }
+            }
+            .Cone { apex, axis, slope } => {
+                let k = axis.unit()
+                for j in 0..3 {
+                    for p in [c[j].sub(apex), chk_even(c[j], c[(j + 1) % 3]).sub(apex)] {
+                        let h = p.dot(k)
+                        let r = p.sub(k.scale(h)).length()
+                        worst = chk_max(worst, (r - slope.abs() * h.abs()).abs() / (1.0 + slope * slope).sqrt())
+                    }
+                }
+            }
+            .Sphere { centre, radius } => {
+                for p in chk_samples(c) { worst = chk_max(worst, (p.sub(centre).length() - radius).abs()) }
+            }
+            .Torus { centre, spin, radius } => {
+                let k = spin.unit()
+                for p in chk_samples(c) {
+                    let q = p.sub(centre)
+                    let h = q.dot(k)
+                    worst = chk_max(worst, ((q.sub(k.scale(h)).length() - spin.length()).hypot(h) - radius).abs())
+                }
+            }
+            .Plane { normal: _, offset: _ } => {}
+            .Free => {}
+        }
+    }
+    .Some(worst)
+}
+
+// ------------------------------------------------------------------ shaving
+
+/// The corners of a solid after taking a skin of `by` off all over: every face moves inwards by at least
+/// that much, square to itself, and by exactly that much wherever up to three faces meet. What only touched
+/// is then clear, and anything still in the way really overlaps. Tips sharper than about 2 degrees lose up
+/// to fifty times as much.
+fn chk_shave(s: Solid, by: f64) -> Vec<V3> {
+    let fans = ChkFans.of(s.tris, s.verts.len())
+    let normals: Vec<V3> = Vec.with_capacity(s.tris.len())
+    for t in s.tris { normals.push(chk_tri(s.verts[t.a], s.verts[t.b], s.verts[t.c], 0).n) }
+    let out: Vec<V3> = Vec.with_capacity(s.verts.len())
+    let around: Vec<V3> = []
+    for p in 0..s.verts.len() {
+        around.clear()
+        for i in fans.start[p]..fans.start[p + 1] {
+            let n = normals[fans.list[i]]
+            if n.dot(n) > 0.0 { around.push(n) }
+        }
+        out.push(s.verts[p].sub(chk_reach(around).scale(by)))
+    }
+    out
+}
+
+/// The shortest vector that goes at least 1 along every one of the given directions. Where up to three
+/// faces meet it goes exactly 1 along each. Directions that no vector can serve get a compromise.
+fn chk_reach(ns: Vec<V3>) -> V3 {
+    if ns.is_empty() { return ORIGIN }
+    // At most three directions decide the answer. Swap in the worst served until none is left out.
+    let held: [V3; 4] = [ns[0], ORIGIN, ORIGIN, ORIGIN]
+    let count: u64 = 1
+    let m = ns[0]
+    for _ in 0..200 {
+        let (d, worst) = chk_worst(ns, m)
+        if d >= 1.0 - 1e-9 { return if m.dot(m) > 2500.0 { chk_compromise(ns) } else { m } }
+        held[count] = worst
+        count += 1
+        let best = ORIGIN
+        let short = CHK_FAR
+        let kept: [u64; 3] = [0, 0, 0]
+        let size: u64 = 0
+        let last = count - 1
+        // Every set of one, two or three that includes the newcomer.
+        for i in 0..count {
+            for j in i..count {
+                let set: [u64; 3] = [i, j, last]
+                let some: u64 = if i == last { 1 } else if j == last || j == i { 2 } else { 3 }
+                if some == 2 && j != last { continue }
+                let x = chk_meet(held[set[0]], held[set[1]], worst, some)
+                if x.dot(x) <= 0.0 || x.dot(x) >= short { continue }
+                let served = true
+                for k in 0..count { if held[k].dot(x) < 1.0 - 1e-10 { served = false } }
+                if !served { continue }
+                best = x
+                short = x.dot(x)
+                kept = set
+                size = some
+            }
+        }
+        if size == 0 { return chk_compromise(ns) }
+        let next: [V3; 4] = [ORIGIN; 4]
+        let n: u64 = 0
+        if size == 3 {
+            next[0] = held[kept[0]]
+            next[1] = held[kept[1]]
+            n = 2
+        } else if size == 2 {
+            next[0] = held[kept[0]]
+            n = 1
+        }
+        next[n] = worst
+        held = next
+        count = n + 1
+        m = best
+    }
+    chk_compromise(ns)
+}
+
+/// The shortest vector that goes exactly 1 along one, two or three directions, or zero if it would have to
+/// lean away from one of them.
+fn chk_meet(a: V3, b: V3, c: V3, some: u64) -> V3 {
+    if some == 1 { return c }
+    if some == 2 {
+        let g = 1.0 + a.dot(c)
+        return if g < 1e-6 { ORIGIN } else { a.add(c).scale(1.0 / g) }
+    }
+    let bc = b.cross(c)
+    let ca = c.cross(a)
+    let ab = a.cross(b)
+    let det = a.dot(bc)
+    if det.abs() < 1e-10 { return ORIGIN }
+    let m = bc.add(ca).add(ab).scale(1.0 / det)
+    if m.dot(bc) / det < -1e-9 || m.dot(ca) / det < -1e-9 || m.dot(ab) / det < -1e-9 { ORIGIN } else { m }
+}
+
+/// The direction that serves the worst off as well as can be, long enough to reach 1 along it but no more
+/// than 50.
+fn chk_compromise(ns: Vec<V3>) -> V3 {
+    let sum = ORIGIN
+    for n in ns { sum = sum.add(n) }
+    let best = sum.unit()
+    let least_dot = chk_worst(ns, best).0
+    let c = best
+    for step in 1..200 {
+        let (d, n) = chk_worst(ns, c.unit())
+        if d > least_dot {
+            least_dot = d
+            best = c.unit()
+        }
+        c = c.add(n.sub(c).scale(1.0 / (step + 1).to_f64()))
+    }
+    best.scale(1.0 / chk_max(least_dot, 0.02))
+}
+
+fn chk_worst(ns: Vec<V3>, c: V3) -> (f64, V3) {
+    let low = CHK_FAR
+    let which = ORIGIN
+    for n in ns {
+        let d = n.dot(c)
+        if d < low {
+            low = d
+            which = n
+        }
+    }
+    (low, which)
+}

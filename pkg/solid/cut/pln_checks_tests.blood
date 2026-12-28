@@ -1,0 +1,400 @@
+/// Ways to tell a right result from a wrong one without help from the boolean itself.
+namespace bw.solid
+
+/// The surface area of a set of unit cells.
+priv fn pln_cell_area(full: Vec<bool>, n: u64) -> f64 {
+    let sum: u64 = 0
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                if !full[x + n * (y + n * z)] { continue }
+                for d in 0..6 {
+                    let (nx, ny, nz) = pln_cube_step(x, y, z, d)
+                    if !(nx < n && ny < n && nz < n && full[nx + n * (ny + n * nz)]) { sum += 1 }
+                }
+            }
+        }
+    }
+    sum.to_f64()
+}
+
+/// What went wrong with one result, or an empty string.
+priv fn pln_fault(got: Result<Solid, Error>, volume: f64, area: f64, slack: f64) -> str {
+    match got {
+        .Err(e) => {
+            match e {
+                .Empty => { return if volume == 0.0 { "" } else { "empty, but the volume should be $volume" } }
+                .BadInput { message } => { return "refused as bad input: $message" }
+                .Stuck { message } => { return "refused: $message" }
+            }
+        }
+        .Ok(s) => {
+            if s.mesh().open_edges() != 0 { return "open edges: ${s.mesh().open_edges()}" }
+            if s.face.len() != s.tris.len() { return "face list is the wrong length" }
+            if !pln_spoiled(s).is_empty() { return pln_spoiled(s) }
+            let (v, a) = pln_volume_area(s)
+            if (v - volume).abs() > slack * (1.0 + volume) { return "volume $v, should be $volume" }
+            if (a - area).abs() > slack * (1.0 + area) { return "area $a, should be $area" }
+            ""
+        }
+    }
+}
+
+/// Checks that every triangle carries the name of a face it really lies on: one of the first solid's
+/// where it has one there, otherwise one of the second's. Works on unmoved lattice shapes.
+priv fn pln_misnamed(r: Solid, fa: Vec<bool>, fb: Vec<bool>, n: u64, op: Op) -> str {
+    if r.faces.len() != 12 { return "face table has ${r.faces.len()} entries" }
+    for t in 0..r.tris.len() {
+        let (a, b, c) = (r.verts[r.tris[t].a], r.verts[r.tris[t].b], r.verts[r.tris[t].c])
+        let normal = b.sub(a).cross(c.sub(a)).unit()
+        let way: u64 = if normal.x < -0.5 { 0 } else if normal.x > 0.5 { 1 } else if normal.y < -0.5 { 2 } else if normal.y > 0.5 { 3 } else if normal.z < 0.0 { 4 } else { 5 }
+        // A point just off the middle of one unit square inside the triangle, on either side.
+        let at = a.scale(0.61).add(b.scale(0.27)).add(c.scale(0.12))
+        let first = pln_has_face(fa, n, at, normal)
+        let second = pln_has_face(fb, n, at, if op == .Cut { normal.scale(-1.0) } else { normal })
+        let want = if first { way } else { 6 + if op == .Cut { way ^ 1 } else { way } }
+        if !first && !second { return "triangle $t lies on no face" }
+        if r.face[t] != want { return "triangle $t is on face ${r.face[t]}, should be $want" }
+    }
+    ""
+}
+
+/// True when a set of cells has a face at this point looking along `normal`.
+priv fn pln_has_face(full: Vec<bool>, n: u64, at: V3, normal: V3) -> bool { pln_filled(full, n, at.sub(normal.scale(0.1))) && !pln_filled(full, n, at.add(normal.scale(0.1))) }
+
+priv fn pln_filled(full: Vec<bool>, n: u64, at: V3) -> bool {
+    let top = n.to_f64()
+    if at.x < 0.0 || at.y < 0.0 || at.z < 0.0 || at.x >= top || at.y >= top || at.z >= top { return false }
+    full[at.x.to_u64() + n * (at.y.to_u64() + n * at.z.to_u64())]
+}
+
+/// How deep the surface of s passes through itself, in mm: zero for a sound mesh. Checks every edge
+/// against every triangle, so only for small meshes.
+priv fn pln_self_cross(s: Solid) -> f64 {
+    let lo = s.verts[0]
+    let hi = lo
+    for v in s.verts {
+        lo = pln_low(lo, v)
+        hi = pln_high(hi, v)
+    }
+    let f = pln_frame(lo, hi)
+    let g: Vec<V3> = []
+    for v in s.verts { g.push(pln_to_grid(f, v)) }
+    let worst: f64 = 0.0
+    for t in s.tris {
+        for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            if e.0 > e.1 { continue }
+            let a = g[e.0]
+            let b = g[e.1]
+            let elo = pln_low(a, b)
+            let ehi = pln_high(a, b)
+            for u in s.tris {
+                let p = g[u.a]
+                let q = g[u.b]
+                let r = g[u.c]
+                if pln_apart(elo, ehi, pln_low(p, pln_low(q, r)), pln_high(p, pln_high(q, r))) { continue }
+                if pln_pierce(a, b, p, q, r, 1.0).way == 0 { continue }
+                // A triangle without area faces nowhere in particular. It came with the input.
+                if pln_height(p, q, r) < 4.0 { continue }
+                // How far one would have to move to undo the crossing. Heights come from exact volumes: a
+                // sliver's normal is too rough to measure with.
+                let double = q.sub(p).cross(r.sub(p)).length()
+                let da = pln_six(p, q, r, a) / double
+                let db = pln_six(p, q, r, b) / double
+                let depth = da.abs().min(db.abs())
+                if depth == 0.0 { continue }
+                // Or slip past one side: the distance between that line and the edge.
+                for side in [(p, q), (q, r), (r, p)] {
+                    let across = side.1.sub(side.0).cross(b.sub(a)).length()
+                    if across > 0.0 { depth = depth.min(pln_six(side.0, side.1, a, b).abs() / across) }
+                }
+                worst = worst.max(depth / f.scale)
+            }
+        }
+    }
+    worst
+}
+
+/// The winding number of a point in a solid, by a separate count over all its triangles.
+priv fn pln_inside(s: Solid, at: V3, f: PlnFrame) -> i64 {
+    let p = pln_to_grid(f, at)
+    let w: i64 = 0
+    for t in s.tris { w += pln_ray(p, pln_to_grid(f, s.verts[t.a]), pln_to_grid(f, s.verts[t.b]), pln_to_grid(f, s.verts[t.c]), 1.0) }
+    w
+}
+
+/// Triangles that no sound mesh has, whatever numbers their vertices go by: two on the same three
+/// points, or one whose points are in a line.
+priv fn pln_spoiled(s: Solid) -> str {
+    let order: Vec<u64> = []
+    for v in 0..s.verts.len() { order.push(v) }
+    order.sort_unstable_by { i, j =>
+        let (a, b) = (s.verts[i], s.verts[j])
+        if a.x < b.x { .Less } else if a.x > b.x { .Greater } else if a.y < b.y { .Less } else if a.y > b.y { .Greater } else if a.z < b.z { .Less } else if a.z > b.z { .Greater } else { i.cmp(j) }
+    }
+    // Vertices in the same place get the same number.
+    let place = Vec.filled<u64>(s.verts.len(), 0)
+    for i in 1..order.len() {
+        let gap = s.verts[order[i]].sub(s.verts[order[i - 1]])
+        place[order[i]] = place[order[i - 1]] + if gap.x == 0.0 && gap.y == 0.0 && gap.z == 0.0 { 0 } else { 1 }
+    }
+    let trios: Vec<(u64, u64, u64)> = []
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        let (a, b, c) = (s.verts[t.a], s.verts[t.b], s.verts[t.c])
+        if b.sub(a).cross(c.sub(a)).length() == 0.0 { return "triangle $i has no height" }
+        let (p, q, r) = (place[t.a], place[t.b], place[t.c])
+        let lo = least(p, least(q, r))
+        let hi = most(p, most(q, r))
+        trios.push((lo, p + q + r - lo - hi, hi))
+    }
+    trios.sort_unstable_by { x, y => if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 != y.1 { x.1.cmp(y.1) } else { x.2.cmp(y.2) } }
+    for i in 1..trios.len() {
+        if trios[i].0 == trios[i - 1].0 && trios[i].1 == trios[i - 1].1 && trios[i].2 == trios[i - 1].2 { return "two triangles are in the same place" }
+    }
+    ""
+}
+
+/// How thin the thinnest gap or skin is, in mm, if there is one under `limit`. Looks straight ahead
+/// and straight back from the middle of every triangle that is at least `wide` mm from there to its
+/// sides.
+priv fn pln_thinnest(s: Solid, limit: f64, wide: f64) -> f64 {
+    let normals: Vec<V3> = []
+    for t in s.tris { normals.push(pln_fine_cross(s.verts[t.b].sub(s.verts[t.a]), s.verts[t.c].sub(s.verts[t.a]))) }
+    let best = std.f64.INFINITY
+    for i in 0..s.tris.len() {
+        let t = s.tris[i]
+        let (a, b, c) = (s.verts[t.a], s.verts[t.b], s.verts[t.c])
+        let (la, lb, lc) = (c.sub(b).length(), a.sub(c).length(), b.sub(a).length())
+        let round = la + lb + lc
+        if normals[i].length() <= wide * round { continue }
+        let n = normals[i].unit()
+        let at = a.scale(la).add(b.scale(lb)).add(c.scale(lc)).scale(1.0 / round)
+        let room = v3(limit, limit, limit)
+        let (lo, hi) = (at.sub(room), at.add(room))
+        for j in 0..s.tris.len() {
+            let u = s.tris[j]
+            let (p, q, r) = (s.verts[u.a], s.verts[u.b], s.verts[u.c])
+            if pln_apart(lo, hi, pln_low(p, pln_low(q, r)), pln_high(p, pln_high(q, r))) || normals[j].length() == 0.0 { continue }
+            let m = normals[j].unit()
+            if n.dot(m) > -0.5 { continue }
+            let far = p.sub(at).dot(m) / n.dot(m)
+            if far.abs() > limit { continue }
+            let spot = at.add(n.scale(far))
+            let over = true
+            for side in [(p, q), (q, r), (r, p)] {
+                if m.cross(side.1.sub(side.0)).dot(spot.sub(side.0)) < 0.0 { over = false }
+            }
+            if over { best = best.min(far.abs()) }
+        }
+    }
+    best
+}
+
+priv fn pln_measure(r: Result<Solid, Error>) -> (f64, f64, str) {
+    match r {
+        .Ok(s) => {
+            let (v, a) = pln_volume_area(s)
+            (v, a, if s.mesh().open_edges() != 0 { "open edges" } else { pln_spoiled(s) })
+        }
+        .Err(e) => {
+            match e {
+                .Empty => (0.0, 0.0, "")
+                .BadInput { message } => (0.0, 0.0, "refused as bad input: $message")
+                .Stuck { message } => (0.0, 0.0, "refused: $message")
+            }
+        }
+    }
+}
+
+/// How much of the two surfaces lies flush: facing the same way, and facing each other. Found by
+/// clipping triangles against each other, with no help from the boolean.
+priv fn pln_flush(a: Solid, b: Solid) -> (f64, f64) {
+    let same: f64 = 0.0
+    let opposite: f64 = 0.0
+    for t in a.tris {
+        let (p, q, r) = (a.verts[t.a], a.verts[t.b], a.verts[t.c])
+        let n = q.sub(p).cross(r.sub(p))
+        if n.length() < 1e-9 { continue }
+        n = n.unit()
+        let lo = pln_low(p, pln_low(q, r)).sub(v3(1e-6, 1e-6, 1e-6))
+        let hi = pln_high(p, pln_high(q, r)).add(v3(1e-6, 1e-6, 1e-6))
+        for u in b.tris {
+            let shape: Vec<V3> = [b.verts[u.a], b.verts[u.b], b.verts[u.c]]
+            if pln_apart(lo, hi, pln_low(shape[0], pln_low(shape[1], shape[2])), pln_high(shape[0], pln_high(shape[1], shape[2]))) { continue }
+            let m = shape[1].sub(shape[0]).cross(shape[2].sub(shape[0])).unit()
+            if n.dot(m).abs() < 0.999999 { continue }
+            if shape[0].sub(p).dot(n).abs() > 1e-7 || shape[1].sub(p).dot(n).abs() > 1e-7 || shape[2].sub(p).dot(n).abs() > 1e-7 { continue }
+            for side in [(p, q), (q, r), (r, p)] {
+                let inward = n.cross(side.1.sub(side.0)).unit()
+                let next: Vec<V3> = []
+                for i in 0..shape.len() {
+                    let v = shape[i]
+                    let w = shape[(i + 1) % shape.len()]
+                    let dv = inward.dot(v.sub(side.0))
+                    let dw = inward.dot(w.sub(side.0))
+                    if dv >= 0.0 { next.push(v) }
+                    if (dv > 0.0 && dw < 0.0) || (dv < 0.0 && dw > 0.0) { next.push(v.add(w.sub(v).scale(dv / (dv - dw)))) }
+                }
+                shape = move next
+                if shape.is_empty() { break }
+            }
+            let area = ORIGIN
+            for i in 0..shape.len() { area = area.add(shape[i].cross(shape[(i + 1) % shape.len()])) }
+            if n.dot(m) > 0.0 { same += area.length() / 2.0 } else { opposite += area.length() / 2.0 }
+        }
+    }
+    (same, opposite)
+}
+
+/// How well two solids fit where they meet: exactly; a hair apart; or, on top of that, with every
+/// coordinate of every vertex out of place by up to `by` mm, so that even one face may fold over.
+@derive(Copy)
+enum PlnFit { Flush, Near, Bent { by: f64 } }
+
+/// Everything that can be said about the four results of one pair of solids. The better they fit, the
+/// more can be said: for an exact fit the areas must balance too.
+/// `worst` rises to the deepest place where a result passes through itself, in grid steps.
+priv fn pln_cross_check(a: Solid, b: Solid, fit: PlnFit, mut s: u64, mut worst: f64) -> str {
+    let (va, aa) = pln_volume_area(a)
+    let (vb, ab) = pln_volume_area(b)
+    let join = try combine(a, b, .Join)
+    let common = try combine(a, b, .Common)
+    let ab_cut = try combine(a, b, .Cut)
+    let ba_cut = try combine(b, a, .Cut)
+    let (vj, aj, ej) = pln_measure(join)
+    let (vc, ac, ec) = pln_measure(common)
+    let (v1, a1, e1) = pln_measure(ab_cut)
+    let (v2, a2, e2) = pln_measure(ba_cut)
+    if !ej.is_empty() { return "join $ej" }
+    if !ec.is_empty() { return "common $ec" }
+    if !e1.is_empty() { return "cut $e1" }
+    if !e2.is_empty() { return "reverse cut $e2" }
+    let room = 1e-8 * (va + vb)
+    // Faces closer together than the nudge count as touching, so a gap that thin may be filled.
+    if !(fit is .Flush) { room += PLN_NUDGE * pln_step_of(a, b) * (aa + ab) }
+    if (va + vb - vj - vc).abs() > room { return "join $vj and common $vc do not add up to $va and $vb" }
+    if (va - vc - v1).abs() > room { return "cut $v1 should be $va - $vc" }
+    if (vb - vc - v2).abs() > room { return "reverse cut $v2 should be $vb - $vc" }
+    let wide = 1e-7 * (aa + ab)
+    for area in [aj, ac, a1, a2] {
+        if area > aa + ab + wide { return "a result has too much surface: $area from $aa and $ab" }
+    }
+    // Where bent faces nearly touch, join and common each settle a thin band their own way.
+    if !(fit is .Bent { .. }) && aj + ac > aa + ab + wide { return "join and common have too much surface: $aj and $ac from $aa and $ab" }
+    if fit is .Flush {
+        let (same, opposite) = pln_flush(a, b)
+        if (aj + ac + 2.0 * opposite - aa - ab).abs() > wide { return "join $aj and common $ac should have the surface of $aa and $ab less twice $opposite" }
+        if (a1 + a2 + 2.0 * same - aa - ab).abs() > wide { return "cuts $a1 and $a2 should have the surface of $aa and $ab less twice $same" }
+    }
+    // Sample points against all four at once.
+    let lo = pln_low(a.verts[0], b.verts[0])
+    let hi = lo
+    for v in a.verts {
+        lo = pln_low(lo, v)
+        hi = pln_high(hi, v)
+    }
+    for v in b.verts {
+        lo = pln_low(lo, v)
+        hi = pln_high(hi, v)
+    }
+    let f = pln_frame(lo, hi)
+    for _ in 0..12 {
+        let u = pln_spot(mut s, 1_000_000).add(v3(1_000_000.0, 1_000_000.0, 1_000_000.0)).scale(0.0000005)
+        let at = v3(lo.x + (hi.x - lo.x) * u.x, lo.y + (hi.y - lo.y) * u.y, lo.z + (hi.z - lo.z) * u.z)
+        let in_a = pln_inside(a, at, f)
+        let in_b = pln_inside(b, at, f)
+        for k in 0..4 {
+            let (ia, ib) = (in_a == 1, in_b == 1)
+            let want: i64 = if (k == 0 && (ia || ib)) || (k == 1 && ia && ib) || (k == 2 && ia && !ib) || (k == 3 && ib && !ia) { 1 } else { 0 }
+            let got = match if k == 0 { join } else if k == 1 { common } else if k == 2 { ab_cut } else { ba_cut } {
+                .Ok(r) => pln_inside(r, at, f)
+                .Err(_) => 0
+            }
+            if got != want { return "point ${at.x} ${at.y} ${at.z} is covered $got times in result $k, should be $want" }
+        }
+    }
+    // The nudge can carry a sharp edge PLN_MARGIN steps past one it nearly touches. Folds that the
+    // solids came with may remain: two layers, each out of place by at most the long diagonal.
+    let allowed = match fit {
+        .Flush => 4.0
+        .Near => PLN_MARGIN
+        .Bent { by } => PLN_MARGIN + 2.0 * 1.7321 * by / pln_step_of(a, b)
+    }
+    for k in 0..4 {
+        match if k == 0 { join } else if k == 1 { common } else if k == 2 { ab_cut } else { ba_cut } {
+            .Ok(r) => {
+                if r.tris.len() < 1200 {
+                    let deep = pln_self_cross(r) / pln_step_of(a, b)
+                    worst = worst.max(deep)
+                    if deep > allowed { return "result $k passes through itself by $deep steps" }
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    ""
+}
+
+/// How far a result is from the exact answer, in units of its own size: volume error over surface, in
+/// grid steps of a scene `span` wide. Fills `fault` when something is wrong.
+priv fn pln_thin_fault(got: Result<Solid, Error>, full: Vec<bool>, n: u64, cell: V3, step: f64, mut worst: f64) -> str {
+    let volume = cell.x * cell.y * cell.z
+    let cells: f64 = 0.0
+    let area: f64 = 0.0
+    for i in 0..full.len() {
+        if !full[i] { continue }
+        cells += 1.0
+        for d in 0..6 {
+            let (x, y, z) = pln_cube_step(i % n, i / n % n, i / n / n, d)
+            if x < n && y < n && z < n && full[x + n * (y + n * z)] { continue }
+            area += if x != i % n { cell.y * cell.z } else if y != i / n % n { cell.x * cell.z } else { cell.x * cell.y }
+        }
+    }
+    volume *= cells
+    match got {
+        .Err(e) => {
+            match e {
+                .Empty => { return if cells == 0.0 { "" } else { "empty, but the volume should be $volume" } }
+                .BadInput { message } => { return "refused as bad input: $message" }
+                .Stuck { message } => { return "refused: $message" }
+            }
+        }
+        .Ok(s) => {
+            if s.mesh().open_edges() != 0 { return "open edges: ${s.mesh().open_edges()}" }
+            if !pln_spoiled(s).is_empty() { return pln_spoiled(s) }
+            if cells == 0.0 { return "should be empty" }
+            let (v, a) = pln_volume_area(s)
+            let off = (v - volume).abs() / area / step
+            worst = worst.max(off)
+            if off > 2.0 { return "volume $v, should be $volume: the surface is $off steps off, ${s.tris.len()} triangles" }
+            // Moving a strip by a step or two may change its area by that much along its length.
+            if (a - area).abs() > 1e-9 * area + 100.0 * step * n.to_f64() * cell.x.max(cell.y).max(cell.z) * s.tris.len().to_f64() { return "area $a, should be $area, ${s.tris.len()} triangles" }
+        }
+    }
+    ""
+}
+
+/// The grid step the boolean will use for these two.
+priv fn pln_step_of(a: Solid, b: Solid) -> f64 {
+    let lo = a.verts[0]
+    let hi = lo
+    for v in a.verts {
+        lo = pln_low(lo, v)
+        hi = pln_high(hi, v)
+    }
+    for v in b.verts {
+        lo = pln_low(lo, v)
+        hi = pln_high(hi, v)
+    }
+    1.0 / pln_frame(lo, hi).scale
+}
+
+test "the checks notice a surface that passes through itself" {
+    // Two boxes a quarter into each other, listed as one mesh without being joined.
+    let m = pln_side_by_side(pln_block(ORIGIN, v3(4.0, 4.0, 4.0)), pln_block(v3(3.0, 1.0, 1.0), v3(7.0, 3.0, 3.0)))
+    let deep = pln_self_cross(Solid.of(move m, "both"))
+    assert (deep - 1.0).abs() < 1e-9
+    let apart = pln_side_by_side(pln_block(ORIGIN, v3(4.0, 4.0, 4.0)), pln_block(v3(4.0, 1.0, 1.0), v3(7.0, 3.0, 3.0)))
+    assert pln_self_cross(Solid.of(move apart, "both")) == 0.0
+}

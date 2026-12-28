@@ -1,0 +1,406 @@
+/// Path-traced review images: aged brass, frosted glass and a lit bulb.
+namespace bw.solid
+
+/// Level camera with a shifted lens, like product photography: verticals stay vertical.
+/// `yaw` turns the camera to the left of the front view, in degrees.
+@derive(Copy)
+pub struct Camera {
+    pub yaw: f64
+    pub dist: f64
+    pub height: f64
+    pub focal: f64
+    pub cx: f64
+    pub cy: f64
+}
+
+pub struct Rig { pub eye: V3, pub right: V3, pub ahead: V3, pub cam: Camera }
+
+/// Yaw 0 looks straight at the wall from in front, so +x is on the left of the picture.
+pub fn Camera.rig(c: Camera, focus: V3) -> Rig {
+    let (s, k) = (c.yaw * std.f64.PI / 180.0).sin_cos()
+    let right = v3(0.0 - k, 0.0 - s, 0.0)
+    let ahead = v3(s, 0.0 - k, 0.0)
+    let eye = v3(focus.x - ahead.x * c.dist, focus.y - ahead.y * c.dist, c.height)
+    Rig { eye, right, ahead, cam: c }
+}
+
+pub fn Rig.project(r: Rig, p: V3) -> (f64, f64) {
+    let d = p.sub(r.eye)
+    let depth = d.dot(r.ahead).max(1.0)
+    (r.cam.cx + r.cam.focal * d.dot(r.right) / depth, r.cam.cy - r.cam.focal * d.z / depth)
+}
+
+pub struct Face {
+    pub p: V3
+    pub e1: V3
+    pub e2: V3
+    pub n0: V3
+    pub n1: V3
+    pub n2: V3
+    pub flat: V3
+    pub material: u64
+}
+
+pub struct Node { pub lo: V3, pub hi: V3, pub skip: u64, pub first: u64, pub count: u64 }
+
+pub struct Scene { pub faces: Vec<Face>, pub nodes: Vec<Node> }
+
+/// Materials are brass, satin (brass rubbed bright), glass (frosted), white (matt) and lamp (lit).
+pub fn Scene.of(model: Model) -> Scene fails { Error } {
+    let loose: Vec<Face> = []
+    for part in model.parts {
+        let material: u64 = match part.material {
+            "brass" => 0
+            "glass" => 1
+            "lamp" => 2
+            "satin" => 3
+            "white" => 4
+            _ => fail .BadInput { message: "${part.name}: no material is called '${part.material}': use brass, satin, glass, white or lamp" }
+        }
+        let m = part.mesh
+        let around: Vec<Vec<u64>> = Vec.with_capacity(m.verts.len())
+        for _ in 0..m.verts.len() { around.push([]) }
+        let areas: Vec<V3> = []
+        for i in 0..m.tris.len() {
+            let t = m.tris[i]
+            areas.push(m.verts[t.b].sub(m.verts[t.a]).cross(m.verts[t.c].sub(m.verts[t.a])))
+            around[t.a].push(i)
+            around[t.b].push(i)
+            around[t.c].push(i)
+        }
+        for i in 0..m.tris.len() {
+            let t = m.tris[i]
+            let p = m.verts[t.a]
+            let flat = areas[i].unit()
+            if areas[i].length() < 1e-9 { continue }
+            loose.push(Face {
+                p, e1: m.verts[t.b].sub(p), e2: m.verts[t.c].sub(p)
+                n0: soft_normal(areas, around[t.a], flat)
+                n1: soft_normal(areas, around[t.b], flat)
+                n2: soft_normal(areas, around[t.c], flat)
+                flat, material
+            })
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..loose.len() { order.push(i) }
+    let nodes: Vec<Node> = []
+    split(mut nodes, mut order, loose, 0, loose.len())
+    let faces: Vec<Face> = Vec.with_capacity(loose.len())
+    for i in order { faces.push(loose[i].clone()) }
+    Scene { faces, nodes }
+}
+
+/// Smooths over neighbours within about 32 degrees, so real edges stay crisp.
+fn soft_normal(areas: Vec<V3>, near: Vec<u64>, flat: V3) -> V3 {
+    let sum = ORIGIN
+    for i in near {
+        if areas[i].unit().dot(flat) > 0.85 { sum = sum.add(areas[i]) }
+    }
+    let n = sum.unit()
+    if n.dot(flat) > 0.5 { n } else { flat }
+}
+
+fn axis_of(v: V3, axis: u64) -> f64 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+fn middle(f: Face, axis: u64) -> f64 { axis_of(f.p, axis) + (axis_of(f.e1, axis) + axis_of(f.e2, axis)) / 3.0 }
+
+/// Depth-first box tree. A ray that misses a node jumps to `skip`.
+fn split(mut nodes: Vec<Node>, mut order: Vec<u64>, faces: Vec<Face>, from: u64, to: u64) {
+    let lo = v3(1e30, 1e30, 1e30)
+    let hi = v3(-1e30, -1e30, -1e30)
+    for i in from..to {
+        let f = faces[order[i]]
+        for v in [f.p, f.p.add(f.e1), f.p.add(f.e2)] {
+            lo = v3(lo.x.min(v.x), lo.y.min(v.y), lo.z.min(v.z))
+            hi = v3(hi.x.max(v.x), hi.y.max(v.y), hi.z.max(v.z))
+        }
+    }
+    let me = nodes.len()
+    let leaf = to - from <= 4
+    nodes.push(Node { lo, hi, skip: 0, first: from, count: if leaf { to - from } else { 0 } })
+    if !leaf {
+        let size = hi.sub(lo)
+        let axis: u64 = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 }
+        let mean: f64 = 0.0
+        for i in from..to { mean += middle(faces[order[i]], axis) }
+        mean = mean / (to - from).to_f64()
+        let cut = from
+        for i in from..to {
+            let id = order[i]
+            if middle(faces[id], axis) < mean {
+                order[i] = order[cut]
+                order[cut] = id
+                cut += 1
+            }
+        }
+        if cut == from || cut == to { cut = (from + to) / 2 }
+        split(mut nodes, mut order, faces, from, cut)
+        split(mut nodes, mut order, faces, cut, to)
+    }
+    nodes[me].skip = nodes.len()
+}
+
+@derive(Copy)
+pub struct Hit { pub t: f64, pub face: u64, pub u: f64, pub v: f64 }
+
+pub fn Scene.cast(s: Scene, o: V3, d: V3) -> Hit {
+    let best = Hit { t: 1e30, face: 0, u: 0.0, v: 0.0 }
+    let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z)
+    let i: u64 = 0
+    let total = s.nodes.len()
+    while i < total {
+        let n = s.nodes[i]
+        let ax = (n.lo.x - o.x) * inv.x
+        let bx = (n.hi.x - o.x) * inv.x
+        let ay = (n.lo.y - o.y) * inv.y
+        let by = (n.hi.y - o.y) * inv.y
+        let az = (n.lo.z - o.z) * inv.z
+        let bz = (n.hi.z - o.z) * inv.z
+        let near = ax.min(bx).max(ay.min(by)).max(az.min(bz)).max(0.0)
+        let far = ax.max(bx).min(ay.max(by)).min(az.max(bz)).min(best.t)
+        if near > far {
+            i = n.skip
+            continue
+        }
+        for k in n.first..(n.first + n.count) {
+            let f = s.faces[k]
+            let p = d.cross(f.e2)
+            let det = f.e1.dot(p)
+            if det.abs() > 1e-14 {
+                let q = o.sub(f.p)
+                let u = q.dot(p) / det
+                let r = q.cross(f.e1)
+                let v = d.dot(r) / det
+                let t = f.e2.dot(r) / det
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 1e-5 && t < best.t { best = Hit { t, face: k, u, v } }
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+@derive(Copy)
+pub struct Rng { pub state: u64 }
+
+@overflow(wrap)
+pub fn Rng.bits(mut r: Rng) -> u64 {
+    r.state += 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+pub fn Rng.unit(mut r: Rng) -> f64 { (r.bits() >> 11).to_f64() / 9007199254740992.0 }
+
+/// Uniform point on a sphere, used to blur directions.
+fn Rng.ball(mut r: Rng) -> V3 {
+    let z = 2.0 * r.unit() - 1.0
+    let (s, c) = (std.f64.TAU * r.unit()).sin_cos()
+    let k = (1.0 - z * z).max(0.0).sqrt()
+    v3(k * c, k * s, z)
+}
+
+fn step(lo: f64, hi: f64, x: f64) -> f64 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Smooth value noise in 0..1, for patina.
+fn noise(p: V3) -> f64 {
+    let fx = p.x.floor()
+    let fy = p.y.floor()
+    let fz = p.z.floor()
+    let tx = step(0.0, 1.0, p.x - fx)
+    let ty = step(0.0, 1.0, p.y - fy)
+    let tz = step(0.0, 1.0, p.z - fz)
+    let sum: f64 = 0.0
+    for c in 0..8 {
+        let ox = (c & 1).to_f64()
+        let oy = ((c >> 1) & 1).to_f64()
+        let oz = ((c >> 2) & 1).to_f64()
+        let w = (if c & 1 == 1 { tx } else { 1.0 - tx }) * (if (c >> 1) & 1 == 1 { ty } else { 1.0 - ty }) * (if (c >> 2) & 1 == 1 { tz } else { 1.0 - tz })
+        let h = Rng { state: cell(fx + ox, fy + oy, fz + oz) }
+        sum += w * h.unit()
+    }
+    sum
+}
+
+@overflow(wrap)
+fn cell(x: f64, y: f64, z: f64) -> u64 {
+    x.to_i64().to_u64() * 73856093 ^ y.to_i64().to_u64() * 19349663 ^ z.to_i64().to_u64() * 83492791
+}
+
+pub const BACKDROP: f64 = 0.913
+
+/// Studio seen in reflections: two tall softboxes, a pale ceiling and floor, dark gaps between them.
+fn studio(d: V3, rig: Rig) -> V3 {
+    let across = d.dot(rig.right)
+    let front = step(-0.2, 0.3, 0.0 - d.dot(rig.ahead))
+    let left = step(0.22, 0.42, 0.0 - across) * (1.0 - step(0.80, 0.94, 0.0 - across))
+    let right = step(0.26, 0.48, across) * (1.0 - step(0.78, 0.92, across))
+    let below = 1.0 - 0.75 * step(0.12, 0.35, 0.0 - d.z) * (1.0 - step(0.72, 0.95, 0.0 - d.z))
+    let level = (0.50 + 1.25 * left * front + 1.10 * right * front) * below + 0.45 * step(0.45, 0.95, d.z) + 0.55 * step(0.75, 0.97, 0.0 - d.z) + 0.10 * (1.0 - front)
+    v3(level * 1.03, level, level * 0.93)
+}
+
+/// Layered noise on tilted grids, so the patina has no visible lattice.
+fn patina(p: V3) -> f64 {
+    let q = v3(0.80 * p.x + 0.60 * p.z, 0.64 * p.y - 0.48 * p.x + 0.60 * p.z, 0.77 * p.z - 0.36 * p.x - 0.53 * p.y)
+    let warp = noise(q.scale(0.05).add(v3(9.0, 4.0, 1.0))) * 14.0
+    let w = q.add(v3(warp, 0.0 - warp, warp * 0.5))
+    0.50 * noise(w.scale(0.040)) + 0.28 * noise(w.scale(0.093).add(v3(31.0, 7.0, 5.0))) + 0.14 * noise(w.scale(0.24)) + 0.08 * noise(w.scale(0.9))
+}
+
+pub fn Scene.trace(s: Scene, rig: Rig, start: V3, dir: V3, mut rng: Rng) -> V3 {
+    let o = start
+    let d = dir
+    let tint = v3(1.0, 1.0, 1.0)
+    let mirrored = false
+    for bounce in 0..14 {
+        let hit = s.cast(o, d)
+        if hit.t > 1e29 {
+            let sky = if mirrored { studio(d, rig) } else { v3(BACKDROP, BACKDROP, BACKDROP) }
+            return tint.times(sky)
+        }
+        let f = s.faces[hit.face]
+        let n = f.n0.scale(1.0 - hit.u - hit.v).add(f.n1.scale(hit.u)).add(f.n2.scale(hit.v)).unit()
+        let flat = f.flat
+        if flat.dot(d) > 0.0 {
+            n = n.scale(-1.0)
+            flat = flat.scale(-1.0)
+        }
+        if n.dot(d) > -0.02 { n = flat }
+        let p = o.add(d.scale(hit.t))
+        let facing = (0.0 - n.dot(d)).clamp(0.0, 1.0)
+        let graze = (1.0 - facing) * (1.0 - facing)
+        graze = graze * graze * (1.0 - facing)
+        if f.material == 2 { return tint.times(v3(3.8, 3.0, 2.0)) }
+        if f.material == 4 {
+            // Matt white: light leaves in every direction alike.
+            tint = tint.times(v3(0.86, 0.85, 0.83))
+            d = n.add(rng.ball()).unit()
+            if d.dot(flat) <= 0.0 { d = flat }
+            mirrored = true
+            o = p.add(flat.scale(1e-4))
+        } else if f.material == 0 || f.material == 3 {
+            // Aged brass: golden areas drifting into brown patina, rougher where it is older.
+            let satin = f.material == 3
+            let age = step(0.30, 0.70, patina(p))
+            let metal = v3(0.50, 0.40, 0.29).scale(1.0 - age).add(v3(0.96, 0.80, 0.54).scale(age))
+            if !satin { metal = metal.scale(0.80) }
+            if bounce < 6 {
+                // Grime settles where another surface is close: grooves, steps and inside corners.
+                let near = s.cast(p.add(flat.scale(1e-4)), flat.add(rng.ball().scale(0.98)).unit())
+                if near.t < 14.0 { metal = metal.scale(0.12 + 0.055 * near.t) }
+                // Outside edges are rubbed bright. Step sideways, look down: no surface there means an edge.
+                if satin && bounce == 0 {
+                    let aside = flat.cross(rng.ball()).unit().scale(1.3)
+                    let under = s.cast(p.add(aside).add(flat.scale(0.4)), flat.scale(-1.0))
+                    if under.t > 0.75 { metal = v3(1.25, 1.06, 0.72) }
+                }
+            }
+            metal = metal.add(v3(0.9, 0.86, 0.78).sub(metal).scale(graze * 0.4))
+            tint = tint.times(metal)
+            let rough = if satin { 0.13 } else { 0.05 } + 0.10 * (1.0 - age)
+            let next = if rng.unit() < (if satin { 0.32 } else { 0.08 }) { n.add(rng.ball()) } else { d.add(n.scale(2.0 * facing)).add(rng.ball().scale(rough)) }
+            if next.dot(flat) <= 0.0 { next = n.add(rng.ball().scale(0.95)) }
+            d = next.unit()
+            mirrored = true
+            o = p.add(flat.scale(1e-4))
+        } else {
+            let gloss = 0.035 + 0.75 * graze
+            let pick = rng.unit()
+            if pick < gloss {
+                d = d.add(n.scale(2.0 * facing)).add(rng.ball().scale(0.03)).unit()
+                if d.dot(flat) <= 0.0 { d = flat }
+                mirrored = true
+                o = p.add(flat.scale(1e-4))
+            } else if pick < gloss + 0.07 {
+                // Frosting: scatter to either side.
+                tint = tint.times(v3(0.95, 0.93, 0.90))
+                let out = if rng.unit() < 0.5 { flat } else { flat.scale(-1.0) }
+                d = out.add(rng.ball().scale(0.98)).unit()
+                mirrored = false
+                o = p.add(out.scale(1e-4))
+            } else {
+                let deep = (1.0 / facing.max(0.12)).min(6.0)
+                tint = tint.times(v3(1.0 - 0.003 * deep, 1.0 - 0.006 * deep, 1.0 - 0.010 * deep))
+                let next = d.add(rng.ball().scale(0.13)).unit()
+                if next.dot(flat) >= -0.02 { next = d }
+                d = next
+                o = p.sub(flat.scale(1e-4))
+            }
+        }
+        let most = tint.x.max(tint.y).max(tint.z)
+        if most < 0.02 { return ORIGIN }
+    }
+    ORIGIN
+}
+
+pub struct Image { pub width: u64, pub height: u64, pub rgb: Vec<u8> }
+
+fn tone(x: f64) -> u8 {
+    // Leave everything up to the backdrop alone, then roll highlights off softly to white.
+    let y = if x <= BACKDROP { x } else { BACKDROP + (1.0 - BACKDROP) * (1.0 - 1.0 / (1.0 + (x - BACKDROP) * 6.0)) }
+    let s = if y <= 0.0031308 { 12.92 * y } else { 1.055 * y.pow(1.0 / 2.4) - 0.055 }
+    (s * 255.0 + 0.5).to_u8()
+}
+
+pub fn Scene.render(s: Scene, rig: Rig, width: u64, height: u64, samples: u64) -> Image needs { std.tasks.Tasks } {
+    let rows: Vec<u64> = []
+    for y in 0..height { rows.push(y) }
+    let grid = most(samples.to_f64().sqrt().round().to_u64(), 1)
+    let done = std.tasks.par_map_dynamic(rows, 2, { y =>
+        let line: Vec<u8> = Vec.with_capacity(3 * width)
+        let rng = Rng { state: (y + 1).wrapping_mul(0x5851_f42d_4c95_7f2d) }
+        for x in 0..width {
+            let sum = ORIGIN
+            for k in 0..(grid * grid) {
+                let jx = ((k % grid).to_f64() + rng.unit()) / grid.to_f64()
+                let jy = ((k / grid).to_f64() + rng.unit()) / grid.to_f64()
+                let u = (x.to_f64() + jx - rig.cam.cx) / rig.cam.focal
+                let v = (rig.cam.cy - y.to_f64() - jy) / rig.cam.focal
+                let d = rig.ahead.add(rig.right.scale(u)).add(v3(0.0, 0.0, v)).unit()
+                let c = s.trace(rig, rig.eye, d, mut rng)
+                sum = sum.add(v3(c.x.min(4.0), c.y.min(4.0), c.z.min(4.0)))
+            }
+            let c = sum.scale(1.0 / (grid * grid).to_f64())
+            line.push(tone(c.x))
+            line.push(tone(c.y))
+            line.push(tone(c.z))
+        }
+        line
+    })
+    let rgb: Vec<u8> = Vec.with_capacity(3 * width * height)
+    for line in done { rgb.push_bytes(line) }
+    Image { width, height, rgb }
+}
+
+pub fn Image.png(im: Image) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity((3 * im.width + 1) * im.height)
+    for y in 0..im.height {
+        raw.push_byte(0)
+        raw.push_bytes(im.rgb.view_of()[(3 * im.width * y)..(3 * im.width * (y + 1))])
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(im.width.to_u32())
+    head.push_u32_be(im.height.to_u32())
+    head.push_bytes(b"\x08\x02\x00\x00\x00")
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw))
+    chunk(mut out, "IEND", b"")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    let body = std.bytes.Bytes.with_capacity(data.len() + 4)
+    body.push_str(kind)
+    body.push_bytes(data)
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(body)
+    out.push_u32_be(std.hash.crc32(body))
+}

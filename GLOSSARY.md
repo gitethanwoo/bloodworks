@@ -1,0 +1,44 @@
+# Bloodworks Canonical Glossary & Naming Contract
+
+**One concept, one word.** Check this file before introducing any new `pub` type or function.
+
+## Physical Units (Invariant Across Every Kernel)
+- **Length / Position / Clearance / Deflection:** millimeters (`mm`, `f64`)
+- **Area:** `mm²` (`mm2`)
+- **Volume:** `mm³` (`mm3`)
+- **Force:** Newtons (`N`, `n`)
+- **Moment / Torque:** `N·mm` (`n_mm`)
+- **Stress / Modulus:** Megapascals (`MPa` = `N/mm²`, `mpa`)
+- **Density:** `kg/m³` (`kg_m3`)
+- **Mass:** grams (`g`, `grams`)
+- **Angles:** radians (`rad`) in solvers; degrees (`deg`) explicitly suffixed in DFM options
+
+## Core Domain Nouns
+- `Solid` — Watertight semantic planar/analytic B-rep solid with companion triangulation
+- `bw.solid.Solid` — Closed triangle mesh in which every triangle names its true `Surface`; replaces `bw.geom.Solid` in new parts
+- `Surface` — Named plane, cylinder, cone, ball, ring or free form that triangles lie on
+- `Patch` — Smooth surface of cubic pieces that a free form follows
+- `Brep` — A solid as its true faces, edges and corners, without facets; made by `bw.step.trace`
+- `Curve` — Line, circle, ellipse or spline in which two faces of a `Brep` meet
+- `Clearance` — Whether two solids are `Apart`, `Touching` or `Overlapping`, and by how much
+- `Walls` — Every place where a solid is thinner than a limit
+- `Sketch` — Outline of lines and arcs to extrude, revolve or sweep
+- `Facets` — Whether the flats of a round lie inside it (`Under`) or outside (`Over`, for cutters)
+- `Face` — Oriented B-rep boundary face with a stable semantic `tag: str`
+- `Tri` — Oriented triangle indexing into `Solid.vertices`
+- `TriBvh` — Flat-array median-split BVH over a `Solid`'s triangles (`f64` exact distance queries)
+- `Material` — Engineering material properties (density, Young's modulus, Poisson's ratio, yield strength)
+- `ClearanceReport` — Signed minimum distance & penetration diagnostics between two solids
+- `PrintAudit` — 3D-print manifoldness, bed-seating, and overhang DFM report
+- `TopologyReport` — Euler-Poincaré (`χ = V - E + F`) and half-edge manifoldness verdict
+- `CantileverFemResult` — Multi-element Euler-Bernoulli FEM result cross-checked against Roark's beam theory
+
+## Closed Suffixes & Style Laws
+- **`Spec`** — Input geometry/design definition (`LBracketSpec`)
+- **`Options`** — Per-call defaulted configuration (`PrintAuditOptions`, `StepOptions`)
+- **`Params`** — Live CLI/agent-overridable typed parameter bundle (`BracketParams`)
+- **`Report` / `Result`** — Structured verification/analysis output
+- **`Error`** — Typed failure enum (`LinearError`, `IoFormatError`, `OracleError`)
+- **No sentinels:** Never use `0`, `-1.0`, or `0xFFFF_FFFF` for absent values; use `Option<T>`.
+- **Zero `pub` exports in `*_tests.blood`**; every test file ends in plural `*_tests.blood`.
+- **No `Copy` > 64 bytes:** Keep `@derive(Copy)` strictly ≤ 64 bytes.
