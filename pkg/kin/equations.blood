@@ -1,0 +1,166 @@
+/// Constraints as equations: a gap that must become zero, and how fast it changes with every unknown.
+///
+/// The solver works on plain numbers in units of the size of the figure or assembly, so that one tolerance fits all.
+namespace bw.kin
+
+/// Each row is one equation. `slopes` has `width` numbers for every row, and `owner` says which constraint wrote the row;
+/// a row without one is always true, such as "both ends of an arc are on its circle".
+priv struct Equations {
+    width: u64
+    gaps: Vec<f64>
+    slopes: Vec<f64>
+    owner: Vec<Option<u64>>
+}
+
+priv fn no_equations(width: u64) -> Equations { Equations { width, gaps: [], slopes: [], owner: [] } }
+
+/// Starts a new row. Its slopes are added next.
+priv fn open_row(mut e: Equations, owner: Option<u64>, gap: f64) {
+    e.gaps.push(gap)
+    e.owner.push(owner)
+    for _ in 0..e.width { e.slopes.push(0.0) }
+}
+
+/// Adds to the slope of the newest row.
+priv fn add_slope(mut e: Equations, unknown: u64, slope: f64) {
+    let at = (e.gaps.len() - 1) * e.width + unknown
+    e.slopes[at] += slope
+}
+
+priv fn row_of(e: Equations, row: u64) -> Vec<f64> { e.slopes.slice(row * e.width, (row + 1) * e.width) }
+
+/// What the solver needs to know about a figure or an assembly. `keep[i]` says whether constraint `i` counts.
+priv trait Linkage {
+    fn equations(s: Self, keep: [bool], x: [f64]) -> Equations;
+    /// False when a step is so large that something could jump to its mirror image.
+    fn allows(s: Self, from: [f64], to: [f64]) -> bool;
+    /// The ways to move everything together without changing the shape, for as far as nothing holds it.
+    fn drifts(s: Self, x: [f64]) -> Vec<Vec<f64>>;
+    /// The name of something that has shrunk to nothing.
+    fn vanished(s: Self, x: [f64]) -> Option<str>;
+}
+
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}
+
+priv fn norm(a: [f64]) -> f64 { dot(a, a).sqrt() }
+
+priv fn largest(a: [f64]) -> f64 {
+    let most: f64 = 0.0
+    for v in a { most = most.max(v.abs()) }
+    most
+}
+
+/// `a` + `b` * `by`.
+priv fn plus(a: [f64], b: [f64], by: f64) -> Vec<f64> { [a[i] + b[i] * by for i in 0..a.len()] }
+
+/// Rows whose length after taking away all earlier directions is below this count as dependent on them.
+priv const SAME_DIRECTION: f64 = 1e-6
+
+/// Unit vectors at right angles that span all `rows`. The longest remainder is taken first, which keeps the count
+/// of independent rows reliable, and remainders shorter than `limit` count as nothing.
+priv fn span(rows: Vec<Vec<f64>>, limit: f64) -> Vec<Vec<f64>> {
+    let left = rows.clone()
+    let out: Vec<Vec<f64>> = []
+    while !left.is_empty() {
+        let best: u64 = 0
+        let most: f64 = -1.0
+        for i in 0..left.len() {
+            let size = dot(left[i], left[i])
+            if size > most {
+                most = size
+                best = i
+            }
+        }
+        if most.sqrt() < limit { break }
+        // Taking the earlier directions away once more removes what rounding left of them.
+        let next = free_part(out, left.swap_remove(best) ?? [])
+        let size = norm(next)
+        if size < limit * 0.5 { continue }
+        let unit: Vec<f64> = [v / size for v in next]
+        for r in mut left {
+            let by = dot(r, unit)
+            if by != 0.0 {
+                for k in 0..r.len() { r[k] -= by * unit[k] }
+            }
+        }
+        out.push(unit)
+    }
+    out
+}
+
+/// The directions the equations hold. Rows are compared by direction only.
+priv fn row_span(e: Equations) -> Vec<Vec<f64>> {
+    let rows: Vec<Vec<f64>> = []
+    for i in 0..e.gaps.len() {
+        let row = row_of(e, i)
+        let size = norm(row)
+        if size > 1e-12 { rows.push([v / size for v in row]) }
+    }
+    span(rows, SAME_DIRECTION)
+}
+
+/// What is left of `v` after taking away its part along the unit vectors `held`.
+priv fn free_part(held: Vec<Vec<f64>>, move v: Vec<f64>) -> Vec<f64> {
+    for q in held { v = plus(v, q, 0.0 - dot(v, q)) }
+    v
+}
+
+/// Unit vectors at right angles for every direction that `held` leaves free.
+priv fn free_directions(held: Vec<Vec<f64>>, width: u64) -> Vec<Vec<f64>> {
+    let rest: Vec<Vec<f64>> = []
+    for i in 0..width {
+        let v = Vec.filled<f64>(width, 0.0)
+        v[i] = 1.0
+        rest.push(free_part(held, move v))
+    }
+    span(rest, 1e-9)
+}
+
+/// The step that brings all gaps closest to zero, held short by `damp`: (J'J + damp) step = -J' gaps. None when rounding
+/// leaves the matrix without a root, which a larger `damp` cures.
+priv fn damped_step(e: Equations, damp: f64) -> Option<Vec<f64>> {
+    let n = e.width
+    let a = Vec.filled<f64>(n * n, 0.0)
+    let b = Vec.filled<f64>(n, 0.0)
+    for r in 0..e.gaps.len() {
+        let used: Vec<u64> = []
+        for i in 0..n {
+            if e.slopes[r * n + i] != 0.0 { used.push(i) }
+        }
+        for i in used {
+            let s = e.slopes[r * n + i]
+            b[i] -= s * e.gaps[r]
+            for j in used {
+                if j <= i { a[i * n + j] += s * e.slopes[r * n + j] }
+            }
+        }
+    }
+    for i in 0..n { a[i * n + i] += damp }
+    // Cholesky, in place.
+    for i in 0..n {
+        for j in 0..=i {
+            let sum = a[i * n + j]
+            for k in 0..j { sum -= a[i * n + k] * a[j * n + k] }
+            if i == j {
+                if !(sum > 0.0) { return .None }
+                a[i * n + i] = sum.sqrt()
+            } else {
+                a[i * n + j] = sum / a[j * n + j]
+            }
+        }
+    }
+    for i in 0..n {
+        for k in 0..i { b[i] -= a[i * n + k] * b[k] }
+        b[i] /= a[i * n + i]
+    }
+    for back in 0..n {
+        let i = n - 1 - back
+        for k in (i + 1)..n { b[i] -= a[k * n + i] * b[k] }
+        b[i] /= a[i * n + i]
+    }
+    .Some(b)
+}

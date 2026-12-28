@@ -1,0 +1,153 @@
+/// Levenberg-Marquardt from the drawn shape, then on to the solution nearest to it.
+namespace bw.kin
+
+/// Where a descent ended. `gap` is the largest gap left. `Met`: all equations hold. `Stuck`: every way on makes the gaps larger, so
+/// near here the constraints contradict each other. `Tired`: it was still getting better, but slowly.
+@derive(Copy, Eq)
+priv enum Ending { Met, Stuck, Tired }
+
+priv struct Descent { x: Vec<f64>, gap: f64, ending: Ending }
+
+/// All lengths are in units of the size of the figure. Work goes on to the first, and the second still counts as met when
+/// rounding allows no better.
+priv const GAP_AIM: f64 = 1e-14
+priv const GAP_MET: f64 = 1e-11
+priv const MOST_STEPS: u64 = 300
+/// Random shoves tried when a drawn shape is stuck, for example three points on one line that should be a triangle.
+priv const SHOVES: [f64; 5] = [1e-3, 1e-2, 0.05, 0.2, 0.5]
+
+/// With 12, three badly drawn figures in 4000 ended in the second nearest solution, with 24 one, with 48 none.
+priv const OTHER_STARTS: u64 = 24
+
+/// Follows the gaps down from `start`. A step is taken only when the equations behave along it nearly as their slopes say, so
+/// the shape changes little by little and does not jump over into its mirror image.
+priv fn descend<S: Linkage>(s: S, keep: [bool], start: [f64]) -> Descent {
+    let x: Vec<f64> = [v for v in start]
+    let e = s.equations(keep, x)
+    let damp: f64 = 1e-12
+    let crawl: u64 = 0
+    for _ in 0..MOST_STEPS {
+        let gap = largest(e.gaps)
+        if gap <= GAP_AIM { return Descent { x, gap, ending: .Met } }
+        let size = norm(e.gaps)
+        let m = e.gaps.len()
+        let pull = Vec.filled<f64>(e.width, 0.0)
+        for r in 0..m {
+            for i in 0..e.width { pull[i] += e.slopes[r * e.width + i] * e.gaps[r] }
+        }
+        if gap > GAP_MET && norm(pull) <= 1e-8 * size { return Descent { x, gap, ending: .Stuck } }
+        let taken = false
+        while damp < 1e12 {
+            if damped_step(e, damp) is .Some(step) {
+                let to = plus(x, step, 1.0)
+                if s.allows(x, to) {
+                    let next = s.equations(keep, to)
+                    // What the slopes promise, and how far the real gaps are from that.
+                    let promised: Vec<f64> = []
+                    let missed: Vec<f64> = []
+                    for r in 0..m {
+                        let change = dot(e.slopes.view_of()[r * e.width..(r + 1) * e.width], step)
+                        promised.push(change)
+                        missed.push(next.gaps[r] - e.gaps[r] - change)
+                    }
+                    let better = norm(next.gaps)
+                    if better < size && norm(missed) <= 0.5 * norm(promised) {
+                        crawl = if better > size * (1.0 - 1e-7) { crawl + 1 } else { 0 }
+                        x = to
+                        e = next
+                        taken = true
+                        damp = (damp * 0.1).max(1e-12)
+                        break
+                    }
+                }
+            }
+            // So close to the end only rounding stands in the way.
+            if gap <= GAP_MET { break }
+            damp = (damp * 8.0).max(1e-9)
+        }
+        if !taken || crawl >= 8 { break }
+    }
+    let gap = largest(e.gaps)
+    if gap <= GAP_MET { return Descent { x, gap, ending: .Met } }
+    let pull = Vec.filled<f64>(e.width, 0.0)
+    for r in 0..e.gaps.len() {
+        for i in 0..e.width { pull[i] += e.slopes[r * e.width + i] * e.gaps[r] }
+    }
+    Descent { x, gap, ending: if norm(pull) <= 1e-4 * norm(e.gaps) { .Stuck } else { .Tired } }
+}
+
+/// `descend`, and when that is stuck, again from the start after small shoves in random but always the same directions.
+priv fn search<S: Linkage>(s: S, keep: [bool], start: [f64]) -> Descent {
+    let first = descend(s, keep, start)
+    if first.ending == .Met { return first }
+    let rng = std.rand.seeded(7)
+    let best = first
+    for shove in SHOVES {
+        let from: Vec<f64> = [v + rng.range_f64(0.0 - shove, shove) for v in start]
+        let next = descend(s, keep, from)
+        if next.ending == .Met { return next }
+        // A finished answer says more than an unfinished one.
+        if next.ending == .Stuck && (best.ending == .Tired || next.gap < best.gap * 0.999) { best = next }
+    }
+    best
+}
+
+/// Other solutions may be nearer to the drawing than the first one found, above all when it was drawn badly. Looks for them from
+/// starts away from the first, and from all sides as far off as the first is.
+priv fn nearest<S: Linkage>(s: S, keep: [bool], start: [f64], move x: Vec<f64>) -> Vec<f64> {
+    let went = plus(x, start, -1.0)
+    let far = norm(went)
+    let reach = largest(went)
+    // Drawn this well there is nothing to mix up.
+    if reach < 1e-3 { return x }
+    let rng = std.rand.seeded(5)
+    for k in 0..OTHER_STARTS {
+        let from: Vec<f64> = if k < 3 { plus(start, went, -0.5 * (k + 1).to_f64()) } else { [v + rng.range_f64(0.0 - reach, reach) for v in start] }
+        let end = descend(s, keep, from)
+        if end.ending != .Met || s.vanished(end.x).is_some() { continue }
+        let away = norm(plus(end.x, start, -1.0))
+        if away < far * (1.0 - 1e-9) {
+            far = away
+            x = end.x
+        }
+    }
+    x
+}
+
+/// Slides a solution along its freedoms to where it is closest to `start`, so that what is not constrained stays as drawn.
+priv fn settle_near<S: Linkage>(s: S, keep: [bool], start: [f64], move x: Vec<f64>) -> Vec<f64> {
+    let far = norm(plus(x, start, -1.0))
+    let part: f64 = 1.0
+    let before: Option<(Vec<f64>, Vec<f64>)> = .None
+    for _ in 0..80 {
+        let held = row_span(s.equations(keep, x))
+        if held.len() == x.len() { return x }
+        let way = free_part(held, plus(start, x, -1.0))
+        if norm(way) < 1e-11 { return x }
+        // How much of the way to go is learnt from how the way changed with the last move (Barzilai and Borwein): less than all
+        // of it on a tight curve, where the full way would overshoot.
+        if before is .Some((x0, way0)) {
+            let went = plus(x, x0, -1.0)
+            let turned = dot(went, plus(way0, way, -1.0))
+            part = if turned > 0.0 { (dot(went, went) / turned).clamp(1e-3, 10.0) } else { 1.0 }
+        }
+        let next: Option<Vec<f64>> = .None
+        while part > 1e-4 {
+            let to = plus(x, way, part)
+            if s.allows(x, to) {
+                let end = descend(s, keep, to)
+                let away = norm(plus(end.x, start, -1.0))
+                if end.ending == .Met && away <= far + 1e-13 && s.allows(x, end.x) {
+                    next = .Some(end.x.clone())
+                    far = away
+                    break
+                }
+            }
+            part *= 0.5
+        }
+        let .Some(end) = next else { return x }
+        before = .Some((x, way))
+        x = end
+    }
+    x
+}

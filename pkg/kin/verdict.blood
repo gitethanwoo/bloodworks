@@ -1,0 +1,207 @@
+/// Honest answers: what can still move, what contradicts what, and what says the same thing twice.
+namespace bw.kin
+
+pub enum Error {
+    /// A name that does not exist, a constraint between the wrong kinds of things, an impossible number.
+    BadInput { message: str }
+    /// These constraints cannot all hold near the drawn shape. Any one of them left out, the others can.
+    Conflict { names: Vec<str> }
+    /// The constraints only meet when this line, arc or circle has no size at all.
+    Collapsed { name: str }
+    /// The solver ran out of steps. `worst` is the constraint that is furthest off. Draw the shape closer to the wanted one.
+    NotConverged { worst: str }
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .BadInput { message } => out.push(message)
+            .Conflict { names } => {
+                if names.len() == 1 {
+                    out.push("\"${names[0]}\" cannot hold near the drawn shape")
+                } else {
+                    out.push("these contradict each other: ${quoted(names)}; change or remove one of them")
+                }
+            }
+            .Collapsed { name } => out.push("\"$name\" shrinks to nothing; check its constraints, or draw it closer to the wanted shape")
+            .NotConverged { worst } => out.push("no solution found, \"$worst\" is furthest off; draw the shape closer to the wanted one")
+        }
+    }
+}
+
+priv fn quoted(names: Vec<str>) -> str { std.text.join(["\"$n\"" for n in names], ", ") }
+
+/// A constraint that could be removed without setting anything free, because the constraints in `of` already say the same.
+/// `of` is empty when it is always true, such as an equal length for the two halves of a line at its midpoint.
+pub struct Repeat { pub name: str, pub of: Vec<str> }
+
+/// How firmly a solved figure or assembly is held.
+pub struct FreedomReport {
+    /// How many independent ways it can still move. 0 is fully constrained.
+    pub freedoms: u64
+    /// How many of those only move or turn everything together, because nothing holds it in place.
+    pub adrift: u64
+    /// What can still move: points, and circles and arcs whose radius can change, or parts of an assembly.
+    pub loose: Vec<str>
+    /// Constraints that agree with the others but add nothing.
+    pub repeats: Vec<Repeat>
+    /// True when the constraints only just meet, like two rods of 5 mm between ends 10 mm apart. The smallest change of a size
+    /// may then leave no solution at all.
+    pub shaky: bool
+}
+
+/// True when nothing can move, apart from everything together.
+pub fn FreedomReport.is_rigid(r: FreedomReport) -> bool { r.freedoms == r.adrift }
+
+/// Two or three lines to print.
+pub fn FreedomReport.text(r: FreedomReport) -> str {
+    let out = if r.freedoms == 0 { "fully constrained" } else { "${r.freedoms} freedoms left" }
+    if r.freedoms == 1 { out = "1 freedom left" }
+    if r.adrift > 0 { out.push(", ${r.adrift} of them moving everything together") }
+    if !r.loose.is_empty() { out.push("\ncan move: ${quoted(r.loose)}") }
+    for p in r.repeats {
+        out.push("\n\"${p.name}\" adds nothing")
+        if !p.of.is_empty() { out.push(", it repeats ${quoted(p.of)}") }
+    }
+    if r.shaky { out.push("\nthe constraints only just meet: a slightly different size may have no solution") }
+    out
+}
+
+/// A solution in plain numbers. `ways` are the directions it can still move in, `again` pairs of constraint numbers and
+/// the numbers of those they repeat.
+priv struct Settled { x: Vec<f64>, ways: Vec<Vec<f64>>, adrift: u64, again: Vec<(u64, Vec<u64>)>, shaky: bool }
+
+/// Solves for all `names` constraints from `start` and examines the result.
+priv fn settle<S: Linkage>(s: S, names: Vec<str>, start: Vec<f64>) -> Settled fails { Error } {
+    let all = Vec.filled<bool>(names.len(), true)
+    let found = search(s, all, start)
+    if found.ending != .Met {
+        if s.vanished(found.x) is .Some(name) { fail .Collapsed { name } }
+        if found.ending == .Stuck { fail .Conflict { names: [names[i].clone() for i in conflict(s, all, start, found.x)] } }
+        let e = s.equations(all, found.x)
+        let worst: str = "the shape itself"
+        let most: f64 = 0.0
+        for r in 0..e.gaps.len() {
+            if e.owner[r] is .Some(i) && e.gaps[r].abs() > most {
+                most = e.gaps[r].abs()
+                worst = names[i].clone()
+            }
+        }
+        fail .NotConverged { worst }
+    }
+    let x = settle_near(s, all, start, nearest(s, all, start, found.x))
+    if s.vanished(x) is .Some(name) { fail .Collapsed { name } }
+    let (ways, shaky) = free_ways(s, all, x)
+    let held = row_span(s.equations(all, x))
+    let drifts = s.drifts(x)
+    // Moving everything together is free as far as the equations do not feel it.
+    let felt: Vec<Vec<f64>> = []
+    let whole = span(drifts, SAME_DIRECTION)
+    for d in whole { felt.push([dot(q, d) for q in held]) }
+    let adrift = whole.len() - span(felt, SAME_DIRECTION).len()
+    Settled { again: repeats(s, all, x, ways.len(), shaky), x, ways, adrift, shaky }
+}
+
+/// The smallest set of constraints that already contradict each other. At a dead end only constraints with a gap push
+/// against each other, so the search starts from those and leaves out one at a time.
+priv fn conflict<S: Linkage>(s: S, all: [bool], start: [f64], stuck: [f64]) -> Vec<u64> {
+    let e = s.equations(all, stuck)
+    let keep = Vec.filled<bool>(all.len(), false)
+    for r in 0..e.gaps.len() {
+        if e.owner[r] is .Some(i) && e.gaps[r].abs() > 1e-6 * largest(e.gaps) { keep[i] = true }
+    }
+    if can_meet(s, keep, start, stuck) { keep = [v for v in all] }
+    for i in 0..keep.len() {
+        if !keep[i] { continue }
+        keep[i] = false
+        if can_meet(s, keep, start, stuck) { keep[i] = true }
+    }
+    let out: Vec<u64> = []
+    for i in 0..keep.len() {
+        if keep[i] { out.push(i) }
+    }
+    out
+}
+
+priv fn can_meet<S: Linkage>(s: S, keep: [bool], start: [f64], stuck: [f64]) -> bool {
+    descend(s, keep, stuck).ending == .Met || search(s, keep, start).ending == .Met
+}
+
+/// Shift used to find out whether something really moves, in units of the size of the figure.
+priv const NUDGE: f64 = 1e-3
+
+/// The directions in which a solution can really move, and whether the slopes alone promise more than there are. They do
+/// where constraints only just meet: the slope is zero there, and yet nothing moves.
+priv fn free_ways<S: Linkage>(s: S, keep: [bool], x: Vec<f64>) -> (Vec<Vec<f64>>, bool) {
+    let ways = free_directions(row_span(s.equations(keep, x)), x.len())
+    if ways.is_empty() { return (ways, false) }
+    // One move that mixes all directions. If it survives solving again, they are all real.
+    let rng = std.rand.seeded(11)
+    let mix = Vec.filled<f64>(x.len(), 0.0)
+    for w in ways { mix = plus(mix, w, if rng.unit() < 0.5 { 0.0 - rng.range_f64(0.5, 1.0) } else { rng.range_f64(0.5, 1.0) }) }
+    let size = norm(mix)
+    let unit: Vec<f64> = [v / size for v in mix]
+    if norm(plus(moved_by(s, keep, x, unit), unit, -1.0)) < 0.02 { return (ways, false) }
+    // Otherwise try each on its own, and count the directions that remain.
+    let real = span([moved_by(s, keep, x, w) for w in ways], 0.05)
+    let shaky = real.len() < ways.len()
+    (if shaky { real } else { ways }, shaky)
+}
+
+/// How far `x` really gets when it is pushed along `way` and the constraints pull it back, as a share of the push.
+priv fn moved_by<S: Linkage>(s: S, keep: [bool], x: Vec<f64>, way: Vec<f64>) -> Vec<f64> {
+    let end = descend(s, keep, plus(x, way, NUDGE))
+    [(end.x[i] - x[i]) / NUDGE for i in 0..x.len()]
+}
+
+/// Constraints that can go without setting anything free. Later ones go first, so the original is kept and the copy named.
+priv fn repeats<S: Linkage>(s: S, all: [bool], x: Vec<f64>, freedoms: u64, shaky: bool) -> Vec<(u64, Vec<u64>)> {
+    let keep: Vec<bool> = [v for v in all]
+    let rank = row_span(s.equations(keep, x)).len()
+    // Usually every constraint brings directions of its own, and there is nothing to look for.
+    let alone = Vec.filled<bool>(all.len(), false)
+    let sum = row_span(s.equations(alone, x)).len()
+    let own = sum
+    for i in 0..all.len() {
+        alone[i] = true
+        sum += row_span(s.equations(alone, x)).len() - own
+        alone[i] = false
+    }
+    let out: Vec<(u64, Vec<u64>)> = []
+    if sum == rank { return out }
+    let gone: Vec<u64> = []
+    for back in 0..all.len() {
+        let i = all.len() - 1 - back
+        keep[i] = false
+        let same = row_span(s.equations(keep, x)).len() == rank
+        if same && shaky { same = free_ways(s, keep, x).0.len() == freedoms }
+        if same { gone.push(i) } else { keep[i] = true }
+    }
+    gone.reverse()
+    for i in gone { out.push((i, repeated(s, keep, x, i))) }
+    out
+}
+
+/// The constraints among `keep` that together say what constraint `i` says.
+priv fn repeated<S: Linkage>(s: S, keep: [bool], x: [f64], i: u64) -> Vec<u64> {
+    let some: Vec<bool> = [v for v in keep]
+    for k in 0..some.len() {
+        if !some[k] { continue }
+        some[k] = false
+        let with = some.clone()
+        with[i] = true
+        if row_span(s.equations(with, x)).len() != row_span(s.equations(some, x)).len() { some[k] = true }
+    }
+    let out: Vec<u64> = []
+    for k in 0..some.len() {
+        if some[k] { out.push(k) }
+    }
+    out
+}
+
+/// A number for a message or a name: 40 and not 40.0.
+priv fn plain(x: f64) -> str {
+    let s = ""
+    s.push_f64_trimmed(x, 6)
+    s
+}
