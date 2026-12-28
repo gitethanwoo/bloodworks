@@ -2,7 +2,7 @@ namespace bw
 
 /// Live-tunable typed parameters for the M1 Structural L-Bracket (`--params --json` / `--set KEY=VALUE`).
 pub struct BracketParams {
-    pub spec: bw.geom.LBracketSpec
+    pub spec: LBracketSpec
     pub material: bw.fea.Material
     pub load_n: f64
     pub max_overhang_deg: f64
@@ -11,7 +11,7 @@ pub struct BracketParams {
 
 pub fn BracketParams.default() -> BracketParams {
     BracketParams {
-        spec: bw.geom.LBracketSpec.default()
+        spec: LBracketSpec.default()
         material: bw.fea.Material.al_6061_t6()
         load_n: 500.0
         max_overhang_deg: 45.0
@@ -30,6 +30,11 @@ const BRACKET_LIMITS: [LimitSpec; 6] = [
     LimitSpec { name: "load_n", unit: "N", least: 1.0, most: 50000.0 }
     LimitSpec { name: "max_overhang_deg", unit: "deg", least: 15.0, most: 75.0 }
 ]
+
+/// The same sizes for the packages that still take the prototype's solid.
+priv fn old_spec(s: LBracketSpec) -> bw.geom.LBracketSpec {
+    bw.geom.LBracketSpec { width_mm: s.width_mm, flange_len_mm: s.flange_len_mm, web_height_mm: s.web_height_mm, thickness_mm: s.thickness_mm }
+}
 
 fn BracketParams.value_of(p: BracketParams, name: str) -> f64 {
     match name {
@@ -93,24 +98,31 @@ pub fn apply_bracket_set(mut params: BracketParams, expr: str) -> bool fails { s
     false
 }
 
+/// Whether the bracket may be made: sound, as large as the closed formulas say, printable and strong enough.
+pub fn is_bracket_clean(params: BracketParams, topo: TopologyReport, health: bw.solid.Health, dfm: bw.dfm.PrintAudit, fea: bw.fea.CantileverFemResult) -> bool {
+    topo.is_closed_manifold &&
+        topo.outward_volume_positive &&
+        topo.euler_characteristic == 2 &&
+        bw.math.rel_approx_eq(health.volume, params.spec.analytical_volume_mm3(), 1e-9, 1e-9) &&
+        bw.math.rel_approx_eq(health.area, params.spec.analytical_surface_area_mm2(), 1e-9, 1e-9) &&
+        dfm.passed &&
+        fea.deflection_rel_error < 1e-6 &&
+        fea.safety_factor >= 1.5
+}
+
 pub fn build_bracket_report_json(
     params: BracketParams,
-    topo: bw.geom.TopologyReport,
-    mp: bw.geom.MassProps,
+    topo: TopologyReport,
+    health: bw.solid.Health,
     dfm: bw.dfm.PrintAudit,
     fea: bw.fea.CantileverFemResult,
     step_path: str,
     stl_path: str,
     threemf_path: str,
 ) -> str {
-    let sz = mp.bbox.size()
-    let mass_g = bw.fea.mass_grams(mp.volume_mm3, params.material)
-    let passed = topo.is_closed_manifold &&
-        topo.outward_volume_positive &&
-        topo.euler_characteristic == 2 &&
-        dfm.passed &&
-        fea.deflection_rel_error < 1e-6 &&
-        fea.safety_factor >= 1.5
+    let size = health.hi.sub(health.lo)
+    let mass_g = bw.fea.mass_grams(health.volume, params.material)
+    let passed = is_bracket_clean(params, topo, health, dfm, fea)
 
     let j = "{\n"
     j.push("  \"engine\": \"bloodworks 0.1.0\",\n")
@@ -146,11 +158,11 @@ pub fn build_bracket_report_json(
     j.push("  },\n")
     j.push("  \"mass_properties\": {\n")
     j.push("    \"material\": \"${params.material.name}\",\n")
-    j.push("    \"volume_mm3\": "); push_f64_6(mut j, mp.volume_mm3); j.push(",\n")
-    j.push("    \"surface_area_mm2\": "); push_f64_6(mut j, mp.surface_area_mm2); j.push(",\n")
+    j.push("    \"volume_mm3\": "); push_f64_6(mut j, health.volume); j.push(",\n")
+    j.push("    \"surface_area_mm2\": "); push_f64_6(mut j, health.area); j.push(",\n")
     j.push("    \"mass_g\": "); push_f64_6(mut j, mass_g); j.push(",\n")
-    j.push("    \"size_mm\": ["); push_f64_6(mut j, sz.x); j.push(", "); push_f64_6(mut j, sz.y); j.push(", "); push_f64_6(mut j, sz.z); j.push("],\n")
-    j.push("    \"centroid_mm\": ["); push_f64_6(mut j, mp.centroid.x); j.push(", "); push_f64_6(mut j, mp.centroid.y); j.push(", "); push_f64_6(mut j, mp.centroid.z); j.push("]\n")
+    j.push("    \"size_mm\": ["); push_f64_6(mut j, size.x); j.push(", "); push_f64_6(mut j, size.y); j.push(", "); push_f64_6(mut j, size.z); j.push("],\n")
+    j.push("    \"centroid_mm\": ["); push_f64_6(mut j, health.centre.x); j.push(", "); push_f64_6(mut j, health.centre.y); j.push(", "); push_f64_6(mut j, health.centre.z); j.push("]\n")
     j.push("  },\n")
     j.push("  \"fea\": {\n")
     j.push("    \"tip_load_n\": "); push_f64_6(mut j, params.load_n); j.push(",\n")
@@ -168,6 +180,65 @@ pub fn build_bracket_report_json(
 priv fn push_f64_6(mut out: str, x: f64) {
     let clean = if std.f64.abs(x) < 1e-14 { 0.0 } else { x }
     std.text.push_f64(mut out, clean, 6)
+}
+
+/// Builds the bracket, checks it, writes its files and report, and gives the number to end with.
+fn run_bracket(params: BracketParams) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bw.solid.Error, bw.math.LinearError }
+{
+    let solid = params.spec.build()?
+    let brep = bw.step.trace(solid)?
+    let health = solid.inspect()
+    let topo = TopologyReport.of(brep, health, solid.tris.len())
+    let old = bw.geom.l_bracket_solid(old_spec(params.spec))
+    let dfm = bw.dfm.audit_for_print(old, bw.dfm.PrintAuditOptions { max_overhang_deg: params.max_overhang_deg })
+    let fea = bw.fea.analyze_l_bracket_flange(old_spec(params.spec), params.material, params.load_n)?
+
+    std.sys.Fs.make_dir_all(params.out_dir)?
+    let step_path = std.path.join(params.out_dir, "bracket.step")
+    let stl_path = std.path.join(params.out_dir, "bracket.stl")
+    let threemf_path = std.path.join(params.out_dir, "bracket.3mf")
+    let report_path = std.path.join(params.out_dir, "report.json")
+
+    let step_text = brep.step("m1_l_bracket")
+    let stl_bytes = bw.io.encode_stl_binary(old)
+    let mf_bytes = bw.io.encode_3mf(old)
+    let report_json = build_bracket_report_json(params, topo, health, dfm, fea, step_path, stl_path, threemf_path)
+
+    std.sys.write_text(step_path, step_text)?
+    std.sys.Fs.write(stl_path, stl_bytes)?
+    std.sys.Fs.write(threemf_path, mf_bytes)?
+    std.sys.write_text(report_path, report_json)?
+
+    let passed = is_bracket_clean(params, topo, health, dfm, fea)
+    let verdict = if passed { "CLEAN" } else { "FAILED" }
+
+    let summary = "bloodworks M1 L-Bracket [${verdict}]\n"
+    summary.push("  manifold: ")
+    std.text.push_bool(mut summary, topo.is_closed_manifold)
+    summary.push(" (V=${topo.vertex_count} E=${topo.edge_count} F=${topo.face_count} chi=${topo.euler_characteristic})\n")
+    summary.push("  dfm:      seated=")
+    std.text.push_bool(mut summary, dfm.seated_on_bed)
+    summary.push(" overhangs=${dfm.overhang_face_count} bed_area=")
+    push_f64_6(mut summary, dfm.bed_contact_area_mm2)
+    summary.push(" mm^2\n")
+    summary.push("  volume:   ")
+    push_f64_6(mut summary, health.volume)
+    summary.push(" mm^3 (mass=")
+    push_f64_6(mut summary, bw.fea.mass_grams(health.volume, params.material))
+    summary.push(" g, ${params.material.name})\n")
+    summary.push("  FEA:      deflection=")
+    push_f64_6(mut summary, fea.tip_deflection_mm)
+    summary.push(" mm, stress=")
+    push_f64_6(mut summary, fea.max_bending_stress_mpa)
+    summary.push(" MPa, SF=")
+    push_f64_6(mut summary, fea.safety_factor)
+    summary.push("\n")
+    summary.push("  wrote:    ${step_path}, ${stl_path}, ${threemf_path}, ${report_path}\n")
+    std.sys.Stdio.write_out(summary)?
+
+    if passed { 0 } else { 1 }
 }
 
 pub fn main() -> u8
@@ -278,56 +349,19 @@ pub fn main() -> u8
         std.sys.Stdio.eprintln("impossible bracket: ${flaw}")
         return 2
     }
-    let solid = bw.geom.l_bracket_solid(params.spec)
-    let topo = solid.validate_topology()
-    let mp = solid.mass_properties()
-    let dfm = bw.dfm.audit_for_print(solid, bw.dfm.PrintAuditOptions { max_overhang_deg: params.max_overhang_deg })
-    let fea = bw.fea.analyze_l_bracket_flange(params.spec, params.material, params.load_n)?
-
-    std.sys.Fs.make_dir_all(params.out_dir)?
-    let step_path = std.path.join(params.out_dir, "bracket.step")
-    let stl_path = std.path.join(params.out_dir, "bracket.stl")
-    let threemf_path = std.path.join(params.out_dir, "bracket.3mf")
-    let report_path = std.path.join(params.out_dir, "report.json")
-
-    let step_text = bw.io.encode_step(solid)
-    let stl_bytes = bw.io.encode_stl_binary(solid)
-    let mf_bytes = bw.io.encode_3mf(solid)
-    let report_json = build_bracket_report_json(params, topo, mp, dfm, fea, step_path, stl_path, threemf_path)
-
-    std.sys.write_text(step_path, step_text)?
-    std.sys.Fs.write(stl_path, stl_bytes)?
-    std.sys.Fs.write(threemf_path, mf_bytes)?
-    std.sys.write_text(report_path, report_json)?
-
-    let passed = topo.is_closed_manifold && dfm.passed && fea.safety_factor >= 1.5
-    let verdict = if passed { "CLEAN" } else { "FAILED" }
-
-    let summary = "bloodworks M1 L-Bracket [${verdict}]\n"
-    summary.push("  manifold: ")
-    std.text.push_bool(mut summary, topo.is_closed_manifold)
-    summary.push(" (V=${topo.vertex_count} E=${topo.edge_count} F=${topo.face_count} chi=${topo.euler_characteristic})\n")
-    summary.push("  dfm:      seated=")
-    std.text.push_bool(mut summary, dfm.seated_on_bed)
-    summary.push(" overhangs=${dfm.overhang_face_count} bed_area=")
-    push_f64_6(mut summary, dfm.bed_contact_area_mm2)
-    summary.push(" mm^2\n")
-    summary.push("  volume:   ")
-    push_f64_6(mut summary, mp.volume_mm3)
-    summary.push(" mm^3 (mass=")
-    push_f64_6(mut summary, bw.fea.mass_grams(mp.volume_mm3, params.material))
-    summary.push(" g, ${params.material.name})\n")
-    summary.push("  FEA:      deflection=")
-    push_f64_6(mut summary, fea.tip_deflection_mm)
-    summary.push(" mm, stress=")
-    push_f64_6(mut summary, fea.max_bending_stress_mpa)
-    summary.push(" MPa, SF=")
-    push_f64_6(mut summary, fea.safety_factor)
-    summary.push("\n")
-    summary.push("  wrote:    ${step_path}, ${stl_path}, ${threemf_path}, ${report_path}\n")
-    std.sys.Stdio.write_out(summary)?
-
-    if passed { 0 } else { 1 }
+    provide { std.tasks.PoolTasks } {
+        run_bracket(params) catch {
+            bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => {
+                std.sys.Stdio.eprintln("the bracket cannot be made: $message")
+                return 1
+            }
+            bw.solid.Error.Empty => {
+                std.sys.Stdio.eprintln("the bracket cannot be made: nothing is left")
+                return 1
+            }
+            e => fail e
+        }
+    }
 }
 
 test "bracket live --set overrides and report json work cleanly" {
@@ -339,12 +373,14 @@ test "bracket live --set overrides and report json work cleanly" {
     assert bw.math.approx_eq(params.spec.thickness_mm, 10.0, 1e-9)
     assert params.material.name == "steel304"
 
-    let s = bw.geom.l_bracket_solid(params.spec)
-    let topo = s.validate_topology()
-    let mp = s.mass_properties()
-    let dfm = bw.dfm.audit_for_print(s, bw.dfm.PrintAuditOptions {})
-    let fea = bw.fea.analyze_l_bracket_flange(params.spec, params.material, params.load_n)?
-    let j = build_bracket_report_json(params, topo, mp, dfm, fea, "bracket.step", "bracket.stl", "bracket.3mf")
-    assert j.contains("\"verdict\": \"CLEAN\"")
-    assert j.contains("\"passed\": true")
+    provide { std.tasks.PoolTasks } {
+        let s = params.spec.build()?
+        let health = s.inspect()
+        let topo = TopologyReport.of(bw.step.trace(s)?, health, s.tris.len())
+        let dfm = bw.dfm.audit_for_print(bw.geom.l_bracket_solid(old_spec(params.spec)), bw.dfm.PrintAuditOptions {})
+        let fea = bw.fea.analyze_l_bracket_flange(old_spec(params.spec), params.material, params.load_n)?
+        let j = build_bracket_report_json(params, topo, health, dfm, fea, "bracket.step", "bracket.stl", "bracket.3mf")
+        assert j.contains("\"verdict\": \"CLEAN\"")
+        assert j.contains("\"passed\": true")
+    }
 }
