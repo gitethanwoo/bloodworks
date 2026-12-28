@@ -1,0 +1,129 @@
+/// Pairs of gears, turned through a whole tooth step on the engine's own clearance check.
+namespace bw.parts
+
+fn said(m: Meshing, what: str) -> bool {
+    for f in m.faults { if f.contains(what) { return true } }
+    false
+}
+
+/// Turns the pair through one tooth step. In the middle of the play, the gap must be half of it on either side at every place, and
+/// turning one gear by a little less than half the play keeps them apart, by a little more makes them overlap.
+fn check_pair(a: Gear, b: Gear, distance: Option<f64>, places: u64) -> Meshing needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let m = a.meshing(b, distance)?
+    for f in m.faults { let _ = dbg(f.clone()) }
+    assert(m.runs())
+    let inner = b.ring is .Some(_)
+    let towards = 25.0
+    let off = polar(m.distance, towards * PI / 180.0)
+    let (one, other) = (a.solid()?, b.solid()?)
+    // A ring stays in the middle, with the gear off to the side.
+    let (here, there) = if inner { (off, bw.solid.ORIGIN) } else { (bw.solid.ORIGIN, off) }
+    // Each hollow side is cut straight, inside its facets, and each round one straight outside.
+    let slack = 2.0 * a.tolerance.max(b.tolerance)
+    for k in 0..places {
+        let turn = 360.0 / a.teeth.to_f64() * k.to_f64() / places.to_f64()
+        let p = one.rotated(degrees: turn)?.moved(here)?
+        let q = other.rotated(degrees: a.partner_turn(b, turn, towards))?.moved(there)?
+        let c = p.clearance(q)?
+        assert(c.state == .Apart)
+        near(c.gap, 0.5 * m.flank_gap, slack)
+        if k > 0 { continue }
+        // Half the play, as a turn of the second gear about its axis.
+        let rolling = b.base_diameter()? * 0.5 / (m.working_angle * PI / 180.0).cos()
+        let half = 0.5 * m.backlash / rolling * 180.0 / PI
+        let skin = slack / (0.5 * m.backlash)
+        for way in [-1.0f64, 1.0] {
+            let less = q.rotated(degrees: way * half * (1.0 - 2.0 * skin), about: there)?
+            assert(p.clearance(less, 1e-5)?.state == .Apart)
+            let more = q.rotated(degrees: way * half * (1.0 + 2.0 * skin), about: there)?
+            assert(p.clearance(more, 1e-5)?.state == .Overlapping)
+        }
+    }
+    m
+}
+
+test "two outer gears turn through a tooth with the play that was asked" {
+    provide { std.tasks.PoolTasks } {
+        let a = Gear { module: 2.0, teeth: 18, width: 4.0, backlash: 0.06, tolerance: 0.001 }
+        let b = Gear { module: 2.0, teeth: 25, width: 4.0, backlash: 0.04, tolerance: 0.001 }
+        let m = check_pair(a, b, .None, 7)?
+        near(m.distance, 43.0, 1e-9)
+        near(m.backlash, 0.1, 1e-9)
+        near(m.flank_gap, 0.1 * (20.0 * PI / 180.0).cos(), 1e-9)
+        near(m.working_angle, 20.0, 1e-9)
+        near(m.tip_room, 0.5, 1e-9)
+        near(m.root_room, 0.5, 1e-9)
+    }
+}
+
+test "shifted gears find their own distance, and more distance gives more play" {
+    provide { std.tasks.PoolTasks } {
+        let a = Gear { module: 1.0, teeth: 12, width: 3.0, shift: 0.35, backlash: 0.03, tolerance: 0.0005 }
+        let b = Gear { module: 1.0, teeth: 23, width: 3.0, shift: 0.1, backlash: 0.03, tolerance: 0.0005 }
+        let m = check_pair(a, b, .None, 5)?
+        // The known rule for shifted gears: the involute of the working angle grows by 2 tan(angle) (x1 + x2) / (z1 + z2).
+        let twenty = 20.0 * PI / 180.0
+        near(involute(m.working_angle * PI / 180.0), involute(twenty) + 2.0 * twenty.tan() * 0.45 / 35.0, 1e-12)
+        near(m.distance, 17.5 * twenty.cos() / (m.working_angle * PI / 180.0).cos(), 1e-9)
+        near(m.flank_gap, 0.06 * twenty.cos(), 1e-9)
+        let wide = check_pair(a, b, .Some(m.distance + 0.05), 3)?
+        assert(wide.backlash > m.backlash + 0.03)
+    }
+}
+
+test "a gear turns inside its ring" {
+    provide { std.tasks.PoolTasks } {
+        let a = Gear { module: 1.0, teeth: 20, width: 3.0, backlash: 0.05, tolerance: 0.001 }
+        let b = Gear { module: 1.0, teeth: 48, width: 3.0, backlash: 0.05, ring: .Some(56.0), addendum: 0.8, tolerance: 0.001 }
+        let m = check_pair(a, b, .None, 5)?
+        near(m.distance, 14.0, 1e-9)
+        near(m.backlash, 0.1, 1e-9)
+        near(m.tip_room, 0.25, 1e-9)
+        near(m.root_room, 0.45, 1e-9)
+        // With teeth of the usual height, the ring reaches past where the small gear's involute starts. It digs in beside the flanks,
+        // and takes up half of the play there.
+        let full = Gear { addendum: 1.0, ..b.clone() }
+        assert(said(a.meshing(full)?, "less addendum"))
+        let p = a.solid(at: bw.solid.v3(14.0, 0.0, 0.0), turn: 1.5)?
+        assert(p.clearance(full.solid(turn: a.partner_turn(full, 1.5))?)?.gap < 0.3 * m.flank_gap)
+    }
+}
+
+test "slanted gears turn together, and so do a slanted gear and its ring" {
+    provide { std.tasks.PoolTasks } {
+        let a = Gear { module: 1.0, teeth: 19, width: 4.0, helix: 18.0, backlash: 0.06, tolerance: 0.003 }
+        let b = Gear { module: 1.0, teeth: 24, width: 4.0, helix: -18.0, backlash: 0.06, tolerance: 0.003 }
+        let m = check_pair(a, b, .None, 3)?
+        near(m.distance, 21.5 / (18.0 * PI / 180.0).cos(), 1e-9)
+        assert(m.overlap > 0.3)
+        let ring = Gear { module: 1.0, teeth: 45, width: 4.0, helix: 18.0, backlash: 0.06, ring: .Some(56.0), addendum: 0.75, tolerance: 0.003 }
+        let _ = check_pair(a, ring, .None, 2)?
+    }
+}
+
+test "pairs that cannot run are named, and the engine agrees that they jam" {
+    provide { std.tasks.PoolTasks } {
+        let a = Gear { module: 1.0, teeth: 20, width: 3.0, name: "small" }
+        let b = Gear { module: 1.0, teeth: 30, width: 3.0, name: "large" }
+        assert(a.meshing(b)?.runs())
+        near(a.meshing(b)?.backlash, 0.0, 1e-9)
+        let tight = a.meshing(b, .Some(24.9))?
+        assert(said(tight, "jam"))
+        let q = b.solid(at: bw.solid.v3(24.9, 0.0, 0.0), turn: a.partner_turn(b))?
+        assert(a.solid()?.clearance(q)?.state == .Overlapping)
+        assert(said(a.meshing(b, .Some(26.9))?, "contact ratio"))
+        assert(said(a.meshing(b, .Some(20.0))?, "base circles"))
+        assert(said(a.meshing(Gear { module: 1.5, ..b.clone() }, .Some(25.0))?, "modules differ"))
+        assert(said(a.meshing(Gear { helix: 10.0, ..b.clone() }, .Some(25.0))?, "opposite helix"))
+        assert(said(a.meshing(Gear { addendum: 1.3, ..b.clone() })?, "reach"))
+        // A ring with hardly more teeth than the gear in it: the tips cross beside the contact.
+        let close = Gear { module: 1.0, teeth: 38, width: 3.0, ring: .Some(46.0), name: "ring" }
+        let big = Gear { module: 1.0, teeth: 34, width: 3.0, name: "big", backlash: 0.05 }
+        let m = big.meshing(close)?
+        assert(said(m, "beside the contact"))
+        let p = big.solid(at: bw.solid.v3(m.distance, 0.0, 0.0))?
+        assert(p.clearance(close.solid(turn: big.partner_turn(close))?)?.state == .Overlapping)
+        let few = a.meshing(Gear { teeth: 38, ..close.clone() })?
+        assert(!said(few, "beside the contact"))
+    }
+}
