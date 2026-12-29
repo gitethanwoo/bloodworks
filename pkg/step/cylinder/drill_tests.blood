@@ -1,0 +1,132 @@
+namespace bw.step
+
+priv fn drilled_wall(way: bw.solid.V3 = bw.solid.V3.X, shift: f64 = 0.0) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let saw = beyond(v(8.0, 0.0, 10.0), v(1.0, 0.0, 0.1))?
+    let bore = bw.solid.Solid.cylinder(radius: 4.0, height: 22.0, at: v(0.0, 0.0, -1.0), facets: .Over)?
+    let hole = bw.solid.Solid.cylinder(radius: 1.25, height: 13.0, at: v(0.0, shift, 6.0), axis: way, facets: .Over)?
+    box(20.0, 20.0, 20.0)?.cut(saw)?.cut(bore)?.cut(hole)?
+}
+
+// Decode the file with the independent de Boor evaluator. The ordinary
+// STEP reader follows the primary 3D curve and would miss a bad UV path.
+priv fn check_drill(text: str, crossings: u64) needs { std.test.Asserts } fails { ReadError } {
+    let l = listing(text)?
+    let walls: Set<u64> = Set.new()
+    let (holes, sections) = (0u64, 0u64)
+    for e in l.entries {
+        if !l.is(e.id, "ADVANCED_FACE") { continue }
+        let surface = l.ref_(e.id, 2)?
+        if l.is(surface, "CYLINDRICAL_SURFACE") { let _ = walls.insert(surface) }
+    }
+    assert walls.len() == 2
+    for e in l.entries {
+        if !l.is(e.id, "SURFACE_CURVE") { continue }
+        let master = l.ref_(e.id, 1)?
+        let cuts = l.refs(e.id, l.list(e.id, 2)?)?
+        let (c, ahead) = l.track(e.id, MM)?
+        assert ahead && l.value(e.id, 3)? is .Word(tag) && tag == "CURVE_3D"
+        let oval = l.is(master, "ELLIPSE")
+        if oval { sections += 1 } else { holes += 1 }
+        let seen: Set<u64> = Set.new()
+        for pc in cuts {
+            let surface = l.ref_(pc, 1)?
+            assert walls.contains(surface) && seen.insert(surface)
+            let (origin, axes) = l.axes(l.ref_(surface, 1)?, MM)?
+            let wall = Chart.Round { origin, axes, radius: l.size(surface, 2, MM)? }
+            let rep = l.ref_(pc, 2)?
+            let id = l.refs(rep, l.list(rep, 1)?)?[0]
+            let uv = cylinder_spline(l, id)?
+            let at = uv.along.joints()
+            if oval {
+                assert uv.along.degree == 7 && at.len() == 25
+            } else {
+                let .Free(path) = c else { assert false; continue }
+                assert uv.along.degree == 6 && at == path.along.joints()
+            }
+            let delta = uv.at(at[at.len() - 1]).sub(uv.at(at[0]))
+            if crossings == 1 {
+                let closes = !oval && l.size(surface, 2, MM)? > 2.0
+                assert l.flag(id, 4)? == closes
+                assert (delta.x.abs() - (if closes { 0.0 } else { std.f64.TAU })).abs() < 1e-11 && delta.y.abs() < 1e-11
+            } else { assert !l.flag(id, 4)? }
+            for k in 1..at.len() {
+                for j in 0..=12 {
+                    let t = at[k - 1] + (at[k] - at[k - 1]) * j.to_f64() / 12.0
+                    let p = uv.at(t)
+                    assert wall.at(p.x, p.y).sub(c.at(t)).length() < (if oval { 1e-9 } else { 8e-8 })
+                }
+            }
+        }
+        assert seen.len() == (if oval { 1 } else { 2 })
+    }
+    assert holes == crossings && sections == 1
+}
+
+test "drill UV checks a cylinder crossing and an oblique planar opening" {
+    provide { std.tasks.PoolTasks } {
+        let s = drilled_wall()?
+        let axis = v(1.0, 2.0, -3.0)
+        for part in [s.clone(), s.rotated(degrees: 39.25, axis: axis)?.moved(v(-161.0, 73.5, 39.125))?, s.mirrored(normal: axis)?, drilled_wall(v(0.96, 0.0, 0.28), 0.35)?] {
+            let b = trace_with_tight_splines(part)?
+            let plain = b.step("wall")
+            assert !plain.contains("PCURVE(")
+            let file = b.step_with_pcurves("wall")
+            check_drill(file, 1)?
+            let back = read(file)?
+            assert back.notes.is_empty() && back.parts.len() == 1 && back.parts[0].solid.inspect().sound
+            let again = trace_with_tight_splines(back.parts[0].solid)?
+            check_drill(again.step_with_pcurves("wall"), 1)?
+        }
+    }
+}
+
+// Split a closed crossing without refitting either span. Keep both
+// orientations and both face loops. The second piece passes the UV cut.
+priv fn split_drill(mut b: Brep, index: u64) {
+    let e = b.edges[index].clone()
+    let .Spline { at, net } = e.curve else { return }
+    let i = at.len() / 3
+    let corner = b.corners.len()
+    b.corners.push(net[3 * i])
+    let next = b.edges.len()
+    b.edges[index] = Edge { from: e.from, to: corner, curve: .Spline { at: [at[j] for j in 0..i + 1], net: [net[j] for j in 0..3 * i + 1] } }
+    b.edges.push(Edge { from: corner, to: e.to, curve: .Spline { at: [at[j] for j in i..at.len()], net: [net[j] for j in 3 * i..net.len()] } })
+    for k in 0..b.faces.len() {
+        for n in 0..b.faces[k].loops.len() {
+            let ring = b.faces[k].loops[n]
+            if ring.len() != 1 || ring[0].edge != index { continue }
+            let forward = ring[0].forward
+            let other = Use { edge: next, forward }
+            b.faces[k].loops[n] = if forward { [ring[0], other] } else { [other, ring[0]] }
+        }
+    }
+}
+
+test "drill UV keeps a split crossing and refuses both charts when one span is wrong" {
+    provide { std.tasks.PoolTasks } {
+        let s = drilled_wall()?
+        let old = trace(s)?
+        assert old.step("wall") == old.step_with_pcurves("wall")
+        let b = trace_with_tight_splines(s)?
+        let id = [k for k in 0..b.edges.len() if b.edges[k].curve is .Spline { .. }][0]
+        split_drill(mut b, id)
+        check_drill(b.step_with_pcurves("split"), 2)?
+        let last = b.edges.len() - 1
+        let .Spline { at, net } = b.edges[last].curve else { assert false; return }
+        for i in [0u64, 1, 3] {
+            let bad = b.clone()
+            let row = net.clone()
+            row[i].x += 2e-6
+            bad.edges[last].curve = .Spline { at: at.clone(), net: row }
+            assert bad.step_with_pcurves("wrong") == bad.step("wrong")
+        }
+        let malformed = b.clone()
+        let knots = at.clone()
+        knots[1] = knots[0]
+        malformed.edges[last].curve = .Spline { at: knots, net: net.clone() }
+        assert malformed.step_with_pcurves("knot") == malformed.step("knot")
+        let shifted = b.clone()
+        shifted.corners[b.edges[last].from].z += SAME
+        assert shifted.step_with_pcurves("end") == shifted.step("end")
+    }
+}

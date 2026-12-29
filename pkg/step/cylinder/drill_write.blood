@@ -1,0 +1,135 @@
+namespace bw.step
+
+priv struct CrossingChart {
+    edge: u64
+    bore: Vec<(f64, f64)>
+    host: Vec<(f64, f64)>
+}
+
+priv fn Sheet.drill_path(mut s: Sheet, at: Vec<f64>, uv: Vec<(f64, f64)>, surface: u64, space: u64) -> u64 {
+    let points: Vec<u64> = []
+    for (u, v) in uv { points.push(s.add("CARTESIAN_POINT('',(${real(u)},${real(v)}))")) }
+    let times = "7"
+    let knots = real(at[0])
+    for i in 1..at.len() {
+        times.push(if i + 1 == at.len() { ",7" } else { ",6" })
+        knots.push(",${real(at[i])}")
+    }
+    let closed = if uv[0] == uv[uv.len() - 1] { ".T." } else { ".F." }
+    let spline = s.add("B_SPLINE_CURVE_WITH_KNOTS('',6,(${numbers(points)}),.UNSPECIFIED.,$closed,.F.,($times),($knots),.UNSPECIFIED.)")
+    let def = s.add("DEFINITIONAL_REPRESENTATION('',(#$spline),#$space)")
+    s.add("PCURVE('',#$surface,#$def)")
+}
+
+priv fn Face.drill_support(f: Face) -> Option<(Bore, bw.solid.V3)> {
+    let .Cylinder { origin, axis, radius } = f.surface.kind else { return .None }
+    if !tight_support(f.surface) { return .None }
+    .Some((Bore { origin, axis: axis.unit(), radius }, sideways(axis)))
+}
+
+priv struct DrillBook {
+    beside: Vec<Vec<(u64, u64, bool)>>
+    degree: Vec<u64>
+}
+
+priv fn DrillBook.opposite(book: DrillBook, k: u64, u: Use) -> Option<(u64, u64)> {
+    let pair = book.beside[u.edge]
+    if pair.len() != 2 { return .None }
+    let (face, ring, forward) = if pair[0].0 == k { pair[1] } else { pair[0] }
+    if face == k || forward == u.forward { return .None }
+    .Some((face, ring))
+}
+
+// One planar mouth. A separate opening on the host can be split at
+// a second marker. Its two cubics must still turn once as a pair.
+priv fn Brep.drill_paths(b: Brep, k: u64, rim: Use, ring: Vec<Use>, book: DrillBook, corners: Vec<bw.solid.V3>,
+    curves: Map<u64, u64>) -> Option<(u64, Vec<CrossingChart>)>
+{
+    let (c, zero) = b.faces[k].drill_support()?
+    let a = b.edges[rim.edge]
+    let (flat, hole) = book.opposite(k, rim)?
+    if b.faces[flat].loops[hole].len() != 1 || !a.planar_marker(b.faces[flat]) || !a.on_section(corners[a.from]) { return .None }
+    let part = c.section(b, a)?
+    let (host, opening) = book.opposite(k, ring[0])?
+    if b.faces[host].loops[opening].len() != ring.len() { return .None }
+    let (wall, x) = b.faces[host].drill_support()?
+    let cross = c.axis.cross(wall.axis)
+    if !(cross.length() > 0.1 && c.origin.sub(wall.origin).dot(cross.unit()).abs() + c.radius + FIT < wall.radius) { return .None }
+    let paths: Vec<CrossingChart> = []
+    let joined: Vec<bw.solid.V3> = []
+    for i in 0..ring.len() {
+        let u = ring[i]
+        let e = b.edges[u.edge]
+        if curves.contains(u.edge) || book.opposite(k, u) != .Some((host, opening)) { return .None }
+        if (e.from == e.to) != (ring.len() == 1) || (if u.forward { e.to } else { e.from }) != b.start(ring[(i + 1) % ring.len()]) { return .None }
+        let .Spline { at, net } = e.curve else { return .None }
+        if at.len() < 2 || at.len() > EDGE_PIECES + 1 || net.len() != 3 * at.len() - 2 { return .None }
+        for (n, p) in [(e.from, net[0]), (e.to, net[net.len() - 1])] {
+            if book.degree[n] != 2 || !(b.corners[n].sub(corners[n]).length() == 0.0 && corners[n].sub(p).length() == 0.0) { return .None }
+        }
+        let r = PatchEdge { at: at.clone(), net: net.clone() }
+        let row = r.drill_controls()?
+        paths.push(CrossingChart { edge: u.edge, bore: c.cross_uv(row, zero)?, host: wall.cross_uv(row, x)? })
+        if !u.forward { row.reverse() }
+        for j in (if i == 0 { 0u64 } else { 1u64 })..row.len() { joined.push(row[j]) }
+    }
+    let up = if joined[0].sub(part.centre).dot(c.axis) > 0.0 { c.axis } else { c.axis.scale(-1.0) }
+    if rim.forward == (up.dot(part.normal) > 0.0) { return .None }
+    let side = c.axis.sub(wall.axis.scale(wall.axis.dot(c.axis)))
+    if joined[0].sub(wall.origin).dot(side) < 0.0 { side = side.scale(-1.0) }
+    for p in joined {
+        if !(p.sub(part.centre).dot(up) > part.span + FIT && p.sub(wall.origin).dot(side) > wall.radius * 0.1) { return .None }
+    }
+    if c.turn_limit(joined, up, true) is .None { return .None }
+    .Some((host, paths))
+}
+
+fn Sheet.drill_charts(mut s: Sheet, b: Brep, corners: Vec<bw.solid.V3>, points: Vec<u64>,
+    cuts: Vec<Option<CrossSeam>>, mut surfaces: Map<u64, u64>, mut curves: Map<u64, u64>)
+{
+    if b.edges.len() > 65536 || b.faces.len() > 65536 || b.corners.len() > 65536 { return }
+    let any = for e in b.edges { if e.from == e.to && e.curve is .Ellipse { .. } { break true } } else { false }
+    if !any { return }
+    let book = DrillBook { beside: [[] for _ in b.edges], degree: Vec.filled<u64>(b.corners.len(), 0) }
+    for e in b.edges { book.degree[e.from] += 1; book.degree[e.to] += 1 }
+    for k in 0..b.faces.len() {
+        for i in 0..b.faces[k].loops.len() {
+            for u in b.faces[k].loops[i] {
+                if book.beside[u.edge].len() == 2 { return }
+                book.beside[u.edge].push((k, i, u.forward))
+            }
+        }
+    }
+    let work = 0u64
+    for k in 0..b.faces.len() {
+        let face = b.faces[k]
+        if !face.flipped || face.loops.len() != 2 || surfaces.contains(k) { continue }
+        let .Some((c, zero)) = face.drill_support() else { continue }
+        let base = if face.loops[0].len() == 1 && b.edges[face.loops[0][0].edge].curve is .Ellipse { .. } { 0u64 } else { 1u64 }
+        let ring = face.loops[1 - base]
+        if face.loops[base].len() != 1 || ring.is_empty() || ring.len() > 2 { continue }
+        if ring.len() == 1 && cuts[k] is .None { continue }
+        let u = face.loops[base][0]
+        let e = b.edges[u.edge]
+        if curves.contains(u.edge) || e.from != e.to || book.degree[e.from] != 2 || !(e.curve is .Ellipse { .. }) { continue }
+        let p = corners[e.from]
+        let .Some(oval) = c.rim_uv(e, p, zero, c.cross_angle(p, zero)) else { continue }
+        for v in ring { if b.edges[v.edge].curve is .Spline { at, .. } { work += at.len() } }
+        if work > 4096 { return }
+        let .Some((other, paths)) = b.drill_paths(k, u, ring, book, corners, curves) else { continue }
+        let bore = s.surface(face, b, bw.solid.ORIGIN)
+        surfaces.insert(k, bore)
+        let host = surfaces.lookup(other) ?? s.surface(b.faces[other], b, bw.solid.ORIGIN)
+        surfaces.insert(other, host)
+        curves.insert(u.edge, s.rim_curve(oval, bore, p, points[e.from]))
+        let space = s.add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))")
+        for path in paths {
+            let edge = b.edges[path.edge]
+            let .Spline { at, net } = edge.curve else { continue }
+            let curve = s.cubic(at, net, edge.from == edge.to)
+            let a = s.drill_path(at, path.bore, bore, space)
+            let z = s.drill_path(at, path.host, host, space)
+            curves.insert(path.edge, s.add("SURFACE_CURVE('',#$curve,(#$a,#$z),.CURVE_3D.)"))
+        }
+    }
+}
