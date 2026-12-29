@@ -1,0 +1,170 @@
+/// In-memory exchange of the 6001 sensitivity geometries. Each component carries its own stop notice.
+namespace turntable
+
+const SEATING_NOTICE: str = "TEST ONLY, ON HOLD"
+
+fn seating_items(depth: f64, original: bool) -> Vec<bw.step.Item> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let p = register_trial(depth)
+    let t = p.product()?
+    if original {
+        t.pieces = [piece.clone() for piece in t.pieces if piece.name == "Spindle" || piece.name == "Platter"]
+        for piece in mut t.pieces {
+            if piece.name == "Platter" {
+                piece.solid = platter()?.moved(axis(p.stack.deck() - DECK))?
+                piece.name = "Original platter"
+            }
+        }
+    }
+    let tag = if original { "old pocket control" } else { "6001" }
+    for piece in mut t.pieces { piece.name = "$SEATING_NOTICE - $tag ${bw.report.fixed(depth, 2)} mm - ${piece.name}" }
+    t.items()?
+}
+
+fn seating_step(depth: f64, original: bool, items: Vec<bw.step.Item>) -> str {
+    let label = if original { "old pocket interference control" } else { "6001 seating trial" }
+    bw.step.assembly("$SEATING_NOTICE - $label ${bw.report.fixed(depth, 2)} mm", items)
+}
+
+/// Independent nominal sections in mm. Subtract the circular segment outside the D flat.
+priv fn seating_socket() -> f64 {
+    let (r, x) = (2.68f64, 2.16f64)
+    r * r * (std.f64.PI - (x / r).acos()) + x * (r * r - x * x).sqrt()
+}
+
+priv fn seating_cone(low: f64, high: f64, height: f64) -> f64 {
+    std.f64.PI * height * (low * low + low * high + high * high) / 3.0
+}
+
+priv fn seating_volumes(h: f64) -> (f64, f64, f64) {
+    let pi = std.f64.PI
+    let socket = seating_socket()
+    let stem = 5.99 * 5.99 * 16.25 + (7.725 * 7.725 - 6.65 * 6.65) * 0.20 + 7.725 * 7.725 * 0.645
+    let flange = 32.0 * 32.0 * 4.0 - 19.5 * 19.5 * 2.15 - 3.0 * 1.7 * 1.7 * 4.30
+    let chamfer = seating_cone(22.50, 22.30, 0.20)
+    let boss = pi * 22.5 * 22.5 * h + chamfer
+    let spindle = pi * (stem + flange) + seating_cone(32.0, 31.7, 0.30) + boss - socket * (54.745 + h - 35.50)
+    let platter = seating_cone(83.5, 85.0, 1.5) + seating_cone(85.0, 84.5, 0.5)
+        + pi * (85.0 * 85.0 * 4.0 - 22.52 * 22.52 * h - 3.0 * 1.51 * 1.51 * 4.8)
+    // Only material above the uncut platter bottom can overlap. Keep the original recess and D opening empty.
+    let collision = boss - pi * (22.5 * 22.5 * 0.20 + 10.02 * 10.02 * 1.30) - socket * (h - 1.30)
+    (spindle, platter, collision)
+}
+
+priv fn seating_part(back: bw.step.Import, name: str) -> u64 fails { bw.solid.Error } {
+    back.parts.find_index({ p => p.name.starts_with(SEATING_NOTICE) && p.name.ends_with(" - $name") })
+        ?? fail bw.solid.Error.BadInput { message: "no exchanged $name" }
+}
+
+/// Check both the size and the position of an axial cylinder all the way to its end planes.
+priv fn seating_cylinder(s: bw.solid.Solid, centre: bw.solid.V3, size: f64, low: f64, high: f64) -> bool {
+    let count = 0u64
+    for i in 0..s.faces.len() {
+        let .Cylinder { origin, axis: n, radius } = s.faces[i].kind else { continue }
+        if (radius - size).abs() > 1e-8 || n.cross(UP).length() > 1e-8 || origin.sub(centre).cross(UP).length() > 1e-8 { continue }
+        let (a, b) = (100.0f64, -100.0f64)
+        for j in 0..s.face.len() {
+            if s.face[j] != i { continue }
+            let v = s.tris[j]
+            for index in [v.a, v.b, v.c] {
+                a = a.min(s.verts[index].z)
+                b = b.max(s.verts[index].z)
+            }
+        }
+        if (a - low).abs() > 1e-8 || (b - high).abs() > 1e-8 { return false }
+        count += 1
+    }
+    count == 1
+}
+
+priv fn seating_replay(h: f64) needs { std.test.Asserts, std.tasks.Tasks } fails { bw.step.ReadError, bw.solid.Error } {
+    let items = seating_items(h, false)?
+    let back = bw.step.read(seating_step(h, false, items), 0.001)?
+    assert back.notes.is_empty() && back.parts.len() == 42
+    let (spindle, platter, _) = seating_volumes(h)
+    for part in back.parts {
+        let health = part.solid.inspect()
+        assert part.name.starts_with("$SEATING_NOTICE - 6001 ${bw.report.fixed(h, 2)} mm - ") && health.sound && health.bodies == 1
+        if !part.name.ends_with(" - Spindle") && !part.name.ends_with(" - Platter") { continue }
+        let expected = if part.name.ends_with("Spindle") { spindle } else { platter }
+        let volume = bw.mass.weigh_brep(bw.step.trace(part.solid)?, density_kg_m3: 1e6)?
+        assert volume.met && (volume.volume_mm3 - expected).abs() < 1e-6
+    }
+    let s = back.parts[seating_part(back, "Spindle")?].solid
+    let p = back.parts[seating_part(back, "Platter")?].solid
+    let at = bw.solid.ORIGIN
+    assert seating_cylinder(s, at, 5.99, 35.50, 51.75)
+    assert seating_cylinder(s, at, 2.68, 35.50, 54.745 + h)
+    assert seating_cylinder(s, at, 22.50, 54.545, 54.545 + h)
+    assert seating_cylinder(p, at, 22.52, 54.745, 54.745 + h)
+    let face = s.clearance(p)?
+    let contact = std.f64.PI * 22.30 * 22.30 - seating_socket()
+    // The measured facet contact must fit inside the two boundary strips at the import tolerance.
+    assert face.state == .Touching && (face.contact_area - contact).abs() < std.f64.TAU * (22.30 + 2.68) * 0.001
+    assert s.clearance(p.moved(axis(0.001))?)?.gap > 0.00099
+    assert s.clearance(p.moved(axis(-0.001))?)?.state == .Overlapping
+    for k in 0..3 {
+        let point = bw.solid.V3.around(26.0, k, 3, 0.0, 0.0)
+        let screw = back.parts[seating_part(back, "Flange screw ${k+1}")?].solid
+        assert seating_cylinder(s, point, 1.70, 50.245, 54.545)
+        assert seating_cylinder(p, point, 1.51, 54.745, 59.545)
+        assert seating_cylinder(screw, point, 1.50, 50.245, 58.245)
+        assert screw.clearance(s)?.state == .Touching && screw.clearance(p)?.gap > 0.008
+        // Clock the platter with its screws. The concentric boss alone cannot register a hole pattern.
+        for degrees in [-0.45f64, -0.43, 0.43, 0.45] {
+            let travel = 52.0 * (degrees.abs() * std.f64.PI / 360.0).sin()
+            let bolt = screw.rotated(degrees: degrees, axis: UP, about: bw.solid.ORIGIN)?
+            assert bolt.clearance(s)?.state == (if travel < 0.20 { .Touching } else { .Overlapping })
+        }
+    }
+}
+
+test "6001 exchange checks the 2.75 seat, socket and bolt circle after STEP" {
+    provide { std.tasks.PoolTasks } { seating_replay(2.75)? }
+}
+
+test "6001 exchange checks the 3.00 seat, socket and bolt circle after STEP" {
+    provide { std.tasks.PoolTasks } { seating_replay(3.00)? }
+}
+
+test "6001 exchange catches both raised bosses in the earlier shallow platter" {
+    provide { std.tasks.PoolTasks } {
+        for h in [2.75f64, 3.0] {
+            let back = bw.step.read(seating_step(h, true, seating_items(h, true)?), 0.001)?
+            assert back.notes.is_empty() && back.parts.len() == 2
+            let s = back.parts[seating_part(back, "Spindle")?].solid
+            let p = back.parts[seating_part(back, "Original platter")?].solid
+            assert s.clearance(p)?.state == .Overlapping
+            let common = s.common(p)?
+            let mass = bw.mass.weigh_brep(bw.step.trace(common)?, density_kg_m3: 1e6)?
+            assert mass.met && (mass.volume_mm3 - seating_volumes(h).2).abs() < 1e-6
+        }
+    }
+}
+
+priv fn exchanged_pair(h: f64) -> bw.step.Import needs { std.tasks.Tasks } fails { bw.step.ReadError, bw.solid.Error } {
+    let items = seating_items(h, false)?
+    let pair = [item.clone() for item in items if item.name.ends_with(" - Spindle") || item.name.ends_with(" - Platter")]
+    bw.step.read(seating_step(h, false, pair), 0.001)?
+}
+
+test "6001 exchange detects a false seat even when the crossed register and pocket have no overlap" {
+    provide { std.tasks.PoolTasks } {
+        let shallow = exchanged_pair(2.75)?
+        let deep = exchanged_pair(3.00)?
+        let short = shallow.parts[seating_part(shallow, "Spindle")?].solid
+        let big = deep.parts[seating_part(deep, "Platter")?].solid
+        assert short.clearance(big)?.state == .Apart
+        let dropped = big.moved(axis(-0.20))?
+        assert short.clearance(dropped)?.state == .Touching
+        assert short.clearance(big.moved(axis(-0.201))?)?.state == .Overlapping
+        // Top of the socket and bottom of the pocket remain 0.05 apart, even at first contact.
+        assert seating_cylinder(short, bw.solid.ORIGIN, 2.68, 35.50, 57.495)
+        assert seating_cylinder(dropped, bw.solid.ORIGIN, 22.52, 54.545, 57.545)
+        let tall = deep.parts[seating_part(deep, "Spindle")?].solid
+        let small = shallow.parts[seating_part(shallow, "Platter")?].solid
+        assert tall.clearance(small)?.state == .Overlapping
+        assert tall.clearance(small.moved(axis(0.249))?)?.state == .Overlapping
+        assert tall.clearance(small.moved(axis(0.250))?)?.state == .Touching
+        assert tall.clearance(small.moved(axis(0.251))?)?.gap > 0.00099
+    }
+}
