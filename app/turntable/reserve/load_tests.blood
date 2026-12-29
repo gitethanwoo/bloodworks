@@ -1,0 +1,102 @@
+/// Keep the original hub and restraint sensitivities. Apply them to the new axial seat, including
+/// the reduced thickness of the plate just beyond the clamp. Positive room is a screening result.
+namespace turntable
+
+const BOSS_CLAMP: f64 = 21.20
+const BOSS_FORM: f64 = 0.050
+
+/// Unit load at x, unit virtual load at y. Integrate (x-r)(y-r) / EI over their common bending span.
+fn register_strip(low: f64, high: f64, x: f64, y: f64, width: f64, t: f64) -> f64 {
+    let l = (high.min(x).min(y) - low).max(0.0)
+    let integral = (x - low) * (y - low) - 0.5 * l * (x + y - 2.0 * low) + l * l / 3.0
+    GRAVITY * PAYLOAD * 12.0 * l * integral / (68900.0 * width * t * t * t)
+}
+
+/// Ignore 3.2 mm of strip width through the radial band containing a tapped hole.
+fn RegisterLimits.strip(s: RegisterLimits, offset: f64, probe: f64) -> f64 {
+    let t = TOP - DECK - METAL_TOL
+    let edge = BOSS_RADIUS + METAL_TOL
+    register_strip(BOSS_CLAMP, edge, offset, probe, 15.0, s.floor)
+        + register_strip(edge, 27.60, offset, probe, 11.8, t)
+        + register_strip(27.60, RADIUS, offset, probe, 15.0, t)
+}
+
+/// The last fraction is an adverse projection from the head and hole dimensions. Absence of
+/// support, under-head relief or insufficient preload can defeat all three assumptions.
+fn register_fractions() -> [f64; 3] fails { bw.solid.Error } {
+    let m = bw.parts.Metric.M3
+    let head = m.cap_supplier(8.0)?.head ?? fail bw.solid.Error.BadInput { message: "missing cap" }
+    let r = flange_screw(0, 0.0).length()
+    let hole = (0.5 * m.sizes().normal / r).asin()
+    let cap = (0.5 * m.sizes().cap.width / r).asin()
+    let big = (0.5 * (m.sizes().normal + METAL_TOL) / (r - METAL_TOL)).asin()
+    let small = ((0.5 * head.diameter_min - register_eccentricity()) / (r + METAL_TOL)).asin()
+    let three = 3.0 / std.f64.PI
+    [1.0 - three * hole, three * (cap - hole), three * (small - big)]
+}
+
+@derive(Copy)
+struct RegisterLoad { weight: f64, moment: f64, offset: f64 }
+
+@derive(Copy)
+struct RegisterRoom {
+    lip: f64, roof: f64, tir: f64, tower: f64, stress: f64, need: f64, edge: f64
+}
+
+/// Web movement on both signs of slope. Use the least web stiffness even at the high deck.
+/// The strip estimate is spent against BOTH exterior limits, with a separate surface allowance.
+fn RegisterLimits.room(s: RegisterLimits, load: RegisterLoad, root: f64, fraction: f64, modulus_scale: f64 = 1.0) -> RegisterRoom {
+    let patch = WebPatch { root, low: BOSS_CLAMP, high: BOSS_CLAMP + 1.0, thick: s.web }
+    let b = 0.5 * (patch.low + patch.high)
+    let c = patch.flex() / (std.f64.PI * fraction * modulus_scale)
+    let heave = 0.5 * load.weight * c
+    let slope = load.moment * c / (b * b)
+    let x = 77.0 + METAL_TOL + 0.108
+    let y = SKIN_RADIUS + 0.60 + 0.108
+    let lip = s.lip - BOSS_FORM - s.strip(load.offset, x) / modulus_scale
+    let roof = s.roof - BOSS_FORM - s.strip(load.offset, y) / modulus_scale
+    let at_lip = heave + x * slope
+    let at_roof = heave + y * slope
+    let patch_drop = ((heave * load.weight + slope * load.moment) * tower_patch(patch).flex() / (modulus_scale * std.f64.PI / 18.0)).sqrt()
+    let peak = (0.5 * load.weight + load.moment / b) / (std.f64.PI * fraction)
+    RegisterRoom {
+        lip: lip - at_lip, roof: roof - at_roof, tower: s.tower - patch_drop
+        tir: 160.0 * slope + 2.0 * s.strip(load.offset, 80.0) / modulus_scale
+        stress: 6.0 * peak * (b - root) / (root * s.web * s.web)
+        need: if lip.min(roof) > 0.0 { fraction * (at_lip / lip).max(at_roof / roof) } else { std.f64.INFINITY }
+        edge: s.gap - BOSS_FORM - s.strip(load.offset, 32.0 + METAL_TOL) / modulus_scale
+    }
+}
+
+fn register_load(rotor: bw.mass.Report, offset: f64) -> RegisterLoad {
+    let r = bw.solid.v3(rotor.centre.x, rotor.centre.y, 0.0).length()
+    RegisterLoad {
+        weight: GRAVITY * (PAYLOAD + rotor.mass_g)
+        moment: GRAVITY * (PAYLOAD * offset + rotor.mass_g * r), offset
+    }
+}
+
+test "6001 margin compares broad, narrow and adverse sectors at centre, bench and rim" {
+    provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let t = register_trial().product()?
+        let rotor = t.rotor(t.items()?)?
+        let f = register_fractions()?
+        let limits = register_limits(BOSS_HEIGHT, ALT_SHIFT)
+        for offset in [0.0f64, 60.0, RADIUS] {
+            let load = register_load(rotor, offset)
+            let report = bw.report.Report {}
+            Load { offset }.check(rotor, mut report)?
+            assert report.all_passed(["load", "drive"])
+            for root in [6.6275f64, ALT_SECTION.thrust.low, ALT_SECTION.thrust.high] {
+                for frac in f {
+                    let r = limits.room(load, root, frac)
+                    assert r.lip > 0.0 && r.roof > 0.0 && r.tower > 0.0 && r.edge > 0.0
+                    assert frac > r.need && (offset > 60.0 || r.tir + 0.10 < 0.20)
+                    if root == 6.6275 {
+                        std.sys.Stdio.eprintln("offset=$offset f=$frac lip=${r.lip} roof=${r.roof} tower=${r.tower} tir=${r.tir} stress=${r.stress} need=${r.need} edge=${r.edge}")
+                    }
+                }
+            }
+        }
+    }
+}
