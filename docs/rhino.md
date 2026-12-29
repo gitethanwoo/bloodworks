@@ -58,13 +58,37 @@ The [openNURBS layout](https://github.com/mcneel/opennurbs/blob/8.x/opennurbs_br
 
 McNeel also validates an [isoparametric flag](https://github.com/mcneel/opennurbs/blob/8.x/opennurbs_surface.cpp) for each trim. Near-horizontal and near-vertical lines use the [NURBS end spans](https://github.com/mcneel/opennurbs/blob/8.x/opennurbs_nurbssurface.cpp) and [parameter tolerance](https://github.com/mcneel/opennurbs/blob/8.x/opennurbs_math.cpp) for this flag only. The UV endpoints and lifted edge geometry stay unchanged.
 
+### Circular holes
+
+Use `circular_holes` for complete circles. Give the centre and radius in the original UV domain. Polygon holes can remain in `loops`. This example makes a 6 × 6 × 2 mm plate with a 2 mm diameter bore.
+
+```blood
+let k = bw.solid.Knots.uniform(1,2)?
+let square = bw.solid.Nurbs { u: k.clone(), v: k, net: [
+    bw.solid.v3(-3.0,-3.0,0.0), bw.solid.v3(-3.0,3.0,0.0)
+    bw.solid.v3(3.0,-3.0,0.0), bw.solid.v3(3.0,3.0,0.0)
+] }
+let face = bw.io.RhinoFace {
+    surface: square
+    loops: [[(0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0)]]
+    circular_holes: [bw.io.RhinoCircle { centre: (0.5,0.5), radius: 1.0/6.0 }]
+}
+let bytes = bw.io.encode_3dm([face.extruded(bw.solid.V3.Z.scale(2.0))?])?
+```
+
+The support must be an unweighted 2 × 2 degree-one patch with equal parameter spans. Its controls must form an exact square. A slight warp, skew or unequal scale fails the check. Each UV radius must exceed 0.0001. Keep holes strictly inside the outline and clear of one another.
+
+Each hole has four clockwise [UV arc records](https://github.com/mcneel/opennurbs/blob/8.x/opennurbs_arccurve.cpp#L248-L262). They store the [centre and radius](https://github.com/mcneel/opennurbs/blob/8.x/opennurbs_archive.cpp#L1365-L1404) directly. Each arc runs from 0 to π/2 in a local frame whose axes point to successive cardinal directions. The corresponding 3D edge is a rational quadratic with weights 1, √½, 1. A normal extrusion gives four quarter-cylinder walls.
+
+The reader checks all four arcs, the closed UV and 3D loops, and the lifted edge curves. A loop may start at any quadrant. The returned face lists polygon loops and circles separately. `face.trimmed()?` recovers a full sketch arc for each circle.
+
 ## Scope
 
 - The reader understands the narrow and wide chunk layouts of versions 2 through 8. It checks record boundaries, file length and CRCs on the geometry leaves it decodes. It does not validate all ancillary data. The writer creates version 3 geometry archives.
 - Standalone 3D NURBS curves and surfaces use positive weights and degrees 1–11. The reader limits each axis to 100,000 controls and each object to a million. The normal kernel size limits apply. Nonclamped domains, including periodic geometry, become clamped through exact knot insertion. The control layout can change and the imported seam can be edited independently on either side.
 - Lines become degree-one splines. Arcs and circles become rational quadratic spans with the same locus and domain. The parameter within a span is nonlinear in angle.
 - A supported B-rep contains one trimmed face or one closed shell of at most 256 faces and 4,096 trims. UV edges must be longer than 0.0001 parameter units. The 3D edge degree must be at most 11. Large control nets combined with many trims or knot crossings can require splitting the object. Matching vertices and edge controls must agree within 10⁻⁸ mm. The edge comparison requires matching normalized knot layouts after degree elevation and proportional weights.
-- The reader accepts NURBS and plane surfaces with straight UV trims, one surface per face and one full curve per trim or edge. Edge parameters are normalized during exchange. Curved UV trims, seams, singular trims, partial curve proxies, open multi-face shells and separate enclosed cavities are outside this path. Meshes, polycurves and block instances remain unsupported. The reader never substitutes the untrimmed surface for a B-rep.
+- The reader accepts NURBS and plane surfaces with straight UV trims or the four-arc holes described above, one surface per face and one full curve per trim or edge. Edge parameters are normalized during exchange. Other curved UV trims, seams, singular trims, partial curve proxies, open multi-face shells and separate enclosed cavities are outside this path. Meshes, polycurves and block instances remain unsupported. The reader never substitutes the untrimmed surface for a B-rep.
 - For supplied shells these are geometry and connectivity checks. They do not rule out every interior fold or global self-intersection. Check the physical solid separately before fabrication.
 
 ## Independent verification
@@ -81,6 +105,8 @@ The [Blood tests](../pkg/io/rhino_brep_tests.blood) cover trim membership, rever
 | --- | --- |
 | McNeel’s `my_trimmed_surface` in V2, V3, V6 and V7 and `my_brep` in V2, V3, V5 and V7 | All eight files returned valid geometry. Counts, loop types, orientation, domains, manifold and solid status agreed. On 21 × 21 grids per surface and 101 points per directed trim, the maximum distance over 23,256 comparisons was below 3 × 10⁻¹⁵ mm. The separate V5 trimmed file had no units and was refused. |
 | Perforated plate, open and closed, including McNeel V3 and V8 resaves | The open face had two loops and 72 mm² signed area. The closed manifold had 10 faces, 12 loops, 24 edges and 16 vertices. Integrating signed triangles from McNeel’s oriented trim vertices gave 240 mm² total area and 144 mm³ volume. Each hole had opposite winding to its outer loop. |
+| [Square plate with a circular hole](../pkg/io/rhino_circle_tests.blood), open and closed, including McNeel V3 and V8 resaves | McNeel recognized every bore edge as a 90° arc of radius 1 mm. The solid had 10 faces, 12 loops, 24 edges and 16 vertices. Across 8,928 edge and wall samples the maximum combined radial and axial error was below 6 × 10⁻¹⁶ mm. |
+| Tilted plate with a square opening and two off-centre bores, including a V8 resave | McNeel recovered the 0.5 and 0.55 mm radii. The solid had 18 faces, 48 edges and 32 vertices. The maximum error over 11,904 bore samples was below 3 × 10⁻¹⁵ mm. |
 | Reversed rational triangular face with a triangular hole | McNeel read two loops and six edges. The largest error against the analytic surface and lifted trims was below 5 × 10⁻¹⁵ mm over 1,047 samples, including after a V8 resave and another exchange. |
 | Same face extruded by +2 and −2 mm along Z | Both were valid manifold solids with 8 faces, 10 loops, 18 shared edges and 12 vertices. The largest error against the analytic caps and walls was below 6 × 10⁻¹⁵ mm across 7,056 samples. |
 | McNeel-created 3 × 6 × 11 inch box in every version V2 through V8 | All seven exports returned valid six-face solids in millimetres. The signed volume was 3,244,638.672 mm³. |

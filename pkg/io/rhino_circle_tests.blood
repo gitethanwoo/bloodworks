@@ -1,0 +1,124 @@
+namespace bw.io
+
+priv fn drilled3() -> RhinoFace {
+    let surface = bw.solid.Nurbs { u: linear_axis(0.0,1.0), v: linear_axis(0.0,1.0), net: [
+        bw.solid.v3(-3.0,-3.0,0.0),bw.solid.v3(-3.0,3.0,0.0)
+        bw.solid.v3(3.0,-3.0,0.0),bw.solid.v3(3.0,3.0,0.0)
+    ] }
+    RhinoFace { surface, loops: [[(0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0)]],
+        circular_holes: [RhinoCircle { centre: (0.5,0.5), radius: 1.0/6.0 }] }
+}
+
+test "3DM circular trims preserve arc membership and rational quarter walls" {
+    let face = drilled3()
+    let data = encode_3dm([.Brep { faces: [face.clone()] },face.extruded(bw.solid.V3.Z.scale(2.0))?])?
+    let file = read_3dm(data)?
+    let .Brep { faces: sheet } = file.items[0] else { assert false; return }
+    assert sheet.len() == 1 && sheet[0].circular_holes == face.circular_holes
+    let .Brep { faces } = file.items[1] else { assert false; return }
+    let shell = rhino_shell(faces)?
+    assert faces.len() == 10 && shell.loops.len() == 12
+    assert shell.vertices.len() == 16 && shell.edges.len() == 24
+    for i in 0..2 {
+        assert faces[i].loops == face.loops && faces[i].circular_holes == face.circular_holes
+        let retained = faces[i].trimmed()?
+        // (0.6,0.6) is inside the bore but outside its four chords.
+        assert !retained.contains(0.6,0.6)
+        assert retained.contains(0.6,0.5+2.0/15.0)
+        assert retained.contains(0.62,0.62)
+    }
+    for j in 0..4 {
+        let s = faces[j+6].surface
+        assert s.u.degree == 2 && s.v.degree == 1
+        for k in 0..21 {
+            let p = s.at(k.to_f64()/20.0,0.375)?.p
+            assert (p.x.hypot(p.y)-1.0).abs() < 1e-14 && (p.z-0.75).abs() < 1e-14
+        }
+        let a = -std.f64.HALF_PI*(j.to_f64()+0.5)
+        assert s.at(0.5,0.0)?.p.sub(bw.solid.v3(a.cos(),a.sin(),0.0)).length() < 1e-14
+    }
+}
+
+test "3DM circular and polygon holes coexist on a tilted square" {
+    let face = drilled3()
+    face.surface.net = [bw.solid.v3(1.0,-2.0,3.0),bw.solid.v3(1.0,-2.0,8.0),
+        bw.solid.v3(4.0,2.0,3.0),bw.solid.v3(4.0,2.0,8.0)]
+    face.loops.push([(0.42,0.42),(0.42,0.58),(0.58,0.58),(0.58,0.42)])
+    face.circular_holes = [RhinoCircle { centre: (0.2,0.25), radius: 0.1 },RhinoCircle { centre: (0.7,0.75), radius: 0.11 }]
+    let plate = face.extruded(bw.solid.v3(-4.0,3.0,0.0))?
+    let file = read_3dm(encode_3dm([.Brep { faces: [face.clone()] },plate])?)?
+    let .Brep { faces } = file.items[0] else { assert false; return }
+    assert faces[0].loops == face.loops && faces[0].circular_holes == face.circular_holes
+    let kept = faces[0].trimmed()?
+    assert !kept.contains(0.2,0.25) && !kept.contains(0.5,0.5) && !kept.contains(0.7,0.75)
+    assert kept.contains(0.3,0.25) && kept.contains(0.3,0.7)
+    let .Brep { faces: shell } = file.items[1] else { assert false; return }
+    assert shell.len() == 18 && !shell[0].reversed && shell[1].reversed
+    for i in 0..2 { assert shell[i].loops == face.loops && shell[i].circular_holes == face.circular_holes }
+}
+
+test "3DM circular trims reject a minute warp, skew, unequal scales and invalid holes" {
+    let f = drilled3()
+    f.surface.net[3].z = 1e-18
+    assert (try f.trimmed()).is_err()
+    f = drilled3()
+    // The extra component changes the squared length by less than one ulp.
+    for i in 2..4 { f.surface.net[i].z = 1e-10 }
+    assert (try f.trimmed()).is_err()
+    f = drilled3()
+    for i in 2..4 { f.surface.net[i].y += 0.125 }
+    for i in [1u64,3] { f.surface.net[i].x += 0.125 }
+    assert (try f.trimmed()).is_err()
+    f = drilled3()
+    f.surface.weights = [1.0,1.0,1.0,1.0000000000000002]
+    assert (try f.trimmed()).is_err()
+    f = drilled3()
+    f.surface.u = linear_axis(0.0,2.0)
+    assert (try f.trimmed()).is_err()
+    f = drilled3()
+    for r in [-1.0f64,0.0,1e-4,0.5,0.51] {
+        f.circular_holes[0].radius = r
+        assert (try f.trimmed()).is_err()
+    }
+    f = drilled3()
+    f.circular_holes.push(RhinoCircle { centre: (0.65,0.5), radius: 0.05 })
+    assert (try f.trimmed()).is_err()
+}
+
+test "3DM circular trim reader requires four matching quadrants, closure and the lifted 3D arcs" {
+    let original = encode_3dm([.Brep { faces: [drilled3()] }])?
+    let arrays = panel_arrays(original)?
+    let arc = geometry_records(original,arrays[0],false)?[4].1
+    let p = arc.start+1
+    // A cyclic change of the first trim still describes the same closed circle.
+    let rotated = original.clone()
+    let l = arrays[6]
+    for k in 0..4 { rotated[l.start+5+32+8+4*k] = (4+(k+1)%4).to_u8() }
+    fixture_crc(mut rotated,l.start,l.value-4)
+    let .Brep { faces } = read_3dm(rotated)?.items[0] else { assert false; return }
+    assert faces[0].circular_holes == drilled3().circular_holes
+    // One bit off the sweep, or a clockwise frame changed to a mirrored one.
+    for offset in [216u64,63] {
+        let bad = original.clone()
+        bad[p+offset] = bad[p+offset] ^ (if offset == 63 { 128u8 } else { 1u8 })
+        fixture_crc(mut bad,arc.start,arc.value-4)
+        assert read_3dm(bad)?.items[0] is .Unsupported { .. }
+    }
+    // One ulp off 1/6 rounds to identical endpoints here. It is still a different radius.
+    let bad = original.clone()
+    bad[p+128] = bad[p+128] ^ 1
+    fixture_crc(mut bad,arc.start,arc.value-4)
+    assert read_3dm(bad)?.items[0] is .Unsupported { .. }
+    // A larger change opens the UV loop. Do not close it by adding a line.
+    bad = original.clone()
+    bad[p+133] = bad[p+133] ^ 1
+    fixture_crc(mut bad,arc.start,arc.value-4)
+    assert (try read_3dm(bad)).is_err()
+    // Move only the middle homogeneous control of the matching 3D edge.
+    let edge = geometry_records(original,arrays[1],false)?[4].1
+    bad = original.clone()
+    let x = edge.start+73+4+32+4+32
+    bad[x+6] = bad[x+6] ^ 1
+    fixture_crc(mut bad,edge.start,edge.value-4)
+    assert (try read_3dm(bad)).is_err()
+}
