@@ -1,0 +1,206 @@
+namespace bw.blend
+
+// A roof with a valley in one section and a ridge in the other.
+// z = 14 + a|x| - b|y|, for -12 <= x <= 12, -8 <= y <= 8.
+priv fn saddle_quad(mut s: bw.solid.Solid, home: u64, i: u64, j: u64, k: u64, l: u64, name: str) {
+    if home == s.faces.len() {
+        let p = s.verts[i]
+        let normal = s.verts[j].sub(p).cross(s.verts[k].sub(p)).unit()
+        s.faces.push(bw.solid.Surface { name: name.clone(),kind: .Plane { normal,offset: normal.dot(p) } })
+    }
+    s.tris.push(bw.solid.Tri { a: i,b: j,c: k })
+    s.tris.push(bw.solid.Tri { a: i,b: k,c: l })
+    s.face.push(home)
+    s.face.push(home)
+}
+
+priv fn saddle_roof(a: f64, b: f64, skew: f64 = 0.0, tilt: f64 = 0.0) -> bw.solid.Solid {
+    let s = bw.solid.Solid { verts: [],tris: [],faces: [],face: [] }
+    for base in [false,true] {
+        for x in [-12.0f64,0.0,12.0] { for y in [-8.0f64,0.0,8.0] {
+            s.verts.push(v(x+skew*y,y,if base { 0.0 } else { 14.0+a*x.abs()-b*y.abs()+tilt*x }))
+        } }
+    }
+    for i in 0..2 { for j in 0..2 {
+        let k = 3*i+j
+        saddle_quad(mut s,2*i+j,k,k+3,k+4,k+1,"slope $i$j")
+    } }
+    for k in [0u64,1,3,4] { saddle_quad(mut s,4,k+9,k+10,k+13,k+12,"base") }
+    let rim = [0u64,3,6,7,8,5,2,1]
+    for i in 0..8 {
+        let (p,q) = (rim[i],rim[(i+1)%8])
+        saddle_quad(mut s,5+i/2,q,p,p+9,q+9,"side ${i/2}")
+    }
+    s
+}
+
+priv fn saddle_sizes(ridge: f64, valley: f64) -> Vec<Sized> {
+    [even("slope 00","slope 01",ridge),even("slope 10","slope 11",ridge),
+     even("slope 10","slope 00",valley),even("slope 11","slope 01",valley)]
+}
+
+// Area between a circle and the two tangent rays, times the length
+// along the sloping cylinder. Add a valley and subtract a ridge.
+priv fn saddle_volume(a: f64, b: f64, ridge: f64, valley: f64) -> f64 {
+    let (x,y) = (a.hypot(1.0),b.hypot(1.0))
+    let plain = 24.0*16.0*(14.0+6.0*a-4.0*b)
+    let gain = 16.0*y*valley*valley*(a/y-(a/y).atan())
+    let loss = 24.0*x*ridge*ridge*(b/x-(b/x).atan())
+    plain+gain-loss
+}
+
+priv fn saddle_topology(b: bw.step.Brep, recess: bool) {
+    let (nf,ne,nv,nl) = if recess { (19u64,44u64,28u64,20u64) } else { (14u64,32u64,20u64,14u64) }
+    assert b.faces.len() == nf && b.edges.len() == ne && b.corners.len() == nv
+    let loops = 0u64
+    let (caps,inside,outside) = (0u64,0u64,0u64)
+    for f in b.faces {
+        loops += f.loops.len()
+        if f.surface.kind is .Cylinder { .. } {
+            if f.flipped { inside += 1 } else { outside += 1 }
+        }
+        if !(f.surface.kind is .Free) { continue }
+        caps += 1
+        assert f.loops.len() == 1 && f.loops[0].len() == 4 && f.surface.patch.is_some()
+        for u in f.loops[0] { junction_contact(b,u.edge) }
+    }
+    assert caps == 1 && inside == 2 && outside == 2 && loops == nl
+}
+
+// Compare points of the converted patch with the original graph in
+// space. This does not assume a particular parameterization or winding.
+priv fn saddle_section(s: bw.solid.Solid, a: f64, b: f64, ridge: f64, valley: f64) {
+    let d = (1.0+a*a+b*b).sqrt()
+    for face in s.faces {
+        let .Some(patch) = face.patch else { continue }
+        for u in [0.0f64,0.17,0.5,0.69,1.0] { for t in [0.0f64,0.32,0.5,0.89,1.0] {
+            let p = patch.at(u,t).p
+            assert p.x.abs() <= valley*a/d+CLOSE && p.y.abs() <= ridge*b/d+CLOSE
+            let add = d*valley-b.hypot(1.0)*(valley*valley-p.x*p.x).sqrt()
+            let remove = d*ridge-a.hypot(1.0)*(ridge*ridge-p.y*p.y).sqrt()
+            near(p.z,14.0+add-remove,PATCH_FIT*(1.0+a+b))
+        } }
+    }
+}
+
+priv fn check_saddle_roof(label: str, a: f64, b: f64, ridge: f64, valley: f64, tolerance: f64 = 0.002, recess: bool = false) needs { std.test.Asserts,std.tasks.Tasks } fails { bw.solid.Error } {
+    let plain = saddle_volume(a,b,0.0,0.0)
+    let rounded = saddle_volume(a,b,ridge,valley)
+    let box = 36.0*32.0*30.0
+    let want = if recess { box-rounded } else { rounded }
+    // Sum the projected strip areas. The central rectangle contributes
+    // to both profile errors, bounded by the requested mesh tolerance.
+    let area = (32.0*a*valley+48.0*b*ridge)/(1.0+a*a+b*b).sqrt()
+    for pose in 0..3 {
+        let s = saddle_roof(a,b)
+        let edges = saddle_sizes(ridge,valley)
+        if recess { s = bw.solid.Solid.block(width: 36.0,depth: 32.0,height: 30.0)?.cut(s)? }
+        if pose > 0 {
+            s = s.rotated(axis: v(2.0,1.0,-3.0),degrees: 114.0)?
+            edges.reverse()
+        }
+        if pose > 1 { s = s.mirrored(normal: v(0.3,-0.7,0.2))?.moved(v(250.0,40.0,-85.0))? }
+        let h = s.inspect()
+        assert h.sound && h.touches == 0 && h.bodies == 1
+        near(h.volume,if recess { box-plain } else { plain },1e-8)
+        let o = if recess {
+            let pairs: Vec<(str,str)> = [(e.between.1.clone(),e.between.0.clone()) for e in edges]
+            fillet(s,edges: pairs,radius: ridge,tolerance: tolerance)?
+        } else { fillet_sized(s,edges: edges,tolerance: tolerance)? }
+        near(proven(o,"CCCCF")?,want,tolerance*area)
+        if pose == 0 { saddle_section(o,a,b,ridge,valley) }
+        let brep = bw.step.trace(o)?
+        saddle_topology(brep,recess)
+        let model = bw.step.read(brep.step("$label-$pose"),0.0005) catch { e => { std.test.fail_msg("$e"); return } }
+        assert model.parts.len() == 1
+        let out = model.parts[0].solid
+        let health = out.inspect()
+        assert health.sound && health.bodies == 1 && health.touches == 0 && health.holes == .Some(0)
+        near(health.volume,want,0.0005*area)
+        saddle_topology(bw.step.trace(out)?,recess)
+    }
+}
+
+test "saddle with two slope angles and one radius survives a STEP round trip" {
+    provide { std.tasks.PoolTasks } { check_saddle_roof("roof",0.75,0.5,1.0,1.0)? }
+}
+
+test "saddle with steeper slopes and different radii retains four tangent seams" {
+    provide { std.tasks.PoolTasks } { check_saddle_roof("steep",1.05,0.8,1.25,1.5)? }
+}
+
+test "saddle with a wider ridge preserves volume under reflection and rotation" {
+    provide { std.tasks.PoolTasks } { check_saddle_roof("unequal",0.4,0.75,1.4,0.9)? }
+}
+
+test "saddle with equal slopes still has two inner and two outer cylinders" {
+    provide { std.tasks.PoolTasks } { check_saddle_roof("even",1.0,1.0,0.85,0.85)? }
+}
+
+test "saddle supports the opposite material side of the same four planes" {
+    provide { std.tasks.PoolTasks } { check_saddle_roof("recess",0.75,0.5,1.0,1.0,0.001,true)? }
+}
+
+test "saddle at a tighter mesh tolerance keeps the same STEP topology" {
+    provide { std.tasks.PoolTasks } { check_saddle_roof("fine",0.4,0.75,1.4,0.9,0.0005)? }
+}
+
+test "saddle at a coarser mesh tolerance keeps the same STEP topology" {
+    provide { std.tasks.PoolTasks } { check_saddle_roof("coarse",0.4,0.75,1.4,0.9,0.02)? }
+}
+
+test "saddle rejects unequal opposite radii, variable sizes, setbacks and a partial ring" {
+    provide { std.tasks.PoolTasks } {
+        let part = saddle_roof(0.75,0.5)
+        let unequal = saddle_sizes(1.0,1.0)
+        let same = fillet_sized(part,edges: unequal.clone(),tolerance: 0.2)?
+        saddle_topology(bw.step.trace(same)?,false)
+        unequal[0].sizes[0].1 += 1e-6
+        why(try fillet_sized(part,edges: unequal,tolerance: 0.2),"equal constant radii")
+        let varying = saddle_sizes(1.0,1.0)
+        varying[0].sizes = [(v(0.0,0.0,14.0),1.0),(v(-12.0,0.0,23.0),1.25)]
+        why(try fillet_sized(part,edges: varying),"equal constant radii")
+        let setback = Setback { at: v(0.0,0.0,14.0),radius: 0.9,distance: 5.0 }
+        why(try fillet_sized(part,edges: saddle_sizes(1.0,1.0),setbacks: [setback]),"either all outer or all inner")
+        why(try fillet(part,edges: [("slope 00","slope 01")],radius: 1.0),"4 edges meet")
+        why(try fillet_sized(part,edges: saddle_sizes(0.1,3.0)),"no positive saddle contact distance")
+    }
+}
+
+test "saddle rejects skew and asymmetric planes and nonalternating sharp edges" {
+    provide { std.tasks.PoolTasks } {
+        for part in [saddle_roof(0.75,0.5,0.1),saddle_roof(0.75,0.5,0.0,1e-5)] {
+            assert part.inspect().sound && bw.step.trace(part)?.faces.len() == 9
+            why(try fillet_sized(part,edges: saddle_sizes(1.0,1.0),tolerance: 0.2),"symmetric ridge and valley")
+        }
+        let p = pyramid([v(-8.0,-8.0,0.0),v(10.0,-8.0,0.0),v(0.5,0.75,0.0),v(-8.0,10.0,0.0)])
+        assert p.inspect().sound
+        let edges: Vec<(str,str)> = [("side $i","side ${(i+1)%4}") for i in 0..4]
+        why(try fillet(p,edges: edges,radius: 1.0),"alternating outer and inner")
+    }
+}
+
+test "saddle requires positive contact distance along both opposing pairs" {
+    provide { std.tasks.PoolTasks } {
+        let part = saddle_roof(1.0,1.0)
+        // For unit slopes, the first valley station is
+        // (2 * ridge radius - valley radius) / sqrt(6).
+        for tol in [0.0005f64,0.02] {
+            for r in [2.0f64,2.0-1e-6] {
+                why(try fillet_sized(part,edges: saddle_sizes(1.0,r),tolerance: tol),"no positive saddle contact distance")
+            }
+            let s = fillet_sized(part,edges: saddle_sizes(1.0,2.0-1e-5),tolerance: tol)?
+            saddle_topology(bw.step.trace(s)?,false)
+        }
+    }
+}
+
+test "saddle refuses a consumed edge and proximity away from the junction" {
+    provide { std.tasks.PoolTasks } {
+        let part = saddle_roof(1.0,1.0)
+        let large = fillet_sized(part,edges: saddle_sizes(11.0,11.0),tolerance: 0.002)?
+        saddle_topology(bw.step.trace(large)?,false)
+        why(try fillet_sized(part,edges: saddle_sizes(26.0,26.0),tolerance: 0.002),"use a smaller radius")
+        why(try fillet_sized(saddle_roof(0.75,0.5),edges: saddle_sizes(0.01,0.01),tolerance: 0.002),"surfaces touch away")
+    }
+}

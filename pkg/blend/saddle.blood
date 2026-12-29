@@ -1,0 +1,213 @@
+// A four-way saddle with alternating ridges and valleys. In an orthonormal
+// frame around the vertex the incident planes are z = a|x| - b|y|.
+// The profile across a tilted cylindrical fillet is an ellipse in this frame.
+namespace bw.blend
+
+// Two triangles per cell, up to the junction limit of 500,000 facets.
+priv const SADDLE_STEPS: u64 = 500
+
+// The circular angle runs from -half to +half. The projected height
+// is stretched along rise by the secant of the cylinder's inclination.
+@derive(Copy)
+struct SaddleArc {
+    axis: bw.solid.V3
+    rise: bw.solid.V3
+    radius: f64
+    half: f64
+}
+
+struct Saddle {
+    corner: u64
+    arms: Vec<Arm>
+    origin: bw.solid.V3
+    x: SaddleArc
+    y: SaddleArc
+    name: str
+    grid: Vec<u64> = []
+    home: u64 = 0
+}
+
+priv fn SaddleArc.point(a: SaddleArc, t: f64) -> bw.solid.V3 {
+    let (s,c) = ((2.0*t-1.0)*a.half).sin_cos()
+    a.axis.scale(s*a.radius).add(a.rise.scale((1.0/a.half.cos()-c)*a.radius))
+}
+
+// The tangent lines at the ends of each ellipse meet at the origin.
+// Adding the two rational quadratics gives their tensor product with
+// product weights. Use the same bounded cubic conversion as other NURBS.
+fn Saddle.surface(j: Saddle) -> bw.solid.Surface fails { bw.solid.Error } {
+    let k = bw.solid.Knots.uniform(2,3)?
+    let exact = bw.solid.Nurbs { u: k.clone(),v: k,net: [] }
+    for i in 0..3 { for l in 0..3 {
+        let x = if i == 1 { bw.solid.ORIGIN } else { j.x.point(i.to_f64()*0.5) }
+        let y = if l == 1 { bw.solid.ORIGIN } else { j.y.point(l.to_f64()*0.5) }
+        exact.net.push(j.origin.add(x).add(y))
+        exact.weights.push((if i == 1 { j.x.half.cos() } else { 1.0 })*(if l == 1 { j.y.half.cos() } else { 1.0 }))
+    } }
+    let cubic = exact.patch(PATCH_FIT) catch { e => fail refused("${j.name}: cannot bound the saddle patch ($e)") }
+    // Partial derivatives are nonnegative sums of control differences.
+    // In projection the two columns stay in disjoint forward cones, so
+    // even a chord between distinct parameter points cannot vanish.
+    let row = cubic.row()
+    for i in 0..cubic.net.len() {
+        for (step,x,y) in [(row,j.x.axis,j.y.axis),(1u64,j.y.axis,j.x.axis)] {
+            if i+step >= cubic.net.len() || (step == 1 && (i+1)%row == 0) { continue }
+            let d = cubic.net[i+step].sub(cubic.net[i])
+            if !(d.dot(x) > d.dot(y).abs()) { fail refused("${j.name}: saddle projection can fold") }
+        }
+    }
+    bw.solid.Surface { name: j.name.clone(),kind: .Free,patch: .Some(cubic) }
+}
+
+fn Work.prepare_saddle(mut w: Work, corner: u64, incident: Vec<Arm>) fails { bw.solid.Error } {
+    let origin = w.brep.corners[corner]
+    let what = "${w.name} at ${origin.text()}"
+    let ring = ordered_arms(w,incident,what)?
+    let start: u64 = if w.seams[ring[0].edge].convex { 0 } else { 1 }
+    let arms = [ring[(start+i)%4] for i in 0..4]
+    let names: Vec<str> = []
+    let radii: Vec<f64> = []
+    for i in 0..4 {
+        let arm = arms[i]
+        let (f,_) = departing(w,arm)
+        let e = w.seams[arm.edge]
+        if e.convex != (i%2 == 0) || e.smooth {
+            fail refused("$what: a mixed saddle needs alternating outer and inner edges")
+        }
+        if !(w.brep.edges[arm.edge].curve is .Line) || !(w.skin.on[f].kind is .Plane { .. }) {
+            fail refused("$what: a saddle needs four straight edges and planar faces")
+        }
+        let .Some(k) = w.bend_of.lookup(arm.edge) else { fail refused("$what: missing fillet on a saddle") }
+        let roll = w.bends[k].roll
+        if roll.sizes.is_some() || (i >= 2 && roll.radius != radii[i-2]) {
+            fail refused("$what: opposite saddle edges need equal constant radii")
+        }
+        radii.push(roll.radius)
+        names.push("\"${w.title(f)}\"")
+    }
+    // The bisector of the ridges is the outward height direction.
+    // Recover the two transverse axes from the differences of the rays,
+    // then verify every oriented supporting plane against the graph.
+    let d = [w.leaves(t.edge,t.at_start) for t in arms]
+    let x = d[0].sub(d[2]).unit()
+    let y = d[1].sub(d[3]).unit()
+    let z = d[0].add(d[2]).unit()
+    let bad = "$what: need perpendicular, symmetric ridge and valley sections for a mixed saddle"
+    if !(x.cross(y).dot(z).abs() > 1.0-1e-12 && x.dot(y).abs() < 1e-10 &&
+         x.dot(z).abs() < 1e-10 && y.dot(z).abs() < 1e-10 && d[0].dot(x) > 0.0 && d[1].dot(y) > 0.0) { fail refused(bad) }
+    let a = d[0].dot(z)/d[0].dot(x)
+    let b = -d[1].dot(z)/d[1].dot(y)
+    if !(a > 0.0 && b > 0.0) { fail refused(bad) }
+    for i in 0..4 {
+        let (f,_) = departing(w,arms[i])
+        let n = z.add(x.scale(if i == 0 || i == 1 { -a } else { a })).add(y.scale(if i == 1 || i == 2 { b } else { -b }))
+        if !(n.unit().sub(w.skin.out(f,origin)).length() < 1e-10) { fail refused(bad) }
+    }
+    // The two arms along y round the profile in x. In a section normal
+    // to either arm, its cross slope is a / sqrt(1+b²). Likewise for y.
+    let (cx,cy) = (a.hypot(1.0),b.hypot(1.0))
+    let u = SaddleArc { axis: x,rise: z.scale(cy),radius: radii[1],half: (a/cy).atan() }
+    let v = SaddleArc { axis: y,rise: z.scale(-cx),radius: radii[0],half: (b/cx).atan() }
+    // Linear interpolation along either projected arc costs at most its
+    // maximum second derivative times the angular step squared over eight.
+    let bound = 0.5*(cy*u.radius*u.half*u.half+cx*v.radius*v.half*v.half)
+    let steps = (bound/(w.tolerance-PATCH_FIT)).sqrt().ceil()
+    if !(steps <= SADDLE_STEPS.to_f64()) { fail refused("$what: too many facets for the saddle, increase tolerance") }
+    w.across = std.num.max(w.across,steps.to_u64())
+    let name = "${w.name} at the saddle of ${std.text.join(names,", ")}"
+    w.saddles.push(Saddle { corner,arms,origin,x: u,y: v,name })
+}
+
+priv fn saddle_cell(side: u64, i: u64, n: u64) -> u64 {
+    let width = n+1
+    if side == 0 { n*width+i } else if side == 1 { (n-i)*width+n } else if side == 2 { n-i } else { i*width }
+}
+
+fn Work.close_saddle(mut w: Work, index: u64) fails { bw.solid.Error } {
+    let j = w.saddles[index]
+    let n = w.across
+    if n > SADDLE_STEPS { fail refused("${j.name}: too many facets for the saddle, increase tolerance") }
+    let grid: Vec<u64> = []
+    let x = [j.x.point(i.to_f64()/n.to_f64()) for i in 0..n+1]
+    let y = [j.y.point(i.to_f64()/n.to_f64()) for i in 0..n+1]
+    for i in 0..n+1 { for k in 0..n+1 {
+        let p = j.origin.add(x[i]).add(y[k])
+        if (i == 0 || i == n) && (k == 0 || k == n) {
+            let side: u64 = if i == n { if k == 0 { 0 } else { 1 } } else { if k == n { 2 } else { 3 } }
+            let (face,_) = departing(w,j.arms[side])
+            grid.push(w.skin.insert(face,p,j.name)?)
+        } else { grid.push(w.skin.add(p)) }
+    } }
+    for side in 0..4 {
+        let arm = j.arms[side]
+        let .Some(k) = w.bend_of.lookup(arm.edge) else { fail refused("${j.name}: missing fillet on a saddle") }
+        let bend = w.bends[k]
+        let way = bend.roll.to.sub(bend.roll.from)
+        let at: Vec<(f64,f64)> = []
+        let row: Vec<u64> = []
+        // Distance along a sharp edge is affine in the cosine of the
+        // opposite profile angle. Both extrema occur at the ends or
+        // midpoint, all present in the even subdivision.
+        for i in 0..n+1 {
+            let id = grid[saddle_cell(side,if arm.at_start { i } else { n-i },n)]
+            let p = w.skin.verts[id]
+            let (s,v) = (p.sub(bend.roll.from).dot(way)/way.dot(way),i.to_f64()/n.to_f64())
+            let run = if arm.at_start { s } else { 1.0-s }
+            if !(run*bend.roll.length > CLOSE) {
+                fail refused("${bend.what}: no positive saddle contact distance, adjust the ratio of the two radii")
+            }
+            if !((1.0-run)*bend.roll.length > CLOSE) {
+                fail refused("${bend.what}: saddle reaches the opposite end of this edge, use a smaller radius")
+            }
+            if !(bend.spot(s,v)?.sub(p).length() < 1e-8) { fail refused("${bend.what}: saddle misses the rolling cylinder") }
+            at.push((s,v))
+            row.push(id)
+        }
+        w.set_end(k,arm.at_start,w.bare(at,row))
+    }
+    w.saddles[index].grid = grid
+}
+
+fn Saddle.fill(j: Saddle, n: u64, mut fresh: Vec<Fresh>) {
+    let forward = j.x.axis.cross(j.y.axis).dot(j.x.rise) > 0.0
+    let (u,v) = if forward { (n+1,1u64) } else { (1u64,n+1) }
+    for i in 0..n { for l in 0..n {
+        let k = i*(n+1)+l
+        fresh.push(Fresh { a: j.grid[k],b: j.grid[k+u],c: j.grid[k+u+v],home: j.home })
+        fresh.push(Fresh { a: j.grid[k],b: j.grid[k+u+v],c: j.grid[k+v],home: j.home })
+    } }
+}
+
+// The four cut ends must survive tracing as four distinct edges, each
+// touching its own cylinder with consistent orientation and endpoints.
+fn Work.check_saddle(w: Work, j: Saddle, s: bw.solid.Solid, b: bw.step.Brep, left: Vec<u64>, right: Vec<u64>) fails { bw.solid.Error } {
+    let bad = "${j.name}: the saddle lost an edge or its tangency"
+    let ids = [i for i in 0..b.faces.len() if !b.faces[i].facets.is_empty() && s.face[b.faces[i].facets[0]] == j.home]
+    if ids.len() != 1 { fail refused(bad) }
+    let cap = b.faces[ids[0]]
+    if !(cap.surface.kind is .Free) || cap.surface.patch.is_none() || cap.loops.len() != 1 || cap.loops[0].len() != 4 { fail refused(bad) }
+    let used: Set<u64> = Set.new()
+    let sides: Set<u64> = Set.new()
+    for u in cap.loops[0] {
+        let k = if u.forward { right[u.edge] } else { left[u.edge] }
+        if k >= b.faces.len() || !used.insert(k) { fail refused(bad) }
+        let g = b.faces[k]
+        let .Cylinder { axis,radius,.. } = g.surface.kind else { fail refused(bad) }
+        let e = b.edges[u.edge]
+        let matched = false
+        for i in 0..4 {
+            let arm = j.arms[i]
+            let a = w.skin.verts[j.grid[saddle_cell(i,0,w.across)]]
+            let z = w.skin.verts[j.grid[saddle_cell(i,w.across,w.across)]]
+            let (p,q) = (b.corners[e.from],b.corners[e.to])
+            if !((a.sub(p).length() < CLOSE && z.sub(q).length() < CLOSE) ||
+                 (z.sub(p).length() < CLOSE && a.sub(q).length() < CLOSE)) { continue }
+            if !sides.insert(i) { fail refused(bad) }
+            let expected = if i%2 == 0 { j.y.radius } else { j.x.radius }
+            if !(g.flipped != w.seams[arm.edge].convex && (radius-expected).abs() < 1e-8 &&
+                 axis.cross(w.leaves(arm.edge,arm.at_start)).length() < 1e-8) { fail refused(bad) }
+            matched = true
+        }
+        if !matched || !junction_tangent(b,e,cap,g) { fail refused(bad) }
+    }
+}
