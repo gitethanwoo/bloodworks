@@ -1,0 +1,166 @@
+// A witness must lie strictly inside both original UV regions. Computing
+// its position is only a search. Do not infer overlap from fitted chords,
+// the distance between the two rims or a point on either boundary.
+namespace bw.solid
+
+// Account for roundoff in the angle, radius and translated endpoints.
+// This margin only discards evidence near a boundary.
+priv fn curved_margin(e: ShapesEdge) -> f64 {
+    let scale = e.centre.x.abs().max(e.centre.y.abs()) + (1.0+e.from.abs()+e.sweep.abs())*e.radius
+    32.0*std.f64.EPSILON*scale
+}
+
+priv fn curved_ready(e: ShapesEdge, count: u64) -> bool {
+    if !(e.radius >= SHAPES_TINY && e.radius < SHAPES_FAR && e.sweep.abs() > 0.0 && e.sweep.abs() <= std.f64.TAU) { return false }
+    let g = curved_margin(e)
+    // Check both the trigonometric endpoints and the sketch's exact
+    // cardinal directions. A sketch may have snapped the final endpoint.
+    for (t,p) in [(0.0f64,e.a),(1.0,e.b)] {
+        let (s,c) = (e.from+t*e.sweep).sin_cos()
+        let q = e.centre.add(v3(c,s,0.0).scale(e.radius))
+        if !(q.sub(p).length() <= g && e.at(t).sub(p).length() <= g) { return false }
+    }
+    if e.a.x == e.b.x && e.a.y == e.b.y { return count == 1 && e.sweep.abs() == std.f64.TAU }
+    e.sweep.abs() < std.f64.TAU
+}
+
+priv fn curved_outline(f: Trimmed) -> bool {
+    let count = 0u64
+    for ring in f.loops { for e in ring {
+        count += 1
+        if count > 64 || e.kind == .Curve { return false }
+        if e.kind == .Arc && !curved_ready(e,ring.len()) { return false }
+    } }
+    true
+}
+
+priv fn curved_closed(f: Trimmed) -> bool {
+    for ring in f.loops { for i in 0..ring.len() {
+        let (p,q) = (ring[i].b,ring[(i+1)%ring.len()].a)
+        if p.x != q.x || p.y != q.y { return false }
+    } }
+    true
+}
+
+// Replace each arc by a chord. The change in winding parity is precisely
+// membership in the circular segment between them. For a positive sweep
+// the segment is to the right of the directed chord, even for a major arc.
+// A complete circle contributes its disk alone. Holes toggle parity too.
+priv fn curved_interior(f: Trimmed, p: V3, mut budget: u64) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    if !(f.surface.u.low() < p.x && p.x < f.surface.u.high() &&
+         f.surface.v.low() < p.y && p.y < f.surface.v.high()) { return false }
+    let inside = false
+    for ring in f.loops { for e in ring {
+        if budget == 0 { return false }
+        budget -= 1
+        let disk = false
+        let g = 0.0f64
+        if e.kind == .Arc {
+            let r = e.radius
+            g = 4.0*curved_margin(e)
+            let d = p.sub(e.centre)
+            let squared = d.dot(d)
+            // Four rounded operations per squared component and sum.
+            let err = 8.0*std.f64.EPSILON*(squared+r*r) + g*(2.0*r+g)
+            if !((squared-r*r).abs() > err) { return false }
+            disk = squared < r*r
+            if e.sweep.abs() == std.f64.TAU {
+                if disk { inside = !inside }
+                continue
+            }
+        } else if p.y < e.a.y.min(e.b.y) || p.y > e.a.y.max(e.b.y) { continue }
+        let side = shapes_turn(e.a,e.b,p)
+        if e.kind == .Arc {
+            // Moving each chord end by at most g changes its signed
+            // double area with p by at most g (|a-p| + |b-p| + g).
+            if !(side.abs() > g*(e.a.sub(p).length()+e.b.sub(p).length()+g)) { return false }
+            if disk && (side < 0.0) == (e.sweep > 0.0) { inside = !inside }
+        } else if side == 0.0 && e.a.x.min(e.b.x) <= p.x && p.x <= e.a.x.max(e.b.x) { return false }
+        if (e.a.y > p.y) != (e.b.y > p.y) && (side > 0.0) == (e.b.y > e.a.y) { inside = !inside }
+    } }
+    inside
+}
+
+priv fn curved_uv(p: V3, swap: bool) -> V3 {
+    if swap { v3(p.y,p.x,0.0) } else { p }
+}
+
+// Project onto a segment or a supporting circle. This may fall outside
+// the arc. Only the independent interior tests below decide membership.
+priv fn curved_near(e: ShapesEdge, p: V3) -> V3 {
+    if e.kind == .Arc {
+        let v = p.sub(e.centre)
+        let n = v.length()
+        if n == 0.0 { return e.a }
+        return e.centre.add(v.scale(e.radius/n))
+    }
+    let d = e.b.sub(e.a)
+    e.a.add(d.scale((p.sub(e.a).dot(d)/d.dot(d)).clamp(0.0,1.0)))
+}
+
+priv fn curved_both(a: Trimmed, b: Trimmed, p: V3, swap: bool, mut budget: u64) -> bool {
+    curved_interior(a,p,mut budget) && curved_interior(b,curved_uv(p,swap),mut budget)
+}
+
+// Narrow strips can meet far from any endpoint, midpoint or centre.
+// Probe the intersection of two supports displaced into the material
+// by a quarter of the sketch contact threshold. Test every resulting
+// point against both original loops. No displacement enters that decision.
+priv fn curved_cross(a: Trimmed, b: Trimmed, e: ShapesEdge, f: ShapesEdge, swap: bool, mut budget: u64) -> bool {
+    if e.kind == .Line && f.kind == .Arc { return false } // tried in reverse
+    let inset = 0.25*SHAPES_TINY
+    let start = if e.kind == .Arc { e.centre } else { e.a.add(shapes_left(e.heading(0.0)).scale(inset)) }
+    let r = e.radius-inset*e.sweep.signum()
+    // For two circles, subtract their equations to get the line
+    // through both intersections. Otherwise use the second line.
+    let (axis,x) = if f.kind == .Arc {
+        let d = curved_uv(f.centre,swap).sub(start)
+        let span = d.length()
+        if !(span > 0.0) { return false }
+        let s = f.radius-inset*f.sweep.signum()
+        (d.scale(1.0/span),0.5*(span+(r-s)*(r+s)/span))
+    } else {
+        let n = curved_uv(shapes_left(f.heading(0.0)),swap)
+        (n,curved_uv(f.a,swap).sub(start).dot(n)+inset)
+    }
+    if e.kind == .Line {
+        let d = e.b.sub(e.a)
+        let k = d.dot(axis)
+        if !(x.abs() < k.abs()) { return false }
+        return curved_both(a,b,start.add(d.scale(x/k)),swap,mut budget)
+    }
+    if !(x.abs() < r) { return false }
+    let foot = start.add(axis.scale(x))
+    let side = shapes_left(axis).scale(((r-x)*(r+x)).sqrt())
+    curved_both(a,b,foot.add(side),swap,mut budget) || curved_both(a,b,foot.sub(side),swap,mut budget)
+}
+
+// Look halfway between supports, including along the line of centres
+// for a thin lens and along the normal to a nearly tangent segment.
+priv fn curved_witness(a: Trimmed, b: Trimmed, swap: bool, mut budget: u64) -> bool {
+    for ring in a.loops { for e in ring {
+        let mid = e.at(0.5)
+        if e.kind == .Arc {
+            // Halfway into the circular segment. A semicircle's centre
+            // itself would sit on the uncertain chord.
+            let chord = e.a.add(e.b).scale(0.5)
+            if curved_both(a,b,mid.add(chord).scale(0.5),swap,mut budget) { return true }
+        }
+        for loop_ in b.loops { for other in loop_ {
+            if budget == 0 { return false }
+            for p in [e.a,mid] {
+                let q = curved_uv(curved_near(other,curved_uv(p,swap)),swap)
+                if curved_both(a,b,p.add(q).scale(0.5),swap,mut budget) { return true }
+            }
+            if e.kind == .Arc {
+                let q = curved_uv(curved_near(other,curved_uv(e.centre,swap)),swap)
+                let p = curved_near(e,q)
+                if curved_both(a,b,p.add(q).scale(0.5),swap,mut budget) { return true }
+            }
+            if curved_cross(a,b,e,other,swap,mut budget) { return true }
+        } }
+    } }
+    false
+}
