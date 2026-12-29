@@ -1,0 +1,105 @@
+namespace turntable.show
+
+test "turntable inspection prints the R3 metal limits in turned views" {
+    provide { std.tasks.PoolTasks } {
+        for step in 0..25 {
+            let angle = step.to_f64() * 15.0
+            let parts = turntable.review_parts(angle)?
+            let specs = revisions(parts)
+            for (name, count, leader) in [
+                ("Spindle", 8u64, "Journal OD  11.98 ±0.005 mm")
+                ("Housing", 5, "Bearing bore  21.02 ±0.005 mm")
+                ("Outer spacer", 3, "Parallelism | 0.005 mm | A")
+                ("Platter", 4, "Register bore  20.04 ±0.01 mm")
+                ("Cover", 2, "Ø6.90 mm max")
+            ] {
+                let .Some(i) = parts.find_index({ p => p.name == name }) else { assert false; return }
+                let .Some(j) = specs.find_index({ a => a.part == name }) else { assert false; return }
+                let p = parts[i]
+                let a = specs[j]
+                assert a.revision == "R3" && a.supply == .Make && a.general_mm == .Some(0.05)
+                assert a.dimensions.len() == count && !a.dimensions.any({ d => d.faces.is_empty() })
+                let sheet = bw.sheet.Subject.of(p.solid, p.threads)?.sheet(bw.sheet.Titles {
+                    design: TITLE, name: p.name.clone(), facts: p.facts.clone(), intent: .Some(a.clone()), file: "part.step"
+                })?
+                let svg = sheet.paper.svg()
+                assert sheet.faults.is_empty() && svg.contains(leader)
+                assert !bw.sheet.pdf([sheet.paper.clone()], p.name).is_empty()
+                if name == "Housing" {
+                    assert svg.contains("DATUM A, D1") && svg.contains("G1, G2")
+                    assert a.datums[0].face == "body bearing bore" && a.controls.len() == 2
+                    assert a.controls[0].kind == .Flatness && a.controls[0].tolerance_mm == 0.01
+                    assert a.controls[1].kind == .Perpendicularity && a.controls[1].datums == ["A"]
+                }
+                if name == "Platter" { assert a.controls[0].feature == "platter face" && a.controls[0].tolerance_mm == 0.05 }
+            }
+        }
+    }
+}
+
+test "turntable inspection rejects a stale journal or housing datum" {
+    provide { std.tasks.PoolTasks } {
+        let parts = turntable.review_parts(90.0)?
+        let specs = revisions(parts)
+        let .Some(h) = specs.find_index({ a => a.part == "Housing" }) else { assert false; return }
+        let .Some(s) = specs.find_index({ a => a.part == "Spindle" }) else { assert false; return }
+        let stale = specs.clone()
+        stale[s].dimensions[0].nominal_mm = 12.0
+        assert (try pages.worksheet(TITLE, "", parts, stale)).is_err()
+        let wrong = specs.clone()
+        wrong[h].datums[0].face = "body missing"
+        assert (try pages.worksheet(TITLE, "", parts, wrong)).is_err()
+        let (r, html) = pages.worksheet(TITLE, "", parts, specs)?
+        assert !r.parts.any({ p => !p.observations.is_empty() })
+        assert r.parts.any({ p => p.name == "Spindle" && p.unmeasured.len() == 8 && p.status == "Not measured" })
+        assert r.parts.any({ p => p.name == "Housing" && p.unmeasured.len() == 7 })
+        assert r.parts.any({ p => p.number == "61801-2Z" && p.requirements.revision == "" && p.requirements.supply == .Buy })
+        assert html.contains("Thrust shoulder OD") && html.contains("spacer top") && html.contains("0.005 mm")
+    }
+}
+
+test "turntable inspection reads all four nominal countersink rims on the cover" {
+    provide { std.tasks.PoolTasks } {
+        let parts = turntable.review_parts(0.0)?
+        let .Some(i) = parts.find_index({ p => p.name == "Cover" }) else { assert false; return }
+        let b = bw.step.trace(parts[i].solid)?
+        for hole in 1..5 {
+            let .Some(j) = b.faces.find_index({ f => f.surface.name == "recess $hole countersink" }) else { assert false; return }
+            let face = b.faces[j]
+            assert face.surface.kind is .Cone { .. }
+            let mouths: u64 = 0
+            for ring in face.loops {
+                for side in ring {
+                    if b.edges[side.edge].curve is .Circle { centre, radius, .. } && (centre.z - 2.0).abs() < 1e-9 {
+                        assert (2.0 * radius - 6.72).abs() < 1e-9
+                        mouths += 1
+                    }
+                }
+            }
+            assert mouths == 1
+        }
+    }
+}
+
+test "turntable inspection in the page kit stays open until measured" {
+    provide { std.tasks.PoolTasks } {
+        let parts = turntable.review_parts(90.0)?
+        let (files, faults) = pages.files_of(TITLE, parts, sheet_facts(90.0), "", false, [], revisions(parts))?
+        assert faults.is_empty()
+        let .Some(i) = files.find_index({ f => f.path == "inspection.json" }) else { assert false; return }
+        let r = std.json.decode<pages.InspectionReport>(std.text.from_utf8(files[i].body)?)?
+        let .Some(j) = r.parts.find_index({ p => p.name == "Housing" }) else { assert false; return }
+        assert r.drawing_faults.is_empty() && r.outside.is_empty() && r.parts[j].observations.is_empty()
+        let a = r.parts[j].requirements.clone()
+        assert a.dimensions[0].faces == ["body bearing bore"]
+        assert a.dimensions[0].minus_mm == 0.005 && a.dimensions[0].plus_mm == 0.005
+        let high = pages.Reading {
+            part: "Housing", revision: "R3", feature: "Bearing bore", observed_mm: 21.025
+            specimen: "synthetic boundary", evidence: "test fixture"
+        }
+        let over = pages.Reading { specimen: "synthetic oversize", observed_mm: 21.026, ..high.clone() }
+        r.add([high, over])?
+        assert r.parts[j].observations[0].within_limits && !r.parts[j].observations[1].within_limits
+        assert r.outside.len() == 1 && r.outside[0].contains("Bearing bore")
+    }
+}
