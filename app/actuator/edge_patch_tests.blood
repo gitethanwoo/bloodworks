@@ -1,0 +1,148 @@
+/// Local coordinates are radial depth, distance along the insert and
+/// height above its lower end. Both sharp support starts are grid lines.
+namespace actuator
+
+@derive(Copy, Eq)
+enum EdgeShape { Round, Flat }
+
+@derive(Copy, Eq)
+enum EdgeAngles { Uniform, Aligned, Aligned16 }
+
+struct EdgePatch {
+    mesh: LipGrid, x: Vec<f64>, y: Vec<f64>, z: Vec<f64>, across: u64
+    centre: bw.solid.V3, c: Collar, shape: EdgeShape
+}
+
+fn EdgePatch.node(a: EdgePatch, i: u64, j: u64, k: u64) -> u64 {
+    i + a.x.len() * (j + (a.across + 1) * k)
+}
+
+/// At the primary 235° ray the coordinates of all fixed probes agree
+/// exactly across grids. No angular interpolation of the bore is needed.
+fn EdgePatch.point_at(a: EdgePatch, depth: f64, dz: f64) -> bw.solid.V3 {
+    a.centre.add(edge_direction().scale(a.c.a + depth)).add(on_axis(dz))
+}
+
+fn edge_patch(l: Layout, shape: EdgeShape, span: f64, n: u64, angles: EdgeAngles = .Uniform)
+    -> EdgePatch fails { bw.solid.Error }
+{
+    let c = collar_of(l, 1.0)?
+    let limit = if angles == .Aligned16 { 64u64 } else { 40u64 }
+    if !(span >= 1.1 && span <= 1.3 && span < c.start && n >= 4 && n <= limit && n % 4 == 0) {
+        fail refusal("patch must fit between the blind floor and fixing rim on a bounded grid")
+    }
+    if angles != .Uniform && shape != .Round { fail refusal("aligned angular grids require a round bore") }
+    let axis = lip_stations(span, n)
+    let x = axis.slice(n, 2 * n + 1)
+    let z = axis.slice(0, n + 1)
+    let shift = melted(.M4)? / 2.0
+    let m = n / 4
+    let half = lip_stations(shift / 2.0, m)
+    for i in 1..=m { z.push(half[m + i]) }
+    for i in 1..=m { z.push(shift - half[2 * m - i]) }
+    let upper = lip_stations(span - shift, n)
+    for i in 1..=n { z.push(shift + upper[n + i]) }
+    let across = if shape == .Flat { 2u64 } else if angles == .Aligned16 { 16u64 } else { n }
+    let centre = fixing_floor(l, 0).add(on_axis(c.start))
+    let y = [(2.0 * j.to_f64() / across.to_f64() - 1.0) * 0.8 * span for j in 0..=across]
+    if angles != .Uniform {
+        // Move an internal ray to the archived point. Preserve the
+        // main 235° ray, all cut surfaces and both physical probes.
+        let d = edge_location().sub(centre).outward()
+        let along = -c.a * d.dot(edge_direction()).acos()
+        let near = 1u64
+        for j in 2..across / 2 {
+            if (y[j] - along).abs() < (y[near] - along).abs() { near = j }
+        }
+        if !(y[near - 1] < along && along < y[near + 1]) {
+            fail refusal("no internal ray can reach the archived point")
+        }
+        y[near] = along
+    }
+    let g = LipGrid { nodes: [], cut: [], groups: [] }
+    let out = EdgePatch { mesh: g, x, y, z, across, centre, c, shape }
+    let origin = out.point_at(0.0, 0.0)
+    for k in 0..out.z.len() { for j in 0..=across {
+        let dy = out.y[j]
+        let angle = dy / c.a
+        let ray = edge_direction()
+        let radial = ray.scale(angle.cos()).add(bw.solid.V3.Z.cross(ray).scale(angle.sin()))
+        for i in 0..=n {
+            let v = if shape == .Flat { point(out.x[i], dy, out.z[k]) }
+                else { centre.add(radial.scale(c.a + out.x[i])).add(on_axis(out.z[k])) }
+            if shape == .Round && !lip_inside(v, origin, origin, 2.0) {
+                fail refusal("patch outside housing displacement window")
+            }
+            out.mesh.nodes.push(v)
+            let side = shape == .Round && (j == 0 || j == across)
+            out.mesh.cut.push(i == n || k == 0 || k + 1 == out.z.len() || side)
+        }
+    } }
+    for k in 0..out.z.len() - 1 { for j in 0..across { for i in 0..n {
+        for b in 0u64..8 {
+            let index = out.node(i + b % 2, j + b / 2 % 2, k + b / 4)
+            out.mesh.groups.push(index)
+        }
+    } } }
+    out
+}
+
+/// The true cylinder can lie just inside the void of the quadratic
+/// skin. Continue the radial field from the solid side only, and report
+/// every such use. Never extrapolate a missing interior cut.
+fn EdgePatch.boundary(a: EdgePatch, cells: Vec<LipTet>, law: EdgeLaw, blend: f64) -> Vec<bw.solid.V3>
+    needs { std.sys.Stdio } fails { bw.solid.Error }
+{
+    let motion = Vec.filled(a.mesh.nodes.len(), bw.solid.ORIGIN)
+    if !(blend >= 0.0 && blend < a.x[a.x.len() - 1]) || (blend > 0.0 && law != .Rigid) {
+        fail refusal("cut correction applies only at the rigid boundary")
+    }
+    let (count, outside, step, mismatch) = (0u64, 0u64, 0.0f64, 0.0f64)
+    for i in 0..motion.len() {
+        if !a.mesh.cut[i] { continue }
+        let p = a.mesh.nodes[i]
+        count += 1
+        if lip_motion(cells, p) is .Some(u) { motion[i] = u } else {
+            if i % a.x.len() != 0 { fail refusal("missing interior cut at ${p.text()}") }
+            let ray = p.sub(a.centre).outward()
+            let located = false
+            for h in [1e-5f64, 1e-4, 1e-3] {
+                let .Some(u) = lip_motion(cells, p.add(ray.scale(h))) else { continue }
+                let .Some(v) = lip_motion(cells, p.add(ray.scale(2.0 * h))) else { continue }
+                motion[i] = u.scale(2.0).sub(v)
+                outside += 1
+                step = step.max(h)
+                located = true
+                break
+            }
+            if !located { fail refusal("missing exterior cut at ${p.text()}") }
+        }
+        if law == .Rigid && i % a.x.len() == 0 && p.z >= a.centre.z {
+            mismatch = mismatch.max(motion[i].length())
+        }
+    }
+    if law == .Rigid {
+        // The parent holds selected nodes, not the whole trace.
+        // Carry the discrepancy down and out over an optional distance
+        // on the cuts. Visit negative z first, caching the unmodified
+        // wall displacement before assigning its zero.
+        let middle = a.x.len() - 1
+        for k in 0..a.z.len() { for j in 0..=a.across {
+            let wall = a.node(0, j, k)
+            if !a.mesh.cut[wall] { continue }
+            if blend > 0.0 && a.z[k] > -blend {
+                let shift = motion[a.node(0, j, std.num.max(middle, k))]
+                let v = (-a.z[k]).max(0.0) / blend
+                for i in 0..a.x.len() {
+                    let t = a.x[i] / blend
+                    if t >= 1.0 { break }
+                    let factor = (1.0 - v * v * (3.0 - 2.0 * v)) * (1.0 - t * t * (3.0 - 2.0 * t))
+                    motion[wall + i] = motion[wall + i].sub(shift.scale(factor))
+                }
+            }
+            if k >= middle { motion[wall] = bw.solid.ORIGIN }
+        } }
+    }
+    std.sys.Stdio.eprintln("Cut $count nodes, $outside projected, max step $step mm, rigid adjustment ≤ $mismatch mm, blend $blend")
+    motion
+}
