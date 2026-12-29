@@ -22,7 +22,9 @@ blood run actuator.main --release -- target/actuator-search --goal \
 blood run view.main --release -- actuator.best.show
 ```
 
-The two design names have separate viewer state and library placements. `actuator.show` always starts from the source defaults. `actuator.best.show` takes the first design of a successful search. It requires a complete passing report, the same value for every parameter in both files, and matching tooth counts, reduction and current formula checks. An unedited build also compares the reconstructed mass with the saved mass at the search's 0.01 g precision. A failed search, missing check or inconsistent result stops the build. Restart the viewer after replacing the pair of files.
+The two design names have separate viewer state and library placements. `actuator.show` always starts from the source defaults. `actuator.best.show` takes the first design of a successful search. It requires a complete passing report, the same value for every parameter in both files, and matching tooth counts, reduction and current formula checks. A failed search, missing check or inconsistent result stops the build. Restart the viewer after replacing the pair of files.
+
+The saved-result view rebuilds the original solids and compares their mass with the saved mass at the search's 0.01 g precision. This check also runs for `--params` and before every edit. An edit then builds the changed geometry separately. Its mass can differ from the original.
 
 The example selected a 3.9 mm rear wall and a mass of 1887.16 g. All 514 findings passed. Setting `rear_wall=3.9` in the ordinary preview gave the same part records and mesh bytes as the saved design. The viewer also gives a formula estimate of 1887.88 g. The search reports the mass of the built parts using assumed weights for the motor and bearings.
 
