@@ -1,0 +1,160 @@
+// A checked snapshot of one carrier. Reuse it for both components of
+// momentum, then rebuild it when the projected speeds change.
+namespace bw.flow
+
+struct GroupedFlow {
+    grid: OpenGrid
+    speed: Vec<f64>
+    balance: TransportFlow
+    rate: f64, residual: f64, divergence: f64
+    raw_rate: f64, raw_residual: f64, raw_divergence: f64
+}
+
+// Group anchors need not be adjacent. Trace the entire map to the
+// original intervals instead. Check balance before dropping internal
+// links and again using just the exterior perimeter of each group.
+fn grouped_flow(g: OpenGrid, r: PieceGroups, speed: [f64], tolerance: f64 = 0.0,
+                least: f64 = 0.5) -> GroupedFlow fails { Error } {
+    let raw = transport_flow(g,speed,tolerance)?
+    validate_piece_groups(g,r,least)?
+    let kept = [speed[k] for k in r.links]
+    let b = transport_balance(r.grid,kept,tolerance)?
+    GroupedFlow {
+        grid: r.grid.clone(), speed: move kept
+        rate: b.rate, residual: b.residual, divergence: b.divergence
+        raw_rate: raw.rate, raw_residual: raw.residual, raw_divergence: raw.divergence
+        balance: move b
+    }
+}
+
+fn GroupedFlow.step(f: GroupedFlow, q: [f64], dt: f64) -> PieceTransport fails { Error } {
+    transport_advance(f.grid,f.speed,q,dt,f.balance)?
+}
+
+test "cut transport checks both raw and retained flux balance" {
+    let g = group_bands(0.25)
+    let r = piece_groups(g)?
+    let speed = Vec.filled(g.links.len(),0.0f64)
+    assert r.links == [2u64,3].to_vec()
+    let still = grouped_flow(g,r,speed)?
+    assert still.raw_rate == 0.0 && still.rate == 0.0
+    let q = [1.0f64,-1.0,2.0,-2.0]
+    assert still.step(q,1.0)?.value == q.to_vec()
+    // An internal opening disappears from the coarse graph. An
+    // unbalanced carrier on it must still be rejected.
+    speed[0] = 1.0
+    assert (try grouped_flow(g,r,speed)) is .Err(.InvalidDrive)
+    speed[0] = std.f64.NAN
+    assert (try grouped_flow(g,r,speed)) is .Err(.InvalidDrive)
+    // A small defect spread over two pieces can double per unit
+    // external perimeter even when every raw piece passes.
+    let d = 1.0f64/1073741824.0
+    speed[0] = 0.5*d
+    speed[2] = d
+    speed[4] = 0.5*d
+    assert transport_flow(g,speed,0.5*d)?.residual == 0.5*d
+    assert (try grouped_flow(g,r,speed,0.5*d)) is .Err(.InvalidDrive)
+    let f = grouped_flow(g,r,speed,d)?
+    assert f.raw_residual == 0.5*d && f.residual == d
+    assert f.raw_divergence == 2.0*d && f.divergence == 0.8*d
+    assert f.rate == f.divergence && f.raw_rate == f.raw_divergence
+    let v = f.step(q,1.0)?
+    check_piece_transport(r.grid,f.speed,q,1.0,v)
+    assert v.defect == -0.5*d && v.defect_work == -0.75*d
+}
+
+test "cut transport refuses a crossed chamber, changed aperture or wrong map even at rest" {
+    let g = group_bands(0.25)
+    let r = piece_groups(g)?
+    let speed = Vec.filled(g.links.len(),0.0f64)
+    assert (try grouped_flow(g,r,[0.0f64,0.0])) is .Err(.InvalidGrid)
+    assert (try grouped_flow(g,r,speed,0.0,0.0)) is .Err(.InvalidLimit)
+    let bad = r.clone()
+    bad.grid.links[0].b = r.grid.links[1].b
+    assert (try grouped_flow(g,bad,speed)) is .Err(.InvalidGrid)
+    bad = r.clone()
+    bad.grid.links[0].length *= 0.25
+    assert (try grouped_flow(g,bad,speed)) is .Err(.InvalidGrid)
+    bad = r.clone()
+    bad.links[0] = std.u64.MAX
+    assert (try grouped_flow(g,bad,speed)) is .Err(.InvalidGrid)
+    bad = r.clone()
+    bad.group[0] = bad.group[1]
+    assert (try grouped_flow(g,bad,speed)) is .Err(.InvalidGrid)
+}
+
+test "cut transport retains the energy guard on singleton groups and owns the frozen carrier" {
+    let (g,speed) = transport_diamond(0.25)
+    let least = 1.0f64/32.0
+    let r = piece_groups(g,least)?
+    let f = grouped_flow(g,r,speed,0.0,least)?
+    let q = [0.0f64,-4.0,-5.0,-4.0]
+    let dt = 1.0f64/32.0
+    let a = transport_step(g,speed,q,dt)?
+    speed[0] = std.f64.NAN
+    r.grid.pieces[0].area = 0.0
+    let b = f.step(q,dt)?
+    assert a.fraction < 1.0 && a.fraction == b.fraction
+    assert a.value == b.value && a.flux == b.flux && a.loss == b.loss
+}
+
+test "cut transport groups a tiny circulating triangle without changing retained fluxes" {
+    let eps = 1.0f64/1048576.0
+    let (g,speed) = transport_diamond(eps)
+    // Move all four pieces off the seam. Merge only the smallest piece.
+    let shift = bw.math.Vec2.new(g.h,g.h)
+    for p in mut g.pieces {
+        p.cell += g.n+1
+        p.centroid = p.centroid.add(shift)
+    }
+    for e in mut g.links { e.centre = e.centre.add(shift) }
+    for w in mut g.wall { w.start = w.start.add(shift); w.end = w.end.add(shift) }
+    let least = 0.25*eps
+    let r = piece_groups(g,least)?
+    let f = grouped_flow(g,r,speed,0.0,least)?
+    assert r.grid.pieces.len() == 3 && r.links.len() == 3
+    assert f.raw_rate == 2.0/(eps*g.h) && f.rate == 4.0/g.h
+    let dt = 1.0/f.rate
+    let q = [1.0f64,-4.0,2.0]
+    assert (try f.step(q,1.000001*dt)) is .Err(.InvalidLimit)
+    assert (try f.step([1.0f64,-4.0,2.0,3.0],dt)) is .Err(.InvalidGrid)
+    let v = f.step(q,dt)?
+    check_piece_transport(r.grid,f.speed,q,dt,v)
+    let flat = f.step([1.0f64,1.0,1.0],dt)?
+    for j in 0..r.links.len() {
+        let k = r.links[j]
+        assert flat.flux[j] == dt*speed[k]*g.links[k].length
+    }
+}
+
+test "cut transport advances grouped blade components on projected open intervals" {
+    for (n,phase) in [(24u64,0.0f64),(24,0.5),(64,0.0),(64,0.5)] {
+        let s = station_case(n,phase)
+        let g = open_blade(s)?
+        let r = piece_groups(g)?
+        let input = [if e.axial { s.axial_m_s } else { s.tangential_m_s } for e in g.links]
+        let projection = open_project(g,input,.Some(s.axial_m_s))?
+        let tol = 1e-11*s.tangential_m_s.max(s.axial_m_s)
+        let f = grouped_flow(g,r,projection.velocity,tol)?
+        assert f.raw_rate == transport_rate(g,projection.velocity,tol)?
+        assert f.raw_rate > f.rate && f.rate > 0.0
+        assert f.raw_residual <= tol && f.residual <= tol
+        assert (try transport_rate(r.grid,f.speed,tol)) is .Err(.InvalidGrid)
+        for k in 0..r.links.len() { assert f.speed[k] == projection.velocity[r.links[k]] }
+        let dt = 0.4/f.rate
+        let flat = Vec.filled(r.grid.pieces.len(),1.0f64)
+        assert f.step(flat,dt)?.value == flat
+        let u = piece_mean(r.grid,f.speed)?
+        let nodes = transport_nodes(r.grid,f.speed,flat,dt)?
+        for i in 0..u.len() {
+            assert nodes[i].sweep.scale(g.h/dt).sub(u[i]).norm() < tol
+        }
+        for axial in [false,true] {
+            let q = [if axial { v.y } else { v.x } for v in u]
+            let v = f.step(q,dt)?
+            check_piece_transport(r.grid,f.speed,q,dt,v)
+            assert v.residual == f.residual && v.divergence == f.divergence
+            assert v.rate == f.rate && v.loss > 0.0
+        }
+    }
+}
