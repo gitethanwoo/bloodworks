@@ -13,7 +13,7 @@ priv struct RimUV {
 // With t the ellipse parameter, U = start + sense (t - phase) and
 // V = height + a cos(t) + b sin(t). Compare the three vector coefficients
 // after mapping back through the cylinder. Their errors add over a full turn.
-priv fn Bore.rim_uv(c: Bore, e: Edge, p: bw.solid.V3, angle: f64) -> Option<RimUV> {
+priv fn Bore.rim_uv(c: Bore, e: Edge, p: bw.solid.V3, zero: bw.solid.V3, angle: f64) -> Option<RimUV> {
     let .Ellipse { centre, axis, long, short } = e.curve else { return .None }
     if !(long.length() > short && short > FIT && (axis.length() - 1.0).abs() < 1e-12) { return .None }
     // Choose the equivalent major reference direction that places the
@@ -26,14 +26,13 @@ priv fn Bore.rim_uv(c: Bore, e: Edge, p: bw.solid.V3, angle: f64) -> Option<RimU
     let sense = if axis.dot(c.axis) > 0.0 { 1.0f64 } else { -1.0 }
     let start = if sense > 0.0 { angle } else { angle + std.f64.TAU }
     let (sn, cs) = (start - sense * phase).sin_cos()
-    let zero = sideways(c.axis)
     let radial = zero.scale(cs).add(c.axis.cross(zero).scale(sn)).scale(c.radius)
     let offset = centre.sub(c.origin)
     let (height, a, b) = (offset.dot(c.axis), x.dot(c.axis), y.dot(c.axis))
     let path = Curve.Ellipse { centre, axis, long: x, short }
     let error = offset.sub(c.axis.scale(height)).length() + x.sub(c.axis.scale(a)).sub(radial).length() +
         y.sub(c.axis.scale(b)).sub(c.axis.cross(radial).scale(sense)).length() +
-        axis.dot(x).abs() + p.sub(path.at(p, phase)).length()
+        2.0 * axis.dot(x).abs() + p.sub(path.at(p, phase)).length()
     // Hermite remainder ≤ hypot(a,b) (h/2)^8 / 8!. Reserve space
     // for floating point and the decimal axis directions in the file.
     let half = std.f64.PI / RIM_SPANS.to_f64()
@@ -80,61 +79,77 @@ priv fn Sheet.rim_curve(mut s: Sheet, r: RimUV, surface: u64, p: bw.solid.V3, po
     s.add("SURFACE_CURVE('',#$curve,(#$uv),.CURVE_3D.)")
 }
 
-// Only a pair of complete, translated planar sections with an existing
-// seam between them. Both curves share one unwrapped angular interval.
-priv fn Brep.oval_pair(b: Brep, k: u64, count: Vec<u64>, beside: Vec<Vec<u64>>, corners: Vec<bw.solid.V3>) -> Option<(RimUV, RimUV)> {
+// Complete translated sections either side of a common generator. A
+// retraced wall can lack the generator, but its two markers must still
+// line up. Neither marker may be at a junction or have moved.
+priv fn Brep.oval_pair(b: Brep, k: u64, u: Use, v: Use, count: Vec<u64>, beside: Vec<Vec<u64>>, corners: Vec<bw.solid.V3>) -> Option<(RimUV, RimUV)> {
     let f = b.faces[k]
     let .Cylinder { origin, axis, radius } = f.surface.kind else { return .None }
     if !(radius > FIT && (axis.length() - 1.0).abs() < 1e-12) { return .None }
     let bore = Bore { origin, axis: axis.unit(), radius }
-    let ring = f.loops[0]
-    let (u, cut, v, back) = (ring[0], ring[1], ring[2], ring[3])
-    if cut.edge != back.edge || !cut.forward || back.forward || beside[cut.edge].len() != 2 { return .None }
-    let seam = b.edges[cut.edge]
-    if !(seam.curve is .Line) || seam.from == seam.to { return .None }
-    for (rim, i) in [(u, seam.from), (v, seam.to)] {
-        let e = b.edges[rim.edge]
-        if e.from != i || e.to != i || count[i] != 3 || !b.free_slot_end(rim, beside[rim.edge]) { return .None }
-        if !(corners[i].sub(b.corners[i]).length() == 0.0) { return .None }
-    }
     let a = b.edges[u.edge]
     let z = b.edges[v.edge]
+    if a.from == z.from { return .None }
+    let joined = f.loops.len() == 1
+    if joined {
+        let (cut, back) = (f.loops[0][1], f.loops[0][3])
+        if cut.edge != back.edge || !cut.forward || back.forward || beside[cut.edge].len() != 2 { return .None }
+        let seam = b.edges[cut.edge]
+        if !(seam.curve is .Line) || seam.from != a.from || seam.to != z.from { return .None }
+    }
+    for rim in [u, v] {
+        let e = b.edges[rim.edge]
+        let i = e.from
+        if e.to != i || count[i] != (if joined { 3 } else { 2 }) || !b.free_slot_end(rim, beside[rim.edge]) { return .None }
+        if !(corners[i].sub(b.corners[i]).length() == 0.0) { return .None }
+    }
     let left = bore.section(b, a)?
     let right = bore.section(b, z)?
-    let (p, q) = (corners[seam.from], corners[seam.to])
+    let (p, q) = (corners[a.from], corners[z.from])
     if !bore.generator(p, q) || !(q.sub(p).sub(right.centre.sub(left.centre)).length() < SAME) { return .None }
     if !(left.normal.cross(right.normal).length() * (radius + left.span + right.span) < SAME) { return .None }
+    // For a new cut the opposite ellipse must lie strictly on one
+    // side of the first plane. The tilt term above is smaller than SAME.
+    if !joined && !(right.centre.sub(left.centre).dot(left.normal).abs() > FIT) { return .None }
     let first = u.forward == (left.normal.dot(axis) > 0.0)
     let last = v.forward == (right.normal.dot(axis) > 0.0)
     if first == last || first != ((q.sub(p).dot(axis) > 0.0) != f.flipped) { return .None }
-    let zero = sideways(bore.axis)
+    // Match Sheet.surface's choice of reference direction even when
+    // two axis components are tied at floating point precision.
+    let zero = sideways(axis)
     let radial = p.sub(origin)
     let angle = radial.dot(bore.axis.cross(zero)).atan2(radial.dot(zero))
-    .Some((bore.rim_uv(a, p, angle)?, bore.rim_uv(z, q, angle)?))
+    .Some((bore.rim_uv(a, p, zero, angle)?, bore.rim_uv(z, q, zero, angle)?))
 }
 
 // Predeclare the common cylinder so each PCURVE and the ADVANCED_FACE
 // reference the same entity. Leave the usual write order alone otherwise.
-fn Sheet.cylinder_charts(mut s: Sheet, b: Brep, corners: Vec<bw.solid.V3>, points: Vec<u64>) -> (Map<u64, u64>, Map<u64, u64>) {
+fn Sheet.cylinder_charts(mut s: Sheet, b: Brep, corners: Vec<bw.solid.V3>, points: Vec<u64>,
+    seams: Vec<Option<Seam>>, mut crossings: Vec<Option<CrossSeam>>) -> (Map<u64, u64>, Map<u64, u64>)
+{
     let surfaces: Map<u64, u64> = Map.new()
     let curves: Map<u64, u64> = Map.new()
-    let candidates: Vec<u64> = []
+    let candidates: Vec<(u64, Use, Use)> = []
     for k in 0..b.faces.len() {
         let f = b.faces[k]
-        if f.flipped && f.surface.kind is .Cylinder { .. } && f.loops.len() == 1 && f.loops[0].len() == 4 &&
-            b.edges[f.loops[0][0].edge].curve is .Ellipse { .. } { candidates.push(k) }
+        if !f.flipped || !(f.surface.kind is .Cylinder { .. }) || seams[k].is_some() || crossings[k].is_some() { continue }
+        let joined = f.loops.len() == 1 && f.loops[0].len() == 4
+        if !joined && !(f.loops.len() == 2 && f.loops[0].len() == 1 && f.loops[1].len() == 1) { continue }
+        let u = f.loops[0][0]
+        let v = if joined { f.loops[0][2] } else { f.loops[1][0] }
+        if b.edges[u.edge].curve is .Ellipse { .. } && b.edges[v.edge].curve is .Ellipse { .. } { candidates.push((k, u, v)) }
     }
     if candidates.is_empty() { return (surfaces, curves) }
     let beside = b.faces_beside()
     let count = Vec.filled<u64>(b.corners.len(), 0)
     for e in b.edges { count[e.from] += 1; count[e.to] += 1 }
-    for k in candidates {
-        let .Some((a, z)) = b.oval_pair(k, count, beside, corners) else { continue }
+    for (k, u, v) in candidates {
+        let .Some((a, z)) = b.oval_pair(k, u, v, count, beside, corners) else { continue }
         let f = b.faces[k]
+        if f.loops.len() == 2 { crossings[k] = .Some(CrossSeam { first: 0, second: 1 }) }
         let surface = s.surface(f, b, bw.solid.ORIGIN)
         surfaces.insert(k, surface)
-        for (j, r) in [(0u64, a), (2u64, z)] {
-            let edge = f.loops[0][j].edge
+        for (edge, r) in [(u.edge, a), (v.edge, z)] {
             let at = b.edges[edge].from
             curves.insert(edge, s.rim_curve(r, surface, corners[at], points[at]))
         }
