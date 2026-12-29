@@ -69,6 +69,21 @@ pub struct CascadeEnergy {
     pub residual_w_m: f64
 }
 
+/// Independent measurements over the mean-load window. Pitch is positive
+/// opposite the CAD arc. Both energy terms use velocity relative to the
+/// prescribed inlet. See docs/cascade-budget.md.
+@derive(Copy, std.Json)
+pub struct CascadePerturbation {
+    /// Pitch force from the reset increments, per metre of span.
+    pub reset_pitch_n_m: f64
+    /// Endpoint pitch momentum change per time and span.
+    pub storage_pitch_n_m: f64
+    /// Nonnegative work removed by reset from the inlet-relative motion.
+    pub reset_loss_w_m: f64
+    /// Endpoint change in inlet-relative kinetic energy per time and span.
+    pub storage_w_m: f64
+}
+
 @derive(std.Json)
 pub struct CascadeResult {
     pub mean: CascadeMean
@@ -91,12 +106,16 @@ pub struct CascadeResult {
     pub axial_m_s: f64
     @std.Json(omit_empty)
     pub field: Option<CascadeField> = .None
+    /// Present on new transient solves. Older saved reports lack these data.
+    @std.Json(omit_empty)
+    pub perturbation: Option<CascadePerturbation> = .None
 }
 
 @derive(Copy)
 priv struct RowSum {
     x: f64 = 0.0, z: f64 = 0.0, adv: f64 = 0.0, visc: f64 = 0.0
     drive: f64 = 0.0, reset: f64 = 0.0, wall: f64 = 0.0, near: f64 = 0.0
+    reset_pitch: f64 = 0.0, reset_loss: f64 = 0.0
 }
 
 fn row_chord(b: BladeSection) -> f64 fails { Error } {
@@ -165,42 +184,63 @@ priv fn row_fringe(g: RowGrid, bulk: f64) -> RowFringe {
 
 // Treat reset like every other explicit right-hand side. Relaxing the
 // provisional field implicitly in each stage gives first-order splitting
-// error even for pure relaxation. Return work and net axial impulse.
+// error even for pure relaxation. Return work, net axial and pitch
+// impulses, and the loss relative to the inlet.
 priv fn row_reset(g: RowGrid, s: CascadeStudy, q: RowField, dt: f64, fringe: RowFringe,
-                  mut next: RowField) -> (f64,f64) {
+                  mut next: RowField) -> (f64,f64,f64,f64) {
     let work: f64 = 0.0
     let shift: f64 = 0.0
+    let pitch: f64 = 0.0
+    let loss: f64 = 0.0
     for k in 3*g.n/2..g.nz {
         let a = dt*fringe.v[k]
         let b = dt*fringe.w[k]
         for i in k*g.n..(k+1)*g.n {
-            let dv = a*(s.tangential_m_s-q.v[i])
-            let dw = b*(s.axial_m_s-q.w[i])
+            let dx = s.tangential_m_s-q.v[i]
+            let dz = s.axial_m_s-q.w[i]
+            let dv = a*dx
+            let dw = b*dz
             next.v[i] += dv
             next.w[i] += dw
             work += dv*q.v[i]+dw*q.w[i]
             shift += dw
+            pitch += dv
+            loss += dv*dx+dw*dz
         }
     }
-    (work,shift)
+    (work,shift,pitch,loss)
 }
 
-priv fn row_kinetic(q: RowField) -> f64 {
-    let sum: f64 = 0.0
-    for i in 0..q.v.len() { sum += q.v[i]*q.v[i]+q.w[i]*q.w[i] }
-    0.5*sum
+priv struct RowEndpoint {
+    kinetic: f64 = 0.0, pitch: f64 = 0.0, relative: f64 = 0.0
+}
+
+// The constant inlet contribution cancels between endpoints. Subtract it
+// before summation to resolve small changes in total pitch momentum.
+priv fn row_endpoint(q: RowField, u: f64, w: f64) -> RowEndpoint {
+    let e = RowEndpoint {}
+    for i in 0..q.v.len() {
+        let dx = q.v[i]-u
+        let dz = q.w[i]-w
+        e.kinetic += q.v[i]*q.v[i]+q.w[i]*q.w[i]
+        e.pitch += dx
+        e.relative += dx*dx+dz*dz
+    }
+    e.kinetic *= 0.5
+    e.relative *= 0.5
+    e
 }
 
 priv fn row_stage(g: RowGrid, s: CascadeStudy, q: RowField, dt: f64, nu: f64, fringe: RowFringe,
                   mut wall: RowWall, mut next: RowField, mut phi: Vec<f64>) -> RowSum {
     let (adv,visc) = row_advance(g,q,dt,nu,s.limited,mut next)
-    let (reset,shift) = row_reset(g,s,q,dt,fringe,mut next)
+    let (reset,shift,reset_pitch,reset_loss) = row_reset(g,s,q,dt,fringe,mut next)
     let w = s.axial_m_s
     let (x,z,loss) = constrain_row(g,q,mut wall,mut next,mut phi,w,s.cf,dt)
     // Axial advection and diffusion telescope. The uniform drive cancels
     // both the axial wall impulse and the axial contribution of the fringe.
     let near = row_loss(g,q,wall.sites,dt,s.limited)
-    RowSum { x, z, adv, visc, near, reset, drive: -w*(z+shift), wall: loss }
+    RowSum { x, z, adv, visc, near, reset, reset_pitch, reset_loss, drive: -w*(z+shift), wall: loss }
 }
 
 // A Heun average preserves the wall constraint only when both endpoints
@@ -283,7 +323,7 @@ pub fn solve_cascade(s: CascadeStudy) -> CascadeResult fails { Error } {
     let tmp = row_field(g)
     let next = row_field(g)
     let sums = [RowSum {},RowSum {},RowSum {}]
-    let start_energy: f64 = 0.0
+    let start = RowEndpoint {}
     let temporal: f64 = 0.0
     let steps: u64 = 0
     let between: f64 = 0.0
@@ -295,7 +335,7 @@ pub fn solve_cascade(s: CascadeStudy) -> CascadeResult fails { Error } {
     let weight = 1.0/stages.to_f64()
     let samples = RowSamples {}
     for window in 0..4u64 {
-        if window == 2 { start_energy = row_kinetic(q) }
+        if window == 2 { start = row_endpoint(q,v,w) }
         if window == 2 && s.field { samples = row_samples(s,g,x,z,tail,time,mut wall.pressure)? }
         let until = (window+1).to_f64()*0.25*duration
         while time < until-1e-12*duration {
@@ -307,6 +347,8 @@ pub fn solve_cascade(s: CascadeStudy) -> CascadeResult fails { Error } {
                     else { row_stage(g,s,tmp,dt,nu,fringe,mut wall,mut next,mut phi) }
                 if window >= 2 {
                     if s.field { collect_pressure(mut wall.pressure,phi,weight) }
+                    sums[0].reset_pitch += weight*delta.reset_pitch
+                    sums[0].reset_loss += weight*delta.reset_loss
                     for j in [0u64,window-1] {
                         sums[j].x += weight*delta.x
                         sums[j].z += weight*delta.z
@@ -369,7 +411,14 @@ pub fn solve_cascade(s: CascadeStudy) -> CascadeResult fails { Error } {
     let delta = sums[0]
     let mean = cascade_mean(s,g,delta,duration*0.5,chord)?
     let scale = 2.0*s.fluid.density_kg_m3*g.h*g.h/duration
-    let storage = row_kinetic(q)-start_energy
+    let end = row_endpoint(q,v,w)
+    let storage = end.kinetic-start.kinetic
+    let budget = CascadePerturbation {
+        reset_pitch_n_m: scale*delta.reset_pitch, storage_pitch_n_m: scale*(end.pitch-start.pitch)
+        reset_loss_w_m: scale*delta.reset_loss, storage_w_m: scale*(end.relative-start.relative)
+    }
+    if !(budget.reset_pitch_n_m+budget.storage_pitch_n_m).is_finite() ||
+       !(budget.reset_loss_w_m+budget.storage_w_m).is_finite() { fail .Unstable }
     let residual = scale*(delta.drive+delta.reset+temporal-delta.wall-delta.adv-delta.visc-storage)
     if !(divergence+sum+rms+between+residual+scale*delta.near).is_finite() { fail .Unstable }
     CascadeResult {
@@ -387,5 +436,6 @@ pub fn solve_cascade(s: CascadeStudy) -> CascadeResult fails { Error } {
         between_rms_m_s: (2.0*between/duration).sqrt()
         divergence_s: divergence, axial_m_s: sum/g.size.to_f64()
         field: if s.field { .Some(cascade_field(s,g,move samples,wall.pressure,time,delta.drive)?) } else { .None }
+        perturbation: .Some(budget)
     }
 }

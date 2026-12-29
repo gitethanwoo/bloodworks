@@ -52,4 +52,21 @@ S − R − u X = Q + S′ − X²/(2m)
 
 The last term removes the change of drag projection from inlet to mixed-out velocity. Between 256 and 512, Q + S′ falls from 59.51 to 57.61 W/m and X²/(2m) rises from 48.53 to 53.61 W/m. Their difference falls from 10.98 to 3.99 W/m. Taking H = 0 would assume steady pitch momentum over the finite window.
 
-**One extra scalar, J or H, would identify Q and S′ separately.** For independent closure, accumulate J from the stage reset increments and H from the two endpoint fields. Check H − X − J against zero. The [one-step test](../pkg/flow/cascade_budget_tests.blood) also measures Q and S′ directly on a perturbed flow, evaluates advection on shared faces and diffusion from velocity differences, and recovers both forces and CD. Run `blood test --release -k "cascade budget"`.
+The archived rows lack J and H. Either measurement would identify Q and S′ separately. New single-case reports and individual study cases include all four measurements in `result.perturbation`. The [solver](../pkg/flow/cascade.blood) accumulates J and Q from the same accepted reset increments as R. It measures H and S′ from the endpoint velocities over the same second half used for the forces. In Blood, older reports decode with `CascadeResult.perturbation = .None`.
+
+| Field | Quantity | Units |
+| --- | --- | --- |
+| `reset_pitch_n_m` | J, reset force on fluid | N/m |
+| `storage_pitch_n_m` | H, pitch momentum change per time | N/m |
+| `reset_loss_w_m` | Q, loss relative to the inlet | W/m |
+| `storage_w_m` | S′, kinetic energy change per time relative to the inlet | W/m |
+
+Check H − X − J, Q − U J + R and S′ − S + U H independently against zero. S still comes from `result.energy.storage_w_m`. The four new measurements also give the drag budget directly.
+
+```text
+B CD = A + V + W − T + Q + S′ − X²/(2m)
+```
+
+For a short check, run `./target/bw cascade --set grid=24 --set pitches=2 --json`. J = 0.396467 N/m and H = −6.680996 N/m give X = −7.077462 N/m. Q = 6.577899 W/m and S′ = 58.346730 W/m. This deliberately short window has large momentum storage. Its values illustrate the signs and units only.
+
+Run `blood test --release -k "cascade budget"` for an [exact reset example and a one-step check](../pkg/flow/cascade_budget_tests.blood). The second test integrates the reset from velocities at the staggered face positions, evaluates advection on shared faces and diffusion from velocity differences, and recovers both forces and CD independently of the reported wall impulses.
