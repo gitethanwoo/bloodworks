@@ -1,0 +1,180 @@
+/// Experimental incompressible momentum transport on an open graph.
+/// The pressure solve uses every opening, even internal group boundaries.
+/// All impulses and energies use unit density and one metre of span.
+namespace bw.flow
+
+// For each link subtract the average of its two incident means in
+// this direction. An internal link contributes twice to the same mean.
+// With weight h times length, H is symmetric and kills both constants.
+// On a full row H u = (2 u_j - u_{j-1} - u_{j+1}) / 4.
+priv fn normal_difference(g: OpenGrid, r: PieceGroups, u: [f64]) -> Vec<f64> {
+    let n = 2*r.grid.pieces.len()
+    let length = Vec.filled(n,0.0f64)
+    let mom = Vec.filled(n,0.0f64)
+    for k in 0..u.len() {
+        let e = g.links[k]
+        let s = if e.axial { 1u64 } else { 0u64 }
+        let a = 2*r.group[e.a]+s
+        let b = 2*r.group[e.b]+s
+        let m = e.length*u[k]
+        length[a] += e.length
+        length[b] += e.length
+        mom[a] += m
+        mom[b] += m
+    }
+    for k in 0..n {
+        if length[k] > 0.0 { mom[k] /= length[k] }
+    }
+    let q: Vec<f64> = Vec.with_capacity(u.len())
+    for k in 0..u.len() {
+        let e = g.links[k]
+        let s = if e.axial { 1u64 } else { 0u64 }
+        let a = 2*r.group[e.a]+s
+        let b = 2*r.group[e.b]+s
+        q.push(u[k]-0.5*(mom[a]+mom[b]))
+    }
+    q
+}
+
+// On a full periodic line the dissipative part of third-order upwind
+// has coefficient |c|/(12h) on the fourth difference. Here c is the
+// inlet speed. Apply the corresponding square in the face metric and
+// independently return its work via the norm of the first difference.
+priv fn normal_loss(g: OpenGrid, r: PieceGroups, u: [f64], c: f64, dt: f64, mut du: Vec<f64>) -> f64 {
+    let k = normal_difference(g,r,u)
+    let y = normal_difference(g,r,k)
+    let rate = 4.0/3.0*c/g.h
+    let loss = 0.0f64
+    for i in 0..u.len() {
+        du[i] -= rate*dt*y[i]
+        loss += rate*dt*g.links[i].length*g.h*k[i]*k[i]
+    }
+    loss
+}
+
+// The velocity solve uses a periodic pressure plus axial acceleration d.
+// The physical pressure impulse on a closed blade also contains -d*z.
+// Integrate that linear ramp on every wall and check against the area
+// missing from the fluid cells. These controls never cut the axial seam.
+priv fn ramp_area(g: OpenGrid) -> f64 fails { Error } {
+    let pitch = g.h*g.n.to_f64()
+    let ax = 0.0f64
+    let az = 0.0f64
+    for e in g.wall {
+        let z = 0.5*(e.start.y+e.end.y)-g.origin.y-pitch
+        let ds = e.end.sub(e.start)
+        ax -= z*ds.y
+        az += z*ds.x
+    }
+    let err = ax.abs()+(az-blade_excluded(g).area).abs()
+    if !(err <= 1e-12*pitch*pitch) { fail .InvalidMask }
+    az
+}
+
+priv struct OpenMotion {
+    ramp_area: f64
+    plan: OpenPlan
+    groups: PieceGroups
+    goal: bw.math.Vec2
+    nu: f64
+    reset: bool
+    smooth: bool
+}
+
+// Make both operators from a single geometry. Check once before the
+// first step. No public entry point takes a caller-supplied group map.
+priv fn open_motion(g: OpenGrid, goal: bw.math.Vec2, nu: f64, reset: bool,
+                    smooth: bool = true, least: f64 = 0.5) -> OpenMotion fails { Error } {
+    if !goal.norm_sq().is_finite() || !(nu >= 0.0 && nu.is_finite()) { fail .InvalidDrive }
+    if reset && !(goal.x > 0.0 && goal.y > 0.0) { fail .InvalidDrive }
+    let plan = open_plan(g,1e-12)?
+    let groups = piece_groups(g,least)?
+    validate_piece_groups(g,groups,least)?
+    OpenMotion { ramp_area: ramp_area(g)?, plan: move plan, groups: move groups, goal, nu, reset, smooth }
+}
+
+priv struct OpenWork {
+    wall: bw.math.Vec2 = bw.math.Vec2.zero() // periodic part on the blade
+    ramp: f64 = 0.0 // extra axial wall impulse from the mean pressure gradient
+    source: bw.math.Vec2 = bw.math.Vec2.zero()
+    loss: f64 = 0.0, visc: f64 = 0.0, drive: f64 = 0.0, reset: f64 = 0.0
+    relative: f64 = 0.0, storage: f64 = 0.0, temporal: f64 = 0.0
+    pressure: f64 = 0.0, central: f64 = 0.0
+    speed: f64 = 0.0, grouped: f64 = 0.0, divergence: f64 = 0.0
+    momentum_error: f64 = 0.0, work_error: f64 = 0.0, residual: f64 = 0.0
+    iterations: u64 = 0
+}
+
+priv struct OpenStep { velocity: Vec<f64>, work: OpenWork }
+
+// Centred conservative fluxes on the group boundaries. The two-point
+// diffusion uses the original h for every separation. This is a graph
+// regularisation, with no resolved boundary shear.
+priv fn group_impulses(m: OpenMotion, u: [f64], dt: f64, mut b: OpenWork) -> Vec<bw.math.Vec2> fails { Error } {
+    let d = m.groups.grid
+    let speed = [u[k] for k in m.groups.links]
+    let mean = piece_mean(d,speed)?
+    let push = Vec.filled(mean.len(),bw.math.Vec2.zero())
+    let diff = m.nu/d.h
+    for k in 0..d.links.len() {
+        let e = d.links[k]
+        let v = mean[e.a]
+        let w = mean[e.b]
+        let jump = v.sub(w)
+        let f = jump.scale(diff).add(v.add(w).scale(0.5*speed[k])).scale(e.length*dt)
+        push[e.a] = push[e.a].sub(f)
+        push[e.b] = push[e.b].add(f)
+        b.central -= 0.5*dt*e.length*speed[k]*jump.dot(v.add(w))
+        b.visc += dt*diff*e.length*jump.norm_sq()
+    }
+    let pitch = d.h*d.n.to_f64()
+    for i in 0..mean.len() {
+        let p = d.pieces[i]
+        b.grouped = b.grouped.max(mean[i].norm())
+        push[i] = push[i].scale(1.0/p.area)
+        let z = (p.centroid.y-d.origin.y)/pitch-1.5
+        if m.reset && z > 0.0 {
+            let inc = m.goal.sub(mean[i]).scale(dt*10.0*m.goal.y/pitch*(1.0-(2.0*std.f64.TAU*z).cos()))
+            b.reset += p.area*inc.dot(mean[i])
+            b.relative += p.area*inc.dot(m.goal.sub(mean[i]))
+            b.source = b.source.add(inc.scale(p.area))
+            push[i] = push[i].add(inc)
+        }
+    }
+    [push[i] for i in m.groups.group]
+}
+
+// Accumulate the exact quadratic correction about the step's starting
+// field. The pressure impulse, gradient work and wall force are measured
+// separately. No residual is assigned to drag.
+priv fn open_stage(m: OpenMotion, u: [f64], base: [f64], dt: f64) -> OpenStep fails { Error } {
+    let g = m.plan.grid
+    let b = OpenWork {}
+    let push = group_impulses(m,u,dt,mut b)?
+    let du = piece_kick(g,push)?
+    if m.smooth { b.loss = normal_loss(g,m.groups,u,m.goal.norm(),dt,mut du) }
+    let pred = [u[k]+du[k] for k in 0..du.len()]
+    let p = m.plan.project(pred,.Some(m.goal.y))?
+    let force = cut_impulse(g,u,p.velocity,push,p.pressure,p.drive)?
+    b.wall = force.wall
+    b.ramp = m.ramp_area*p.drive
+    b.momentum_error = force.body.sub(force.wall).sub(force.fluid_change).norm()
+    let pitch = g.h*g.n.to_f64()
+    b.drive = p.drive*2.0*pitch*pitch*m.goal.y
+    b.residual = p.residual
+    b.divergence = p.divergence
+    b.iterations = p.iterations
+    let work = 0.0f64
+    for k in 0..u.len() {
+        let e = g.links[k]
+        let impulse = e.length*g.h*(p.velocity[k]-u[k])
+        b.temporal -= impulse*(u[k]-base[k])
+        work += impulse*u[k]
+        b.pressure += u[k]*e.length*(p.pressure[e.a]-p.pressure[e.b])
+        b.speed = b.speed.max(u[k].abs())
+    }
+    b.work_error = (work-(b.drive+b.reset+b.central-b.loss-b.visc+b.pressure)).abs()
+    if !(b.work_error+b.momentum_error+b.temporal).is_finite() || b.loss < 0.0 ||
+       b.visc < 0.0 || b.relative < 0.0 { fail .Unstable }
+    OpenStep { velocity: p.velocity, work: b }
+}

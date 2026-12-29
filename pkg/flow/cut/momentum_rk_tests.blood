@@ -1,0 +1,114 @@
+/// Third-order SSP trial with the open pressure and grouped momentum operators.
+namespace bw.flow
+
+priv fn accumulate_open(mut b: OpenWork, a: OpenWork, weight: f64) {
+    b.wall = b.wall.add(a.wall.scale(weight))
+    b.ramp += weight*a.ramp
+    b.source = b.source.add(a.source.scale(weight))
+    b.loss += weight*a.loss
+    b.visc += weight*a.visc
+    b.drive += weight*a.drive
+    b.reset += weight*a.reset
+    b.relative += weight*a.relative
+    b.temporal += weight*a.temporal
+    b.storage += weight*a.storage
+    b.pressure += weight*a.pressure
+    b.central += weight*a.central
+    b.iterations += a.iterations
+    b.momentum_error = b.momentum_error.max(a.momentum_error)
+    b.work_error = b.work_error.max(a.work_error)
+    b.residual = b.residual.max(a.residual)
+    b.divergence = b.divergence.max(a.divergence)
+    b.grouped = b.grouped.max(a.grouped)
+    b.speed = b.speed.max(a.speed)
+}
+
+priv fn mix_open(a: [f64], b: [f64], t: f64) -> Vec<f64> {
+    [a[i]+t*(b[i]-a[i]) for i in 0..a.len()]
+}
+
+priv fn step_open(m: OpenMotion, u: [f64], dt: f64) -> OpenStep fails { Error } {
+    let g = m.plan.grid
+    if u.len() != g.links.len() || !(dt > 0.0 && dt.is_finite()) { fail .InvalidDrive }
+    let b = OpenWork {}
+    let q = u.to_vec()
+    for j in 0..3 {
+        let a = open_stage(m,q,u,dt)?
+        accumulate_open(mut b,a.work,if j == 2 { 2.0/3.0 } else { 1.0/6.0 })
+        q = if j == 0 { a.velocity } else { mix_open(u,a.velocity,if j == 1 { 0.25 } else { 2.0/3.0 }) }
+    }
+    for k in 0..u.len() {
+        let f = q[k]-u[k]
+        let mass = 0.5*g.links[k].length*g.h*f
+        b.speed = b.speed.max(q[k].abs())
+        b.storage += mass*(q[k]+u[k])
+        b.temporal += mass*f
+    }
+    if !(b.temporal+b.storage+b.speed).is_finite() { fail .Unstable }
+    OpenStep { velocity: move q, work: b }
+}
+
+priv fn open_energy(b: OpenWork) -> f64 {
+    b.storage+b.loss+b.visc-b.drive-b.reset-b.temporal-b.pressure-b.central
+}
+
+priv struct OpenWindow {
+    work: OpenWork
+    duration: f64
+    steps: u64
+    least_dt: f64
+    fragment_speed: f64 // peak of piece velocities at the end of the interval
+}
+
+priv fn open_start(m: OpenMotion) -> Vec<f64> fails { Error } {
+    let g = m.plan.grid
+    let kick = piece_kick(g,Vec.filled(g.pieces.len(),m.goal))?
+    m.plan.project(kick,.Some(m.goal.y))?.velocity
+}
+
+// Each averaging interval ends at a passage boundary. Absolute time is
+// retained to make the partition of a repeated run deterministic.
+priv fn open_passage(m: OpenMotion, cfl: f64, index: u64, mut u: Vec<f64>) -> OpenWindow fails { Error } {
+    if !m.reset || index >= 128 || !(cfl >= 0.025 && cfl <= 0.5) { fail .InvalidLimit }
+    let g = m.plan.grid
+    if u.len() != g.links.len() { fail .InvalidGrid }
+    let pitch = g.h*g.n.to_f64()
+    let tau = pitch/m.goal.x
+    let time = tau*index.to_f64()
+    let target = tau*(index+1).to_f64()
+    let b = OpenWork {}
+    let steps = 0u64
+    let least = tau
+    while time < target {
+        let speed = [u[k] for k in m.groups.links]
+        let rate = transport_balance(m.groups.grid,speed,1e-9)?.rate
+        let dt = (cfl/(rate+6.0*m.nu/(g.h*g.h)+20.0*m.goal.y/pitch)).min(target-time)
+        if dt < 1e-10*tau || steps >= 100000 { fail .Unstable }
+        let a = step_open(m,u,dt)?
+        accumulate_open(mut b,a.work,1.0)
+        if b.speed > 4.0*m.goal.norm() { fail .Unstable }
+        u = move a.velocity
+        time += dt
+        steps += 1
+        least = least.min(dt)
+    }
+    let peak = 0.0f64
+    for v in piece_mean(g,u)? { peak = peak.max(v.norm()) }
+    if peak > 4.0*m.goal.norm() || !peak.is_finite() { fail .Unstable }
+    OpenWindow { work: b, duration: tau, steps, least_dt: least, fragment_speed: peak }
+}
+
+// Average the two force components before resolving lift and drag.
+// A positive wall impulse is a negative force on the fluid.
+priv fn open_load(s: CascadeStudy, b: OpenWork, time: f64) -> (f64,f64) fails { Error } {
+    let fx = -b.wall.x/time
+    let fz = -(b.wall.y+b.ramp)/time
+    let w = s.axial_m_s
+    let a = s.tangential_m_s+fx/(2.0*w*0.001*s.pitch_mm)
+    let v = (a*a+w*w).sqrt()
+    let den = 0.5*v*v*v*row_chord(s.section)?
+    let lift = (a*fz-w*fx)/den
+    let drag = -(a*fx+w*fz)/den
+    if !(time > 0.0 && (lift+drag).is_finite()) { fail .Unstable }
+    (lift,drag)
+}
