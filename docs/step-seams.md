@@ -9,6 +9,7 @@ The [writer](../pkg/step/write_seam.blood) can cut a periodic face open for exch
 | `arc seam` | Two complete parallels on a ring torus already start on the same meridian. The face orientation selects a circular arc of the minor radius up to a quarter turn. Both starts stay fixed. |
 | `tip seam` | A cone has one complete rim and an isolated apex. The file adds a vertex at the analytic apex. The generator returns immediately from that point, so no second rim is needed. Only this generator can use the new vertex. |
 | `profile seam` | The same cubic curve defines a surface of revolution and the cut between its two full circular rims. |
+| `profile tip` | The last endpoint of a cubic meridian is on the axis. The file adds one isolated pole. The cut runs to the pole and back along that meridian. |
 
 For a cone tip the writer checks clearance from every existing corner and other supporting surface. A freeform neighbour anywhere on that solid prevents this cut. A bore crossing the cone or touching the tip also prevents it. Unsupported shapes retain their original bounds and may still need a seam on import. See [touching boundaries](step-contacts.md) for the separate handling of pinches.
 
