@@ -1,0 +1,135 @@
+/// Independent balances for the two end conditions.
+namespace bw.flow
+
+priv fn check_jump_grid(g: OpenGrid, closed: bool) fails { Error } {
+    let p = counted_curl_plan(g)?
+    let plan = ring_jumps(p)?
+    let eps = if closed { 1e-14f64 } else { 1e-12f64 }
+    let u = [(i.to_f64()*0.413).sin() for i in 0..g.links.len()]
+    let v = [(i.to_f64()*0.708).cos() for i in 0..g.links.len()]
+    let ku = curl_difference(p,u)
+    let old = Vec.filled(u.len(),0.0f64)
+    let a = curl_loss(p,u,0.75,p.h,mut old)
+    let phi = [(i%31).to_f64()/8.0 for i in 0..g.pieces.len()]
+    let potential = [phi[e.b]-phi[e.a]+(if e.axial { -2.0f64 } else { 3.0 }) for e in g.links]
+    let bounds = Vec.filled(p.mass.len(),0u64)
+    for r in p.rings { for k in [r.south,r.east,r.north,r.west] { bounds[k] += 1 } }
+    let ends = 0.0f64
+    let count = 0u64
+    for i in 0..bounds.len() {
+        if bounds[i] == 1 { ends += p.mass[i]*ku[i]*ku[i] }
+        if bounds[i] == 2 { count += 1 }
+    }
+    assert count == plan.pairs.len() && (ends == 0.0) == closed
+    let free = 0.0f64
+    for keep in [false,true] {
+        let du = Vec.filled(u.len(),0.0f64)
+        let dv = du.clone()
+        let b = jump_loss(p,plan,keep,u,0.75,p.h,mut du)
+        assert jump_loss(p,plan,keep,v,0.75,p.h,mut dv) > 0.0
+        let impulse = bw.math.Vec2.zero()
+        let form = 0.0f64
+        let unit = 0.0f64
+        let norm = 0.0f64
+        let sym = 0.0f64
+        let work = 0.0f64
+        for i in 0..u.len() {
+            if closed { assert (du[i]-old[i]).abs() < eps }
+            let m = g.h*g.links[i].length
+            sym += m*(u[i]*dv[i]-v[i]*du[i])
+            unit += m*u[i]*u[i]
+            form += m*u[i]*ku[i]
+            norm += m*du[i]*du[i]
+            work += m*du[i]*u[i]
+            if g.links[i].axial { impulse.y += m*du[i] } else { impulse.x += m*du[i] }
+        }
+        assert norm > 0.0 && norm <= b && b <= form && form <= unit
+        assert sym.abs()+(work+b).abs()+impulse.norm() < eps*unit
+        assert transport_flow(g,du,1e-14)?.residual < 1e-14
+        if closed { assert (a-b).abs() < eps*unit }
+        if keep { assert (b-free-ends).abs() < eps*unit } else { free = b }
+        let save = du.clone()
+        assert jump_loss(p,plan,keep,potential,1.25,g.h,mut du) == 0.0
+        assert save == du
+    }
+}
+
+test "ring jump matches the counted filter on a periodic grid and adds only the specified end work" {
+    for n in [8u64,16,32] { check_jump_grid(open_domain(n,0.25),true)? }
+    for h in [0.0f64,0.5] { check_jump_grid(open_blade(station_case(32,h))?,false)? }
+    let (g,_) = analytic_grid(32,bw.math.Vec2.new(1.0/1048576.0,0.0))?
+    check_jump_grid(g,false)?
+}
+
+test "ring jump isolates the one-ring contribution under constant discrete circulation" {
+    for phase in [0.0f64,0.5] {
+        let g = open_blade(station_case(24,phase))?
+        let p = counted_curl_plan(g)?
+        let q = ring_jumps(p)?
+        let line = Vec.filled(p.rings.len(),3.0f64)
+        let out = line.clone()
+        assert jump_form(q,line,false,mut out) == 0.0
+        for a in out { assert a == 0.0 }
+        let retained = jump_form(q,line,true,mut out)
+        let raw = 0.0f64
+        for x in q.tails { raw += 9.0*x }
+        assert raw > 0.0 && (retained-raw).abs() < 2e-14*raw
+    }
+}
+
+test "ring jump retains diagonal checkerboard damping in the interior" {
+    let g = open_domain(16,0.5)
+    let p = counted_curl_plan(g)?
+    let q = ring_jumps(p)?
+    let u = [(if (e.a%16+e.a/16)%2 == 1 { 1.0f64 } else { -1.0 })*(if e.axial { 1.0f64 } else { -1.0 }) for e in g.links]
+    for keep in [false,true] {
+        let du = Vec.filled(u.len(),0.0f64)
+        assert jump_loss(p,q,keep,u,0.75,p.h,mut du) == p.h*p.h*u.len().to_f64()
+        for i in 0..u.len() { assert du[i] == -u[i] }
+    }
+}
+test "ring jump leaves a projected inlet alone and balances a three stage step" {
+    let filters: Vec<OpenFilter> = [.Jump,.JumpEnds]
+    for phase in [0.0f64,0.5] {
+        let s = station_case(16,phase)
+        let g = open_blade(s)?
+        let goal = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+        let nu = s.fluid.viscosity_pa_s/s.fluid.density_kg_m3
+        let dt = 0.1*g.h/goal.norm()
+        for f in filters {
+            let m = open_motion(g,goal,nu,true,f,.Wall)?
+            let u = open_start(m)?
+            assert m.jump is .Some(_) && m.curl is .None
+            let a = open_stage(m,u,u,dt)?
+            assert a.work.loss < 1e-20
+            let b = step_open(m,u,dt)?
+            assert b.work.loss > 1e-12 && b.work.visc > 1e-10
+            assert b.work.work_error+b.work.momentum_error < 1e-11
+        }
+    }
+}
+priv fn jump_stop(n: u64, phase: f64, cfl: f64, f: OpenFilter) -> bool fails { Error } {
+    let s = station_case(n,phase)
+    let g = open_blade(s)?
+    let goal = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let nu = s.fluid.viscosity_pa_s/s.fluid.density_kg_m3
+    let m = open_motion(g,goal,nu,true,f,.Wall)?
+    let u = open_start(m)?
+    let a = open_passage(m,cfl,0,mut u) catch {
+        Error.Unstable => return true
+        e => fail e
+    }
+    assert a.steps > 0 && a.fragment_speed <= 4.0*goal.norm()
+    false
+}
+
+test "ring jump without the end squares trips the speed guard in the first passage" {
+    for cfl in [0.45f64,0.225] {
+        assert jump_stop(16,0.0,cfl,.Jump)?
+        assert !jump_stop(16,0.5,cfl,.Jump)?
+        for phase in [0.0f64,0.5] {
+            assert jump_stop(32,phase,cfl,.Jump)?
+            assert !jump_stop(32,phase,cfl,.JumpEnds)?
+        }
+    }
+}
