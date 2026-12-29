@@ -70,6 +70,7 @@
 - `Settled` — A solid with its corners moved onto its true surfaces; `LeftCorner` is one that stayed, and why
 - `Sized` — The size of a rounding or flat between two faces: one for the whole edge, or several at stated places
 - `Metric` — An ISO metric thread size, and the parts and holes that go with it
+- `Head` — The head of a screw, which stands for one standard; with a `Metric` it says in what lengths the screw is sold
 - `Limits` — The least and greatest deviation of a size, in mm
 - `Fit` — How a bearing sits in its seat: press, slip or an ISO zone
 - `Insert` — A heat-set threaded insert

@@ -91,8 +91,9 @@ A new part gets a folder in `app/` and uses `bw.solid`.
 - **Oracle:** Open CASCADE 8 read 55 samples as valid solids. Measured there, the wall of the closed ones is right to 0.00001 mm.
 
 ### Standard parts and gears (`pkg/parts`, `bw.parts`)
-- **Scope (implemented):** metric screws, nuts and washers M2 to M12 and the holes for them; heat-set inserts and their bosses; 52 ball bearings with press and slip seats; ISO 286 limits; involute gears, outer, ring and helical, and whether two of them mesh; a cycloidal disc; twisted blades for fan wheels and still vanes (`Blades`).
-- **Limits:** shanks are plain, without a thread. Insert sizes are examples, not a maker's. The tables were written from memory. Rules confirm part of them; hold the rest against a catalogue before anything is made, first of all the counterbores of M2 and M2.5.
+- **Scope (implemented):** metric cap, flat, pan, cheese and set screws, nuts and washers M2 to M12 and the holes for them; heat-set inserts and their bosses; 52 ball bearings with press and slip seats; ISO 286 limits; involute gears, outer, ring and helical, and whether two of them mesh; a cycloidal disc; twisted blades for fan wheels and still vanes (`Blades`).
+- **Refuses:** a screw in a length that nobody sells, naming the nearest that are. Lengths and the new heads come from the tables of [bd_warehouse](https://github.com/build123d/bd_warehouse) (Apache 2.0, `docs/bd-warehouse-license.txt`); a longer screw needs a shop and its number in `sold.blood`. The pages of a design report a bought screw whose size is not written as `Metric.order` writes it.
+- **Limits:** shanks are plain, without a thread. Insert sizes are examples, not a maker's. The other tables were written from memory. Holes, keys, nuts, washers and flat heads agree with bd_warehouse, but for the holes of M12, where it is 0.5 mm wider; hold the counterbores, first of all of M2 and M2.5, against a catalogue before anything is made.
 - **Oracle:** volumes by formula. Open CASCADE 8 read all 181 sample parts as valid solids, and measured the play of three gear pairs on their true surfaces: 0.04698 mm where 0.04698 was asked (outer and ring), 0.04412 for 0.04415 (helical).
 
 ### Layer 3 — Feature & Boolean Engine (`pkg/solid`)

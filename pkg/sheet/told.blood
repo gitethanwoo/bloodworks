@@ -1,0 +1,109 @@
+/// Whether a drawing says all: every face of the part is compared with the sizes that stand on the sheet, and those that have none are named.
+namespace bw.sheet
+
+/// A place along a direction that a size starts or ends at.
+@derive(Copy)
+struct Place { way: bw.solid.V3, at: f64 }
+
+/// All that a sheet says in numbers. `words` are the texts of the sizes and of the words with leaders.
+struct Told { places: Vec<Place>, radii: Vec<f64>, words: Vec<str>, has_profile: bool }
+
+/// Sizes are rounded, so a place is known this well.
+const KNOWN: f64 = 0.06
+
+fn Set.told(s: Set) -> Told {
+    let out = Told { places: [], radii: [], words: [], has_profile: !s.profile.is_empty() }
+    let views: Vec<View> = [s.front.clone()]
+    for v in [s.top.clone(), s.side.clone()] { if v is .Some(x) { views.push(x.clone()) } }
+    if s.closer is .Some(c) { views.push(c.view.clone()) }
+    for v in views {
+        for d in v.spans {
+            out.words.push(d.text.clone())
+            let (low, high) = d.ends()
+            if d.text.starts_with("Ø") || !(d.text.byte(0) <= 57) { out.radii.push(0.5 * (high - low)) }
+            for at in [low, high] { out.places.push(Place { way: if d.side.is_flat() { v.eye.right } else { v.eye.up }, at }) }
+        }
+        for c in v.callouts { for l in c.lines { out.words.push(l.clone()) } }
+    }
+    for w in out.words {
+        for (sign, share) in [("Ø", 0.5f64), ("R", 1.0f64), ("SLOT ", 0.5f64)] {
+            let bits = w.split(sign)
+            for i in 1..bits.len() { let x = std.num.parse_f64(bits[i].trim().split(" ")[0]) catch { std.Malformed { .. } => 0.0 }; if x > 0.0 { out.radii.push(share * x) } }
+        }
+    }
+    out
+}
+
+fn Told.knows(t: Told, way: bw.solid.V3, p: bw.solid.V3) -> bool {
+    for q in t.places { let k = q.way.dot(way); if k.abs() > 0.999999 && (q.at - k * p.dot(way)).abs() < KNOWN { return true } }
+    false
+}
+
+fn Told.knows_radius(t: Told, r: f64) -> bool {
+    for q in t.radii { if (q - r).abs() < KNOWN { return true } }
+    false
+}
+
+fn Told.says(t: Told, word: str) -> bool {
+    for w in t.words { if w.contains(word) { return true } }
+    false
+}
+
+/// The corners of a face.
+fn Subject.corners(s: Subject, face: u64) -> Vec<bw.solid.V3> {
+    let out: Vec<bw.solid.V3> = []
+    for t in s.brep.faces[face].facets { for v in [s.solid.tris[t].a, s.solid.tris[t].b, s.solid.tris[t].c] { out.push(s.solid.verts[v]) } }
+    out
+}
+
+/// Whether the sheet says what this face needs.
+fn Subject.is_told(s: Subject, face: u64, t: Told, spindle: Option<(bw.solid.V3, bw.solid.V3)>) -> bool {
+    let f = s.brep.faces[face]
+    match f.surface.kind {
+        .Plane { normal, .. } => {
+            let n = normal.unit()
+            // The floor of a hole or of a counterbore goes with the words of the hole.
+            let is_floor = !f.loops.is_empty()
+            for l in f.loops { for u in l { if !(s.brep.edges[u.edge].curve is .Circle { .. }) { is_floor = false } } }
+            if is_floor && t.says("STUD") { return true }
+            if spindle is .Some((_, axis)) {
+                if n.cross(axis).length() > 1e-6 { return n.dot(axis).abs() < 1e-6 && (t.says("SLOT") || t.says("A/F")) }
+                return t.knows(axis, s.corners(face)[0])
+            }
+            if is_floor && (t.says("DEEP") || t.says("CBORE")) && s.solid.faces[s.solid.face[f.facets[0]]].kind is .Plane { .. } { return true }
+            for p in s.corners(face) { for way in [bw.solid.V3.X, bw.solid.V3.Y, bw.solid.V3.Z] { if n.dot(way).abs() > 1e-6 && !t.knows(way, p) { return false } } }
+            true
+        }
+        .Cylinder { radius, .. } => (if s.tap_of(face) is .Some(tap) { t.says(tap.size) } else { t.knows_radius(radius) })
+        .Sphere { radius, .. } => t.knows_radius(radius)
+        .Torus { radius, .. } => t.knows_radius(radius) || t.has_profile
+        .Cone { .. } => {
+            let .Some((at, axis)) = spindle else { return t.says("CSK") }
+            let has_all = true
+            for l in f.loops {
+                for u in l {
+                    let .Circle { centre, radius, .. } = s.brep.edges[u.edge].curve else { continue }
+                    if !t.knows_radius(radius) || off_axis(at, axis, centre) < SAME && !t.knows(axis, centre) { has_all = false }
+                }
+            }
+            has_all || t.has_profile
+        }
+        .Free => t.has_profile && spindle is .Some(_)
+    }
+}
+
+/// The names of the faces that the sheet does not settle, each once.
+fn Subject.untold(s: Subject, set: Set) -> Vec<str> {
+    let (t, spindle, out): (Told, Option<(bw.solid.V3, bw.solid.V3)>, Vec<str>) = (set.told(), s.spindle(), [])
+    for k in 0..s.brep.faces.len() {
+        if s.is_told(k, t, spindle) { continue }
+        // The sides of one step and the corners of one pocket are one thing: "plate level 2 +x" is "plate level".
+        let name = ""
+        for w in s.name_of(k).split(" ") {
+            if w == "" || std.text.is_ascii_digit(w.byte(0)) || w.starts_with("+") || w.starts_with("-") { break }
+            name = if name == "" { w.clone() } else { "$name $w" }
+        }
+        if !out.contains(name) { out.push(name) }
+    }
+    out
+}
