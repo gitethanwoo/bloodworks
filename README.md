@@ -68,7 +68,7 @@ blood build bw.main -o ./target/bw
 
 ### Freeform modeling
 
-Use [NURBS curves, lofts and surfaces](docs/freeform.md) alongside ordinary solid operations. Run `./target/bw catalog "freeform surface"` for the API. Check seams, sew a closed set of faces, then cut holes or export STEP through the usual tools.
+Use [NURBS curves, lofts and surfaces](docs/freeform.md) alongside ordinary solid operations. Run `./target/bw catalog "freeform surface"` for the API. Check seams, sew a closed set of faces, then cut holes or export STEP through the usual tools. Use [degree elevation](docs/degree.md), [periodic nets](docs/periodic.md) and [trimming](docs/trimming.md) for more complex shapes. Inspect a [Rhino file](docs/rhino.md) with `./target/bw rhino FILE.3dm`.
 
 ### Heat, thermal stress and vibration
 

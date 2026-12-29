@@ -4,6 +4,13 @@ Use `bw.solid.Nurbs` to design a fairing, cover or sculpted face by its control 
 
 For a drilled plate, bearing seat or other shape with a simple exact construction, start with the corresponding primitive or sketch. For an organic outline with a regular cross section, try a sweep or a loft. Reach for a control net when the shape needs independent control in two directions.
 
+| Goal | Start here |
+| --- | --- |
+| Add controls while keeping the shape | [Degree elevation and knot insertion](degree.md) |
+| Wrap a profile around a bore or make a closed ring | [Periodic curves and surfaces](periodic.md) |
+| Keep an irregular boundary or cut holes in parameter space | [Trim and untrim](trimming.md) |
+| Read or write standalone Rhino curves or surfaces | [3DM exchange](rhino.md) |
+
 ## A bowed panel
 
 Within `bw.solid` the short names below work directly. In a design program, prefix the types and `v3` with `bw.solid.`.
@@ -28,11 +35,11 @@ The centre of the original quadratic panel is at (5, 3, 1.25) mm. The middle con
 - Use a rectangular control net in mm, with v varying fastest. `weights` defaults to all ones. To draw a circular quadrant, use three quadratic controls at the ends and the intersection of the tangent lines, with weights 1, √½, 1. Repeat each weight down its row for a straight cylindrical surface.
 - `Knots.uniform(degree, count)` generates a clamped vector spanning 0 to 1. For nonuniform spacing supply `Knots { degree: 2, values: [0.0, 0.0, 0.0, 0.3, 1.0, 1.0, 1.0] }` for four controls. Bloodworks uses the full vector of length count + degree + 1. Converting a clamped Rhino knot list requires one extra copy of the first and last entries. [McNeel explains the difference in conventions.](https://www.rhino3d.com/en/features/nurbs/)
 - `check()` validates the domain, multiplicities, points and positive weights. `at(u, v)` gives the exact rational point, `du` and `dv`, with right derivatives at interior knots. `du.cross(dv)` gives the normal direction on a regular surface. The order is relevant when matching faces.
-- `insert(.V, t)` refines the net in homogeneous coordinates while preserving shape. `edited(i, j, point, .Some(weight))` changes a point and its influence. `split(.V, t)` returns two patches in their original parameter ranges, each including the cut row. These are complete rectangular pieces. Arbitrary trim curves, Rhino 3DM files, periodic nets and degrees above three are outside this API. [McNeel's surface overview](https://www.rhino3d.com/kb/rhino-nurbssurfaces/) illustrates how trimmed surfaces differ from their control nets.
+- `insert(.V, t)` refines the net in homogeneous coordinates while preserving shape. `edited(i, j, point, .Some(weight))` changes a point and its influence. `split(.V, t)` returns two patches in their original parameter ranges, each including the cut row. These are complete rectangular pieces. Use [UV trimming](trimming.md) for an outline with holes. [McNeel's surface overview](https://www.rhino3d.com/kb/rhino-nurbssurfaces/) illustrates how trimmed surfaces differ from their control nets.
 
 ## What reaches a STEP file
 
-The mathematical surface stays rational until `patch()` or conversion into a solid. The solid kernel and STEP writer work with piecewise bicubic B-splines. Polynomial spans convert exactly up to roundoff. For varying weights, Bloodworks fits bicubics with matching endpoint positions, slopes and twists, subdividing until a Bernstein bound on the positional error is at most 0.000001 mm by default. For a homogeneous numerator X, denominator W and candidate patch P, this bounds the control coefficients of X − WP divided by the corresponding positive coefficients of W, all expressed at degree six in both directions. The bound concerns position in exact arithmetic. It does not certify curvature or include STEP text rounding. The original rational controls and weights stay in the Blood source.
+The mathematical surface stays rational until `patch()` or conversion into a solid. The solid kernel and STEP writer work with piecewise bicubic B-splines. Polynomial spans through degree three in each direction convert exactly up to roundoff. For higher degrees or varying weights, Bloodworks fits bicubics with matching endpoint positions, slopes and twists, subdividing until a Bernstein bound on the positional error is at most 0.000001 mm by default. For a homogeneous numerator X, denominator W and candidate patch P, this bounds the control coefficients of X − WP divided by the corresponding positive coefficients of W, all expressed at bidegree (p+3,q+3) for a surface of bidegree (p,q). The bound concerns position in exact arithmetic. It does not certify curvature or include STEP text rounding. The original rational controls and weights stay in the Blood source.
 
 The STEP path assumes continuous first derivatives within each face. At a crease or a jump in parameter speed, split at the reported knot first. Extrusion requires a regular projection along the supplied vector. Conservative derivative checks can reject a valid shape. Inserting knots or splitting into smaller pieces may help. `extrude` uses a separate mesh tolerance in mm, default 0.02, and checks the resulting triangles for crossings.
 

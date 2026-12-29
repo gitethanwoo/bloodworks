@@ -1,0 +1,263 @@
+/// Periodic rational B-spline curves and surfaces. Each control lives once in the editable net, even at a seam.
+/// Use clamped() to cut out one exact period for ordinary knot insertion, splitting, lofts and solid modeling.
+namespace bw.solid
+
+/// One period for N unique controls, given by N+1 knot values including both ends.
+/// Repeated interior knots lower continuity there. The seam is a simple knot.
+pub struct Cycle { pub degree: u64, pub values: Vec<f64> }
+
+/// Even spacing on [0, 1]. Supply the number of unique controls, without any repeated end row.
+pub fn Cycle.uniform(degree: u64, count: u64) -> Cycle fails { Error } {
+    if count < 3 { fail shapes_bad("periodic spline: need at least three controls") }
+    let _ = Knots.uniform(degree, count)?
+    Cycle { degree, values: [i.to_f64() / count.to_f64() for i in 0..count+1] }
+}
+
+/// Independent boundary conditions in the two parameter directions.
+pub enum AxisKnots { Clamped(Knots), Periodic(Cycle) }
+
+/// One periodic NURBS curve, with positive weights or all weights omitted.
+pub struct PeriodicSpline { pub cycle: Cycle, pub points: Vec<V3>, pub weights: Vec<f64> = [] }
+
+/// The same v-fast control layout as Nurbs. Each periodic direction has one row per knot interval.
+/// Use two periodic axes for a seamless ring, or one periodic and one clamped for an open wall.
+pub struct PeriodicSurface { pub u: AxisKnots, pub v: AxisKnots, pub net: Vec<V3>, pub weights: Vec<f64> = [] }
+
+/// Embed one period inside an ordinary clamped spline. On the first span, the active p+1
+/// controls begin at index p. The extra controls outside the active period disappear in split().
+priv struct Unrolled { knots: Knots, count: u64, shift: u64 }
+
+priv fn unroll(knots: AxisKnots) -> Unrolled fails { Error } {
+    let .Periodic(c) = knots else {
+        let .Clamped(k) = knots else { fail shapes_bad("expected a clamped knot vector") }
+        return Unrolled { knots: k.clone(), count: k.count(), shift: 0 }
+    }
+    let p = c.degree
+    if c.values.len() < 4 || c.values.len() > 100001 { fail shapes_bad("periodic spline: supply 3 to 100000 intervals") }
+    let n = c.values.len()-1
+    let _ = Knots.uniform(p, n)?
+    let low = c.values[0]
+    let high = c.values[n]
+    let period = high - low
+    if !(period > 0.0 && period.is_finite() && c.values[1] > low && c.values[n-1] < high) {
+        fail shapes_bad("periodic spline: the period must be positive with a simple knot at each end")
+    }
+    let values = Vec.filled<f64>(p+1, low-period)
+    for i in n+1-p..n { values.push(c.values[i]-period) }
+    for x in c.values { values.push(x) }
+    for i in 1..p { values.push(c.values[i]+period) }
+    for _ in 0..p+1 { values.push(high+period) }
+    let extended = Knots { degree: p, values }
+    Unrolled { knots: extended, count: n, shift: p }
+}
+
+priv fn Unrolled.original(k: Unrolled, i: u64) -> u64 { (i + k.count - k.shift) % k.count }
+
+priv fn wrapped(axis: AxisKnots, t: f64) -> f64 fails { Error } {
+    let .Periodic(c) = axis else { return t }
+    let a = c.values[0]
+    let b = c.values[c.values.len()-1]
+    if !(t-a).is_finite() { fail shapes_bad("periodic spline: need a finite parameter") }
+    if t >= a && t < b { return t }
+    a + (t-a).rem_euclid(b-a)
+}
+
+priv fn PeriodicSurface.extended(s: PeriodicSurface) -> Nurbs fails { Error } {
+    let a = unroll(s.u)?
+    let b = unroll(s.v)?
+    if a.shift == 0 && b.shift == 0 { fail shapes_bad("use Nurbs for two clamped axes") }
+    if s.net.len() != a.count*b.count || (!s.weights.is_empty() && s.weights.len() != s.net.len()) {
+        fail shapes_bad("periodic surface: expected ${a.count} rows of ${b.count} points, with one weight each or none")
+    }
+    let out = Nurbs { u: a.knots.clone(), v: b.knots.clone(), net: [] }
+    for i in 0..out.u.count() { for j in 0..out.v.count() {
+        let k = a.original(i)*b.count + b.original(j)
+        out.net.push(s.net[k])
+        if !s.weights.is_empty() { out.weights.push(s.weights[k]) }
+    } }
+    out.check()?
+    out
+}
+
+/// Exact NURBS for one full period, with the original knot domains. Repeated homogeneous
+/// knot insertion at the seam produces the clamped controls without interpolation or sampling.
+pub fn PeriodicSurface.clamped(s: PeriodicSurface) -> Nurbs fails { Error } {
+    let out = s.extended()?
+    if s.u is .Periodic(c) {
+        out = out.split(.U, c.values[0])?.1
+        out = out.split(.U, c.values[c.values.len()-1])?.0
+    }
+    if s.v is .Periodic(c) {
+        out = out.split(.V, c.values[0])?.1
+        out = out.split(.V, c.values[c.values.len()-1])?.0
+    }
+    out
+}
+
+/// Evaluate a periodic NURBS surface and both first derivatives, wrapping only the periodic axes.
+pub fn PeriodicSurface.at(s: PeriodicSurface, u: f64, v: f64) -> PatchSpot fails { Error } {
+    let n = s.extended()?
+    n.at(wrapped(s.u, u)?, wrapped(s.v, v)?)?
+}
+
+/// Edit one unique control or its weight. Both sides of the seam follow the edit.
+pub fn PeriodicSurface.edited(s: PeriodicSurface, i: u64, j: u64, point: V3, weight: Option<f64> = .None) -> PeriodicSurface fails { Error } {
+    let a = unroll(s.u)?
+    let b = unroll(s.v)?
+    if i >= a.count || j >= b.count || s.net.len() != a.count*b.count || (!s.weights.is_empty() && s.weights.len() != s.net.len()) {
+        fail shapes_bad("periodic surface: control outside the unique net or malformed net")
+    }
+    let out = s.clone()
+    let k = i*b.count+j
+    out.net[k] = point
+    if weight is .Some(w) {
+        if out.weights.is_empty() { out.weights = Vec.filled(out.net.len(), 1.0) }
+        out.weights[k] = w
+    }
+    let _ = out.extended()?
+    out
+}
+
+/// Duplicate a curve along a dummy linear direction so that all rational operations use the same knot insertion.
+priv fn PeriodicSpline.strip(c: PeriodicSpline) -> PeriodicSurface fails { Error } {
+    let out = PeriodicSurface { u: .Periodic(c.cycle.clone()), v: .Clamped(Knots.uniform(1,2)?), net: [] }
+    for p in c.points { out.net.push(p); out.net.push(p) }
+    for w in c.weights { out.weights.push(w); out.weights.push(w) }
+    out
+}
+
+/// A clamped profile for one exact turn, ready for Nurbs.loft.
+pub fn PeriodicSpline.clamped(c: PeriodicSpline) -> Spline fails { Error } {
+    c.strip()?.clamped()?.isocurve(.V, 0.0)?
+}
+
+pub fn PeriodicSpline.at(c: PeriodicSpline, t: f64) -> V3 fails { Error } {
+    c.strip()?.at(t, 0.0)?.p
+}
+
+pub fn PeriodicSpline.edited(c: PeriodicSpline, i: u64, point: V3, weight: Option<f64> = .None) -> PeriodicSpline fails { Error } {
+    if i >= c.points.len() || (!c.weights.is_empty() && c.weights.len() != c.points.len()) {
+        fail shapes_bad("periodic curve: control outside the unique row or malformed weights")
+    }
+    let out = c.clone()
+    out.points[i] = point
+    if weight is .Some(w) {
+        if out.weights.is_empty() { out.weights = Vec.filled(out.points.len(), 1.0) }
+        out.weights[i] = w
+    }
+    let _ = out.strip()?.extended()?
+    out
+}
+
+/// Put opposite sides of each periodic seam on different faces, so each shared edge has two owners.
+priv fn halves(s: Nurbs, along: Param) -> (Nurbs, Nurbs) fails { Error } {
+    let k = if along == .U { s.u } else { s.v }
+    s.split(along, k.low() + 0.5*(k.high()-k.low()))?
+}
+
+/// Sew a doubly periodic ring into one solid. Reject open or self-intersecting shells.
+pub fn PeriodicSurface.solid(s: PeriodicSurface, tolerance: f64 = 0.02, name: str = "ring") -> Solid needs { std.tasks.Tasks } fails { Error } {
+    if s.u is .Clamped(_) || s.v is .Clamped(_) { fail shapes_bad("ring: need two periodic axes") }
+    let (left,right) = halves(s.clamped()?, .U)?
+    let (a,b) = halves(left, .V)?
+    let (c,d) = halves(right, .V)?
+    sew([("$name 1", a), ("$name 2", b), ("$name 3", c), ("$name 4", d)], tolerance)?
+}
+
+priv fn circumference(s: PeriodicSurface) -> Param fails { Error } {
+    if s.u is .Periodic(_) && s.v is .Clamped(_) { return .U }
+    if s.v is .Periodic(_) && s.u is .Clamped(_) { return .V }
+    fail shapes_bad("sleeve: each wall must have exactly one periodic axis")
+}
+
+/// Close two singly periodic walls with ruled rims. Align the circumferential knots and
+/// seam, and run both walls from the same end. The bore stays open.
+pub fn PeriodicSurface.sleeve(s: PeriodicSurface, inner: PeriodicSurface, tolerance: f64 = 0.02, name: str = "sleeve") -> Solid needs { std.tasks.Tasks } fails { Error } {
+    let turn = circumference(s)?
+    if turn != circumference(inner)? { fail shapes_bad("sleeve: align both periodic axes") }
+    let axis = if turn == .U { Param.V } else { Param.U }
+    let outer = s.clamped()?
+    let bore = inner.clamped()?
+    let a = if axis == .V { outer.v } else { outer.u }
+    let b = if axis == .V { bore.v } else { bore.u }
+    let start = Nurbs.loft([outer.isocurve(axis, a.low())?, bore.isocurve(axis, b.low())?])?
+    let end = Nurbs.loft([outer.isocurve(axis, a.high())?, bore.isocurve(axis, b.high())?])?
+    let faces: Vec<(str, Nurbs)> = []
+    for (side, wall, direction) in [("outside", outer, turn), ("inside", bore, turn), ("start", start, Param.U), ("end", end, Param.U)] {
+        let (left, right) = halves(wall, direction)?
+        faces.push(("$name $side 1",left))
+        faces.push(("$name $side 2",right))
+    }
+    sew(faces, tolerance)?
+}
+
+/// Loft two to four compatible periodic profiles. The solve in V is independent of the
+/// basis in U, so use Nurbs.loft on the unique columns and keep the original cycle.
+pub fn PeriodicSurface.loft(profiles: Vec<PeriodicSpline>) -> PeriodicSurface fails { Error } {
+    if profiles.len() < 2 || profiles.len() > 4 { fail shapes_bad("periodic loft: supply two to four profiles") }
+    let c = profiles[0].cycle
+    let count = unroll(.Periodic(c.clone()))?.count
+    let columns = Knots.uniform(c.degree, count)?
+    let rows: Vec<Spline> = []
+    for p in profiles {
+        if p.cycle.degree != c.degree || p.cycle.values != c.values { fail shapes_bad("periodic loft: align profile degrees and knot cycles") }
+        rows.push(Spline { knots: columns.clone(), points: p.points.clone(), weights: p.weights.clone() })
+    }
+    let n = Nurbs.loft(rows)?
+    let s = PeriodicSurface { u: .Periodic(c.clone()), v: .Clamped(n.v), net: n.net, weights: n.weights }
+    let _ = s.extended()?
+    s
+}
+
+/// On an insertion in span k, only controls k+1 through k+p can blend (indices
+/// relative to the first active row). If the blend crosses the seam, take those
+/// initial rows from their updated copies one full period further along.
+priv struct UniqueRows { axis: AxisKnots, count: u64, shift: u64, wrap: u64 }
+
+priv fn UniqueRows.row(r: UniqueRows, i: u64) -> u64 {
+    if i < r.wrap { r.shift+i+r.count } else { r.shift+i }
+}
+
+priv fn unique_rows(axis: AxisKnots, refined: Knots, insert: bool, t: f64) -> UniqueRows fails { Error } {
+    let .Periodic(c) = axis else {
+        return UniqueRows { axis: .Clamped(refined.clone()), count: refined.count(), shift: 0, wrap: 0 }
+    }
+    let n = c.values.len()-1
+    if !insert { return UniqueRows { axis: axis.clone(), count: n, shift: c.degree, wrap: 0 } }
+    if !(c.values[0] < t && t < c.values[n]) { fail shapes_bad("periodic insertion: choose a knot strictly inside one period") }
+    let k = std.slice.partition_point(c.values, { x => x <= t }) - 1
+    let values: Vec<f64> = []
+    for i in 0..n+1 {
+        values.push(c.values[i])
+        if i == k { values.push(t) }
+    }
+    let next = Cycle { degree: c.degree, values }
+    UniqueRows { axis: .Periodic(next), count: n+1, shift: c.degree, wrap: std.num.max(n,k+c.degree)-n }
+}
+
+/// Add a unique row without changing the shape or losing periodicity. Keep the seam simple.
+pub fn PeriodicSurface.insert(s: PeriodicSurface, along: Param, knot: f64) -> PeriodicSurface fails { Error } {
+    let refined = s.extended()?.insert(along, knot)?
+    let u = unique_rows(s.u, refined.u, along == .U, knot)?
+    let v = unique_rows(s.v, refined.v, along == .V, knot)?
+    let out = PeriodicSurface { u: u.axis.clone(), v: v.axis.clone(), net: [] }
+    for i in 0..u.count { for j in 0..v.count {
+        let k = u.row(i)*refined.v.count()+v.row(j)
+        out.net.push(refined.net[k])
+        if !refined.weights.is_empty() { out.weights.push(refined.weights[k]) }
+    } }
+    let _ = out.extended()?
+    out
+}
+
+/// Refine a periodic profile while keeping one editable copy of each control.
+pub fn PeriodicSpline.insert(c: PeriodicSpline, knot: f64) -> PeriodicSpline fails { Error } {
+    let refined = c.strip()?.insert(.U, knot)?
+    let .Periodic(cycle) = refined.u else { fail shapes_bad("periodic profile lost its seam") }
+    let out = PeriodicSpline { cycle, points: [] }
+    for i in 0..refined.net.len()/2 {
+        out.points.push(refined.net[2*i])
+        if !refined.weights.is_empty() { out.weights.push(refined.weights[2*i]) }
+    }
+    out
+}

@@ -18,11 +18,10 @@ priv fn refined_grid(knots: Vec<f64>, steps: u64) -> Vec<f64> {
     out
 }
 
-/// Each coordinate of the lifted surface is bicubic on a knot span. Reconstruct its exact Bezier net
-/// and the Hermite fit of the divided surface using endpoint values, slopes and mixed derivatives.
-priv fn Nurbs.fit(s: Nurbs, us: Vec<f64>, vs: Vec<f64>) -> (Patch, Vec<Weighted>) fails { Error } {
+/// Interpolate values, first derivatives and twist at the four corners on each subspan. This
+/// recovers polynomial spans through degree three exactly. Check all other fits independently.
+priv fn Nurbs.fit(s: Nurbs, us: Vec<f64>, vs: Vec<f64>) -> Patch fails { Error } {
     let net: Vec<V3> = []
-    let lifted: Vec<Weighted> = []
     for i in 0..3*(us.len()-1)+1 {
         let (a, x) = cubic_handle(us, i)
         let u = us[a]
@@ -31,67 +30,134 @@ priv fn Nurbs.fit(s: Nurbs, us: Vec<f64>, vs: Vec<f64>) -> (Patch, Vec<Weighted>
             let (b, y) = cubic_handle(vs, j)
             let v = vs[b]
             let n = s.v.span(if y < 0.0 { vs[b-1] } else { v })
-            let h = s.lift(u, v, m, n)
-            let q = h.project()?
+            let q = s.lift(u, v, m, n).project()?
             net.push(q.p.add(q.du.scale(x)).add(q.dv.scale(y)).add(q.duv.scale(x*y)))
-            lifted.push(Weighted {
-                xyz: h.p.xyz.add(h.u.xyz.scale(x)).add(h.v.xyz.scale(y)).add(h.uv.xyz.scale(x*y))
-                w: h.p.w + h.u.w*x + h.v.w*y + h.uv.w*x*y
-            })
         }
     }
-    (Patch { us: us.clone(), vs: vs.clone(), net }, lifted)
+    Patch { us: us.clone(), vs: vs.clone(), net }
 }
 
-/// For a rational surface X/W and candidate patch P, bound |X-WP| / W via Bernstein coefficients.
-/// Products B_i^3 B_j^3 contribute to B_(i+j)^6 with factor C(3,i) C(3,j) / C(6,i+j).
-/// Divide each residual coefficient by its own positive weight. Their maximum bounds the entire span.
-priv fn patch_gap(p: Patch, h: Vec<Weighted>) -> f64 fails { Error } {
-    let binomial = [1.0f64, 3.0, 3.0, 1.0]
-    let worst: f64 = 0.0
-    let row = p.row()
-    for i in 0..p.us.len()-1 { for j in 0..p.vs.len()-1 {
-        let base = 3*i*row + 3*j
-        let sums = Vec.filled<Weighted>(49, Weighted {})
-        for a in 0..4 { for b in 0..4 {
-            let q = h[base + a*row + b]
+/// The rows of the local change of basis to Bernstein form. Row i is the blossom with
+/// p-i arguments at the left endpoint and i at the right. Every interval lies in one knot span.
+priv struct Extraction { first: u64, rows: Vec<f64> }
+
+priv fn Knots.extractions(k: Knots, grid: Vec<f64>) -> Vec<Extraction> {
+    let out: Vec<Extraction> = []
+    for i in 0..grid.len()-1 {
+        let span = k.span(grid[i])
+        let rows: Vec<f64> = []
+        let args = Vec.filled<f64>(k.degree, grid[i])
+        for a in 0..k.degree+1 {
+            if a > 0 { args[k.degree-a] = grid[i+1] }
+            let basis = k.basis(grid[i], span, args)
+            for b in 0..k.degree+1 { rows.push(basis[b].value) }
+        }
+        out.push(Extraction { first: span-k.degree, rows })
+    }
+    out
+}
+
+priv fn binomials(degree: u64) -> Vec<f64> {
+    let out: Vec<f64> = [1.0]
+    for k in 0..degree { out.push(out[k] * (degree-k).to_f64() / (k+1).to_f64()) }
+    out
+}
+
+/// Bound |X-WP| / W over this entire cell. X and W are the original homogeneous polynomials,
+/// P the candidate cubic. Multiplying Bernstein terms of degrees p and 3 gives one term of
+/// degree p+3. The same positive binomial divisor occurs above and below, so it cancels.
+/// Also report the largest coefficient ratio on edges in each direction to steer refinement.
+priv fn Nurbs.cell_gap(s: Nurbs, u: Extraction, v: Extraction, bu: Vec<f64>, bv: Vec<f64>, p: Patch, base: u64) -> (f64, f64, f64) fails { Error } {
+    let (nu, nv) = (bu.len(), bv.len())
+    let (width, row) = (nv+3, p.row())
+    let cubic = [1.0f64, 3.0, 3.0, 1.0]
+    let sums = Vec.filled<Weighted>((nu+3)*width, Weighted {})
+    let temp = Vec.filled<Weighted>(nv, Weighted {})
+    for a in 0..nu {
+        for j in 0..nv {
+            let h = Weighted {}
+            for i in 0..nu {
+                let k = (u.first+i)*s.v.count() + v.first+j
+                let f = s.weight(k) * u.rows[a*nu+i]
+                h.xyz = h.xyz.add(s.net[k].scale(f))
+                h.w += f
+            }
+            temp[j] = h
+        }
+        for b in 0..nv {
+            let q = Weighted {}
+            for j in 0..nv {
+                let f = v.rows[b*nv+j]
+                q.xyz = q.xyz.add(temp[j].xyz.scale(f))
+                q.w += temp[j].w*f
+            }
             for c in 0..4 { for d in 0..4 {
-                let index = (a+c)*7+b+d
-                // The common denominators C(6,a+c) C(6,b+d) cancel in each quotient.
-                let factor = binomial[a]*binomial[b]*binomial[c]*binomial[d]
+                let index = (a+c)*width+b+d
+                let factor = bu[a]*bv[b]*cubic[c]*cubic[d]
                 let error = q.xyz.sub(p.net[base + c*row + d].scale(q.w))
                 sums[index].xyz = sums[index].xyz.add(error.scale(factor))
                 sums[index].w += q.w*factor
             } }
-        } }
-        for q in sums {
-            let gap = q.xyz.length() / q.w
-            if !(q.w > 0.0 && gap.is_finite() && q.w.is_finite()) { fail shapes_bad("NURBS: unreliable weight in cubic conversion") }
-            worst = worst.max(gap)
         }
-    } }
-    worst
+    }
+    let (worst, along_u, along_v) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..sums.len() {
+        let q = sums[i]
+        let gap = q.xyz.length() / q.w
+        if !(q.w > 0.0 && gap.is_finite() && q.w.is_finite()) { fail shapes_bad("NURBS: unreliable weight in cubic conversion") }
+        worst = worst.max(gap)
+        if i%width == 0 || i%width == width-1 { along_u = along_u.max(gap) }
+        if i < width || i >= sums.len()-width { along_v = along_v.max(gap) }
+    }
+    (worst, along_u, along_v)
 }
 
-/// Convert to an ordinary kernel patch. Polynomial spans are exact. For varying weights, subdivide
-/// until a Bernstein bound on the distance from the rational surface meets tolerance in mm.
+priv fn bisect_grid(grid: Vec<f64>, divide: Vec<bool>) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = []
+    for i in 0..divide.len() {
+        out.push(grid[i])
+        if divide[i] {
+            let mid = grid[i] + 0.5*(grid[i+1]-grid[i])
+            if !(mid > grid[i] && mid < grid[i+1]) { fail shapes_bad("NURBS: knot spacing too small to refine") }
+            out.push(mid)
+        }
+    }
+    out.push(grid[grid.len()-1])
+    out
+}
+
+/// Convert to a kernel patch. Polynomial spans of degree at most three are exact.
+/// Higher degrees and rational spans are subdivided until the Bernstein bound on position error meets tolerance in mm.
 pub fn Nurbs.patch(s: Nurbs, tolerance: f64 = 1e-6) -> Patch fails { Error } {
     s.check()?
     if !(tolerance > 0.0 && tolerance.is_finite()) { fail shapes_bad("NURBS: need positive finite patch tolerance in mm") }
     let us = s.u.joints()
     let vs = s.v.joints()
-    let (vary_u, vary_v) = (false, false)
+    let (vary_u, vary_v) = (s.u.degree > 3, s.v.degree > 3)
     let row = s.v.count()
     for i in 0..s.weights.len() {
         if i >= row && s.weights[i] != s.weights[i-row] { vary_u = true }
         if i % row > 0 && s.weights[i] != s.weights[i-1] { vary_v = true }
     }
+    let (bu, bv) = (binomials(s.u.degree), binomials(s.v.degree))
     loop {
         if us.len() * vs.len() > 16384 { fail shapes_bad("NURBS: too many cubic pieces, split the surface or use a coarser tolerance") }
-        let (p, h) = s.fit(us, vs)?
-        if (!vary_u && !vary_v) || patch_gap(p, h)? <= tolerance { p.check_joints()?; return p }
-        if vary_u { us = refined_grid(us, 2) }
-        if vary_v { vs = refined_grid(vs, 2) }
+        let p = s.fit(us, vs)?
+        if !vary_u && !vary_v { p.check_joints()?; return p }
+        let u = s.u.extractions(us)
+        let v = s.v.extractions(vs)
+        let split_u = Vec.filled<bool>(u.len(), false)
+        let split_v = Vec.filled<bool>(v.len(), false)
+        for i in 0..u.len() { for j in 0..v.len() {
+            let (gap, x, y) = s.cell_gap(u[i], v[j], bu, bv, p, 3*i*p.row()+3*j)?
+            if gap <= tolerance { continue }
+            // If only the interior fails, split both directions that can contribute error.
+            if vary_u && (!vary_v || x > tolerance || y <= tolerance) { split_u[i] = true }
+            if vary_v && (!vary_u || y > tolerance || x <= tolerance) { split_v[j] = true }
+        } }
+        if !split_u.contains(true) && !split_v.contains(true) { p.check_joints()?; return p }
+        us = bisect_grid(us, split_u)?
+        vs = bisect_grid(vs, split_v)?
     }
 }
 
@@ -209,7 +275,7 @@ priv fn Patch.check_joints(s: Patch) fails { Error } {
 
 /// Every partial derivative is a convex combination of forward differences. A shared strict sign of
 /// (du x dv) dot way on all pairs rules out a tangent or reversed projection anywhere in a span.
-priv fn Patch.check_projection(s: Patch, way: V3) fails { Error } {
+fn Patch.check_projection(s: Patch, way: V3) fails { Error } {
     let row = s.row()
     for i in 0..s.us.len()-1 { for j in 0..s.vs.len()-1 {
         let base = 3*i*row + 3*j

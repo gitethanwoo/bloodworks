@@ -1,0 +1,175 @@
+namespace bw.solid
+
+/// Independent cardinal cubic on one unit interval in homogeneous coordinates.
+priv fn cardinal(c: PeriodicSpline, i: u64, t: f64) -> V3 {
+    let r = 1.0-t
+    let part = [r*r*r, 4.0-6.0*t*t+3.0*t*t*t, 4.0-6.0*r*r+3.0*r*r*r, t*t*t]
+    let p = ORIGIN
+    let w = 0.0f64
+    for j in 0..4 {
+        let k = (i+j)%c.points.len()
+        let a = part[j] * c.weights[k]
+        p = p.add(c.points[k].scale(a))
+        w += a
+    }
+    p.scale(1.0/w)
+}
+
+test "periodic cubic rational spline matches the cardinal formula across repeated turns" {
+    let c = PeriodicSpline {
+        cycle: Cycle.uniform(3, 5)?
+        points: [v3(0.0,1.0,2.0), v3(4.0,3.0,-1.0), v3(6.0,2.0,1.0), v3(3.0,1.0,4.0), v3(-1.0,1.0,0.0)]
+        weights: [0.6, 0.8, 1.0, 1.2, 0.9]
+    }
+    let changed = c.edited(0, v3(1.0,1.0,3.0), .Some(1.2))?
+    for curve in [c, changed] {
+        let opened = curve.clamped()?
+        assert opened.points.len() == 8 && opened.knots.low() == 0.0 && opened.knots.high() == 1.0
+        for i in 0..5 { for t in [0.0f64, 0.31, 0.82, 1.0] {
+            let u = (i.to_f64()+t) / 5.0
+            let want = cardinal(curve, i, t)
+            for q in [u, u-1.0, u+5.0] { assert curve.at(q)?.sub(want).length() < 1e-12 }
+            assert opened.at(u)?.sub(want).length() < 1e-12
+        } }
+    }
+}
+
+priv fn loop_wall(r: f64) -> PeriodicSurface fails { Error } {
+    let s = PeriodicSurface { u: .Periodic(Cycle.uniform(3,8)?), v: .Clamped(Knots.uniform(1,2)?), net: [] }
+    for i in 0..8 { for z in [0.0f64, 10.0] { s.net.push(V3.around(r, i, 8, 0.0, z)) } }
+    s
+}
+
+test "periodic nonuniform NURBS keeps position and both derivatives after editing at the seam" {
+    let s = loop_wall(6.0)?
+    s.u = .Periodic(Cycle { degree: 3, values: [-3.0,-2.6,-1.0,-0.3,-0.25,1.0,1.25,1.55,2.0] })
+    let edited = s.edited(1,1,v3(4.0, 3.0, 12.0), .Some(0.85))?
+    let n = edited.clamped()?
+    let (a,b) = n.split(.U,-0.3)?
+    for v in [0.0f64,0.37,1.0] {
+        let x = n.jet(-3.0,v)?
+        let y = n.jet(2.0,v)?
+        assert x.p.sub(y.p).length() < 1e-12
+        assert x.du.sub(y.du).length() < 1e-11 && x.dv.sub(y.dv).length() < 1e-11
+        assert x.duu.sub(y.duu).length() < 1e-10 && x.duv.sub(y.duv).length() < 1e-10
+        assert x.p.sub(s.at(2.0,v)?.p).length() > 0.1 || v == 0.0
+        for u in [-3.0f64,-2.962,-2.6,-0.9,-0.3,1.92,2.0] {
+            let p = if u < -0.3 { a.at(u,v)? } else { b.at(u,v)? }
+            let q = edited.at(u+10.0,v)?
+            assert p.p.sub(q.p).length() < 1e-11 && p.du.sub(q.du).length() < 1e-10 && p.dv.sub(q.dv).length() < 1e-10
+        }
+    }
+    assert (try s.at(0.0,1.01)).is_err()
+    assert (try s.at(std.f64.INFINITY,0.0)).is_err()
+}
+
+test "periodic NURBS reject malformed control nets, weights, seam and knots" {
+    let s = loop_wall(4.0)?
+    assert (try s.edited(8, 0, ORIGIN)).is_err() && (try s.edited(0, 1, ORIGIN, .Some(-1.0))).is_err()
+    for bad in [
+        [0.0f64,0.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0],
+        [0.0f64,1.0,2.0,3.0,4.0,5.0,6.0,8.0,8.0],
+        [0.0f64,1.0,4.0,3.0,4.0,5.0,6.0,7.0,8.0],
+        [0.0f64,1.0,3.0,3.0,3.0,3.0,6.0,7.0,8.0]
+    ] {
+        s.u = .Periodic(Cycle { degree: 3, values: [x for x in bad] })
+        assert (try s.clamped()).is_err()
+    }
+    s.u = .Periodic(Cycle.uniform(3,9)?)
+    assert (try s.clamped()).is_err() && (try Cycle.uniform(2,2)).is_err()
+}
+
+test "doubly periodic ring closes across both seams and sews as a single handle" {
+    provide { std.tasks.PoolTasks } {
+        let axis = AxisKnots.Periodic(Cycle.uniform(3,8)?)
+        let s = PeriodicSurface { u: axis.clone(), v: axis, net: [] }
+        for i in 0..8 { for j in 0..8 {
+            let a = j.to_f64() * std.f64.TAU / 8.0
+            s.net.push(V3.around(9.0+2.0*a.cos(), i, 8, 0.0, 2.0*a.sin()))
+        } }
+        let n = s.clamped()?
+        let x = n.jet(0.0,0.0)?
+        for (u,v) in [(0.0f64,1.0f64),(1.0,0.0),(1.0,1.0)] {
+            let y = n.jet(u,v)?
+            assert x.p.sub(y.p).length() < 1e-11 && x.du.sub(y.du).length() < 1e-10 && x.dv.sub(y.dv).length() < 1e-10
+            assert x.duu.sub(y.duu).length() < 1e-9 && x.duv.sub(y.duv).length() < 1e-9 && x.dvv.sub(y.dvv).length() < 1e-9
+        }
+        let h = s.solid()?.inspect()
+        assert h.sound && h.bodies == 1 && h.holes == .Some(1)
+        assert (try s.sleeve(s)).is_err()
+    }
+}
+
+test "periodic sleeve leaves a bore" {
+    provide { std.tasks.PoolTasks } {
+        let outer = loop_wall(6.0)?
+        let inner = loop_wall(4.0)?
+        let h = outer.sleeve(inner)?.inspect()
+        assert h.sound && h.bodies == 1 && h.holes == .Some(1)
+        assert (try outer.solid()).is_err()
+    }
+}
+
+test "periodic loft interpolates each weighted profile including the repeated seam" {
+    let c = Cycle { degree: 2, values: [1.0, 1.4, 3.0, 3.0, 4.0, 6.0] }
+    let profiles: Vec<PeriodicSpline> = []
+    for k in 0..3 {
+        let z = k.to_f64()
+        let row = PeriodicSpline { cycle: c.clone(), points: [], weights: [] }
+        for i in 0..5 {
+            row.points.push(V3.around(4.0+z*z, i, 5, 0.0, z))
+            row.weights.push(1.0+0.01*z*i.to_f64())
+        }
+        profiles.push(row)
+    }
+    let wall = PeriodicSurface.loft(profiles)?
+    for k in 0..3 { for u in [1.0f64, 1.3, 3.0, 3.9, 5.2, 6.0] {
+        let expected = profiles[k].at(u)?
+        assert expected.sub(wall.at(u,k.to_f64()/2.0)?.p).length() < 1e-11
+    } }
+    let other = profiles[0].clone()
+    other.cycle = Cycle.uniform(2,5)?
+    profiles.push(other)
+    assert (try PeriodicSurface.loft(profiles)).is_err()
+}
+
+test "periodic knot insertion wraps all affected controls even in the final interval" {
+    let c = PeriodicSpline {
+        cycle: Cycle { degree: 3, values: [-2.0,-1.5,0.75,1.0,2.0] }
+        points: [v3(0.0,1.0,2.0), v3(4.0,3.0,-1.0), v3(6.0,2.0,1.0), v3(3.0,1.0,4.0)]
+        weights: [0.6, 0.8, 1.0, 1.2]
+    }
+    let refined = c.insert(1.9)?.insert(-1.9)?.insert(1.0)?.insert(1.0)?
+    assert refined.points.len() == 8 && refined.weights.len() == 8
+    assert (try refined.insert(1.0)).is_err() && (try refined.insert(2.0)).is_err()
+    let s = loop_wall(4.0)?
+    let wall = s.insert(.U, 0.95)?.insert(.V,0.7)?
+    assert wall.net.len() == 27
+    for i in 0..41 {
+        let t = i.to_f64()/40.0
+        let u = 4.0*t-2.0
+        assert c.at(u)?.sub(refined.at(u)?).length() < 1e-11
+        assert s.at(t,t)?.p.sub(wall.at(t,t)?.p).length() < 1e-11
+    }
+}
+
+test "periodic insertion and exact clamping cover the supported degrees" {
+    for degree in 1..12 {
+        let n = std.num.max(degree+1,3u64)
+        let axis = AxisKnots.Periodic(Cycle.uniform(degree,n)?)
+        let s = PeriodicSurface { u: .Periodic(Cycle.uniform(2,3)?), v: axis, net: [] }
+        for i in 0..3 { for j in 0..n {
+            let a = j.to_f64() * std.f64.TAU / n.to_f64()
+            s.net.push(V3.around(8.0+a.cos(),i,3,0.0,a.sin()))
+            s.weights.push(1.0+0.3*a.sin())
+        } }
+        let r = s.insert(.V,0.99)?.insert(.V,0.01)?.insert(.U,0.8)?
+        let cut = r.clamped()?
+        for v in [0.0f64, 0.01, 0.223, 0.51, 0.9, 0.989, 0.997, 1.0] {
+            let a = s.at(0.93,v)?
+            let b = cut.at(0.93,v)?
+            assert a.p.sub(b.p).length() < 1e-11 && a.du.sub(b.du).length() < 1e-10
+            if degree > 1 || v != 1.0 { assert a.dv.sub(b.dv).length() < 1e-9 }
+        }
+    }
+}

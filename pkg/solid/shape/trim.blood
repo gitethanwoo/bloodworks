@@ -1,0 +1,285 @@
+/// Keep one region of a NURBS surface. The sketch lives in its original knot domain, including after a split.
+namespace bw.solid
+
+pub struct Trimmed {
+    priv surface: Nurbs
+    priv loops: Vec<Vec<ShapesEdge>>
+}
+
+/// Recover the complete rational surface, including controls and weights outside the trim.
+pub fn Trimmed.untrim(s: Trimmed) -> Nurbs { s.surface.clone() }
+
+/// Cut an outline with optional holes in (u,v). Coordinates are parameters, not distances along the surface.
+pub fn Nurbs.trim(s: Nurbs, outline: Sketch) -> Trimmed fails { Error } {
+    s.check()?
+    let loops = shapes_edges(outline, "trim")?
+    for loop_ in loops { for e in loop_ {
+        if e.shift != 0.0 { fail shapes_bad("trim: draw the offset edge directly") }
+        for t in trim_marks(e) {
+            let q = e.at(t)
+            if !(q.x >= s.u.low()-1e-12 && q.x <= s.u.high()+1e-12 && q.y >= s.v.low()-1e-12 && q.y <= s.v.high()+1e-12) {
+                fail shapes_bad("trim: ${shapes_title(e)} leaves the knot domain at ${shapes_spot(q)}")
+            }
+        }
+    } }
+    let cuts: Vec<ShapesCuts> = []
+    let count: u64 = 0
+    for loop_ in loops { for e in loop_ {
+        let marks = e.stations()
+        let ts: Vec<f64> = []
+        for i in 1..marks.len() { trim_check_span(e,marks[i-1],marks[i],0,mut ts)? }
+        let _ = ts.try_pop()
+        count += ts.len()+1
+        shapes_need([shapes_crowd_fault("trim",count,"split the outline")])?
+        cuts.push(ShapesCuts { ts })
+    } }
+    let check = shapes_rings(loops,cuts)
+    shapes_check_loops("trim", check.pts, check.loops)?
+    Trimmed { surface: s.clone(), loops }
+}
+
+/// Keep validation chords closer than a quarter of the sketch contact threshold. This catches
+/// tangencies between samples. Use the arc sag or the two inner Bezier controls of a cubic.
+priv fn trim_check_span(e: ShapesEdge, a: f64, b: f64, depth: u64, mut ts: Vec<f64>) fails { Error } {
+    if depth > 24 || ts.len() > 100000 { fail shapes_bad("trim: split a complex outline") }
+    let p = e.at(a)
+    let q = e.at(b)
+    let gap = match e.kind {
+        .Line => 0.0
+        .Arc => e.at((a+b)*0.5).sub(p.add(q).scale(0.5)).length()
+        .Curve => {
+            let x = p.add(e.slope(a).scale((b-a)/3.0))
+            let y = q.sub(e.slope(b).scale((b-a)/3.0))
+            if q.sub(p).length() == 0.0 { x.sub(p).length().max(y.sub(p).length()) }
+            else { shapes_to_segment(x,p,q).max(shapes_to_segment(y,p,q)) }
+        }
+    }
+    if gap < 2.5e-7 { ts.push(b); return }
+    let mid = (a+b)*0.5
+    trim_check_span(e,a,mid,depth+1,mut ts)?
+    trim_check_span(e,mid,b,depth+1,mut ts)?
+}
+
+/// Split at all x and y extrema so each interval is monotone. On a cubic span the derivative is quadratic.
+priv fn trim_marks(e: ShapesEdge) -> Vec<f64> {
+    let ts = e.stations()
+    let out = ts.clone()
+    if e.kind == .Arc {
+        let quarter = std.f64.PI*0.5
+        for i in 0..4 {
+            let delta = (i.to_f64()*quarter-e.from).rem_euclid(std.f64.TAU)
+            let t = (if e.sweep < 0.0 { delta-std.f64.TAU } else { delta }) / e.sweep
+            if t > 0.0 && t < 1.0 { out.push(t) }
+        }
+    }
+    if e.kind == .Curve {
+        for i in 1..ts.len() {
+            let (start, end) = (ts[i-1], ts[i])
+            let c = e.slope(start)
+            let d = e.slope(end)
+            let a = c.add(d).sub(e.slope((start+end)*0.5).scale(2.0)).scale(2.0)
+            let b = d.sub(c).sub(a)
+            for (x,y,z) in [(a.x,b.x,c.x), (a.y,b.y,c.y)] {
+                let disc = y*y-4.0*x*z
+                if disc < 0.0 { continue }
+                let h = -0.5*(if y >= 0.0 { y+disc.sqrt() } else { y-disc.sqrt() })
+                for t in [if x != 0.0 { h/x } else { 0.0 }, if h != 0.0 { z/h } else { 0.0 }] {
+                    if t > 0.0 && t < 1.0 { out.push(start+t*(end-start)) }
+                }
+            }
+        }
+    }
+    out.sort_by { a,b => shapes_order(a,b) }
+    out
+}
+
+/// Test membership against the original edges rather than display facets. Both outer and hole boundaries belong.
+pub fn Trimmed.contains(s: Trimmed, u: f64, v: f64) -> bool {
+    if !(u >= s.surface.u.low() && u <= s.surface.u.high() && v >= s.surface.v.low() && v <= s.surface.v.high()) { return false }
+    let inside = false
+    for loop_ in s.loops { for e in loop_ {
+        let ts = trim_marks(e)
+        for i in 1..ts.len() {
+            let (lo,hi) = (ts[i-1],ts[i])
+            let a = if lo == 0.0 { e.a } else { e.at(lo) }
+            let b = if hi == 1.0 { e.b } else { e.at(hi) }
+            if v < a.y.min(b.y)-1e-12 || v > a.y.max(b.y)+1e-12 { continue }
+            if (a.y-b.y).abs() <= 1e-12 {
+                if u >= a.x.min(b.x)-1e-12 && u <= a.x.max(b.x)+1e-12 { return true }
+                continue
+            }
+            for _ in 0..52 {
+                let m = (lo+hi)*0.5
+                if (e.at(m).y < v) == (a.y < b.y) { lo = m } else { hi = m }
+            }
+            let x = if v == a.y { a.x } else if v == b.y { b.x } else { e.at((lo+hi)*0.5).x }
+            if (x-u).abs() <= 1e-12 { return true }
+            if (a.y > v) != (b.y > v) && x > u { inside = !inside }
+        }
+    } }
+    inside
+}
+
+/// Exact rational position and partials on the retained region. Outside the outline and inside holes return None.
+pub fn Trimmed.at(s: Trimmed, u: f64, v: f64) -> Option<PatchSpot> fails { Error } {
+    if s.contains(u,v) { .Some(s.surface.at(u,v)?) } else { .None }
+}
+
+/// Limit a triangle's parameter widths to those from Patch.steps on the narrowest spans.
+/// For barycentric interpolation the second derivative terms have factors Var(u)/2, Var(v)/2
+/// and E|du dv|, bounded by width²/8, height²/8 and width*height/4 just as on the grid.
+priv fn trim_step(ts: Vec<f64>, n: u64) -> f64 {
+    let width = ts[1]-ts[0]
+    for i in 1..ts.len() { width = width.min(ts[i]-ts[i-1]) }
+    width / n.to_f64() * (1.0 + 1e-12)
+}
+
+priv fn trim_long(a: V3, b: V3, step: V3) -> bool {
+    (a.x-b.x).abs() > step.x || (a.y-b.y).abs() > step.y
+}
+
+/// Lift a UV curve onto the cap. The chain rule also gives the ruling's tangent.
+priv fn trim_lift(p: Patch, e: ShapesEdge, t: f64) -> (V3,V3) {
+    let uv = e.at(t)
+    let d = e.slope(t)
+    let q = p.at(uv.x,uv.y)
+    (q.p, q.du.scale(d.x).add(q.dv.scale(d.y)))
+}
+
+/// Keep the chords within mesh tolerance and fit the side independently of that tolerance.
+/// Test quarter points as well as the middle so an inflection cannot look like a straight line.
+priv fn trim_sample(p: Patch, e: ShapesEdge, a: f64, b: f64, step: V3, depth: u64, mut ts: Vec<f64>) fails { Error } {
+    if depth > 24 || ts.len() > 100000 { fail shapes_bad("trim: edge too complex, split the surface or raise tolerance") }
+    let cut = trim_long(e.at(a),e.at(b),step)
+    if !cut {
+        let (x,dx) = trim_lift(p,e,a)
+        let (y,dy) = trim_lift(p,e,b)
+        for t in [0.25f64,0.5,0.75] {
+            let q = trim_lift(p,e,a+(b-a)*t).0
+            let chord = x.add(y.sub(x).scale(t))
+            let cubic = x.add(y.sub(x).scale(t*t*(3.0-2.0*t))).add(dx.scale(1.0-t).sub(dy.scale(t)).scale((b-a)*t*(1.0-t)))
+            if q.sub(chord).length() > step.z || q.sub(cubic).length() > 1e-6 { cut = true; break }
+        }
+    }
+    if !cut { ts.push(b); return }
+    let mid = (a+b)*0.5
+    trim_sample(p,e,a,mid,step,depth+1,mut ts)?
+    trim_sample(p,e,mid,b,step,depth+1,mut ts)?
+}
+
+/// The mesh and the ruled walls share the same boundary vertices, in the order of the original sketch.
+priv fn trim_rings(p: Patch, loops: Vec<Vec<ShapesEdge>>, step: V3, by: Option<V3>, name: str) -> (ShapesRings,Vec<Surface>) fails { Error } {
+    let sides: Vec<Surface> = []
+    let cuts: Vec<ShapesCuts> = []
+    let count: u64 = 0
+    for loop_ in loops { for e in loop_ {
+        let marks = e.stations()
+        let ts: Vec<f64> = [0.0]
+        for i in 1..marks.len() { trim_sample(p,e,marks[i-1],marks[i],step,0,mut ts)? }
+        count += ts.len()-1
+        shapes_need([shapes_crowd_fault("trim",count,"split the surface or raise tolerance")])?
+        if by is .Some(d) {
+            let low = [trim_lift(p,e,t) for t in ts]
+            let high = [(q.0.add(d),q.1) for q in low]
+            let wall = patch_ruled(ts,low,high)
+            sides.push(Surface { kind: .Free, name: "$name ${shapes_title(e)}", patch: .Some(wall) })
+        }
+        cuts.push(ShapesCuts { ts: [ts[i] for i in 1..ts.len()-1] })
+    } }
+    let rings = shapes_rings(loops,cuts)
+    shapes_check_loops("trim",rings.pts,rings.loops)?
+    (rings,sides)
+}
+
+/// One midpoint per shared edge. Boundary edges already satisfy the same step limits.
+priv fn trim_half(mut pts: Vec<V3>, mut mid: Map<u64,u64>, a: u64, b: u64, step: V3) -> u64 {
+    if !trim_long(pts[a],pts[b],step) { return 0 }
+    let key = (std.num.min(a,b) << 32) | std.num.max(a,b)
+    if mid.lookup(key) is .Some(i) { return i }
+    let m = pts.len()
+    let q = pts[a].add(pts[b]).scale(0.5)
+    pts.push(q)
+    mid.insert(key,m)
+    m
+}
+
+priv fn trim_fill(r: ShapesRings, step: V3, p: Patch) -> Mesh fails { Error } {
+    let pts = r.pts.clone()
+    let tris = shapes_fill(pts,r.loops)?
+    for _ in 0..32 {
+        let mid: Map<u64,u64> = Map.new()
+        let out: Vec<Tri> = []
+        for t in tris {
+            let a = [t.a,t.b,t.c]
+            let m: Vec<u64> = []
+            for i in 0..3 { m.push(trim_half(mut pts,mut mid,a[i],a[(i+1)%3],step)) }
+            if pts.len() > 500000 { fail shapes_bad("trim: too many corners, split the surface or raise tolerance") }
+            if m[0] == 0 && m[1] == 0 && m[2] == 0 { out.push(t); continue }
+            if m[0] != 0 && m[1] != 0 && m[2] != 0 {
+                for i in 0..3 { out.push(Tri { a: a[i], b: m[i], c: m[(i+2)%3] }) }
+                out.push(Tri { a: m[0], b: m[1], c: m[2] })
+                continue
+            }
+            for i in 0..3 {
+                let (j,k) = ((i+1)%3,(i+2)%3)
+                if m[i] == 0 || m[k] != 0 { continue }
+                out.push(Tri { a: a[i], b: m[i], c: a[k] })
+                if m[j] == 0 {
+                    out.push(Tri { a: m[i], b: a[j], c: a[k] })
+                } else {
+                    out.push(Tri { a: m[i], b: a[j], c: m[j] })
+                    out.push(Tri { a: m[i], b: m[j], c: a[k] })
+                }
+            }
+        }
+        if mid.is_empty() { return Mesh { verts: [p.at(q.x,q.y).p for q in pts], tris } }
+        tris = out
+    }
+    fail shapes_bad("trim: refinement stalled, split the surface")
+}
+
+/// Open mesh of the retained region, oriented along du cross dv.
+pub fn Trimmed.mesh(s: Trimmed, tolerance: f64 = 0.02) -> Mesh fails { Error } {
+    shapes_need([shapes_tolerance_fault("trim",tolerance)])?
+    let p = s.surface.patch()?
+    let (nu,nv) = p.steps(tolerance-1e-6)?
+    let step = v3(trim_step(p.us,nu),trim_step(p.vs,nv),tolerance-1e-6)
+    let (rings,_) = trim_rings(p,s.loops,step,.None,"")?
+    trim_fill(rings,step,p)?
+}
+
+/// Translate the trimmed region by a vector to enclose a solid with spline caps and ruled side walls.
+pub fn Trimmed.extrude(s: Trimmed, by: V3, tolerance: f64 = 0.02, name: str = "trim") -> Solid fails { Error } {
+    shapes_need([shapes_tolerance_fault("trim",tolerance), shapes_size_fault("trim","by",by.length())])?
+    let p = s.surface.patch()?
+    let q = p.at(p.us[0],p.vs[0])
+    let flip = q.du.cross(q.dv).dot(by) < 0.0
+    let way = if flip { by.scale(-1.0) } else { by }
+    p.check_projection(way)?
+    let (nu,nv) = p.steps(tolerance-1e-6)?
+    let step = v3(trim_step(p.us,nu),trim_step(p.vs,nv),tolerance-1e-6)
+    let (rings,sides) = trim_rings(p,s.loops,step,.Some(by),name)?
+    let cap = trim_fill(rings,step,p)?
+    let n = cap.verts.len()
+    let out = Solid { verts: cap.verts.clone(), tris: [], faces: [], face: [] }
+    for point in cap.verts { out.verts.push(point.add(by)) }
+    let high = Patch { us: p.us.clone(), vs: p.vs.clone(), net: [point.add(by) for point in p.net] }
+    out.faces.push(Surface { name: "$name start", kind: .Free, patch: .Some(p) })
+    out.faces.push(Surface { name: "$name end", kind: .Free, patch: .Some(high) })
+    for f in sides { out.faces.push(f.clone()) }
+    for t in cap.tris {
+        let a = cap.verts[t.a]
+        if !(cap.verts[t.b].sub(a).cross(cap.verts[t.c].sub(a)).dot(way) > 0.0) {
+            fail shapes_bad("trim: folded mesh, split the surface or refine it")
+        }
+        shapes_tri(mut out,t.a,t.c,t.b,0)
+        shapes_tri(mut out,t.a+n,t.b+n,t.c+n,1)
+    }
+    for i in 0..rings.pts.len() {
+        let j = rings.next[i]
+        panel_quad(mut out,2+rings.edge[i],i,j,j+n,i+n)
+    }
+    if flip { for t in mut out.tris { t = Tri { a: t.a, b: t.c, c: t.b } } }
+    shapes_apart("trim",out)?
+    out
+}

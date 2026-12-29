@@ -1,0 +1,121 @@
+/// Test the 3DM handoff independently of tessellation and solid conversion.
+namespace bw.io
+
+priv fn example3() -> Vec<RhinoItem> fails { bw.solid.Error } {
+    let c = bw.solid.Spline {
+        knots: bw.solid.Knots.uniform(2,3)?
+        points: [bw.solid.v3(1.0,2.0,3.0),bw.solid.v3(1.0,3.0,3.0),bw.solid.v3(0.0,3.0,3.0)]
+        weights: [1.0,0.5f64.sqrt(),1.0]
+    }
+    let other = c.clone()
+    for p in mut other.points { p.z += 7.0 }
+    let surface = bw.solid.Nurbs.loft([c.clone(),other])?.elevated(.U,11)?.insert(.U,0.3)?
+    [.Curve { curve: c }, .Surface { surface }]
+}
+
+test "3DM writes Rhino Z-up and preserves rational knots, domains and control net in Y-up" {
+    let items = example3()?
+    let data = encode_3dm(items)?
+    let file = read_3dm(data)?
+    assert file.version == 3 && file.mm_per_unit == 1.0 && file.items.len() == 2
+    // Cartesian to homogeneous and back can change the last bit of a coordinate.
+    if items[1] is .Surface { surface: before } && file.items[1] is .Surface { surface: after } {
+        assert before.u.values == after.u.values && before.v.values == after.v.values
+        assert before.weights == after.weights && before.net.len() == after.net.len()
+        for i in 0..before.net.len() { assert before.net[i].sub(after.net[i]).length() < 1e-13 }
+    } else { assert false }
+    if file.items[0] is .Curve { curve } {
+        assert curve.at(0.5)?.sub(bw.solid.v3(0.5f64.sqrt(),2.0+0.5f64.sqrt(),3.0)).length() < 1e-13
+    } else { assert false }
+    // The first unweighted control (1,2,3) must be (1,-3,2) on disk, even if both transforms were wrong.
+    let found = false
+    for i in 0..data.len()-23 {
+        if data[i..i+24].to_vec() == [0u8,0,0,0,0,0,0xf0,0x3f,0,0,0,0,0,0,8,0xc0,0,0,0,0,0,0,0,0x40] { found = true }
+    }
+    assert found
+    if file.items[1] is .Surface { surface } {
+        assert surface.u.degree == 11 && surface.u.values.contains(0.3)
+        let expected = bw.solid.v3(0.5f64.sqrt(),2.0+0.5f64.sqrt(),4.75)
+        assert surface.at(0.5,0.25)?.p.sub(expected).length() < 1e-11
+    } else { assert false }
+}
+
+test "3DM rejects every truncated prefix, overflowing chunk lengths and damaged geometry" {
+    let data = encode_3dm(example3()?)?
+    for i in 0..data.len() { assert (try read_3dm(data[0..i])).is_err() }
+    let broken = data.clone()
+    for i in 36..40 { broken[i] = 0xff }
+    assert (try read_3dm(broken)).is_err()
+    // Final control immediately before leaf CRC, class and record end, record CRC, table end and file end.
+    let last = data.len()-45
+    data[last] = data[last] ^ 1
+    assert (try read_3dm(data)).is_err()
+    assert (try encode_3dm([.Unsupported { class_id: "Brep" }])).is_err()
+    let bad = bw.solid.Spline { knots: bw.solid.Knots { degree: 2, values: [] }, points: [] }
+    assert (try encode_3dm([.Curve { curve: bad }])).is_err()
+}
+
+test "3DM periodic sleeve survives degree elevation and an exchange as a clamped face" {
+    let ring = bw.solid.PeriodicSurface {
+        u: .Periodic(bw.solid.Cycle.uniform(3,6)?), v: .Clamped(bw.solid.Knots.uniform(1,2)?), net: []
+    }
+    for i in 0..6 { for j in 0..2 {
+        let a = i.to_f64()*std.f64.TAU/6.0
+        ring.net.push(bw.solid.v3(a.cos(),j.to_f64(),a.sin()))
+        ring.weights.push(1.0+0.15*a.cos())
+    } }
+    let data = encode_3dm([.Surface { surface: ring.clamped()?.elevated(.U,5)? }])?
+    let model = read_3dm(data)?
+    if model.items[0] is .Surface { surface } {
+        for i in 0..41 {
+            let u = i.to_f64()/40.0
+            assert surface.at(u,0.25)?.p.sub(ring.at(u,0.25)?.p).length() < 1e-11
+        }
+    } else { assert false }
+}
+
+/// Locate a V3 child chunk by its little-endian tag. Repair only its checksum after replacing a field.
+priv fn fixture_start(data: Vec<u8>, tag: Vec<u8>) -> u64 {
+    for i in 0..data.len()-8 { if data[i..i+4].to_vec() == tag { return i+8 } }
+    0
+}
+
+priv fn fixture_crc(mut data: Vec<u8>, start: u64, size: u64) {
+    let sum = std.hash.crc32(data[start..start+size])
+    for i in 0..4 { data[start+size+i] = ((sum >> (i*8).to_u32()) & 255).to_u8() }
+}
+
+test "3DM unclamped exterior knots and repeated controls match a full period" {
+    let points: Vec<bw.solid.V3> = [bw.solid.V3.X, bw.solid.V3.Y, bw.solid.V3.X.scale(-1.0), bw.solid.V3.Y.scale(-1.0)]
+    let period = bw.solid.PeriodicSpline { cycle: bw.solid.Cycle.uniform(3,4)?, points: points.clone() }
+    let curve = bw.solid.Spline { knots: bw.solid.Knots.uniform(3,7)?, points: [points[i%4] for i in 0..7] }
+    let data = encode_3dm([.Curve { curve }])?
+    let start = fixture_start(data,[0xfc,0xff,2,0])
+    assert start > 0
+    // Supply Rhino's exterior knots directly, skipping the two redundant knots of the full vector.
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..9 { bytes.push_u64_le(((i.to_f64()-2.0)/4.0).to_bits()) }
+    for i in 0..72 { data[start+77+i] = bytes.view_of()[i] }
+    fixture_crc(mut data,start,77+72+4+7*24)
+    let m = read_3dm(data)?
+    if m.items[0] is .Curve { curve: c } {
+        for i in 0..41 {
+            let t = i.to_f64()/40.0
+            assert c.at(t)?.sub(period.at(t)?).length() < 1e-12
+        }
+    } else { assert false }
+}
+
+test "3DM reports unknown objects without losing other surfaces or allowing a partial write" {
+    let data = encode_3dm(example3()?)?
+    let start = fixture_start(data,[0xfb,0xff,2,0])
+    assert start > 0
+    for i in 0..16 { data[start+i] = i.to_u8() }
+    fixture_crc(mut data,start,16)
+    let m = read_3dm(data)?
+    assert m.items.len() == 2 && m.items[1] is .Surface { .. }
+    if m.items[0] is .Unsupported { class_id } {
+        assert class_id.lower() == "03020100-0504-0706-0809-0a0b0c0d0e0f"
+    } else { assert false }
+    assert (try encode_3dm(m.items)).is_err()
+}
