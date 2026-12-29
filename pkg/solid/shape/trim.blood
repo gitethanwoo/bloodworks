@@ -131,13 +131,96 @@ pub fn Trimmed.at(s: Trimmed, u: f64, v: f64) -> Option<PatchSpot> fails { Error
     if s.contains(u,v) { .Some(s.surface.at(u,v)?) } else { .None }
 }
 
-/// Limit a triangle's parameter widths to those from Patch.steps on the narrowest spans.
-/// For barycentric interpolation the second derivative terms have factors Var(u)/2, Var(v)/2
-/// and E|du dv|, bounded by width²/8, height²/8 and width*height/4 just as on the grid.
-priv fn trim_step(ts: Vec<f64>, n: u64) -> f64 {
-    let width = ts[1]-ts[0]
-    for i in 1..ts.len() { width = width.min(ts[i]-ts[i-1]) }
-    width / n.to_f64() * (1.0 + 1e-12)
+/// The rim uses the strictest limits. Interior triangles use the limits of
+/// the bicubic cells they can meet, in the original UV units of the sketch.
+priv struct TrimLimits { rim: V3, cells: Vec<V3> }
+
+/// In parameters normalized to the full domain, multiply each local
+/// second difference by its own inverse span widths. Combining the largest
+/// difference and the smallest width from different spans can be very loose.
+priv fn trim_curvature(p: Patch, i: u64, j: u64, width: V3) -> V3 {
+    let row = p.row()
+    let u = width.x/(p.us[i+1]-p.us[i])
+    let v = width.y/(p.vs[j+1]-p.vs[j])
+    let (uu,vv,uv) = (0.0f64,0.0f64,0.0f64)
+    for r in 0..4 { for c in 0..4 {
+        let k = (3*i+r)*row+3*j+c
+        let a = p.net[k]
+        if r < 2 { uu = uu.max(p.net[k+2*row].sub(p.net[k+row]).sub(p.net[k+row].sub(a)).length()) }
+        if c < 2 { vv = vv.max(p.net[k+2].sub(p.net[k+1]).sub(p.net[k+1].sub(a)).length()) }
+        if r < 3 && c < 3 { uv = uv.max(p.net[k+row+1].sub(p.net[k+row]).sub(p.net[k+1].sub(a)).length()) }
+    } }
+    let mixed = 9.0*uv*u*v
+    v3(6.0*uu*u*u+mixed,6.0*vv*v*v+mixed,0.0)
+}
+
+/// Patch.check_joints permits roundoff at a nominally smooth knot.
+/// Across a u knot the v tangent agrees by construction. The u-slope
+/// jump is a cubic in v, bounded by the largest control difference.
+priv fn trim_jumps(p: Patch, u: bool) -> f64 {
+    let ts = if u { p.us.view_of() } else { p.vs.view_of() }
+    let width = ts[ts.len()-1]-ts[0]
+    let (step,count,skip) = if u { (p.row(),p.row(),1u64) } else { (1u64,p.net.len()/p.row(),p.row()) }
+    let total = 0.0f64
+    for i in 1..ts.len()-1 {
+        let jump = 0.0f64
+        for j in 0..count {
+            let k = 3*i*step+j*skip
+            let a = p.net[k].sub(p.net[k-step]).scale(width/(ts[i]-ts[i-1]))
+            let b = p.net[k+step].sub(p.net[k]).scale(width/(ts[i+1]-ts[i]))
+            jump = jump.max(a.sub(b).length()*3.0)
+        }
+        total += jump
+    }
+    total
+}
+
+/// Solve m*x² + j*x <= budget for the largest width x on [0,1].
+priv fn trim_width(m: f64, j: f64, budget: f64) -> f64 {
+    if m+j <= budget { 1.0 } else { 2.0*budget/(j+(j*j+4.0*m*budget).sqrt()) }
+}
+
+/// For barycentric interpolation over normalized widths x,y, the
+/// coordinate variances are at most x²/4 and y²/4. Bound the mixed
+/// derivative with 2|du dv| <= du²+dv². Each slope jump contributes at
+/// most J E|du| <= J x/2. Spend the same two error budgets in every cell
+/// so a triangle spanning several cells can take independent worst cases.
+priv fn trim_limits(p: Patch, tol: f64) -> TrimLimits fails { Error } {
+    let _ = p.steps(tol)? // Retain the per-patch subdivision work limit.
+    let width = v3(p.us[p.us.len()-1]-p.us[0],p.vs[p.vs.len()-1]-p.vs[0],tol)
+    let jump = v3(4.0*trim_jumps(p,true),4.0*trim_jumps(p,false),0.0)
+    if !(jump.x.is_finite() && jump.y.is_finite()) { fail shapes_bad("trim: unstable slopes, rescale the knot domain") }
+    let cells: Vec<V3> = []
+    let high = ORIGIN
+    for i in 0..p.us.len()-1 { for j in 0..p.vs.len()-1 {
+        let c = trim_curvature(p,i,j,width)
+        if !(c.x.is_finite() && c.y.is_finite()) { fail shapes_bad("trim: unstable derivative bounds, rescale the knot domain") }
+        high = high.high(c)
+        cells.push(c)
+    } }
+    let (x,y) = (high.x+jump.x,high.y+jump.y)
+    // Return any unused half-budget to the curved direction of a ruled wall.
+    let spend_u = 8.0*tol-y.min(4.0*tol)
+    let spend_v = 8.0*tol-x.min(4.0*tol)
+    let rim = width
+    for c in mut cells {
+        c = v3(width.x*trim_width(c.x,jump.x,spend_u),width.y*trim_width(c.y,jump.y,spend_v),tol)
+        if !(c.x > 0.0 && c.y > 0.0) { fail shapes_bad("trim: split the surface at a narrow span") }
+        rim = rim.low(c)
+    }
+    TrimLimits { rim,cells }
+}
+
+priv fn trim_local(p: Patch, limits: TrimLimits, lo: V3, hi: V3) -> V3 {
+    if !trim_long(lo,hi,limits.rim) { return limits.rim }
+    let (a,b) = (cubic_piece(p.us,lo.x),cubic_piece(p.us,hi.x)+1)
+    let (c,d) = (cubic_piece(p.vs,lo.y),cubic_piece(p.vs,hi.y)+1)
+    // Coarse triangles need only the safe global bound. Keep work per
+    // triangle bounded independently of the number of patch knots.
+    if (b-a)*(d-c) > 64 { return limits.rim }
+    let local = limits.cells[a*(p.vs.len()-1)+c]
+    for i in a..b { for j in c..d { local = local.low(limits.cells[i*(p.vs.len()-1)+j]) } }
+    local
 }
 
 priv fn trim_long(a: V3, b: V3, step: V3) -> bool {
@@ -204,48 +287,65 @@ priv fn trim_rings(p: Patch, loops: Vec<Vec<ShapesEdge>>, step: V3, by: Option<V
     (rings,sides)
 }
 
-/// One midpoint per shared edge. Boundary edges already satisfy the same step limits.
-priv fn trim_half(mut pts: Vec<V3>, mut mid: Map<u64,u64>, a: u64, b: u64, step: V3) -> u64 {
-    if !trim_long(pts[a],pts[b],step) { return 0 }
-    let key = (std.num.min(a,b) << 32) | std.num.max(a,b)
-    if mid.lookup(key) is .Some(i) { return i }
-    let m = pts.len()
+priv fn trim_key(a: u64, b: u64) -> u64 { (std.num.min(a,b) << 32) | std.num.max(a,b) }
+
+/// Neighbours can have different local bounds. Collect requests from
+/// both before splitting a shared edge. Every rim edge already satisfies
+/// the strictest width so its incidence and vertex indices cannot change.
+priv fn trim_mark(mut pts: Vec<V3>, mut mid: Map<u64,u64>, a: u64, b: u64, step: V3) {
+    if !trim_long(pts[a],pts[b],step) { return }
+    let key = trim_key(a,b)
+    if mid.contains(key) { return }
+    mid.insert(key,pts.len())
     let q = pts[a].add(pts[b]).scale(0.5)
     pts.push(q)
-    mid.insert(key,m)
-    m
 }
 
-priv fn trim_fill(rim: Vec<V3>, loops: Vec<Vec<u64>>, step: V3, p: Patch) -> Mesh fails { Error } {
+priv fn trim_fill(rim: Vec<V3>, loops: Vec<Vec<u64>>, limits: TrimLimits, p: Patch) -> Mesh fails { Error } {
+    for loop_ in loops { for i in 0..loop_.len() {
+        if trim_long(rim[loop_[i]],rim[loop_[(i+1)%loop_.len()]],limits.rim) {
+            fail shapes_bad("trim: a rim edge still needs subdivision, split at the neighbouring knot")
+        }
+    } }
     let pts = rim.clone()
     let tris = shapes_fill(pts,loops)?
     for _ in 0..32 {
         let mid: Map<u64,u64> = Map.new()
+        for t in tris {
+            let lo = pts[t.a].low(pts[t.b]).low(pts[t.c])
+            let hi = pts[t.a].high(pts[t.b]).high(pts[t.c])
+            let step = trim_local(p,limits,lo,hi)
+            trim_mark(mut pts,mut mid,t.a,t.b,step)
+            trim_mark(mut pts,mut mid,t.b,t.c,step)
+            trim_mark(mut pts,mut mid,t.c,t.a,step)
+            if pts.len() > 500000 { fail shapes_bad("trim: too many corners, split the surface or raise tolerance") }
+        }
+        if mid.is_empty() { return Mesh { verts: [p.at(q.x,q.y).p for q in pts], tris } }
         let out: Vec<Tri> = []
         for t in tris {
             let a = [t.a,t.b,t.c]
-            let m: Vec<u64> = []
-            for i in 0..3 { m.push(trim_half(mut pts,mut mid,a[i],a[(i+1)%3],step)) }
-            if pts.len() > 500000 { fail shapes_bad("trim: too many corners, split the surface or raise tolerance") }
-            if m[0] == 0 && m[1] == 0 && m[2] == 0 { out.push(t); continue }
-            if m[0] != 0 && m[1] != 0 && m[2] != 0 {
-                for i in 0..3 { out.push(Tri { a: a[i], b: m[i], c: m[(i+2)%3] }) }
-                out.push(Tri { a: m[0], b: m[1], c: m[2] })
+            let m = [mid.lookup(trim_key(t.a,t.b)),mid.lookup(trim_key(t.b,t.c)),mid.lookup(trim_key(t.c,t.a))]
+            if m[0].is_none() && m[1].is_none() && m[2].is_none() { out.push(t); continue }
+            if m[0] is .Some(x) && m[1] is .Some(y) && m[2] is .Some(z) {
+                out.push(Tri { a: t.a,b: x,c: z })
+                out.push(Tri { a: t.b,b: y,c: x })
+                out.push(Tri { a: t.c,b: z,c: y })
+                out.push(Tri { a: x,b: y,c: z })
                 continue
             }
             for i in 0..3 {
                 let (j,k) = ((i+1)%3,(i+2)%3)
-                if m[i] == 0 || m[k] != 0 { continue }
-                out.push(Tri { a: a[i], b: m[i], c: a[k] })
-                if m[j] == 0 {
-                    out.push(Tri { a: m[i], b: a[j], c: a[k] })
+                let .Some(x) = m[i] else { continue }
+                if m[k].is_some() { continue }
+                out.push(Tri { a: a[i], b: x, c: a[k] })
+                if m[j] is .Some(y) {
+                    out.push(Tri { a: x, b: a[j], c: y })
+                    out.push(Tri { a: x, b: y, c: a[k] })
                 } else {
-                    out.push(Tri { a: m[i], b: a[j], c: m[j] })
-                    out.push(Tri { a: m[i], b: m[j], c: a[k] })
+                    out.push(Tri { a: x, b: a[j], c: a[k] })
                 }
             }
         }
-        if mid.is_empty() { return Mesh { verts: [p.at(q.x,q.y).p for q in pts], tris } }
         tris = out
     }
     fail shapes_bad("trim: refinement stalled, split the surface")
@@ -255,10 +355,9 @@ priv fn trim_fill(rim: Vec<V3>, loops: Vec<Vec<u64>>, step: V3, p: Patch) -> Mes
 pub fn Trimmed.mesh(s: Trimmed, tolerance: f64 = 0.02) -> Mesh fails { Error } {
     shapes_need([shapes_tolerance_fault("trim",tolerance)])?
     let p = s.surface.patch()?
-    let (nu,nv) = p.steps(tolerance-1e-6)?
-    let step = v3(trim_step(p.us,nu),trim_step(p.vs,nv),tolerance-1e-6)
-    let (rings,_) = trim_rings(p,s.loops,step,.None,"")?
-    trim_fill(rings.pts,rings.loops,step,p)?
+    let limits = trim_limits(p,tolerance-1e-6)?
+    let (rings,_) = trim_rings(p,s.loops,limits.rim,.None,"")?
+    trim_fill(rings.pts,rings.loops,limits,p)?
 }
 
 // A single unweighted bilinear cell is affine exactly when its mixed term
@@ -288,11 +387,10 @@ pub fn Trimmed.extrude(s: Trimmed, by: V3, tolerance: f64 = 0.02, name: str = "t
     let flip = q.du.cross(q.dv).dot(by) < 0.0
     let way = if flip { by.scale(-1.0) } else { by }
     p.check_projection(way)?
-    let (nu,nv) = p.steps(tolerance-1e-6)?
-    let step = v3(trim_step(p.us,nu),trim_step(p.vs,nv),tolerance-1e-6)
+    let limits = trim_limits(p,tolerance-1e-6)?
     let linear = trim_affine(s.surface)
-    let (rings,sides) = trim_rings(p,s.loops,step,.Some(by),name,if linear { .Some(way) } else { .None })?
-    let cap = trim_fill(rings.pts,rings.loops,step,p)?
+    let (rings,sides) = trim_rings(p,s.loops,limits.rim,.Some(by),name,if linear { .Some(way) } else { .None })?
+    let cap = trim_fill(rings.pts,rings.loops,limits,p)?
     let n = cap.verts.len()
     let out = Solid { verts: cap.verts.clone(), tris: [], faces: [], face: [] }
     for point in cap.verts { out.verts.push(point.add(by)) }

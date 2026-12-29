@@ -1,0 +1,161 @@
+namespace bw.solid
+
+// The rational cap of a triangular panel with a triangular opening. The
+// inserted knots and the very nonuniform cubic fit do not alter the formula.
+priv fn trim_warped_cap() -> Trimmed fails { Error } {
+    let s = Nurbs {
+        u: Knots { degree: 1,values: [0.0,0.0,10.0,10.0] }
+        v: Knots { degree: 1,values: [0.0,0.0,8.0,8.0] }
+        net: [v3(0.0,0.0,3.0),v3(0.0,8.0,3.0),v3(10.0,0.0,3.0),v3(10.0,8.0,5.0)]
+        weights: [1.0,1.0,1.0,2.0]
+    }
+    let outline = Sketch.start(0.0,0.0).line(10.0,0.0).line(0.0,8.0)
+        .hole(Sketch.start(2.0,2.0).line(2.0,3.0).line(3.0,2.0))
+    s.insert(.U,4.0)?.insert(.V,4.0)?.trim(outline)?
+}
+
+// With normalized u,v, x=10u(1+v)/(1+uv), y=8v(1+u)/(1+uv),
+// z=3+4uv/(1+uv). Recover u and v analytically at the mesh vertices.
+priv fn trim_cap_uv(p: V3) -> V3 {
+    let r = (p.z-3.0)*0.25
+    v3((p.x*0.1-r)/(1.0-r),(p.y*0.125-r)/(1.0-r),0.0)
+}
+
+priv fn trim_cap_xyz(q: V3) -> V3 {
+    let (u,v) = (q.x,q.y)
+    v3(10.0*u*(1.0+v),8.0*v*(1.0+u),3.0+7.0*u*v).scale(1.0/(1.0+u*v))
+}
+
+test "trim mesh a rational cap with a hole at a micron without exhausting the vertex budget" {
+    let f = trim_warped_cap()?
+    let mesh = f.mesh(0.001)?
+    assert mesh.verts.len() < 100000
+    let uv = [trim_cap_uv(p) for p in mesh.verts]
+    for t in mesh.tris {
+        let (a,b,c) = (mesh.verts[t.a],mesh.verts[t.b],mesh.verts[t.c])
+        let q = uv[t.a].add(uv[t.b]).add(uv[t.c]).scale(1.0/3.0)
+        let centre = a.add(b).add(c).scale(1.0/3.0)
+        assert b.sub(a).cross(c.sub(a)).z > 0.0
+        assert centre.sub(trim_cap_xyz(q)).length() < 0.001
+        assert f.contains(q.x*10.0,q.y*8.0)
+    }
+}
+
+// C1 along both interior knots. Only the top-right cell has curvature,
+// z=0.2 ((u-a)/(1-a))² ((v-b)/(1-b))² there and zero everywhere else.
+priv fn trim_corner_patch(a: f64, b: f64) -> Nurbs {
+    let u = Knots { degree: 2,values: [0.0,0.0,0.0,a,1.0,1.0,1.0] }
+    let v = Knots { degree: 2,values: [0.0,0.0,0.0,b,1.0,1.0,1.0] }
+    let s = Nurbs { u,v,net: [] }
+    for x in [0.0f64,a*0.5,(a+1.0)*0.5,1.0] { for y in [0.0f64,b*0.5,(b+1.0)*0.5,1.0] {
+        s.net.push(v3(x,y,if x == 1.0 && y == 1.0 { 0.2 } else { 0.0 }))
+    } }
+    s
+}
+
+test "trim mesh across a localized bend stays conforming and within the mixed derivative bound" {
+    let (a,b) = (0.9f64,0.85f64)
+    let f = trim_corner_patch(a,b).trim(trim_square())?
+    let mesh = f.mesh(0.001)?
+    assert mesh.verts.len() < 30000
+    let rim: u64 = 0
+    for p in mesh.verts {
+        if p.x.min(p.y).min(1.0-p.x).min(1.0-p.y) < 1e-12 { rim += 1 }
+    }
+    assert mesh.open_edges() == rim
+    let area = 0.0f64
+    for tri in mesh.tris {
+        let (x,y,z) = (mesh.verts[tri.a],mesh.verts[tri.b],mesh.verts[tri.c])
+        let twice = y.sub(x).cross(z.sub(x)).z
+        assert twice > 0.0
+        area += twice*0.5
+        for p in [x.add(y).scale(0.5),y.add(z).scale(0.5),z.add(x).scale(0.5),x.add(y).add(z).scale(1.0/3.0)] {
+            let u = (p.x-a).max(0.0)/(1.0-a)
+            let v = (p.y-b).max(0.0)/(1.0-b)
+            assert (p.z-0.2*u*u*v*v).abs() < 0.001
+        }
+    }
+    assert (area-1.0).abs() < 1e-11
+}
+
+test "trim mesh includes the two one-sided slopes at a nearly smooth knot" {
+    // A tiny change in a control can mean a much larger slope jump on a
+    // narrow span. Linear pieces have vanishing second differences.
+    let u = Knots { degree: 1,values: [0.0,0.0,0.0001,1.0,1.0] }
+    let s = Nurbs { u,v: Knots.uniform(1,2)?,net: [] }
+    for (x,z) in [(0.0f64,0.0f64),(0.0001,1e-9),(1.0,1e-9)] {
+        for y in [0.0f64,1.0] { s.net.push(v3(x,y,z)) }
+    }
+    let p = s.patch()?
+    assert (trim_jumps(p,true)-1e-5).abs() < 1e-10
+    assert trim_jumps(p,false) < 1e-12
+}
+
+// Restrict the homogeneous cap to a line in normalized UV. It is a
+// quadratic, so values at both ends and the midpoint determine a ruled
+// side independently of cubic patch fitting and edge subdivision.
+priv fn trim_cap_h(q: V3) -> Weighted {
+    let (u,v) = (q.x,q.y)
+    Weighted { xyz: v3(10.0*u*(1.0+v),8.0*v*(1.0+u),3.0+7.0*u*v),w: 1.0+u*v }
+}
+
+priv fn trim_cap_wall(a: V3, b: V3) -> Trimmed fails { Error } {
+    let (l,m,r) = (trim_cap_h(a),trim_cap_h(a.add(b).scale(0.5)),trim_cap_h(b))
+    let mid = Weighted { xyz: m.xyz.scale(2.0).sub(l.xyz.add(r.xyz).scale(0.5)),w: 2.0*m.w-0.5*(l.w+r.w) }
+    let wall = Nurbs { u: Knots.uniform(2,3)?,v: Knots.uniform(1,2)?,net: [] }
+    for h in [l,mid,r] { for dz in [0.0f64,2.0] {
+        wall.net.push(h.xyz.scale(1.0/h.w).add(V3.Z.scale(dz)))
+        wall.weights.push(h.w)
+    } }
+    wall.trim(trim_square())?
+}
+
+// Green's theorem for a 2 mm translation gives the integral of x dy-y dx.
+// Integrate the rational expression directly with composite Simpson's rule.
+priv fn trim_cap_volume(loops: Vec<Vec<V3>>, n: u64) -> f64 {
+    let sum = 0.0f64
+    for loop_ in loops { for i in 0..loop_.len() {
+        let a = loop_[i]
+        let d = loop_[(i+1)%loop_.len()].sub(a)
+        for j in 0..n+1 {
+            let p = a.add(d.scale(j.to_f64()/n.to_f64()))
+            let (u,v) = (p.x,p.y)
+            let h = trim_cap_h(p)
+            let dx = 10.0*(d.x*(1.0+v)+u*d.y)
+            let dy = 8.0*(d.y*(1.0+u)+v*d.x)
+            let weight = if j == 0 || j == n { 1.0f64 } else if j%2 == 0 { 2.0 } else { 4.0 }
+            sum += weight*(h.xyz.x*dy-h.xyz.y*dx)/(h.w*h.w)
+        }
+    } }
+    sum/(3.0*n.to_f64())
+}
+
+test "trim mesh sews two rational caps and six independent walls at a micron" {
+    let cap = trim_warped_cap()?
+    let top = cap.clone()
+    for p in mut top.surface.net { p.z += 2.0 }
+    let loops = [
+        [ORIGIN,V3.X,V3.Y].to_vec()
+        [v3(0.2,0.25,0.0),v3(0.2,0.375,0.0),v3(0.3,0.25,0.0)].to_vec()
+    ].to_vec()
+    let faces: Vec<(str,Trimmed)> = [("base",cap),("top",top)]
+    for ring in loops { for i in 0..ring.len() {
+        faces.push(("side ${faces.len()}",trim_cap_wall(ring[i],ring[(i+1)%ring.len()])?))
+    } }
+    let volume = trim_cap_volume(loops,512)
+    assert (volume-trim_cap_volume(loops,256)).abs() < 1e-6
+    provide { std.tasks.PoolTasks } {
+        let part = sew_trimmed(faces,0.001) catch { e => { std.test.fail_msg("$e"); return } }
+        assert part.faces.len() == 8 && part.verts.len() < 150000
+        let h = part.inspect()
+        assert h.sound && h.holes == .Some(1) && h.touches == 0 && h.slivers == 0
+        assert (h.volume-volume).abs() < 1e-4*volume
+    }
+}
+
+test "trim mesh retains the work guard on extreme curvature" {
+    let s = trim_corner_patch(0.7,0.65)
+    s.net[15].z = 10000.0
+    let f = s.trim(trim_square())?
+    assert (try f.mesh(0.0001)).is_err()
+}
