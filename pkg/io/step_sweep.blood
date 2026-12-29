@@ -1,0 +1,229 @@
+// Check the writer's exact two-half representation from the STEP text
+// alone. A label is never by itself grounds to discount an edge or face.
+namespace bw.io
+
+struct SweepAudit {
+    entries: Map<u64, str>
+    uses: Map<u64, u64>
+    marked: Vec<u64>
+    shells: Vec<Vec<u64>>
+    broken: bool = false
+}
+
+fn SweepAudit.new() -> SweepAudit {
+    SweepAudit { entries: Map.new(), uses: Map.new(), marked: [], shells: [] }
+}
+
+fn SweepAudit.record(mut s: SweepAudit, id: u64, body: str, refs: [u64]) {
+    s.entries.insert(id, body.clone())
+    for x in refs { s.uses.insert(x, (s.uses.lookup(x) ?? 0) + 1) }
+    if body.starts_with("EDGE_CURVE('sweep ") { s.marked.push(id) }
+    if body.starts_with("CLOSED_SHELL(") && s.marked.len() > 6 * s.shells.len() {
+        if refs.len() != 4 || s.marked.len() != 6 * (s.shells.len() + 1) { s.broken = true }
+        s.shells.push(refs.to_vec())
+    }
+}
+
+fn SweepAudit.entry(s: SweepAudit, id: u64) -> str { s.entries.get_cloned(id) ?? "" }
+
+fn SweepAudit.refs(s: SweepAudit, id: u64, kind: str, count: u64, uses: u64 = 1) -> Option<Vec<u64>> {
+    if s.uses.lookup(id) != .Some(uses) { return .None }
+    let body = s.entry(id)
+    if !body.starts_with("$kind(") { return .None }
+    let out: Vec<u64> = []
+    collect_hash_refs(body, mut out)
+    if out.len() != count { return .None }
+    .Some(out)
+}
+
+priv fn sweep_float(text: str) -> Option<f64> {
+    let x = std.num.parse_f64(text) catch { std.Malformed { .. } => return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+fn SweepAudit.point(s: SweepAudit, id: u64, kind: str = "CARTESIAN_POINT") -> Option<bw.solid.V3> {
+    let body = s.entry(id)
+    let prefix = "$kind('',("
+    if !body.starts_with(prefix) || !body.ends_with("));") || body.len() <= prefix.len() + 3 { return .None }
+    let xyz = body[prefix.len()..body.len() - 3].clone().split(",")
+    if xyz.len() != 3 { return .None }
+    .Some(bw.solid.v3(sweep_float(xyz[0])?, sweep_float(xyz[1])?, sweep_float(xyz[2])?))
+}
+
+priv fn sweep_axis(multiplicity: str, knots: str) -> Option<Vec<f64>> {
+    let counts = multiplicity.split(",")
+    let at: Vec<f64> = []
+    for value in knots.split(",") {
+        let x = sweep_float(value)?
+        if !at.is_empty() && at[at.len() - 1] >= x { return .None }
+        at.push(x)
+    }
+    if counts.len() != at.len() || at.len() < 2 { return .None }
+    for i in 0..counts.len() {
+        if counts[i] != (if i == 0 || i + 1 == counts.len() { "4" } else { "2" }) { return .None }
+    }
+    .Some(at)
+}
+
+priv struct SweepNet { u: Vec<f64>, v: Vec<f64>, pts: Vec<bw.solid.V3> }
+
+/// Each cubic axis with double interior knots has twice as many controls
+/// as distinct knots. The STEP rows of both child surfaces are open.
+fn SweepAudit.net(s: SweepAudit, id: u64, surface: bool) -> Option<SweepNet> {
+    if s.uses.lookup(id) != .Some(1) { return .None }
+    let body = s.entry(id)
+    let start = if surface { "B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((" } else { "B_SPLINE_CURVE_WITH_KNOTS('',3,(" }
+    let tail = "),.UNSPECIFIED.);"
+    if !body.starts_with(start) || !body.ends_with(tail) || body.len() <= start.len() + tail.len() { return .None }
+    let halves = body[start.len()..body.len() - tail.len()].clone().split(if surface { ")),.UNSPECIFIED.,.F.,.F.,.F.,(" } else { "),.UNSPECIFIED.,.F.,.F.,(" })
+    if halves.len() != 2 { return .None }
+    let parts = halves[1].split("),(")
+    if parts.len() != (if surface { 4u64 } else { 2u64 }) { return .None }
+    let u = sweep_axis(parts[0], parts[parts.len() / 2])?
+    let v: Vec<f64> = if surface { sweep_axis(parts[1], parts[3])? } else { [] }
+    let rows = halves[0].split("),(")
+    if rows.len() != (if surface { 2 * u.len() } else { 1u64 }) { return .None }
+    let pts: Vec<bw.solid.V3> = []
+    for row in rows {
+        let ids: Vec<u64> = []
+        collect_hash_refs(row, mut ids)
+        if ids.len() != 2 * (if surface { v.len() } else { u.len() }) { return .None }
+        for k in ids { pts.push(s.point(k)?) }
+    }
+    .Some(SweepNet { u, v, pts })
+}
+
+priv const SWEEP_MATCH: f64 = 1e-9
+
+/// Compare both end rims, all opposing controls and each longitudinal
+/// cut with both of its surface rows. The cells in the file are independent
+/// copies, so comparing reference numbers alone would not suffice.
+priv fn sweep_match(a: SweepNet, b: SweepNet, curves: Vec<SweepNet>) -> bool {
+    if a.u.len() != b.u.len() || a.v != b.v || a.v != curves[4].u || a.v != curves[5].u { return false }
+    let width = 2 * a.v.len()
+    let n = a.u.len() - 1
+    if n < 2 || n % 2 != 0 { return false }
+    // Work directly with the compact STEP controls. Only the two
+    // endpoints and the two handles of each span are present.
+    let arm = 4.0 * (std.f64.PI / (4.0 * n.to_f64())).tan() / 3.0
+    let profile: Vec<(f64, f64)> = []
+    for i in 0..2 * a.u.len() {
+        let (sin, cos) = (std.f64.PI * (i / 2).to_f64() / n.to_f64()).sin_cos()
+        let h = if i == 0 || i + 1 == 2 * a.u.len() { 0.0 } else if i % 2 == 1 { arm } else { -arm }
+        profile.push((cos - h * sin, sin + h * cos))
+    }
+    for i in 0..n + 1 {
+        let t = i.to_f64() / (2.0 * n.to_f64())
+        if !((a.u[i] - t).abs() < 1e-12 && (b.u[i] - t - 0.5).abs() < 1e-12) { return false }
+    }
+    for j in 0..width {
+        let (x, y) = (curves[4].pts[j], curves[5].pts[j])
+        if !(x.sub(a.pts[j]).length() < SWEEP_MATCH && y.sub(b.pts[j]).length() < SWEEP_MATCH) { return false }
+        if !(x.sub(b.pts[b.pts.len() - width + j]).length() < SWEEP_MATCH && y.sub(a.pts[a.pts.len() - width + j]).length() < SWEEP_MATCH) { return false }
+        let centre = x.add(y).scale(0.5)
+        let first = x.sub(centre)
+        let second = a.pts[width + j].sub(x).scale(1.0 / arm)
+        for i in 0..profile.len() {
+            let k = i * width + j
+            let (along, across) = profile[i]
+            let expected = centre.add(first.scale(along)).add(second.scale(across))
+            if !(a.pts[k].sub(expected).length() < SWEEP_MATCH) { return false }
+            if !(a.pts[k].add(b.pts[k]).sub(x.add(y)).length() < SWEEP_MATCH) { return false }
+        }
+    }
+    for j in 0..2 {
+        let left = curves[j]
+        let right = curves[j + 2]
+        if left.u.len() != right.u.len() || left.u[left.u.len() - 1] != right.u[0] { return false }
+        for i in 0..left.u.len() {
+            if !(((left.u[i] - left.u[0]) - (right.u[i] - right.u[0])).abs() < SWEEP_MATCH) { return false }
+        }
+        let twice = left.pts[0].add(right.pts[0])
+        for i in 0..left.pts.len() {
+            if !(left.pts[i].add(right.pts[i]).sub(twice).length() < SWEEP_MATCH) { return false }
+        }
+    }
+    true
+}
+
+/// The child walls traverse opposite edges of a rectangle. Each end
+/// plane takes the matching two half rims in the other direction.
+fn SweepAudit.group(s: SweepAudit, group: u64) -> Option<bool> {
+    let faces = s.shells[group]
+    let edges = [s.marked[6 * group + j] for j in 0..6]
+    let labels = ["sweep start", "sweep end", "sweep start split", "sweep end split", "sweep seam", "sweep divide"]
+    let from = [0u64, 1, 2, 3, 0, 2]
+    let to = [2u64, 3, 0, 1, 1, 3]
+    let vertices: Vec<u64> = []
+    let curves: Vec<SweepNet> = []
+    for i in 0..6 {
+        let body = s.entry(edges[i])
+        if !body.starts_with("EDGE_CURVE('${labels[i]}',") || !body.ends_with(",.T.);") { return .None }
+        let refs = s.refs(edges[i], "EDGE_CURVE", 3, 2)?
+        if i < 4 {
+            if vertices.contains(refs[0]) { return .None }
+            vertices.push(refs[0])
+        }
+        curves.push(s.net(refs[2], false)?)
+    }
+    let corners: Vec<bw.solid.V3> = [s.point(s.refs(id, "VERTEX_POINT", 1, 3)?[0])? for id in vertices]
+    for i in 0..6 {
+        let refs = s.refs(edges[i], "EDGE_CURVE", 3, 2)?
+        if refs[0] != vertices[from[i]] || refs[1] != vertices[to[i]] { return .None }
+        let c = curves[i]
+        if !(c.pts[0].sub(corners[from[i]]).length() < SWEEP_MATCH && c.pts[c.pts.len() - 1].sub(corners[to[i]]).length() < SWEEP_MATCH) { return .None }
+    }
+    let loops: Vec<Vec<(u64, bool)>> = [
+        [(2, false), (0, false)], [(1, true), (3, true)]
+        [(0, true), (5, true), (1, false), (4, false)]
+        [(2, true), (4, true), (3, false), (5, false)]
+    ]
+    let flip = s.entry(faces[2]).ends_with(",.F.);")
+    let name = ""
+    let patches: Vec<SweepNet> = []
+    for i in 0..4 {
+        let refs = s.refs(faces[i], "ADVANCED_FACE", 2)?
+        let body = s.entry(faces[i])
+        let prefix = "ADVANCED_FACE('"
+        let end = body.len()
+        while end > 0 && body.byte(end - 1) != '\'' { end -= 1 }
+        if !body.starts_with(prefix) || end <= prefix.len() + 1 { return .None }
+        let label = body[prefix.len()..end - 1].clone()
+        if label == "NONE" || label.trim() != label { return .None }
+        let forward = body.ends_with(",.T.);")
+        if !forward && !body.ends_with(",.F.);") { return .None }
+        let l = s.refs(refs[0], "FACE_BOUND", 1)?[0]
+        if !s.entry(refs[0]).ends_with(",.T.);") { return .None }
+        let uses = s.refs(l, "EDGE_LOOP", loops[i].len())?
+        for j in 0..uses.len() {
+            let (edge, sense) = loops[i][if flip { uses.len() - 1 - j } else { j }]
+            let flag = if sense != flip { ".T." } else { ".F." }
+            if s.uses.lookup(uses[j]) != .Some(1) || s.entry(uses[j]) != "ORIENTED_EDGE('',*,*,#${edges[edge]},$flag);" { return .None }
+        }
+        if i < 2 {
+            let plane = s.refs(refs[1], "PLANE", 1)?[0]
+            let axes = s.refs(plane, "AXIS2_PLACEMENT_3D", 3)?
+            let normal = s.point(axes[1], "DIRECTION")?
+            let origin = s.point(axes[0])?
+            if !((normal.length() - 1.0).abs() < SWEEP_MATCH) { return .None }
+            for half in [i, i + 2] {
+                for p in curves[half].pts {
+                    if !(normal.dot(p.sub(origin)).abs() < SWEEP_MATCH) { return .None }
+                }
+            }
+            let way = corners[i].sub(corners[i + 2]).cross(curves[i].pts[1].sub(corners[i]))
+            if !(way.dot(normal).abs() > 0.0 && ((way.dot(normal) > 0.0) == forward) == ((i == 1) != flip)) { return .None }
+        } else {
+            if forward == flip { return .None }
+            if i == 2 { name = label.clone() } else if name != label { return .None }
+            patches.push(s.net(refs[1], true)?)
+        }
+    }
+    .Some(sweep_match(patches[0], patches[1], curves))
+}
+
+fn SweepAudit.valid(s: SweepAudit) -> bool {
+    if s.broken || 6 * s.shells.len() != s.marked.len() { return false }
+    for i in 0..s.shells.len() { if s.group(i) != .Some(true) { return false } }
+    true
+}

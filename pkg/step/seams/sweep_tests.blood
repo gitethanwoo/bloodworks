@@ -1,0 +1,144 @@
+namespace bw.step
+
+priv fn curved_bar(path: Vec<bw.solid.V3>, radius: f64) -> Brep needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    trace(bw.solid.Solid.pipe(path: path.clone(), radius: radius, name: "bar")?)?
+}
+
+/// A longer spine with a quarter bend and unequal straight sections.
+priv fn cable_path() -> Vec<bw.solid.V3> {
+    let path: Vec<bw.solid.V3> = [v(0.0, 0.0, -20.0), v(0.0, 0.0, -10.0), bw.solid.ORIGIN]
+    for i in 1..19 {
+        let (s, c) = (5.0 * i.to_f64() * std.f64.PI / 180.0).sin_cos()
+        path.push(v(0.0, 19.0 * (1.0 - c), 19.0 * s))
+    }
+    path.push(v(0.0, 25.0, 19.0))
+    path.push(v(0.0, 38.0, 19.0))
+    path
+}
+
+test "sweep split preserves every cubic and named face on a curved spine and its reverse" {
+    provide { std.tasks.PoolTasks } {
+        let path = cable_path()
+        for radius in [3.5f64, 2.0] {
+            let b = curved_bar(path, radius)?
+            let text = b.step("bar")
+            assert b.faces.len() == 3 && b.edges.len() == 2 && b.corners.len() == 2
+            assert text.split("ADVANCED_FACE('bar outside'").len() == 3
+            assert text.split("EDGE_CURVE('sweep ").len() == 7
+            assert text.split("B_SPLINE_SURFACE_WITH_KNOTS(").len() == 3
+            assert !text.contains(".UNSPECIFIED.,.T.,")
+            check_references(text)
+            let got = read(text)?
+            assert got.notes.is_empty() && got.parts.len() == 1
+            let part = got.parts[0].solid
+            let h = part.inspect()
+            assert h.sound && h.touches == 0 && h.bodies == 1 && h.holes == .Some(0)
+            let again = trace(part)?
+            assert again.faces.len() == 3 && again.edges.len() == 2 && again.corners.len() == 2
+            for i in 0..3 {
+                assert b.faces[i].surface.name == again.faces[i].surface.name
+                assert b.faces[i].flipped == again.faces[i].flipped
+            }
+            let .Some(p) = b.faces[2].surface.patch else { std.test.fail_msg("no original sweep"); return }
+            let .Some(q) = again.faces[2].surface.patch else { std.test.fail_msg("lost the sweep"); return }
+            assert p.us.len() == q.us.len() && p.vs.len() == q.vs.len() && p.net.len() == q.net.len()
+            for i in 0..p.us.len() { assert (p.us[i] - q.us[i]).abs() < 1e-12 }
+            for i in 0..p.vs.len() { assert (p.vs[i] - q.vs[i]).abs() < 1e-12 }
+            for i in 0..p.net.len() { assert p.net[i].sub(q.net[i]).length() < 1e-10 }
+            assert again.step("bar").contains("EDGE_CURVE('sweep divide',")
+            path.reverse()
+        }
+    }
+}
+
+test "sweep split rejects displaced handles, incomplete rims and mismatched orientations" {
+    provide { std.tasks.PoolTasks } {
+        let path: Vec<bw.solid.V3> = [bw.solid.ORIGIN, v(0.0, 0.0, 20.0), v(10.0, 5.0, 40.0)]
+        let b = curved_bar(path, 3.0)?
+        assert b.open_sweep().is_some()
+        let .Some(p) = b.faces[2].surface.patch.clone() else { std.test.fail_msg("no sweep"); return }
+        let wrong = b.clone()
+        let i = p.row() * 7 + 14
+        p.net[i] = p.net[i].add(v(0.0, 0.0, 1e-7))
+        wrong.faces[2].surface.patch = .Some(p)
+        assert wrong.open_sweep().is_none() && !wrong.step("bar").contains("EDGE_CURVE('sweep ")
+        let reversed = b.clone()
+        reversed.faces[2].flipped = !b.faces[2].flipped
+        assert reversed.open_sweep().is_none()
+        for label in ["", "NONE", " bar outside"] {
+            let unnamed = b.clone()
+            unnamed.faces[2].surface.name = label.clone()
+            assert unnamed.open_sweep().is_none()
+        }
+        let open = b.clone()
+        open.edges[0].to = b.edges[1].from
+        assert open.open_sweep().is_none()
+        let tube = trace(bw.solid.Solid.pipe(path: path, radius: 3.0, inner_radius: 2.0)?)?
+        assert tube.open_sweep().is_none()
+    }
+}
+
+test "sweep split respects either parameter direction on independent rim curves" {
+    provide { std.tasks.PoolTasks } {
+        let b = curved_bar([bw.solid.ORIGIN, v(0.0, 0.0, 20.0), v(10.0, 5.0, 40.0)], 3.0)?
+        let original = b.step("bar")
+        for i in 0..2 {
+            let .Spline { at, net } = b.edges[i].curve.clone() else { std.test.fail_msg("missing rim"); return }
+            net.reverse()
+            at.reverse()
+            b.edges[i].curve = .Spline { at: [-t for t in at], net }
+            for f in mut b.faces {
+                for loop_ in mut f.loops { for u in mut loop_ { if u.edge == i { u.forward = !u.forward } } }
+            }
+            let text = b.step("bar")
+            assert text == original
+            assert trace(read(text)?.parts[0].solid)?.faces.len() == 3
+        }
+    }
+}
+
+priv fn sweep_file(b: Brep) -> str {
+    let file = Sheet { text: opening("bar"), count: 0 }
+    let c = file.common()
+    let _ = file.part(c, b, "bar", .None, 2, true)
+    file.text.push("ENDSEC;\nEND-ISO-10303-21;\n")
+    file.text
+}
+
+priv fn assert_kept_separate(text: str) needs { std.test.Asserts, std.tasks.Tasks } fails { ReadError } {
+    let back = read(text)?
+    assert back.parts.len() == 1 && back.parts[0].solid.faces.len() == 4
+}
+
+test "sweep split reader requires matching labels, knots, interior handles and boundary curves" {
+    provide { std.tasks.PoolTasks } {
+        let b = curved_bar([bw.solid.ORIGIN, v(0.0, 0.0, 20.0), v(10.0, 5.0, 40.0)], 3.0)?
+        let .Some(halves) = b.open_sweep() else { std.test.fail_msg("missed the sweep"); return }
+        let text = sweep_file(halves)
+        assert read(text)?.parts[0].solid.faces.len() == 3
+        assert_kept_separate(text.replace("EDGE_CURVE('sweep divide',", "EDGE_CURVE('different',"))?
+        assert_kept_separate(text.replace("EDGE_CURVE('sweep divide',", "EDGE_CURVE('sweep divide ',"))?
+        assert_kept_separate(text.replace("ADVANCED_FACE('bar outside',", "ADVANCED_FACE(' bar outside',"))?
+        let named = halves.clone()
+        named.faces[3].surface.name.push(" other")
+        assert_kept_separate(sweep_file(named))?
+        let wrong = halves.clone()
+        let .Some(p) = wrong.faces[2].surface.patch.clone() else { std.test.fail_msg("lost the wall"); return }
+        let index = 7 * p.row() + 14
+        p.net[index] = p.net[index].add(v(0.0, 1e-7, 0.0))
+        wrong.faces[2].surface.patch = .Some(p)
+        assert_kept_separate(sweep_file(wrong))?
+        for k in [0u64, 4, 5] {
+            let changed = halves.clone()
+            let .Spline { at, net } = changed.edges[k].curve.clone() else { std.test.fail_msg("lost a cut"); return }
+            net[4] = net[4].add(v(1e-7, 0.0, 0.0))
+            changed.edges[k].curve = .Spline { at, net }
+            assert_kept_separate(sweep_file(changed))?
+        }
+        let shifted = halves.clone()
+        let .Some(p) = shifted.faces[3].surface.patch.clone() else { std.test.fail_msg("lost the other wall"); return }
+        p.us[2] += 1e-8
+        shifted.faces[3].surface.patch = .Some(p)
+        assert_kept_separate(sweep_file(shifted))?
+    }
+}
