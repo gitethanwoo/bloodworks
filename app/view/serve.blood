@@ -22,6 +22,8 @@ const MARKS_SCRIPT: str = "app/view/marks.js"
 const PHOTO_SCRIPT: str = "app/view/photo.js"
 const MEASURE_SCRIPT: str = "app/view/measure.js"
 const KEYS_SCRIPT: str = "app/view/keys.js"
+const STATE_SCRIPT: str = "app/view/view-state.js"
+const DIMENSIONS_SCRIPT: str = "app/view/dimensions.js"
 const SIDEBAR_SCRIPT: str = "app/view/sidebar.js"
 const LIBRARY_SCRIPT: str = "app/view/library.js"
 const SIDEBAR_FILES: str = "target/view-sidebar"
@@ -33,10 +35,25 @@ fn ui_revision() -> str needs { std.sys.Fs } {
         let file = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "" }
         stamp.push("${file.modified.ns}-${file.len}/")
     }
+    for path in [STATE_SCRIPT, DIMENSIONS_SCRIPT] {
+        if (try std.sys.Fs.stat(path)) is .Ok(file) { stamp.push("${file.modified.ns}-${file.len}/") }
+    }
     if (try std.sys.Fs.stat("$SIDEBAR_FILES/surface.wasm")) is .Ok(module) {
         stamp.push("${module.modified.ns}-${module.len}/")
     }
     stamp
+}
+
+/// Exactly one such header. Requests with two hosts or two origins are ambiguous.
+fn header(lines: Vec<str>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for l in lines {
+        let lower = l.lower()
+        if !lower.starts_with("$name:") { continue }
+        if found.is_some() { return .None }
+        found = .Some(lower[(name.len() + 1)..lower.len()].trim().clone())
+    }
+    found
 }
 
 /// The path that a request asks for. None unless it was sent to this computer by its own name: another website that points its name here
@@ -46,24 +63,20 @@ fn path_of(request: str, port: u16) -> Option<str> {
     let words = lines[0].split(" ")
     if words.len() != 3 || words[0] != "GET" && words[0] != "POST" { return .None }
     let sends = words[0] == "POST"
-    if sends != (words[1] == MARKS || words[1] == RENDER || LIBRARY_ORDERS.contains(words[1])) { return .None }
-    let (at_home, from_home) = (false, false)
-    for l in lines {
-        let l = l.lower()
-        for name in ["localhost:$port", "127.0.0.1:$port"] {
-            if l == "host: $name" { at_home = true }
-            if l == "origin: http://$name" { from_home = true }
-        }
+    if words[1] != PARAMETERS && sends != (words[1] == MARKS || words[1] == RENDER || LIBRARY_ORDERS.contains(words[1])) { return .None }
+    let .Some(host) = header(lines, "host") else { return .None }
+    if host != "localhost:$port" && host != "127.0.0.1:$port" { return .None }
+    if sends && header(lines, "origin") != .Some("http://$host") { return .None }
+    if sends && words[1] == PARAMETERS {
+        if header(lines, "x-bloodworks") != .Some("edit") || header(lines, "content-type") != .Some("application/json") { return .None }
     }
-    if at_home && (from_home || !sends) { .Some(words[1].clone()) } else { .None }
+    .Some(words[1].clone())
 }
 
 /// How many bytes follow the head.
 fn length_of(head: str) -> u64 {
-    for l in head.split("\r\n") {
-        if l.lower().starts_with("content-length: ") { return std.num.parse_u64(l.split(" ")[1]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
-    }
-    0
+    let .Some(value) = header(head.split("\r\n"), "content-length") else { return 0 }
+    std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
 }
 
 /// A drawing as the page sends it: the length of its description in 4 bytes, low byte first, the description, and the picture as PNG.
@@ -124,6 +137,8 @@ fn answer(path: str, shown: std.sync.Mutex<Shown>) -> Answer needs { std.sys.Fs 
         "/photo.js" => file_answer(PHOTO_SCRIPT, "text/javascript; charset=utf-8")
         "/measure.js" => file_answer(MEASURE_SCRIPT, "text/javascript; charset=utf-8")
         "/keys.js" => file_answer(KEYS_SCRIPT, "text/javascript; charset=utf-8")
+        "/view-state.js" => file_answer(STATE_SCRIPT, "text/javascript; charset=utf-8")
+        "/dimensions.js" => file_answer(DIMENSIONS_SCRIPT, "text/javascript; charset=utf-8")
         "/library.js" => file_answer(LIBRARY_SCRIPT, "text/javascript; charset=utf-8")
         "/sidebar.js" => file_answer(SIDEBAR_SCRIPT, "text/javascript; charset=utf-8")
         "/sidebar/surface.wasm" => file_answer("$SIDEBAR_FILES/surface.wasm", "application/wasm")
@@ -136,6 +151,7 @@ fn answer(path: str, shown: std.sync.Mutex<Shown>) -> Answer needs { std.sys.Fs 
         "/state" => {
             let revision = ui_revision()
             let told = shown.with { mut s => s.told.clone() }
+            if told.tries == 0 { told.busy = true }
             told.ui = revision
             Answer { kind: "application/json", body: std.bytes.of_str(std.json.encode(told)) }
         }
@@ -162,7 +178,8 @@ fn asked(fd: std.os.Fd) -> Asked needs { std.sys.Net, std.sys.Poll } fails { std
                 let first = text.split(HEAD_END)[0].clone()
                 start = first.len() + HEAD_END.len()
                 let more = length_of(first)
-                most = start + if more < MOST_SENT { more } else { MOST_SENT }
+                let limit = if first.starts_with("POST $PARAMETERS ") { MOST_EDIT } else { MOST_SENT }
+                most = start + if more < limit { more } else { limit }
                 head = .Some(first)
             }
         }
@@ -175,7 +192,8 @@ fn attend(fd: std.os.Fd, port: u16, design: str, shown: std.sync.Mutex<Shown>) n
     let request = asked(fd)?
     if request.head.is_empty() { return }
     let a = match path_of(request.head, port) {
-        .None => Answer { status: "403 Forbidden" }
+        .None => if request.head.starts_with("POST $PARAMETERS ") { refused("403 Forbidden", "use the viewer's own origin, application/json and X-Bloodworks: edit") } else { Answer { status: "403 Forbidden" } }
+        .Some(path) if path == PARAMETERS => parameters(request, design, shown)
         .Some(path) => if path == MARKS { keep(request.body) } else if path == RENDER { order(request.body, shown) } else if path.starts_with(LIBRARY) { from_library(path, request.body, design, shown) } else if path.starts_with(PAGES) { sheet_answer(path, design, shown) } else { answer(path, shown) }
     }
     let head = "HTTP/1.1 ${a.status}\r\nContent-Type: ${a.kind}\r\nContent-Length: ${a.body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
