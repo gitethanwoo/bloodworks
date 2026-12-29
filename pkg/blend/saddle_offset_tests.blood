@@ -1,0 +1,221 @@
+namespace bw.blend
+
+// The same 24 x 16 mm roof as the symmetric cases, now with slopes p on
+// the positive x side, -q on the negative side. The two y slopes are ±b.
+@derive(Copy)
+priv struct TurnCase { p: f64,q: f64,b: f64,t: f64,valley: f64 }
+
+priv fn TurnCase.d(c: TurnCase, a: f64) -> f64 { (1.0+a*a+c.b*c.b).sqrt() }
+
+priv fn TurnCase.roof(c: TurnCase, skew: f64 = 0.0) -> bw.solid.Solid {
+    saddle_roof((c.p+c.q)*0.5,c.b,skew,(c.p-c.q)*0.5)
+}
+
+priv fn TurnCase.edges(c: TurnCase) -> Vec<Sized> {
+    let list = saddle_sizes(c.t*c.d(c.q),c.valley)
+    list[1].sizes[0].1 = c.t*c.d(c.p)
+    list
+}
+
+priv fn TurnCase.drop(c: TurnCase, a: f64, y: f64) -> f64 {
+    let r = c.t*c.d(a)
+    c.d(a)*r-((1.0+a*a)*(r*r-y*y)).sqrt()
+}
+
+// A circular segment between tangent lines, stretched to an ellipse in
+// a vertical section. Across x, shifting the two lines by u changes the
+// integrated height by a linear term and (p+q)u²/2. Only the latter
+// requires quadrature. Bound its second derivative for midpoint error.
+priv fn TurnCase.rounded(c: TurnCase, plain: f64) -> f64 {
+    let cy = (1.0+c.b*c.b).sqrt()
+    let half = ((c.p/cy).atan()+(c.q/cy).atan())*0.5
+    let volume = plain+16.0*cy*c.valley*c.valley*(half.tan()-half)
+    let width = c.b*c.t
+    let second = 0.0f64
+    for a in [c.p,c.q] {
+        let r = c.t*c.d(a)
+        let ca = (1.0+a*a).sqrt()
+        let k = c.b/ca
+        volume -= 12.0*ca*r*r*(k-k.atan())
+        let root = (r*r-width*width).sqrt()
+        second += ca*r*r/(root*root*root)
+    }
+    let step = width/8192.0
+    let error = 2.0*(c.b*c.b+c.b*width*second)*width*step*step/(24.0*(c.p+c.q))
+    assert error < 1e-8
+    let correction = 0.0f64
+    for i in 0..8192 {
+        let y = (i.to_f64()+0.5)*step
+        let difference = c.drop(c.p,y)-c.drop(c.q,y)
+        correction += difference*difference
+    }
+    volume+step*correction/(c.p+c.q)
+}
+
+// Check the implicit graph in physical coordinates, independent of the
+// parameter origin, spacing and winding. Test each bicubic joint and
+// each interval midpoint, including the full sides of the patch.
+priv fn TurnCase.graph(c: TurnCase, b: bw.step.Brep, recess: bool) {
+    let (p,q,r) = (c.p,c.q,c.valley)
+    let (a,d) = (c.d(p),c.d(q))
+    let cy = (1.0+c.b*c.b).sqrt()
+    let x0 = r*(d-a)/(p+q)
+    let z0 = r*d-q*x0
+    let (height,angle) = (0.0f64,0.0f64)
+    let cells = 0u64
+    for face in b.faces {
+        let .Some(patch) = face.surface.patch else { continue }
+        let samples: Vec<Vec<f64>> = []
+        for ts in [patch.us.clone(),patch.vs.clone()] {
+            let row = ts.clone()
+            for k in 1..ts.len() { row.push((ts[k-1]+ts[k])*0.5) }
+            samples.push(row)
+        }
+        for u in samples[0] { for v in samples[1] {
+            let at = patch.at(u,v)
+            let y = at.p.y
+            let (g,h) = (c.drop(p,y),c.drop(q,y))
+            let x = at.p.x-(g-h)/(p+q)-x0
+            assert y.abs() <= c.b*c.t+PATCH_FIT && x >= -r*q/d-PATCH_FIT && x <= r*p/a+PATCH_FIT
+            let root = (r*r-x*x).sqrt()
+            let want = 14.0+z0-cy*root-(q*g+p*h)/(p+q)
+            let dx = cy*x/root
+            let dg = y*((1.0+p*p)/(a*a*c.t*c.t-y*y)).sqrt()
+            let dh = y*((1.0+q*q)/(d*d*c.t*c.t-y*y)).sqrt()
+            let dy = -((q+dx)*dg+(p-dx)*dh)/(p+q)
+            let normal = bw.solid.v3(-dx,-dy,1.0).unit()
+            let actual = at.du.cross(at.dv).unit().scale(if face.flipped == recess { 1.0 } else { -1.0 })
+            height = height.max((at.p.z-want).abs())
+            angle = angle.max(normal.sub(actual).length())
+            cells += 1
+        } }
+    }
+    assert cells > 0 && height < PATCH_FIT*a.max(d) && angle < 1e-4
+}
+
+priv fn TurnCase.check(c: TurnCase, label: str, tolerance: f64, recess: bool = false) needs { std.test.Asserts,std.tasks.Tasks } fails { bw.solid.Error } {
+    let plain = 24.0*16.0*(14.0+3.0*(c.p+c.q)-4.0*c.b)
+    let rounded = c.rounded(plain)
+    let box = 36.0*32.0*30.0
+    let want = if recess { box-rounded } else { rounded }
+    let width = c.valley*(c.p/c.d(c.p)+c.q/c.d(c.q))
+    let area = 48.0*c.b*c.t+(16.0-2.0*c.b*c.t)*width
+    for pose in 0..3 {
+        let s = c.roof()
+        let list = c.edges()
+        if recess { s = bw.solid.Solid.block(width: 36.0,depth: 32.0,height: 30.0)?.cut(s)? }
+        if pose > 0 {
+            s = s.rotated(axis: v(2.0,1.0,-3.0),degrees: 114.0)?
+            list.reverse()
+        }
+        if pose == 2 {
+            s = s.mirrored(normal: v(0.3,-0.7,0.2))?.moved(v(250.0,40.0,-85.0))?
+            for e in mut list { e.between = (e.between.1.clone(),e.between.0.clone()) }
+        }
+        near(s.inspect().volume,if recess { box-plain } else { plain },1e-8)
+        let part = fillet_sized(s,edges: list,tolerance: tolerance)?
+        let h = part.inspect()
+        assert h.bodies == 1 && h.holes == .Some(0) && h.touches == 0 && h.volume > 0.0
+        near(proven(part,"CCCCF")?,want,area*tolerance)
+        let b = bw.step.trace(part)?
+        saddle_topology(b,recess)
+        if pose == 0 { c.graph(b,recess) }
+        let model = bw.step.read(b.step("$label-$pose"),0.0005) catch { e => { std.test.fail_msg("$e"); return } }
+        assert model.parts.len() == 1
+        let back = model.parts[0].solid
+        let h2 = back.inspect()
+        assert h2.sound && h2.touches == 0 && h2.holes == .Some(0) && h2.bodies == 1 && h2.volume > 0.0
+        near(h2.volume,want,area*0.0005)
+        let traced = bw.step.trace(back)?
+        saddle_topology(traced,recess)
+        if pose == 0 { c.graph(traced,recess) }
+    }
+}
+
+test "offset saddle with different ridge radii keeps all four cylinder contacts" {
+    provide { std.tasks.PoolTasks } {
+        let c = TurnCase { p: 1.0,q: 0.5,b: 0.5,t: 0.75,valley: 1.0 }
+        c.check("split",0.002)?
+    }
+}
+
+test "offset saddle with the steeper ridge on the other side keeps its volume after transfer" {
+    provide { std.tasks.PoolTasks } {
+        let c = TurnCase { p: 0.3,q: 0.95,b: 0.7,t: 0.8,valley: 1.2 }
+        c.check("offset",0.001)?
+    }
+}
+
+test "offset saddle in a recess puts the unequal cylinders on the inner turns" {
+    provide { std.tasks.PoolTasks } {
+        let c = TurnCase { p: 0.8,q: 0.45,b: 0.45,t: 0.85,valley: 1.1 }
+        c.check("reverse",0.002,true)?
+    }
+}
+
+test "offset saddle with steep valley sides still matches the graph between joints" {
+    provide { std.tasks.PoolTasks } {
+        let c = TurnCase { p: 0.65,q: 0.3,b: 1.1,t: 0.9,valley: 2.3 }
+        c.check("steep-offset",0.01)?
+    }
+}
+
+test "offset saddle rejects skew, mismatched contacts and a variable radius" {
+    provide { std.tasks.PoolTasks } {
+        let c = TurnCase { p: 1.0,q: 0.5,b: 0.5,t: 0.75,valley: 1.0 }
+        let s = c.roof()
+        let skew = c.roof(1e-6)
+        assert skew.inspect().sound && bw.step.trace(skew)?.faces.len() == 9
+        why(try fillet_sized(skew,edges: c.edges()),"equal constant radii")
+        for i in 0..4 {
+            let edges = c.edges()
+            edges[i].sizes[0].1 += 1e-9
+            why(try fillet_sized(s,edges: edges,tolerance: 0.2),"matching contact widths")
+        }
+        let changing = c.edges()
+        changing[1].sizes = [(v(0.0,0.0,14.0),1.125),(v(12.0,0.0,26.0),1.25)]
+        why(try fillet_sized(s,edges: changing),"equal constant radii")
+    }
+}
+
+test "offset saddle bounds both ends of the valley radius range independently of mesh size" {
+    provide { std.tasks.PoolTasks } {
+        // With p=1 and q=b=1/2, the right contact has x=z=kV.
+        // Project it onto (1,0,1) and (0,1,-1/2) after adding the
+        // drop (0,3/8,-3/16). The two zeroes give the limiting radii.
+        let k = 1.0/1.5+(1.5f64.sqrt()-1.5)/1.5
+        let (low,high) = (0.1875/(2.0*k),0.9375/k)
+        let kept = 0u64
+        for tol in [0.0005f64,0.02] {
+            for (valley,fits) in [(low,false),(low+1e-6,false),(high-1e-6,false),(high,false),(low+1e-5,true),(high-1e-5,true)] {
+                let c = TurnCase { p: 1.0,q: 0.5,b: 0.5,t: 0.75,valley }
+                let made = try fillet_sized(c.roof(),edges: c.edges(),tolerance: tol)
+                assert made.is_ok() == fits
+                if !fits { why(made,"positive saddle contact distance") }
+                else {
+                    let .Ok(part) = made else { assert false; return }
+                    saddle_topology(bw.step.trace(part)?,false)
+                    kept += 1
+                }
+            }
+        }
+        assert kept == 4
+    }
+}
+
+test "offset saddle refuses an exhausted edge, remote contact and excessive work" {
+    provide { std.tasks.PoolTasks } {
+        let long = TurnCase { p: 1.0,q: 0.5,b: 0.5,t: 20.0,valley: 20.0 }
+        let tiny = TurnCase { p: 1.0,q: 0.5,b: 0.5,t: 0.018,valley: 0.016 }
+        let dense = TurnCase { p: 0.3,q: 0.45,b: 1.4,t: 1.0,valley: 4.0 }
+        let fine = TurnCase { p: 0.3,q: 0.4,b: 1.5,t: 1.25,valley: 6.0 }
+        for c in [long,tiny,dense,fine] {
+            let h = c.roof().inspect()
+            assert h.sound && h.bodies == 1 && h.touches == 0 && h.volume > 0.0
+        }
+        why(try fillet_sized(long.roof(),edges: long.edges()),"opposite end")
+        why(try fillet_sized(tiny.roof(),edges: tiny.edges(),tolerance: 0.002),"surfaces touch away")
+        why(try fillet_sized(dense.roof(),edges: dense.edges()),"128 spans")
+        why(try fillet_sized(fine.roof(),edges: fine.edges(),tolerance: 0.0001),"too many facets")
+    }
+}

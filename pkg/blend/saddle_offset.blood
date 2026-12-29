@@ -1,0 +1,155 @@
+// One pair of unequal slopes on a four-plane saddle. In local coordinates
+// the sharp graph is z = max(p x, -q x) - b |y|. Swapping ridges and
+// valleys, with z now into the material, gives the corresponding recess.
+namespace bw.blend
+
+@derive(Copy)
+struct OffsetRidge {
+    slope: f64
+    radius: f64
+    c: f64
+    d: f64
+    half: f64
+}
+
+priv fn offset_ridge(a: f64, b: f64, radius: f64) -> OffsetRidge {
+    let c = a.hypot(1.0)
+    OffsetRidge { slope: a,radius,c,d: c.hypot(b),half: (b/c).atan() }
+}
+
+// In a section at fixed x, the ridge cylinder has height a |x| - G(y).
+// At either limit of its circular arc G(y) = b |y| and G'(y) = ±b.
+priv fn OffsetRidge.drop(r: OffsetRidge, y: f64) -> (f64,f64) {
+    let root = (r.radius*r.radius-y*y).sqrt()
+    (r.d*r.radius-r.c*root,r.c*y/root)
+}
+
+@derive(Copy)
+struct OffsetTurn {
+    x: bw.solid.V3
+    y: bw.solid.V3
+    z: bw.solid.V3
+    recess: bool
+    pos: OffsetRidge
+    neg: OffsetRidge
+    width: f64
+    valley: f64
+    cy: f64
+    centre: bw.solid.V3
+    low: f64
+    high: f64
+}
+
+// A(theta) is an elliptic section through either valley cylinder. The
+// centre is chosen so the two tangent lines intersect at the origin.
+fn OffsetTurn.section(t: OffsetTurn, angle: f64) -> (bw.solid.V3,bw.solid.V3) {
+    let (s,c) = angle.sin_cos()
+    let a = t.x.scale(t.valley)
+    let b = t.z.scale(t.valley*t.cy)
+    (t.centre.add(a.scale(s)).sub(b.scale(c)),a.scale(c).add(b.scale(s)))
+}
+
+// B(y) shifts the whole section to keep both ends on their own ridge
+// cylinders. For drops g and h solve Bz-p Bx = -g and Bz+q Bx = -h.
+priv fn OffsetTurn.shift(t: OffsetTurn, y: f64, g: f64, h: f64) -> bw.solid.V3 {
+    let (p,q) = (t.pos.slope,t.neg.slope)
+    t.y.scale(y).add(t.x.scale((g-h)/(p+q))).sub(t.z.scale((q*g+p*h)/(p+q)))
+}
+
+fn OffsetTurn.travel(t: OffsetTurn, y: f64) -> (bw.solid.V3,bw.solid.V3) {
+    let (g,dg) = t.pos.drop(y)
+    let (h,dh) = t.neg.drop(y)
+    (t.shift(y,g,h),t.shift(1.0,dg,dh))
+}
+
+// Every boundary vertex must also be a vertex at the prescribed angle
+// of its cylinder. Match the two different y grids by interpolation.
+fn OffsetTurn.mesh_point(t: OffsetTurn, u: f64, v: f64) -> bw.solid.V3 {
+    let a = (2.0*v-1.0)
+    let left = t.neg.radius*(a*t.neg.half).sin()
+    let right = t.pos.radius*(a*t.pos.half).sin()
+    let y = if v == 0.0 || v == 1.0 { a*t.width } else { left+(right-left)*u }
+    t.section(t.low+(t.high-t.low)*u).0.add(t.travel(y).0)
+}
+
+// Bound the projection on the actual edge, including extrema between mesh
+// stations. In a valley contact sin(theta) increases and cos(theta) peaks
+// at zero. For a ridge, keep the two drops at the same y.
+priv fn OffsetTurn.clear(t: OffsetTurn, side: u64, way: bw.solid.V3, length: f64, name: str) fails { bw.solid.Error } {
+    let dots: Vec<f64> = []
+    if side%2 == 0 {
+        let end = t.section(if side == 0 { t.high } else { t.low }).0
+        // After removing its linear y component, the projected derivative
+        // divided by y has the form a/sqrt(R²-y²) + b/sqrt(S²-y²). The
+        // ratio of the two roots is monotone in |y|, so checking both
+        // extremes proves the sign throughout. Bound the linear part apart.
+        let a = t.shift(0.0,t.pos.c,0.0).dot(way)
+        let b = t.shift(0.0,0.0,t.neg.c).dot(way)
+        for y in [0.0f64,t.width] {
+            let f = a/(t.pos.radius*t.pos.radius-y*y).sqrt()+b/(t.neg.radius*t.neg.radius-y*y).sqrt()
+            if !(f < 0.0) { fail refused("$name: cannot bound the saddle ridge contact") }
+            for limit in [-t.width,t.width] {
+                dots.push(end.add(t.shift(limit,t.pos.drop(y).0,t.neg.drop(y).0)).dot(way))
+            }
+        }
+    } else {
+        let at = t.centre.add(t.travel(if side == 1 { t.width } else { -t.width }).0)
+        for s in [t.low.sin(),t.high.sin()] { for c in [t.low.cos().min(t.high.cos()),1.0] {
+            dots.push(at.add(t.x.scale(t.valley*s)).sub(t.z.scale(t.cy*t.valley*c)).dot(way))
+        } }
+    }
+    for d in dots {
+        if !(d > CLOSE+PATCH_FIT) { fail refused("$name: cannot prove positive saddle contact distance, adjust the radii") }
+        if !(d < length-CLOSE-PATCH_FIT) { fail refused("$name: saddle may reach the opposite end, use a smaller radius") }
+    }
+}
+
+fn Work.offset_saddle(mut w: Work, corner: u64, ring: Vec<Arm>, radii: Vec<f64>, name: str) fails { bw.solid.Error } {
+    let bad = "$name: opposite saddle edges need equal constant radii unless one pair has unequal slopes and matching contact widths"
+    let recess = radii[1] != radii[3]
+    if recess && radii[0] != radii[2] { fail refused(bad) }
+    let first: u64 = if recess { 1 } else { 0 }
+    let arms = [ring[(i+first)%4] for i in 0..4]
+    let d = [w.leaves(a.edge,a.at_start) for a in arms]
+    let y = d[1].sub(d[3]).unit()
+    let z = d[1].add(d[3]).scale(-1.0).unit()
+    let x = y.cross(z).unit()
+    if d[0].dot(x) < 0.0 { x = x.scale(-1.0) }
+    if !(x.cross(y).dot(z).abs() > 1.0-1e-12 && y.dot(z).abs() < 1e-10 &&
+         d[0].dot(x) > 0.0 && d[2].dot(x) < 0.0 && d[1].dot(y) > 0.0) { fail refused(bad) }
+    let p = d[0].dot(z)/d[0].dot(x)
+    let q = -d[2].dot(z)/d[2].dot(x)
+    let b = -d[1].dot(z)/d[1].dot(y)
+    if !(p > 0.0 && q > 0.0 && b > 0.0 && (p-q).abs() > 1e-10*(1.0+p+q)) { fail refused(bad) }
+    let origin = w.brep.corners[corner]
+    let sign = if recess { -1.0f64 } else { 1.0 }
+    let rays = [x.add(z.scale(p)),y.sub(z.scale(b)),z.scale(q).sub(x),y.scale(-1.0).sub(z.scale(b))]
+    for i in 0..4 {
+        let (f,_) = departing(w,arms[i])
+        let n = z.add(x.scale(if i < 2 { -p } else { q })).add(y.scale(if i == 1 || i == 2 { b } else { -b }))
+        if !(rays[i].unit().sub(d[i]).length() < 1e-10 && n.unit().scale(sign).sub(w.skin.out(f,origin)).length() < 1e-10) {
+            fail refused(bad)
+        }
+    }
+    let pos = offset_ridge(p,b,radii[first])
+    let neg = offset_ridge(q,b,radii[first+2])
+    // A common width is necessary. Keep both input radii exactly and
+    // allow only roundoff in the equality, also capped in absolute units.
+    let (l,r) = (neg.radius/neg.d,pos.radius/pos.d)
+    if !((l-r).abs() < 1e-12*l.min(r) && (l-r).abs()*neg.d.max(pos.d) < 1e-10) { fail refused(bad) }
+    let width = b*l.min(r)
+    if !(width > 0.0 && width < pos.radius.min(neg.radius)) { fail refused(bad) }
+    let valley = radii[first+1]
+    let cy = b.hypot(1.0)
+    let cx = valley*(q-p)/(pos.d+neg.d)
+    let centre = x.scale(cx).add(z.scale(pos.d*valley+p*cx))
+    let t = OffsetTurn { x,y,z,recess,pos,neg,width,valley,cy,centre,low: -(q/cy).atan(),high: (p/cy).atan() }
+    let (at,speed) = t.travel(width)
+    if !(at.sub(rays[1].scale(width)).length() < 1e-10 && speed.sub(rays[1]).length() < 1e-10) { fail refused(bad) }
+    for i in 0..4 {
+        let .Some(k) = w.bend_of.lookup(arms[i].edge) else { fail refused(bad) }
+        t.clear(i,d[i],w.bends[k].roll.length,name)?
+    }
+    w.across = std.num.max(w.across,t.facets(w.tolerance,name)?)
+    w.saddles.push(Saddle { corner,arms,origin,shape: .Offset(t),name: name.clone() })
+}
