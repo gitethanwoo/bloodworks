@@ -1,0 +1,119 @@
+/// Paired, test-only change to the centred momentum transfer. Keep the
+/// physical carrier and the pressure solve on the original openings.
+namespace bw.flow
+
+priv fn convection_touches(g: OpenGrid, wall: [bool], r: CurlRing) -> bool {
+    let a = g.links[r.south]
+    let b = g.links[r.north]
+    wall[a.a] || wall[a.b] || wall[b.a] || wall[b.b]
+}
+
+// Keep the incidence counts of the full layout. On an opening between
+// one active ring and one interior ring the latter retains its own value.
+// Every active component must reach such an opening. Otherwise the
+// transfer can erase a complete alternating circulation.
+priv fn convection_fit(g: OpenGrid) -> CurlPlan fails { Error } {
+    let p = counted_curl_plan(g)?
+    let cut = Vec.filled(g.pieces.len(),false)
+    for e in g.links {
+        if e.length < g.h {
+            cut[e.a] = true
+            cut[e.b] = true
+        }
+    }
+    let n = p.rings.len()
+    let first = Vec.filled(p.mass.len(),n)
+    let second = Vec.filled(p.mass.len(),n)
+    let known = Vec.filled(n,false)
+    let queue: Vec<u64> = []
+    let active: Vec<CurlRing> = []
+    for i in 0..n {
+        let r = p.rings[i]
+        for k in [r.south,r.east,r.north,r.west] {
+            if first[k] == n { first[k] = i } else { second[k] = i }
+        }
+        if convection_touches(g,cut,r) { active.push(r) } else {
+            known[i] = true
+            queue.push(i)
+        }
+    }
+    let start = 0u64
+    while start < queue.len() {
+        let i = queue[start]
+        let r = p.rings[i]
+        for k in [r.south,r.east,r.north,r.west] {
+            let j = if first[k] == i { second[k] } else { first[k] }
+            if j < n && !known[j] {
+                known[j] = true
+                queue.push(j)
+            }
+        }
+        start += 1
+    }
+    if queue.len() != n { fail .InvalidMask }
+    p.rings = move active
+    p
+}
+
+// At each active vertex fit the four velocities to a local potential in
+// the shared mass norm, then average estimates on each opening. This
+// map F is its own adjoint in the original link masses.
+priv fn convection_transfer(p: CurlPlan, u: [f64]) -> Vec<f64> {
+    let v = curl_difference(p,u)
+    for i in 0..u.len() { v[i] = u[i]-v[i] }
+    v
+}
+
+priv struct ConvectionUpdate {
+    push: Vec<bw.math.Vec2> // per piece, used in the wall extension
+    change: Vec<f64>       // on original openings, prior to projection
+    work: f64
+}
+
+priv struct ConvectionPlan {
+    fit: CurlPlan
+    dual: Option<DualTransport>
+}
+
+priv fn convection_plan(g: OpenGrid, r: PieceGroups, dual: bool) -> ConvectionPlan fails { Error } {
+    validate_piece_groups(g,r)?
+    let fit = convection_fit(g)?
+    let paths: Option<DualTransport> = if dual { .Some(dual_transport(g,r)?) } else { .None }
+    ConvectionPlan { fit, dual: move paths }
+}
+
+// The carrier u supplies mass flux. Only the transported momentum uses
+// the fitted sample. Scale to a velocity increment before the adjoint.
+// Call with a fixed grid and its checked groups and convection plan.
+priv fn convection_update(g: OpenGrid, r: PieceGroups, plan: ConvectionPlan, u: [f64],
+                          dt: f64) -> ConvectionUpdate fails { Error } {
+    if u.len() != g.links.len() || plan.fit.mass.len() != u.len() || g.h != plan.fit.h { fail .InvalidGrid }
+    if !(dt > 0.0 && dt.is_finite()) { fail .InvalidLimit }
+    for x in u { if !x.is_finite() { fail .InvalidDrive } }
+    let d = r.grid
+    let sample = convection_transfer(plan.fit,u)
+    if plan.dual is .Some(op) {
+        let (raw,w) = dual_update(op,u,sample,dt)?
+        let adjusted = convection_transfer(plan.fit,raw)
+        for x in adjusted { if !x.is_finite() { fail .Unstable } }
+        return ConvectionUpdate { push: Vec.filled(g.pieces.len(),bw.math.Vec2.zero()), change: move adjusted, work: w }
+    }
+    let v = piece_mean(d,[sample[k] for k in r.links])?
+    let force = Vec.filled(v.len(),bw.math.Vec2.zero())
+    let work = 0.0f64
+    for j in 0..r.links.len() {
+        let e = d.links[j]
+        let flux = dt*e.length*u[r.links[j]]
+        let vface = v[e.a].add(v[e.b]).scale(0.5)
+        let impulse = vface.scale(flux)
+        force[e.a] = force[e.a].sub(impulse)
+        force[e.b] = force[e.b].add(impulse)
+        work += v[e.b].sub(v[e.a]).dot(impulse)
+    }
+    for i in 0..force.len() { force[i] = force[i].scale(1.0/d.pieces[i].area) }
+    let push = [force[j] for j in r.group]
+    let change = convection_transfer(plan.fit,piece_kick(g,push)?)
+    if !work.is_finite() { fail .Unstable }
+    for x in change { if !x.is_finite() { fail .Unstable } }
+    ConvectionUpdate { push, change, work }
+}

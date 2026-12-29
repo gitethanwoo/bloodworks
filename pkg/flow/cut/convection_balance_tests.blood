@@ -1,0 +1,174 @@
+/// Direct impulse, work and pressure checks. The grouped transfer
+/// includes a linear wall extension. The dual flux has no body term.
+namespace bw.flow
+
+priv fn convection_project(plan: OpenPlan, u: [f64], t: ConvectionUpdate,
+                           bulk: Option<f64> = .None) -> OpenProjection fails { Error } {
+    let g = plan.grid
+    let zero = Vec.filled(u.len(),0.0f64)
+    let ext = cut_impulse(g,zero,t.change,t.push,Vec.filled(t.push.len(),0.0f64),0.0)?
+    let p = plan.project(t.change,bulk)?
+    let b = cut_impulse(g,zero,p.velocity,t.push,p.pressure,p.drive)?
+    let speed = 1.0f64
+    let grad = 0.0f64
+    let drive = 0.0f64
+    let offset = 0.0f64
+    for piece in g.pieces { offset += piece.area }
+    for k in 0..u.len() {
+        let e = g.links[k]
+        speed = speed.max(u[k].abs())
+        grad += e.length*u[k]*(p.pressure[e.a]-p.pressure[e.b])
+        if e.axial {
+            drive += g.h*e.length*u[k]*p.drive
+            offset -= g.h*e.length
+        }
+    }
+    let f = g.h*g.n.to_f64()*speed*speed
+    let power = f*speed
+    assert ext.body.norm()+ext.wall.add(ext.link_change).norm() < 1e-11*f
+    assert b.body.sub(b.wall).sub(b.link_change).norm() < 1e-11*f
+    assert b.fluid_change.add(b.flux_defect).sub(b.link_change).norm() < 1e-11*f
+    // The uniform axial drive acts on fluid area. Its link momentum
+    // uses h times each axial aperture, leaving a linear wall extension.
+    let axial = bw.math.Vec2.new(0.0,p.drive*offset)
+    assert b.wall.sub(ext.wall).sub(rotation_wall(g,p.pressure)).sub(axial).norm() < 1e-11*f
+    assert t.work.abs()+(rotation_power(g,u,t.change)-t.work).abs() < 1e-11*power
+    assert grad.abs() < 1e-11*power
+    assert (rotation_power(g,u,p.velocity)-t.work-grad-drive).abs() < 1e-11*power
+    p
+}
+
+// Rebuild the dual carrier independently. Each opening transports only
+// one component. Centred work vanishes for a balanced dual carrier.
+priv fn convection_dual_check(g: OpenGrid, r: PieceGroups, paths: DualTransport, u: [f64]) {
+    let net = Vec.filled(u.len(),0.0f64)
+    let total = Vec.filled(u.len(),0.0f64)
+    let length = Vec.filled(2*r.grid.pieces.len(),0.0f64)
+    let flow = Vec.filled(r.grid.pieces.len(),0.0f64)
+    for e in g.links {
+        let d = if e.axial { 1u64 } else { 0 }
+        for i in [e.a,e.b] { length[2*r.group[i]+d] += e.length }
+    }
+    for k in r.links {
+        let e = g.links[k]
+        for i in [e.a,e.b] { flow[r.group[i]] += e.length*u[k].abs() }
+    }
+    let scale = 1.0f64
+    for path in paths.paths {
+        assert g.links[path.a].axial == g.links[path.b].axial
+        let flux = path.width*u[path.carrier]
+        net[path.a] += flux
+        net[path.b] -= flux
+        total[path.a] += flux.abs()
+        total[path.b] += flux.abs()
+        scale = scale.max(u[path.carrier].abs())
+    }
+    for k in 0..u.len() {
+        let e = g.links[k]
+        let d = if e.axial { 1u64 } else { 0 }
+        let a = r.group[e.a]
+        let b = r.group[e.b]
+        // Self-transfers may be omitted. All other transfers sum to
+        // the opening's two length fractions times the group fluxes.
+        let bound = e.length*(flow[a]/length[2*a+d]+flow[b]/length[2*b+d])
+        assert net[k].abs() < 1e-11*scale*g.h
+        assert total[k] <= bound+1e-12*scale*g.h
+    }
+}
+
+priv fn convection_channel(g: OpenGrid, u: [f64]) fails { Error } {
+    let plan = open_plan(g,1e-12)?
+    let r = piece_groups(g)?
+    assert transport_flow(g,u,1e-13)?.residual < 1e-13
+    for dual in [false,true] {
+        let p = convection_plan(g,r,dual)?
+        let t = convection_update(g,r,p,u,1.0)?
+        if p.dual is .Some(paths) {
+            convection_dual_check(g,r,paths,u)
+            assert rotation_sum(g,t.change).norm() < 1e-12
+        }
+        let a = convection_project(plan,u,t)?
+        assert rotation_wall(g,a.pressure).x == 0.0
+        assert rotation_sum(g,t.change).x.abs()+rotation_sum(g,a.velocity).x.abs() < 1e-12
+        let norm = rotation_power(g,t.change,t.change)
+        assert rotation_power(g,a.velocity,a.velocity) <= (1.0+1e-11)*norm+1e-26
+        // The short axial sheet opening has a three-unit-edge detour.
+        // A pressure jump there telescopes along those edges, so its
+        // square is bounded even when its own mass goes to zero.
+        for k in 0..u.len() {
+            if g.links[k].axial && g.links[k].length < 1.0 {
+                let jump = a.velocity[k]-t.change[k]
+                assert jump*jump <= 3.0*norm+1e-24
+            }
+        }
+    }
+}
+
+priv fn convection_rough(phase: f64) -> f64 fails { Error } {
+    let g = open_blade(station_case(32,phase))?
+    let m = open_motion(g,bw.math.Vec2.zero(),0.0,false,.Off)?
+    let u = m.plan.project(shear_seed(g))?.velocity
+    let fit = convection_fit(g)?
+    let q = convection_transfer(fit,u)
+    assert transport_flow(g,q,1e-11)?.residual < 1e-11
+    assert rotation_sum(g,q).sub(rotation_sum(g,u)).norm() < 1e-12
+    assert rotation_power(g,q,q) < rotation_power(g,u,u)
+    for dual in [false,true] {
+        let p = convection_plan(g,m.groups,dual)?
+        let t = convection_update(g,m.groups,p,u,1.0)?
+        let _ = convection_project(m.plan,u,t)?
+        if p.dual is .Some(op) { convection_dual_check(g,m.groups,op,u) }
+    }
+    // Applying the fit only to the grouped acceleration leaves
+    // the same impulse but does work on this vortical carrier.
+    let b = OpenWork {}
+    let v = piece_kick(g,group_impulses(m,u,1.0,mut b)?.push)?
+    let w = convection_transfer(fit,v)
+    let one = rotation_power(g,u,w)
+    assert rotation_power(g,u,v).abs() < 1e-12
+    assert rotation_sum(g,v).sub(rotation_sum(g,w)).norm() < 1e-12
+    assert (one-rotation_power(g,q,v)).abs() < 1e-12 && one.abs() > 1e-10
+    one
+}
+
+test "wall convection needs both transfers on a rough curved carrier" {
+    assert convection_rough(0.0)? > 0.0
+    assert convection_rough(0.5)? < 0.0
+}
+
+test "wall convection conserves tangential impulse at a strip and at a sheet end" {
+    for h in [1.0f64,0.75,0.5] {
+        let g = rotation_strip(h)
+        for reverse in [false,true] { convection_channel(g,rotation_pair(g,reverse))? }
+        let r = piece_groups(g)?
+        let shear = [if e.axial { 0.0f64 } else { e.centre.y } for e in g.links]
+        for dual in [false,true] {
+            let p = convection_plan(g,r,dual)?
+            let t = convection_update(g,r,p,shear,1.0)?
+            for a in t.change { assert a.abs() < 1e-12 }
+        }
+    }
+    for width in [0.5f64,0.25,1.0/1024.0,1.0/1048576.0] {
+        let (g,u) = rotation_sheet(width)
+        convection_channel(g,u)?
+        for k in 0..u.len() { if !g.links[k].axial { u[k] += 0.5 } }
+        convection_channel(g,u)?
+    }
+}
+
+test "wall convection rejects isolated fitted loops and bad data" {
+    let g = open_domain(4,4.0)
+    let r = piece_groups(g)?
+    let p = convection_plan(g,r,false)?
+    assert (try convection_update(g,r,p,[],1.0)) is .Err(.InvalidGrid)
+    let u = Vec.filled(g.links.len(),1.0f64)
+    assert (try convection_update(g,r,p,u,0.0)) is .Err(.InvalidLimit)
+    u[0] = std.f64.NAN
+    assert (try convection_update(g,r,p,u,1.0)) is .Err(.InvalidDrive)
+    let south = g.links[0]
+    south.length = 0.5
+    south.centre.y = 0.75
+    g.links = [south,g.links[3],g.links[8],g.links[1]]
+    assert curl_plan(g)?.rings.len() == 1
+    assert (try convection_fit(g)) is .Err(.InvalidMask)
+}
