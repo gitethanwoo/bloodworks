@@ -1,0 +1,126 @@
+/// A requirement with no value stays open. A requirement that names the wrong part, face or datum must stop the print run.
+namespace bw.sheet
+
+fn Intent.bad(a: Intent, why: str) -> bw.solid.Error { bw.solid.Error.BadInput { message: "${a.part}: $why" } }
+
+/// Keep every character across paper and screen. The PDF font has WinAnsi letters.
+fn printable(text: str) -> bool {
+    for c in text.chars() { if c < 32 || c > 126 && c < 160 || c > 255 && c != 0x2013 { return false } }
+    true
+}
+
+fn Intent.check(a: Intent, facts: bw.show.Facts, name: str) fails { bw.solid.Error } {
+    if a.part.trim() == "" || a.part != part_key(facts, name) { fail a.bad("print requirements do not match $name") }
+    let source = supplied(facts)
+    if source != .Unknown && a.supply != source { fail a.bad("buy or make disagrees with stock or source") }
+    if a.general_mm is .Some(x) && (!x.is_finite() || x <= 0.0) { fail a.bad("general tolerance must be finite and positive") }
+    if long(a.general(), 2.8) > 51.0 { fail a.bad("general tolerance will not fit on the drawing") }
+    if long(a.revision, 2.8) > 16.0 { fail a.bad("revision will not fit on the drawing") }
+    let features: Vec<str> = []
+    for d in a.dimensions {
+        if d.feature.trim() == "" || features.contains(d.feature.trim()) { fail a.bad("missing or repeated dimension '${d.feature}'") }
+        features.push(d.feature.trim())
+        let (n, m, p) = (d.nominal_mm, d.minus_mm, d.plus_mm)
+        if !n.is_finite() || !m.is_finite() || !p.is_finite() || !(n + p).is_finite() || n <= 0.0 || m < 0.0 || p < 0.0 || m > n || m + p == 0.0 || m > 0.0 && n - m == n || p > 0.0 && n + p == n {
+            fail a.bad("${d.feature} needs a positive size and finite nonnegative deviations with a nonempty range")
+        }
+        if d.faces.len() > 2 { fail a.bad("${d.feature} needs one cylinder or two parallel planes") }
+    }
+    let (labels, faces): (Vec<str>, Vec<str>) = ([], [])
+    for d in a.datums {
+        if d.label.len() != 1 || !std.text.is_ascii_upper(d.label.byte(0)) || labels.contains(d.label) { fail a.bad("use a distinct capital letter for datum '${d.label}'") }
+        if d.face.trim() == "" || faces.contains(d.face) { fail a.bad("datum ${d.label} needs a distinct face") }
+        labels.push(d.label.clone())
+        faces.push(d.face.clone())
+    }
+    let seen: Vec<(str, Characteristic)> = []
+    for c in a.controls {
+        if c.feature.trim() == "" || seen.contains((c.feature.clone(), c.kind)) { fail a.bad("missing or repeated ${c.kind.text()} feature '${c.feature}'") }
+        seen.push((c.feature.clone(), c.kind))
+        if !c.tolerance_mm.is_finite() || c.tolerance_mm <= 0.0 { fail a.bad("${c.feature} needs a finite positive geometric tolerance") }
+        if c.datums.len() > 3 || c.datums.is_empty() != (c.kind == .Flatness) { fail a.bad("wrong datum count for ${c.kind.text()} of ${c.feature}") }
+        let used: Vec<str> = []
+        for ref in c.datums {
+            if !labels.contains(ref) || used.contains(ref) { fail a.bad("unknown or repeated datum '$ref' for ${c.feature}") }
+            for d in a.datums { if d.label == ref && d.face == c.feature { fail a.bad("${c.feature} cannot reference itself as datum $ref") } }
+            used.push(ref.clone())
+        }
+    }
+    for (label, value) in a.rows() { if !printable(value) { fail a.bad("$label contains a character the print font cannot show") } }
+}
+
+/// Only names of surviving true faces count. A name shared by two holes does not select either one.
+fn Subject.named_face(s: Subject, a: Intent, name: str) -> u64 fails { bw.solid.Error } {
+    let matches = [i for i in 0..s.brep.faces.len() if s.brep.faces[i].surface.name == name]
+    if name.trim() == "" || matches.len() != 1 { fail a.bad("expected one face named '$name', found ${matches.len()}") }
+    matches[0]
+}
+
+fn Subject.nominal(s: Subject, a: Intent, d: Dimension) -> f64 fails { bw.solid.Error } {
+    let first = s.named_face(a, d.faces[0])?
+    if d.faces.len() == 1 && s.brep.faces[first].surface.kind is .Cylinder { radius, .. } { return 2.0 * radius }
+    if d.faces.len() == 2 {
+        let second = s.named_face(a, d.faces[1])?
+        if s.brep.faces[first].surface.kind is .Plane { normal: u, offset: p } && s.brep.faces[second].surface.kind is .Plane { normal: v, offset: q } && u.unit().cross(v.unit()).length() <= 1e-12 {
+            return (p / u.length() - (if u.dot(v) < 0.0 { -q } else { q }) / v.length()).abs()
+        }
+    }
+    fail a.bad("${d.feature} needs one cylinder or two parallel planes")
+}
+
+/// Check references on every instance, even when several instances share a drawing.
+pub fn Subject.check_intent(s: Subject, a: Intent, facts: bw.show.Facts, name: str) fails { bw.solid.Error } {
+    a.check(facts, name)?
+    for d in a.dimensions {
+        if d.faces.is_empty() { continue }
+        let n = s.nominal(a, d)?
+        if !n.is_finite() || (n - d.nominal_mm).abs() > 1e-10 * d.nominal_mm || n < d.nominal_mm - d.minus_mm || n > d.nominal_mm + d.plus_mm {
+            fail a.bad("${d.feature} is ${limit(n)} mm on the model, expected ${limit(d.nominal_mm)} mm")
+        }
+    }
+    for d in a.datums {
+        let f = s.named_face(a, d.face)?
+        if !(s.brep.faces[f].surface.kind is .Plane { .. } | .Cylinder { .. }) { fail a.bad("datum ${d.label} needs a plane or cylinder") }
+    }
+    for c in a.controls {
+        let f = s.named_face(a, c.feature)?
+        let ok = match c.kind {
+            .Flatness => s.brep.faces[f].surface.kind is .Plane { .. }
+            .Position => s.brep.faces[f].surface.kind is .Cylinder { .. }
+            .Parallelism | .Perpendicularity => s.brep.faces[f].surface.kind is .Plane { .. } | .Cylinder { .. }
+        }
+        if !ok { fail a.bad("unsupported face for ${c.kind.text()} on ${c.feature}") }
+    }
+}
+
+/// Match design inputs exactly once across both lists. Extra purchases have no model against which to check a face.
+pub fn assign_intent(mut list: Vec<Kind>, mut extra: Vec<Kind>, intent: Vec<Intent>) fails { bw.solid.Error } {
+    let all = list.clone()
+    all.append_cloned(extra)
+    let keys: Vec<str> = []
+    for i in 0..all.len() {
+        let k = all[i]
+        let key = part_key(k.facts, k.name)
+        if keys.contains(key) { fail bw.solid.Error.BadInput { message: "$key occurs twice in the parts list" } }
+        if i >= list.len() && (!k.which.is_empty() || k.more == 0) { fail bw.solid.Error.BadInput { message: "$key needs a positive extra quantity and no model indices" } }
+        keys.push(key)
+    }
+    for a in intent {
+        let .Some(i) = keys.find_index({ key => key == a.part }) else { fail a.bad("no matching parts list entry") }
+        if all[i].intent.is_some() { fail a.bad("duplicate print requirements") }
+        all[i].intent = .Some(a.clone())
+    }
+    for i in 0..all.len() {
+        let k = all[i]
+        let a = k.requirements()
+        a.check(k.facts, k.name)?
+        if i >= list.len() {
+            if a.supply != .Buy { fail a.bad("extra parts must be marked Buy") }
+            if !a.datums.is_empty() || !a.controls.is_empty() || ![1u64 for d in a.dimensions if !d.faces.is_empty()].is_empty() { fail a.bad("cannot check face references without a model") }
+        }
+        all[i].intent = .Some(a)
+    }
+    // Keep both original lists unchanged if a later entry proved invalid.
+    for i in 0..list.len() { list[i].intent = all[i].intent.clone() }
+    for i in 0..extra.len() { extra[i].intent = all[i + list.len()].intent.clone() }
+}
