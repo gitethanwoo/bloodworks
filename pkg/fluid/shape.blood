@@ -1,0 +1,145 @@
+/// Numbers of a grid that every round needs: how faces sit between cells, and weights for slopes.
+namespace bw.fluid
+
+/// Slopes of the three velocity parts, one row each.
+struct Slope { x: bw.math.Vec3, y: bw.math.Vec3, z: bw.math.Vec3 }
+
+@inline fn Slope.zero() -> Slope { Slope { x: bw.math.Vec3.zero(), y: bw.math.Vec3.zero(), z: bw.math.Vec3.zero() } }
+
+/// Change of velocity along d.
+@inline fn Slope.along(s: Slope, d: bw.math.Vec3) -> bw.math.Vec3 { bw.math.Vec3 { x: s.x.dot(d), y: s.y.dot(d), z: s.z.dot(d) } }
+
+/// The transpose times a.
+@inline fn Slope.across(s: Slope, a: bw.math.Vec3) -> bw.math.Vec3 { s.x.scale(a.x).add(s.y.scale(a.y)).add(s.z.scale(a.z)) }
+
+@inline fn Slope.spin_rate(s: Slope) -> f64 {
+    bw.math.Vec3 { x: s.z.y-s.y.z, y: s.x.z-s.z.x, z: s.y.x-s.x.y }.norm()
+}
+
+struct Seat {
+    area: bw.math.Vec3
+    /// From each cell's centre to the face, each as its own cell sees it.
+    near: bw.math.Vec3
+    far: bw.math.Vec3
+    /// From centre to centre, or from centre to rim face.
+    span: bw.math.Vec3
+    /// Share of the near cell in the value at the face.
+    share: f64
+    /// Conductance of the straight part of the area, and the part left over.
+    straight: f64
+    skew: bw.math.Vec3
+    /// From the point between the cells where a value is shared, to the face's centre. As the near cell sees it.
+    miss: bw.math.Vec3
+}
+
+struct Shape {
+    seat: Vec<Seat>
+    /// For each entry of `mesh.face`, the weight of the difference across it in the slope of velocity, and of pressure.
+    speed_slope: Vec<bw.math.Vec3>
+    press_slope: Vec<bw.math.Vec3>
+    /// Links between cells: `col` is filled, values come each round.
+    start: Vec<u32>
+    col: Vec<u32>
+    /// 0 for a plain link, 1 where the neighbour is seen turned, 2 where it is seen turned back.
+    turn: Vec<u8>
+    wall: Vec<f64>
+}
+
+/// Rows per piece of loops that do real work per row.
+const CHUNK: u64 = 4096
+
+/// Inverse of a symmetric matrix [xx xy xz yy yz zz] times d. A direction without neighbours gives no slope.
+priv fn solve_small(a: [f64; 6], d: bw.math.Vec3) -> bw.math.Vec3 {
+    let size = (a[0]+a[3]+a[5])*1e-12
+    let (xx, xy, xz, yy, yz, zz) = (a[0]+size, a[1], a[2], a[3]+size, a[4], a[5]+size)
+    let cx = bw.math.Vec3 { x: yy*zz-yz*yz, y: xz*yz-xy*zz, z: xy*yz-xz*yy }
+    let cy = bw.math.Vec3 { x: cx.y, y: xx*zz-xz*xz, z: xy*xz-xx*yz }
+    let cz = bw.math.Vec3 { x: cx.z, y: cy.z, z: xx*yy-xy*xy }
+    let det = xx*cx.x+xy*cx.y+xz*cx.z
+    bw.math.Vec3 { x: cx.dot(d), y: cy.dot(d), z: cz.dot(d) }.scale(1.0/det)
+}
+
+fn Shape.of(m: Mesh, rims: [Rim]) -> Shape needs { std.tasks.Tasks } fails { Error } {
+    let n = m.volume.len()
+    let blank = Seat { area: bw.math.Vec3.zero(), near: bw.math.Vec3.zero(), far: bw.math.Vec3.zero(), span: bw.math.Vec3.zero(), share: 1.0, straight: 0.0, skew: bw.math.Vec3.zero(), miss: bw.math.Vec3.zero() }
+    let seat = Vec.filled(m.own.len(), blank.clone())
+    std.tasks.par_for_chunks_mut(mut seat, CHUNK, { k, mut part =>
+        for i in 0..part.len() {
+            let f = k*CHUNK+i
+            let s = blank.clone()
+            s.area = m.area[f]
+            s.near = m.at[f].sub(m.centre[m.own[f].to_u64()])
+            s.span = s.near
+            if f < m.inner {
+                s.far = m.seen_at(f).sub(m.centre[m.far[f].to_u64()])
+                s.span = m.span(f)
+                let (a, b) = (s.near.dot(s.area).max(0.0), (s.span.sub(s.near)).dot(s.area).max(0.0))
+                s.share = if a+b > 0.0 { b/(a+b) } else { 0.5 }
+                s.miss = s.near.sub(s.span.scale(1.0-s.share))
+            }
+            let size = s.area.norm_sq()
+            // Limit the pull of very slanted faces.
+            let along = s.area.dot(s.span).max(0.05*(size*s.span.norm_sq()).sqrt())
+            s.straight = size/along
+            s.skew = s.area.sub(s.span.scale(s.straight))
+            part[i] = s
+        }
+    })
+    // 0 keeps a rim face out of the slope, 1 takes its value there.
+    let speed_use = Vec.filled(m.own.len(), 1.0f64)
+    let press_use = Vec.filled(m.own.len(), 1.0f64)
+    for k in 0..m.patches.len() {
+        let (a, b): (f64, f64) = match rims[k] { .Wall { .. } => (1.0, 0.0), .Slip => (1.0, 1.0), .Inlet { .. } => (1.0, 0.0), .Outlet { .. } => (0.0, 1.0) }
+        for f in m.patches[k].from..m.patches[k].to { speed_use[f] = a; press_use[f] = b }
+    }
+    let start = Vec.filled(n+1, 0u32)
+    let col: Vec<u32> = []
+    let turn: Vec<u8> = []
+    for i in 0..n {
+        for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+            let f = m.face[e].to_u64()
+            if f >= m.inner { break }
+            let near = m.own[f].to_u64() == i
+            let j = if near { m.far[f] } else { m.own[f] }
+            if j.to_u64() == i { fail .BadGrid }
+            col.push(j)
+            turn.push(if f < m.join_from { 0u8 } else if near { 1u8 } else { 2u8 })
+        }
+        start[i+1] = col.len().to_u32()
+    }
+    let s = Shape { seat, speed_slope: [], press_slope: [], start, col, turn, wall: [] }
+    s.speed_slope = slope_weights(m, s.seat, speed_use)
+    s.press_slope = slope_weights(m, s.seat, press_use)
+    s
+}
+
+priv fn slope_weights(m: Mesh, seat: [Seat], count: [f64]) -> Vec<bw.math.Vec3> needs { std.tasks.Tasks } {
+    let n = m.volume.len()
+    let rows = [i for i in 0..n]
+    let parts = std.tasks.par_map_dynamic(rows, CHUNK, { i =>
+        let a = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+            let (d, w) = lean(m, seat, count, i, m.face[e].to_u64())
+            a[0] += w*d.x*d.x; a[1] += w*d.x*d.y; a[2] += w*d.x*d.z
+            a[3] += w*d.y*d.y; a[4] += w*d.y*d.z; a[5] += w*d.z*d.z
+        }
+        a
+    })
+    let out = Vec.with_capacity<bw.math.Vec3>(m.face.len())
+    for i in 0..n {
+        for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+            let (d, w) = lean(m, seat, count, i, m.face[e].to_u64())
+            out.push(solve_small(parts[i], d.scale(w)))
+        }
+    }
+    out
+}
+
+/// Direction from cell i across face f, and the weight of the difference along it.
+@inline priv fn lean(m: Mesh, seat: [Seat], count: [f64], i: u64, f: u64) -> (bw.math.Vec3, f64) {
+    let s: view Seat = seat[f]
+    let d = s.span
+    if f < m.inner && m.own[f].to_u64() != i { d = (if f >= m.join_from { m.join.back(d) } else { d }).neg() }
+    let size = d.norm_sq()
+    (d, count[f]/(size*size.sqrt()))
+}

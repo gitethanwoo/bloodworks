@@ -1,0 +1,298 @@
+/// A flow grid: cells of any shape, known by the flat-sided faces between them.
+namespace bw.fluid
+
+/// How the far side of a joined face is seen from the near side: turned about z, then shifted.
+@derive(Copy)
+pub struct Join {
+    pub cos: f64 = 1.0
+    pub sin: f64 = 0.0
+    pub shift: bw.math.Vec3 = bw.math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+@inline fn Join.turn(j: Join, v: bw.math.Vec3) -> bw.math.Vec3 { bw.math.Vec3 { x: j.cos*v.x-j.sin*v.y, y: j.sin*v.x+j.cos*v.y, z: v.z } }
+
+@inline fn Join.back(j: Join, v: bw.math.Vec3) -> bw.math.Vec3 { bw.math.Vec3 { x: j.cos*v.x+j.sin*v.y, y: j.cos*v.y-j.sin*v.x, z: v.z } }
+
+/// Faces of one named part of the rim, `from..to`.
+pub struct Patch { pub name: str, pub from: u64, pub to: u64 }
+
+/// SI units. Faces with two cells come first, then the joined ones of those from `join_from`, then the rim by patch.
+pub struct Mesh {
+    pub volume: Vec<f64>
+    pub centre: Vec<bw.math.Vec3>
+    /// The area vector points out of `own`.
+    pub own: Vec<u32>
+    pub far: Vec<u32>
+    pub area: Vec<bw.math.Vec3>
+    pub at: Vec<bw.math.Vec3>
+    pub inner: u64
+    pub join_from: u64
+    pub join: Join
+    pub patches: Vec<Patch>
+    /// Corners of each face, in order around it. With `loose` they are triangles, three by three, and only rim faces have them.
+    pub loose: bool = false
+    pub points: Vec<bw.math.Vec3>
+    pub corner_first: Vec<u32>
+    pub corner: Vec<u32>
+    /// Faces of each cell, the ones with two cells first.
+    pub start: Vec<u32>
+    pub face: Vec<u32>
+}
+
+/// Faces before they are sorted. A rim face has no far cell and names its patch.
+struct Sides {
+    points: Vec<bw.math.Vec3>
+    corner_first: Vec<u32> = [0u32]
+    corner: Vec<u32> = []
+    own: Vec<u32> = []
+    far: Vec<u32> = []
+    patch: Vec<u32> = []
+    names: Vec<str>
+    join: Join = Join {}
+}
+
+const RIM: u32 = 4294967295u32
+/// In `patch`: a plain face between two cells, and one across the join.
+const PLAIN: u32 = 4294967294u32
+const JOINED: u32 = 4294967293u32
+
+fn Sides.add(mut s: Sides, corners: [u32], own: u64, far: u32, patch: u32) {
+    for c in corners { s.corner.push(c) }
+    s.corner_first.push(s.corner.len().to_u32())
+    s.own.push(own.to_u32())
+    s.far.push(far)
+    s.patch.push(patch)
+}
+
+/// Area vector and centre of a polygon, fanned from the mean of its corners.
+priv fn polygon(points: [bw.math.Vec3], corner: [u32]) -> (bw.math.Vec3, bw.math.Vec3) {
+    let mean = bw.math.Vec3.zero()
+    for c in corner { mean = mean.add(points[c.to_u64()]) }
+    mean = mean.scale(1.0/corner.len().to_f64())
+    let area = bw.math.Vec3.zero()
+    for i in 0..corner.len() {
+        let p = points[corner[i].to_u64()].sub(mean)
+        let q = points[corner[(i+1)%corner.len()].to_u64()].sub(mean)
+        area = area.add(p.cross(q).scale(0.5))
+    }
+    let size = area.norm()
+    if size == 0.0 { return (area, mean) }
+    let way = area.scale(1.0/size)
+    let at = bw.math.Vec3.zero()
+    for i in 0..corner.len() {
+        let p = points[corner[i].to_u64()].sub(mean)
+        let q = points[corner[(i+1)%corner.len()].to_u64()].sub(mean)
+        at = at.add(p.add(q).scale(p.cross(q).dot(way)/6.0))
+    }
+    (area, mean.add(at.scale(1.0/size)))
+}
+
+/// Cells of each row's inner faces with the size of their diffusive link, used to number the cells well.
+fn Mesh.links(m: Mesh) -> System {
+    let n = m.volume.len()
+    let start = Vec.filled(n+1, 0u32)
+    for f in 0..m.inner { start[m.own[f].to_u64()+1] += 1u32; start[m.far[f].to_u64()+1] += 1u32 }
+    for i in 0..n { start[i+1] += start[i] }
+    let at = start.clone()
+    let col = Vec.filled(2*m.inner, 0u32)
+    let link = Vec.filled(2*m.inner, 0.0f64)
+    let diag = Vec.filled(n, 0.0f64)
+    for f in 0..m.inner {
+        let (i, j) = (m.own[f].to_u64(), m.far[f].to_u64())
+        let w = m.area[f].norm_sq()/m.area[f].dot(m.span(f)).max(1e-300)
+        for (a, b) in [(i, j), (j, i)] {
+            let e = at[a].to_u64()
+            col[e] = b.to_u32()
+            link[e] = w
+            diag[a] += w
+            at[a] += 1u32
+        }
+    }
+    System { start, col, link, diag }
+}
+
+/// From the centre of the near cell to that of the far cell, as the near cell sees it.
+@inline fn Mesh.span(m: Mesh, f: u64) -> bw.math.Vec3 {
+    let there = m.centre[m.far[f].to_u64()]
+    if f >= m.join_from { there = m.join.turn(there).add(m.join.shift) }
+    there.sub(m.centre[m.own[f].to_u64()])
+}
+
+/// Sort the faces, measure the cells and number them so that near cells are near in memory.
+fn Mesh.close(move s: Sides, cells: u64) -> Mesh fails { Error } {
+    let count = s.own.len()
+    let tally = Vec.filled(s.names.len()+3, 0u64)
+    for p in s.patch { tally[rank_of(p)+1] += 1 }
+    for k in 1..tally.len() { tally[k] += tally[k-1] }
+    let next = tally.clone()
+    let order = Vec.filled(count, 0u64)
+    for f in 0..count { let r = rank_of(s.patch[f]); order[next[r]] = f; next[r] += 1 }
+    let m = Mesh {
+        volume: Vec.filled(cells, 0.0f64), centre: Vec.filled(cells, bw.math.Vec3.zero())
+        own: Vec.with_capacity(count), far: Vec.with_capacity(count), area: Vec.with_capacity(count), at: Vec.with_capacity(count)
+        inner: tally[2], join_from: tally[1], join: s.join, patches: [], points: []
+        corner_first: [0u32], corner: Vec.with_capacity(s.corner.len()), start: [], face: []
+    }
+    for k in 0..s.names.len() { m.patches.push(Patch { name: s.names[k].clone(), from: tally[k+2], to: tally[k+3] }) }
+    for f in order {
+        let corners = s.corner[s.corner_first[f].to_u64()..s.corner_first[f+1].to_u64()]
+        let (area, at) = polygon(s.points, corners)
+        for c in corners { m.corner.push(c) }
+        m.corner_first.push(m.corner.len().to_u32())
+        m.own.push(s.own[f]); m.far.push(s.far[f]); m.area.push(area); m.at.push(at)
+    }
+    m.points = std.mem.take(mut s.points)
+    // Volume and centre from pyramids over a point inside.
+    let inside = Vec.filled(cells, bw.math.Vec3.zero())
+    let sides = Vec.filled(cells, 0.0f64)
+    for f in 0..count {
+        let i = m.own[f].to_u64()
+        inside[i] = inside[i].add(m.at[f]); sides[i] += 1.0
+        if f < m.inner { let j = m.far[f].to_u64(); inside[j] = inside[j].add(m.seen_at(f)); sides[j] += 1.0 }
+    }
+    for i in 0..cells { if sides[i] < 4.0 { fail .BadGrid }; inside[i] = inside[i].scale(1.0/sides[i]) }
+    for f in 0..count {
+        let i = m.own[f].to_u64()
+        let v = m.area[f].dot(m.at[f].sub(inside[i]))/3.0
+        m.volume[i] += v
+        m.centre[i] = m.centre[i].add(m.at[f].scale(0.75).add(inside[i].scale(0.25)).scale(v))
+        if f >= m.inner { continue }
+        let j = m.far[f].to_u64()
+        let (at, area) = if f >= m.join_from { (m.seen_at(f), m.join.back(m.area[f])) } else { (m.at[f], m.area[f]) }
+        let w = area.dot(inside[j].sub(at))/3.0
+        m.volume[j] += w
+        m.centre[j] = m.centre[j].add(at.scale(0.75).add(inside[j].scale(0.25)).scale(w))
+    }
+    for i in 0..cells {
+        if !(m.volume[i] > 0.0) { fail .BadGrid }
+        m.centre[i] = m.centre[i].scale(1.0/m.volume[i])
+    }
+    m.number()
+    m
+}
+
+/// Number the cells so that near ones are near in memory, then the faces after them.
+fn Mesh.number(mut m: Mesh) {
+    let cells = m.volume.len()
+    let order = nested_order(m.links())
+    let place = Vec.filled(cells, 0u32)
+    for k in 0..cells { place[order[k].to_u64()] = k.to_u32() }
+    m.volume = [m.volume[o.to_u64()] for o in order]
+    m.centre = [m.centre[o.to_u64()] for o in order]
+    for f in 0..m.own.len() { m.own[f] = place[m.own[f].to_u64()]; if f < m.inner { m.far[f] = place[m.far[f].to_u64()] } }
+    m.sort_faces()
+}
+
+priv fn rank_of(patch: u32) -> u64 { if patch == PLAIN { 0 } else if patch == JOINED { 1 } else { patch.to_u64()+2 } }
+
+/// Centre of a face as its far cell sees it.
+@inline fn Mesh.seen_at(m: Mesh, f: u64) -> bw.math.Vec3 { if f >= m.join_from { m.join.back(m.at[f].sub(m.join.shift)) } else { m.at[f] } }
+
+/// Patch of a rim face.
+@inline fn Mesh.patch_of(m: Mesh, f: u64) -> u64 {
+    let k: u64 = 0
+    while f >= m.patches[k].to { k += 1 }
+    k
+}
+
+/// Number plain faces by their near cell, then list the faces of each cell.
+priv fn Mesh.sort_faces(mut m: Mesh) {
+    let n = m.volume.len()
+    let order: Vec<u64> = []
+    let spans = [(0u64, m.join_from), (m.join_from, m.inner)]
+    let bounds: Vec<(u64, u64)> = [spans[0], spans[1]]
+    for p in m.patches { bounds.push((p.from, p.to)) }
+    for (from, to) in bounds {
+        let first = Vec.filled(n+1, 0u64)
+        for f in from..to { first[std.num.min(m.own[f], m.low_far(f)).to_u64()+1] += 1 }
+        for i in 0..n { first[i+1] += first[i] }
+        let part = Vec.filled(to-from, 0u64)
+        for f in from..to {
+            let i = std.num.min(m.own[f], m.low_far(f)).to_u64()
+            part[first[i]] = f
+            first[i] += 1
+        }
+        for f in part { order.push(f) }
+    }
+    m.reorder(0, order)
+}
+
+/// Put the faces from `from` on in a new order, and list the faces of each cell anew.
+priv fn Mesh.reorder(mut m: Mesh, from: u64, some: [u64]) {
+    let n = m.volume.len()
+    let order = [f for f in 0..m.own.len()]
+    for k in 0..some.len() { order[from+k] = some[k] }
+    m.own = [m.own[f] for f in order]
+    m.far = [m.far[f] for f in order]
+    m.area = [m.area[f] for f in order]
+    m.at = [m.at[f] for f in order]
+    let first: Vec<u32> = [0u32]
+    let corner = Vec.with_capacity<u32>(m.corner.len())
+    for f in order {
+        for c in m.corner_first[f].to_u64()..m.corner_first[f+1].to_u64() { corner.push(m.corner[c]) }
+        first.push(corner.len().to_u32())
+    }
+    m.corner_first = first
+    m.corner = corner
+    let start = Vec.filled(n+1, 0u32)
+    for f in 0..m.own.len() { start[m.own[f].to_u64()+1] += 1u32; if f < m.inner { start[m.far[f].to_u64()+1] += 1u32 } }
+    for i in 0..n { start[i+1] += start[i] }
+    let at = start.clone()
+    let face = Vec.filled(start[n].to_u64(), 0u32)
+    for f in 0..m.own.len() {
+        let i = m.own[f].to_u64()
+        face[at[i].to_u64()] = f.to_u32(); at[i] += 1u32
+        if f < m.inner { let j = m.far[f].to_u64(); face[at[j].to_u64()] = f.to_u32(); at[j] += 1u32 }
+    }
+    m.start = start
+    m.face = face
+}
+
+@inline priv fn Mesh.low_far(m: Mesh, f: u64) -> u32 { if f < m.inner { m.far[f] } else { RIM } }
+
+/// Give the faces of a patch whose centres pass a test their own patch, listed right behind it.
+pub fn Mesh.split(mut m: Mesh, patch: str, name: str, pick: bw.math.Vec3 -> bool) fails { Error } {
+    let k: u64 = 0
+    while k < m.patches.len() && m.patches[k].name != patch { k += 1 }
+    if k == m.patches.len() { fail .BadInput }
+    let (from, to) = (m.patches[k].from, m.patches[k].to)
+    let order: Vec<u64> = []
+    for f in from..to { if !pick(m.at[f]) { order.push(f) } }
+    let middle = from+order.len()
+    for f in from..to { if pick(m.at[f]) { order.push(f) } }
+    m.reorder(from, order)
+    m.patches[k].to = middle
+    try { m.patches.insert(k+1, Patch { name: name.clone(), from: middle, to })? } catch { _ => fail .BadInput }
+}
+
+/// How well the grid closes and how skewed it is.
+@derive(Copy, Show)
+pub struct MeshHealth {
+    pub cells: u64
+    pub faces: u64
+    pub volume_m3: f64
+    /// Largest sum of area vectors around a cell, over its face area. Zero for a closed cell.
+    pub open: f64
+    /// Worst angle between a face's normal and the line between its cells.
+    pub worst_deg: f64
+    pub smallest_m3: f64
+}
+
+pub fn Mesh.health(m: Mesh) -> MeshHealth {
+    let (open, volume, least, worst): (f64, f64, f64, f64) = (0.0, 0.0, std.f64.MAX, 1.0)
+    for i in 0..m.volume.len() {
+        let (sum, size) = (bw.math.Vec3.zero(), 0.0f64)
+        for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+            let f = m.face[e].to_u64()
+            let near = m.own[f].to_u64() == i
+            let a = if near { m.area[f] } else if f >= m.join_from { m.join.back(m.area[f]).neg() } else { m.area[f].neg() }
+            sum = sum.add(a)
+            size += a.norm()
+        }
+        open = open.max(sum.norm()/size)
+        volume += m.volume[i]
+        least = least.min(m.volume[i])
+    }
+    for f in 0..m.inner { let d = m.span(f); worst = worst.min(m.area[f].dot(d)/(m.area[f].norm()*d.norm())) }
+    MeshHealth { cells: m.volume.len(), faces: m.own.len(), volume_m3: volume, open, worst_deg: worst.max(-1.0).acos()*180.0/std.f64.PI, smallest_m3: least }
+}

@@ -1,0 +1,114 @@
+/// Walls: how far each cell is from one, and the drag of the air along them.
+namespace bw.fluid
+
+/// Squared distance from p to the triangle a, b, c.
+priv fn to_triangle(p: bw.math.Vec3, a: bw.math.Vec3, b: bw.math.Vec3, c: bw.math.Vec3) -> f64 {
+    let (ab, ac, ap) = (b.sub(a), c.sub(a), p.sub(a))
+    let normal = ab.cross(ac)
+    let size = normal.norm_sq()
+    if size > 0.0 {
+        let v = ap.cross(ac).dot(normal)/size
+        let w = ab.cross(ap).dot(normal)/size
+        if v >= 0.0 && w >= 0.0 && v+w <= 1.0 { let h = ap.dot(normal); return h*h/size }
+    }
+    to_edge(p, a, b).min(to_edge(p, b, c)).min(to_edge(p, c, a))
+}
+
+@inline priv fn to_edge(p: bw.math.Vec3, a: bw.math.Vec3, b: bw.math.Vec3) -> f64 {
+    let (ab, ap) = (b.sub(a), p.sub(a))
+    let size = ab.norm_sq()
+    let t = if size > 0.0 { (ap.dot(ab)/size).max(0.0).min(1.0) } else { 0.0 }
+    ap.sub(ab.scale(t)).norm_sq()
+}
+
+priv fn Mesh.to_face(m: Mesh, p: bw.math.Vec3, f: u64) -> f64 {
+    let (from, to) = (m.corner_first[f].to_u64(), m.corner_first[f+1].to_u64())
+    let best = std.f64.MAX
+    if m.loose {
+        let k = from
+        while k < to {
+            best = best.min(to_triangle(p, m.points[m.corner[k].to_u64()], m.points[m.corner[k+1].to_u64()], m.points[m.corner[k+2].to_u64()]))
+            k += 3
+        }
+        return best
+    }
+    let a = m.points[m.corner[from].to_u64()]
+    for k in from+1..to-1 { best = best.min(to_triangle(p, a, m.points[m.corner[k].to_u64()], m.points[m.corner[k+1].to_u64()])) }
+    best
+}
+
+@inline priv fn Join.see(j: Join, p: bw.math.Vec3, way: u8) -> bw.math.Vec3 {
+    // way 1: a point of the near side as the far side sees it; way 2 the other way about.
+    if way == 1u8 { j.back(p.sub(j.shift)) } else if way == 2u8 { j.turn(p).add(j.shift) } else { p }
+}
+
+/// Distance from each cell's centre to the nearest wall. The nearest wall face passes from cell to
+/// cell, nearest first, so each cell is settled once. Without walls every distance is huge.
+fn wall_distance(m: Mesh, rims: [Rim]) -> Vec<f64> {
+    let n = m.volume.len()
+    let best = Vec.filled(n, 1e60f64)
+    // The wall face a cell measures to, and whether it lies across the join.
+    let from = Vec.filled(n, RIM)
+    let way = Vec.filled(n, 0u8)
+    let line = std.BinaryHeap.new<Reach>()
+    for k in 0..m.patches.len() {
+        if !(rims[k] is .Wall) { continue }
+        for f in m.patches[k].from..m.patches[k].to {
+            let i = m.own[f].to_u64()
+            let d = m.to_face(m.centre[i], f)
+            if d < best[i] { best[i] = d; from[i] = f.to_u32(); line.push(Reach { far: d, cell: i.to_u32() }) }
+        }
+    }
+    while true {
+        let next = match line.pop() { .Some(r) => r, .None => break }
+        let i = next.cell.to_u64()
+        if next.far > best[i] { continue }
+        for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+            let f = m.face[e].to_u64()
+            if f >= m.inner { break }
+            let near = m.own[f].to_u64() == i
+            let j = (if near { m.far[f] } else { m.own[f] }).to_u64()
+            let seen = way[i]
+            if f >= m.join_from {
+                // One crossing is followed. A second returns to the plain side or is left out.
+                let step = if near { 2u8 } else { 1u8 }
+                if seen == 0u8 { seen = step } else if seen != step { seen = 0u8 } else { continue }
+            }
+            let d = m.to_face(m.join.see(m.centre[j], seen), from[i].to_u64())
+            if d < best[j]*(1.0-1e-12) { best[j] = d; from[j] = from[i]; way[j] = seen; line.push(Reach { far: d, cell: j.to_u32() }) }
+        }
+    }
+    [d.sqrt() for d in best]
+}
+
+@derive(Copy)
+priv struct Reach { far: f64, cell: u32 }
+
+/// The heap gives the greatest first, so nearer counts as greater.
+impl std.Eq for Reach { fn eq(a: Reach, b: Reach) -> bool { a.far == b.far && a.cell == b.cell } }
+impl std.Ord for Reach {
+    fn cmp(a: Reach, b: Reach) -> std.Ordering {
+        if a.far < b.far { .Greater } else if a.far > b.far { .Less } else { b.cell.cmp(a.cell) }
+    }
+    fn unordered(v: Reach) -> bool { false }
+}
+
+/// Speed over friction speed at a wall Reynolds number U y/nu, by Spalding's single formula (1961)
+/// with 0.41 and 5.0. It holds from the wall itself up through the log layer.
+fn spalding(re: f64) -> f64 {
+    if re < 1e-6 { return re.max(0.0).sqrt() }
+    let k: f64 = 0.41
+    let damp = (-5.0*k).exp()
+    // The formula curves upward, and this start lies above the root, so Newton only comes down.
+    let u = re.sqrt().min((1.0+re).ln()/k+6.0)
+    for _ in 0..12u64 {
+        let q = k*u
+        let e = q.exp()
+        let y = u+damp*(e-1.0-q-q*q/2.0-q*q*q/6.0)
+        let slope = y+u*(1.0+damp*k*(e-1.0-q-q*q/2.0))
+        let step = (u*y-re)/slope
+        u -= step
+        if step.abs() < 1e-10*u { break }
+    }
+    u
+}

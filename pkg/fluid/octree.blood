@@ -1,0 +1,166 @@
+/// Cubes within cubes: small ones where the surface needs them, and sizes that change by one step at a time.
+namespace bw.fluid
+
+/// A triangle of a surface in metres. Its normal points into the fluid.
+struct Facet { a: bw.math.Vec3, b: bw.math.Vec3, c: bw.math.Vec3, normal: bw.math.Vec3, face: u32 }
+
+/// Where the finest cubes would lie. `count` is in cubes of level 0.
+@derive(Copy)
+struct Lattice { low: bw.math.Vec3, cell: f64, count: [u64; 3], levels: u64 }
+
+/// A cube by level and place at that level, packed so that it can be looked up.
+@inline fn cube_key(level: u64, x: u64, y: u64, z: u64) -> u64 { (level << 57) | (x << 38) | (y << 19) | z }
+@inline fn key_level(k: u64) -> u64 { k >> 57 }
+@inline fn key_at(k: u64, way: u64) -> u64 { (k >> (38-19*way)) & 524287u64 }
+@inline fn key_parent(k: u64) -> u64 { cube_key(key_level(k)-1, key_at(k, 0) >> 1, key_at(k, 1) >> 1, key_at(k, 2) >> 1) }
+@inline fn key_child(k: u64, c: u64) -> u64 { cube_key(key_level(k)+1, 2*key_at(k, 0)+(c & 1), 2*key_at(k, 1)+((c >> 1) & 1), 2*key_at(k, 2)+(c >> 2)) }
+
+/// The cube of the same size next door, or nothing beyond the lattice.
+fn Lattice.beside(l: Lattice, k: u64, way: u64, up: bool) -> Option<u64> {
+    let at = key_at(k, way)
+    if (!up && at == 0) || (up && at+1 == (l.count[way] << key_level(k))) { return .None }
+    let step = 1u64 << (38-19*way)
+    .Some(if up { k+step } else { k-step })
+}
+
+@inline fn Lattice.size(l: Lattice, level: u64) -> f64 { l.cell/(1u64 << level).to_f64() }
+
+fn Lattice.corner(l: Lattice, k: u64) -> bw.math.Vec3 {
+    let h = l.size(key_level(k))
+    l.low.add(bw.math.Vec3 { x: h*key_at(k, 0).to_f64(), y: h*key_at(k, 1).to_f64(), z: h*key_at(k, 2).to_f64() })
+}
+
+/// Whether a triangle meets a cube (Akenine-Moller, 2001): no flat gap between them along any of 13 directions.
+fn Facet.meets(t: Facet, low: bw.math.Vec3, size: f64) -> bool {
+    let half = 0.5*size*(1.0+1e-9)
+    let mid = low.add(bw.math.Vec3 { x: 0.5*size, y: 0.5*size, z: 0.5*size })
+    let (a, b, c) = (t.a.sub(mid), t.b.sub(mid), t.c.sub(mid))
+    if a.x.min(b.x).min(c.x) > half || a.x.max(b.x).max(c.x) < -half { return false }
+    if a.y.min(b.y).min(c.y) > half || a.y.max(b.y).max(c.y) < -half { return false }
+    if a.z.min(b.z).min(c.z) > half || a.z.max(b.z).max(c.z) < -half { return false }
+    let n = t.normal
+    if n.dot(a).abs() > half*(n.x.abs()+n.y.abs()+n.z.abs()) { return false }
+    for e in [b.sub(a), c.sub(b), a.sub(c)] {
+        for d in [bw.math.Vec3 { x: 0.0, y: -e.z, z: e.y }, bw.math.Vec3 { x: e.z, y: 0.0, z: -e.x }, bw.math.Vec3 { x: -e.y, y: e.x, z: 0.0 }] {
+            let (p, q, r) = (d.dot(a), d.dot(b), d.dot(c))
+            if p.min(q).min(r).max(-(p.max(q).max(r))) > half*(d.x.abs()+d.y.abs()+d.z.abs()) { return false }
+        }
+    }
+    true
+}
+
+/// How small the cubes get.
+pub struct Fineness {
+    /// Halvings of the largest cube at every surface.
+    pub surface: u64 = 3
+    /// Halvings at most, where a surface bends or walls stand close.
+    pub most: u64 = 5
+    /// Degrees a surface may turn within one cube before it is halved.
+    pub bend_deg: f64 = 25.0
+    /// Rows of equal cubes between two sizes.
+    pub rows: u64 = 3
+    /// Boxes to fill with cubes halved this often, such as a wake.
+    pub boxes: Vec<(bw.math.Vec3, bw.math.Vec3, u64)> = []
+}
+
+struct Octree { lattice: Lattice, leaves: Vec<u64>, index: std.Map<u64, u32>, touch: Vec<Vec<u32>> }
+
+/// Whether the surface in a cube calls for smaller ones.
+priv fn restless(facets: [Facet], list: [u32], level: u64, f: Fineness, turn: f64) -> bool {
+    if list.is_empty() || level >= f.most { return false }
+    if level < f.surface { return true }
+    let first = facets[list[0].to_u64()].normal
+    for i in list { if facets[i.to_u64()].normal.dot(first) < turn { return true } }
+    false
+}
+
+priv fn boxed(f: Fineness, low: bw.math.Vec3, size: f64, level: u64) -> bool {
+    for (a, b, deep) in f.boxes {
+        if level < deep && low.x < b.x && low.y < b.y && low.z < b.z && low.x+size > a.x && low.y+size > a.y && low.z+size > a.z { return true }
+    }
+    false
+}
+
+struct Crowd { key: u64, list: Vec<u32> }
+
+priv fn sift(l: Lattice, facets: [Facet], key: u64, list: [u32]) -> Vec<u32> {
+    let (low, size) = (l.corner(key), l.size(key_level(key)))
+    let kept: Vec<u32> = []
+    for i in list { if facets[i.to_u64()].meets(low, size) { kept.push(i) } }
+    kept
+}
+
+/// The cubes of level 0, each with the triangles that meet it.
+priv fn ground(l: Lattice, facets: [Facet]) -> Vec<Crowd> {
+    let out: Vec<Crowd> = []
+    let (nx, ny, nz) = (l.count[0], l.count[1], l.count[2])
+    for x in 0..nx { for y in 0..ny { for z in 0..nz { out.push(Crowd { key: cube_key(0, x, y, z), list: [] }) } } }
+    for t in 0..facets.len() {
+        let f: view Facet = facets[t]
+        let (a, b) = (l.cube_of(f.a.min_components(f.b).min_components(f.c)), l.cube_of(f.a.max_components(f.b).max_components(f.c)))
+        for x in a[0]..=b[0] { for y in a[1]..=b[1] { for z in a[2]..=b[2] {
+            if f.meets(l.corner(cube_key(0, x, y, z)), l.cell) { out[z+nz*(y+ny*x)].list.push(t.to_u32()) }
+        } } }
+    }
+    out
+}
+
+priv fn Lattice.cube_of(l: Lattice, p: bw.math.Vec3) -> [u64; 3] {
+    let d = p.sub(l.low).scale(1.0/l.cell)
+    [d.x.max(0.0).min(l.count[0].to_f64()-1.0).to_u64(), d.y.max(0.0).min(l.count[1].to_f64()-1.0).to_u64(), d.z.max(0.0).min(l.count[2].to_f64()-1.0).to_u64()]
+}
+
+fn Octree.grow(move l: Lattice, facets: [Facet], f: Fineness) -> Octree needs { std.tasks.Tasks } {
+    let turn = (f.bend_deg*std.f64.PI/180.0).cos()
+    // Which cubes of each level are halved: first by the surface and the boxes.
+    let halved = [std.Set.new<u64>() for _ in 0..l.levels]
+    let crowds = ground(l, facets)
+    for level in 0..l.levels {
+        let (rows, now) = ([i for i in 0..crowds.len()], std.mem.take(mut crowds))
+        let next = std.tasks.par_map_dynamic(rows, 64, { i =>
+            let c: view Crowd = now[i]
+            let out: Vec<Crowd> = []
+            if restless(facets, c.list, level, f, turn) || boxed(f, l.corner(c.key), l.size(level), level) {
+                for k in 0..8u64 { let key = key_child(c.key, k); out.push(Crowd { key, list: sift(l, facets, key, c.list) }) }
+            }
+            out
+        })
+        for i in 0..next.len() { if !next[i].is_empty() { halved[level].insert(now[i].key) } }
+        for group in move next { for c in move group { crowds.push(c) } }
+    }
+    // Then by their neighbours, finest first: every cube within `rows` of a halved one is at least of its level.
+    for level in 1..l.levels {
+        let deep = l.levels-level
+        let met = std.Set.new<u64>()
+        let parents: Vec<u64> = []
+        halved[deep].for_each({ k => if met.insert(key_parent(k)) { parents.push(key_parent(k)) } })
+        let reach = (f.rows+1)/2
+        for p in parents {
+            let at = [key_at(p, 0), key_at(p, 1), key_at(p, 2)]
+            let (low, high) = ([0u64, 0, 0], [0u64, 0, 0])
+            for w in 0..3u64 { low[w] = at[w].saturating_sub(reach); high[w] = std.num.min(at[w]+reach, (l.count[w] << (deep-1))-1) }
+            for x in low[0]..=high[0] { for y in low[1]..=high[1] { for z in low[2]..=high[2] { halved[deep-1].insert(cube_key(deep-1, x, y, z)) } } }
+        }
+    }
+    // Walk down again and keep what is not halved, with its triangles.
+    let level_now = ground(l, facets)
+    let leaves: Vec<u64> = []
+    let touch: Vec<Vec<u32>> = []
+    for level in 0..=l.levels {
+        let (rows, now) = ([i for i in 0..level_now.len()], std.mem.take(mut level_now))
+        if level == l.levels { for c in move now { leaves.push(c.key); touch.push(c.list) }; break }
+        let next = std.tasks.par_map_dynamic(rows, 64, { i =>
+            let c: view Crowd = now[i]
+            let out: Vec<Crowd> = []
+            if halved[level].contains(c.key) { for k in 0..8u64 { let key = key_child(c.key, k); out.push(Crowd { key, list: sift(l, facets, key, c.list) }) } }
+            out
+        })
+        let split = [!g.is_empty() for g in next]
+        let i: u64 = 0
+        for c in move now { if !split[i] { leaves.push(c.key); touch.push(c.list) }; i += 1 }
+        for group in move next { for c in move group { level_now.push(c) } }
+    }
+    let index = std.Map.with_capacity<u64, u32>(2*leaves.len())
+    for i in 0..leaves.len() { index.insert(leaves[i], i.to_u32()) }
+    Octree { lattice: l, leaves, index, touch }
+}

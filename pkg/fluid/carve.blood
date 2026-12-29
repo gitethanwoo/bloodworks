@@ -1,0 +1,398 @@
+/// A flow grid round or inside any solids: cubes, cut exactly along the surface. A thin wall through a
+/// cube leaves two cells, one on each side of it. Slivers join a neighbour.
+namespace bw.fluid
+
+/// Room to fill with cells, in metres. Its six sides are the patches x0, x1, y0, y1, z0 and z1. Every named
+/// face of a solid becomes a patch of that name.
+pub struct Room {
+    pub low: bw.math.Vec3
+    pub high: bw.math.Vec3
+    /// Size of the largest cubes.
+    pub cell: f64
+    pub fineness: Fineness = Fineness {}
+    /// The solids are the space of the fluid itself, not things standing in it.
+    pub inside: bool = false
+}
+
+/// A square between two leaves, or between a leaf and the rim. `own` lies below it, or inside the rim.
+@derive(Copy)
+priv struct Gate { own: u32, far: u32, small: u32, way: u8, back: bool }
+
+/// A piece of wall in a leaf: triangles of one face that look much the same way.
+priv struct Piece { cell: u32, face: u32, area: bw.math.Vec3, at: bw.math.Vec3, size: f64, corners: Vec<bw.math.Vec3> }
+
+/// The separate bits of fluid in one leaf.
+priv struct Bits { volume: Vec<f64>, moment: Vec<bw.math.Vec3>, pieces: Vec<Piece>, windows: Vec<Vec<u32>>, odd: bool }
+
+priv const MM: f64 = 0.001
+
+fn metres(v: bw.solid.V3) -> bw.math.Vec3 { bw.math.Vec3 { x: MM*v.x, y: MM*v.y, z: MM*v.z } }
+
+/// Triangles of all solids, with one number for each face name.
+priv fn gather_skin(solids: [bw.solid.Solid], inside: bool) -> (Vec<Facet>, Vec<str>) {
+    let facets: Vec<Facet> = []
+    let names: Vec<str> = []
+    for s in solids {
+        let number: Vec<u32> = []
+        for f in s.faces {
+            let k: u64 = 0
+            while k < names.len() && names[k] != f.name { k += 1 }
+            if k == names.len() { names.push(f.name.clone()) }
+            number.push(k.to_u32())
+        }
+        for t in 0..s.tris.len() {
+            let r = s.tris[t]
+            let (a, b, c) = (metres(s.verts[r.a]), metres(s.verts[r.b]), metres(s.verts[r.c]))
+            let n = b.sub(a).cross(c.sub(a))
+            let size = n.norm()
+            if size == 0.0 { continue }
+            facets.push(Facet { a, b, c, normal: n.scale((if inside { -1.0f64 } else { 1.0 })/size), face: number[s.face[t]] })
+        }
+    }
+    (facets, names)
+}
+
+pub fn Room.fill(r: Room, solids: [bw.solid.Solid]) -> Mesh needs { std.tasks.Tasks } fails { Error } {
+    let size = r.high.sub(r.low)
+    if !(r.cell > 0.0) || !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0) || r.fineness.most > 12 { fail .BadInput }
+    let (nx, ny, nz) = ((size.x/r.cell).round().max(1.0), (size.y/r.cell).round().max(1.0), (size.z/r.cell).round().max(1.0))
+    if nx*ny*nz > 4e6 || nx.max(ny).max(nz)*(1u64 << r.fineness.most).to_f64() > 500000.0 { fail .BadInput }
+    let (facets, names) = gather_skin(solids, r.inside)
+    let deep = r.fineness.most
+    for (_, _, level) in r.fineness.boxes { deep = std.num.max(deep, level) }
+    // Moved by a hair, so that no plane of the grid lies exactly in a face of a part.
+    let hair = r.cell/(1u64 << deep).to_f64()*1e-5
+    let l = Lattice { low: r.low.add(bw.math.Vec3 { x: 0.7312*hair, y: 0.9173*hair, z: 0.8391*hair }), cell: r.cell, count: [nx.to_u64(), ny.to_u64(), nz.to_u64()], levels: deep }
+    let skin = Skin.of(facets, r.inside)
+    let tree = Octree.grow(l, skin.facets, r.fineness)
+    carve(tree, skin, names)?
+}
+
+priv fn gates_of(t: Octree) -> Vec<Gate> {
+    let out: Vec<Gate> = []
+    for i in 0..t.leaves.len() {
+        let k = t.leaves[i]
+        let me = i.to_u32()
+        for way in 0..3u64 { for up in [false, true] {
+            match t.lattice.beside(k, way, up) {
+                .None => out.push(Gate { own: me, far: RIM, small: me, way: way.to_u8(), back: !up })
+                .Some(next) => {
+                    match t.index.get_view(next) {
+                        .Some(j) => { if up { out.push(Gate { own: me, far: j.to_owned(), small: me, way: way.to_u8(), back: false }) } }
+                        .None => {
+                            if key_level(k) == 0 { continue }
+                            // A larger cube, or smaller ones that will list this square themselves.
+                            match t.index.get_view(key_parent(next)) {
+                                .Some(j) => out.push(if up { Gate { own: me, far: j.to_owned(), small: me, way: way.to_u8(), back: false } } else { Gate { own: j.to_owned(), far: me, small: me, way: way.to_u8(), back: true } })
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+        } }
+    }
+    out
+}
+
+/// The square of a gate. `back` means it is the low side of the small cube.
+priv fn Octree.square(t: Octree, g: Gate) -> Square {
+    let k = t.leaves[g.small.to_u64()]
+    let size = t.lattice.size(key_level(k))
+    let corner = t.lattice.corner(k)
+    if !g.back { corner = corner.add(axis(g.way.to_u64(), size)) }
+    Square { corner, size, way: g.way.to_u64() }
+}
+
+/// Tell the bits of fluid in a leaf apart and measure them. `around` lists its gates.
+priv fn divide_leaf(t: Octree, skin: Skin, gates: [Gate], opens: [Opening], around: [u32], leaf: u64) -> Bits {
+    let k = t.leaves[leaf]
+    let (low, h) = (t.lattice.corner(k), t.lattice.size(key_level(k)))
+    let mid = low.add(bw.math.Vec3 { x: 0.5*h, y: 0.5*h, z: 0.5*h })
+    let out = Bits { volume: [], moment: [], pieces: [], windows: [], odd: false }
+    // Everything that bounds fluid here: windows of the gates, then triangles.
+    let first: Vec<u64> = []
+    let things: u64 = 0
+    for g in around { first.push(things); things += opens[g.to_u64()].windows.len() }
+    let windows = things
+    let polygons: Vec<(Vec<bw.math.Vec3>, u32)> = []
+    for i in t.touch[leaf] {
+        let p = skin.facets[i.to_u64()].within(low, h)
+        if p.len() >= 3 { polygons.push((p, i)); things += 1 }
+    }
+    if things == 0 { return out }
+    let link = [i.to_u32() for i in 0..things]
+    let spots: Vec<(bw.math.Vec3, u32)> = []
+    for a in 0..around.len() { for s in opens[around[a].to_u64()].stretches {
+        let me = (first[a]+s.part.to_u64()).to_u32()
+        spots.push((s.from, me)); spots.push((s.to, me))
+    } }
+    for p in 0..polygons.len() { for v in polygons[p].0 { spots.push((v, (windows+p).to_u32())) } }
+    let near = 1e-7*h
+    if spots.len() > 64 { spots.sort_by { a, b => if a.0.x < b.0.x { .Less } else if a.0.x > b.0.x { .Greater } else { .Equal } } }
+    let sorted = spots.len() > 64
+    for i in 0..spots.len() { for j in i+1..spots.len() {
+        if sorted && spots[j].0.x-spots[i].0.x > near { break }
+        if spots[i].1 != spots[j].1 && close_by(spots[i].0, spots[j].0, near) { unite(mut link, spots[i].1.to_u64(), spots[j].1.to_u64()) }
+    } }
+    let names: Vec<u64> = []
+    let bit = Vec.filled(things, 0u32)
+    for i in 0..things {
+        let r = root(link, i)
+        let n: u64 = 0
+        while n < names.len() && names[n] != r { n += 1 }
+        if n == names.len() { names.push(r); out.volume.push(0.0); out.moment.push(bw.math.Vec3.zero()) }
+        bit[i] = n.to_u32()
+    }
+    let shut = [bw.math.Vec3.zero() for _ in names]
+    let rim = Vec.filled(names.len(), 0.0f64)
+    for a in 0..around.len() {
+        let g = gates[around[a].to_u64()]
+        let o: view Opening = opens[around[a].to_u64()]
+        // Out of the leaf: along the axis for its high side.
+        let high = if g.far == RIM { !g.back } else { g.own.to_u64() == leaf }
+        for w in 0..o.windows.len() {
+            let b = bit[first[a]+w].to_u64()
+            let area = axis(g.way.to_u64(), if high { o.windows[w].area } else { -o.windows[w].area })
+            let at = o.windows[w].at.sub(mid)
+            let v = area.dot(at)/3.0
+            out.volume[b] += v
+            out.moment[b] = out.moment[b].add(at.scale(0.75*v))
+            shut[b] = shut[b].add(area)
+            rim[b] += o.windows[w].area
+        }
+    }
+    for p in 0..polygons.len() {
+        let (corners, i) = polygons[p].clone()
+        let f: view Facet = skin.facets[i.to_u64()]
+        let b = bit[windows+p]
+        for c in 1..corners.len()-1 {
+            // The wall's area points out of the fluid.
+            let two = corners[c].sub(corners[0]).cross(corners[c+1].sub(corners[0]))
+            let size = 0.5*two.norm()
+            let area = f.normal.scale(-size)
+            let at = corners[0].add(corners[c]).add(corners[c+1]).scale(1.0/3.0).sub(mid)
+            let v = area.dot(at)/3.0
+            out.volume[b.to_u64()] += v
+            out.moment[b.to_u64()] = out.moment[b.to_u64()].add(at.scale(0.75*v))
+            shut[b.to_u64()] = shut[b.to_u64()].add(area)
+            let n: u64 = 0
+            while n < out.pieces.len() {
+                let q: view Piece = out.pieces[n]
+                if q.cell == b && q.face == f.face && q.area.dot(area) > 0.8*q.area.norm()*size { break }
+                n += 1
+            }
+            if n == out.pieces.len() { out.pieces.push(Piece { cell: b, face: f.face, area: bw.math.Vec3.zero(), at: bw.math.Vec3.zero(), size: 0.0, corners: [] }) }
+            out.pieces[n].area = out.pieces[n].area.add(area)
+            out.pieces[n].at = out.pieces[n].at.add(at.add(mid).scale(size))
+            out.pieces[n].size += size
+            for q in [corners[0], corners[c], corners[c+1]] { out.pieces[n].corners.push(q) }
+        }
+    }
+    // A body that floats in the leaf, or a hollow, bounds no window. Its hole belongs to the largest bit.
+    let most: u64 = 0
+    for b in 0..names.len() { if out.volume[b] > out.volume[most] { most = b } }
+    for b in 0..names.len() {
+        if b == most || rim[b] > 0.0 { continue }
+        out.volume[most] += out.volume[b]
+        out.moment[most] = out.moment[most].add(out.moment[b])
+        out.volume[b] = 0.0
+        out.moment[b] = bw.math.Vec3.zero()
+        for q in 0..out.pieces.len() { if out.pieces[q].cell.to_u64() == b { out.pieces[q].cell = most.to_u32() } }
+    }
+    for b in 0..names.len() {
+        if shut[b].norm() > 1e-6*h*h { out.odd = true }
+        out.moment[b] = out.moment[b].add(mid.scale(out.volume[b]))
+    }
+    for a in 0..around.len() { out.windows.push([bit[first[a]+w] for w in 0..opens[around[a].to_u64()].windows.len()]) }
+    out
+}
+
+/// Cells smaller than this share of their cube join a neighbour.
+priv const SLIVER: f64 = 0.2
+
+priv fn carve(t: Octree, skin: Skin, names: [str]) -> Mesh needs { std.tasks.Tasks } fails { Error } {
+    let n = t.leaves.len()
+    let leaves = [i for i in 0..n]
+    let wet = std.tasks.par_map_dynamic(leaves, CHUNK, { i =>
+        let h = 0.5*t.lattice.size(key_level(t.leaves[i]))
+        t.touch[i].is_empty() && skin.wet(t.lattice.corner(t.leaves[i]).add(bw.math.Vec3 { x: h, y: h, z: h }))
+    })
+    let gates = gates_of(t)
+    let opens = std.tasks.par_map_dynamic(gates, 1024, { g =>
+        let s = t.square(g)
+        let small = g.small.to_u64()
+        let empty = Opening { windows: [], stretches: [], odd: false }
+        if t.touch[small].is_empty() {
+            if !wet[small] { return empty }
+            let other = if g.far == RIM { small } else if g.own == g.small { g.far.to_u64() } else { g.own.to_u64() }
+            // Between whole cubes nothing needs its edges told.
+            if t.touch[other].is_empty() { return Opening { windows: [Window { area: s.size*s.size, at: s.point(0.5*s.size, 0.5*s.size) }], stretches: [], odd: false } }
+            return s.open(skin.facets, [], { _ => true })
+        }
+        s.open(skin.facets, t.touch[small], { p => skin.wet(p) })
+    })
+    // Gates of each leaf.
+    let start = Vec.filled(n+1, 0u32)
+    for g in gates { start[g.own.to_u64()+1] += 1u32; if g.far != RIM { start[g.far.to_u64()+1] += 1u32 } }
+    for i in 0..n { start[i+1] += start[i] }
+    let put = start.clone()
+    let around = Vec.filled(start[n].to_u64(), 0u32)
+    for k in 0..gates.len() {
+        for i in [gates[k].own, gates[k].far] { if i != RIM { around[put[i.to_u64()].to_u64()] = k.to_u32(); put[i.to_u64()] += 1u32 } }
+    }
+    let bits = std.tasks.par_map_dynamic(leaves, 256, { i =>
+        let mine = around[start[i].to_u64()..start[i+1].to_u64()]
+        if !t.touch[i].is_empty() { return divide_leaf(t, skin, gates, opens, mine, i) }
+        if !wet[i] { return Bits { volume: [], moment: [], pieces: [], windows: [], odd: false } }
+        let h = t.lattice.size(key_level(t.leaves[i]))
+        let v = h*h*h
+        let mid = t.lattice.corner(t.leaves[i]).add(bw.math.Vec3 { x: 0.5*h, y: 0.5*h, z: 0.5*h })
+        Bits { volume: [v], moment: [mid.scale(v)], pieces: [], windows: [], odd: false }
+    })
+    for o in opens { if o.odd { fail .BadGrid } }
+    let first: Vec<u32> = [0u32]
+    let full: Vec<f64> = []
+    for i in 0..n {
+        if bits[i].odd { fail .BadGrid }
+        let h = t.lattice.size(key_level(t.leaves[i]))
+        for _ in bits[i].volume { full.push(h*h*h) }
+        first.push(full.len().to_u32())
+    }
+    // Which bit each side of each window is.
+    let sides: Vec<(u32, u32, u32, u32)> = []
+    let seen = Vec.filled(n, 0u32)
+    for k in 0..gates.len() {
+        let g = gates[k]
+        let find = [g.own, g.far]
+        let slot = [0u64, 0]
+        for s in 0..2u64 { if find[s] != RIM { slot[s] = seen[find[s].to_u64()].to_u64(); seen[find[s].to_u64()] += 1u32 } }
+        for w in 0..opens[k].windows.len() {
+            if !(opens[k].windows[w].area > 0.0) { continue }
+            let cell = [RIM, RIM]
+            for s in 0..2u64 {
+                if find[s] == RIM { continue }
+                let i = find[s].to_u64()
+                cell[s] = first[i]+(if bits[i].windows.is_empty() { 0u32 } else { bits[i].windows[slot[s]][w] })
+            }
+            sides.push((cell[0], cell[1], k.to_u32(), w.to_u32()))
+        }
+    }
+    let volume: Vec<f64> = []
+    let moment: Vec<bw.math.Vec3> = []
+    for b in bits { for v in b.volume { volume.push(v) }; for m in b.moment { moment.push(m) } }
+    let into = merge_slivers(volume, full, [(s.0, s.1, opens[s.2.to_u64()].windows[s.3.to_u64()].area) for s in sides])
+    let m = finish(t, names, gates, opens, bits, first, sides, volume, moment, into)?
+    m
+}
+
+/// Join every sliver to the neighbour it shares most area with. Returns the cell each bit ends up in, by the bit that names it.
+priv fn merge_slivers(volume: [f64], full: [f64], sides: [(u32, u32, f64)]) -> Vec<u32> {
+    let n = volume.len()
+    let link = [i.to_u32() for i in 0..n]
+    let held = volume.to_vec()
+    for _ in 0..6u64 {
+        let best = Vec.filled(n, (0.0f64, RIM))
+        for (a, b, area) in sides {
+            if b == RIM { continue }
+            let (p, q) = (root(link, a.to_u64()), root(link, b.to_u64()))
+            if p == q { continue }
+            if held[p] < SLIVER*full[p] && area > best[p].0 { best[p] = (area, q.to_u32()) }
+            if held[q] < SLIVER*full[q] && area > best[q].0 { best[q] = (area, p.to_u32()) }
+        }
+        let any = false
+        for i in 0..n {
+            if best[i].1 == RIM || root(link, i) != i { continue }
+            let j = root(link, best[i].1.to_u64())
+            if i == j || held[i] >= SLIVER*full[i] { continue }
+            // Keep the larger cell's name, and with it the size it is judged by.
+            let (keep, drop) = if held[j] >= held[i] { (j, i) } else { (i, j) }
+            link[drop] = keep.to_u32()
+            held[keep] += held[drop]
+            any = true
+        }
+        if !any { break }
+    }
+    [root(link, i).to_u32() for i in 0..n]
+}
+
+priv fn finish(t: Octree, names: [str], gates: [Gate], opens: [Opening], bits: [Bits], first: [u32], sides: [(u32, u32, u32, u32)],
+               volume: [f64], moment: [bw.math.Vec3], into: [u32]) -> Mesh fails { Error } {
+    // Only the largest joined-up space is kept: pockets shut off from it hold still.
+    let n = volume.len()
+    let link = [i.to_u32() for i in 0..n]
+    for i in 0..n { unite(mut link, i, into[i].to_u64()) }
+    for s in sides { if s.1 != RIM { unite(mut link, s.0.to_u64(), s.1.to_u64()) } }
+    let space = Vec.filled(n, 0.0f64)
+    for i in 0..n { space[root(link, i)] += volume[i] }
+    let most: u64 = 0
+    for i in 0..n { if space[i] > space[most] { most = i } }
+    if n == 0 || !(space[most] > 0.0) { fail .BadGrid }
+    let number = Vec.filled(n, RIM)
+    let m = Mesh { volume: [], centre: [], own: [], far: [], area: [], at: [], inner: 0, join_from: 0, join: Join {}, patches: [], loose: true, points: [], corner_first: [0u32], corner: [], start: [], face: [] }
+    for i in 0..n {
+        if into[i].to_u64() != i || root(link, i) != most { continue }
+        number[i] = m.volume.len().to_u32()
+        m.volume.push(0.0); m.centre.push(bw.math.Vec3.zero())
+    }
+    for i in 0..n {
+        let c = number[into[i].to_u64()]
+        if c == RIM { continue }
+        m.volume[c.to_u64()] += volume[i]
+        m.centre[c.to_u64()] = m.centre[c.to_u64()].add(moment[i])
+    }
+    for i in 0..m.volume.len() { if !(m.volume[i] > 0.0) { fail .BadGrid }; m.centre[i] = m.centre[i].scale(1.0/m.volume[i]) }
+    for s in sides {
+        if s.1 == RIM { continue }
+        let (a, b) = (number[into[s.0.to_u64()].to_u64()], number[into[s.1.to_u64()].to_u64()])
+        if a == b || a == RIM { continue }
+        let w = opens[s.2.to_u64()].windows[s.3.to_u64()]
+        m.own.push(a); m.far.push(b); m.area.push(axis(gates[s.2.to_u64()].way.to_u64(), w.area)); m.at.push(w.at); m.corner_first.push(0u32)
+    }
+    m.inner = m.own.len()
+    m.join_from = m.inner
+    let labels = ["x0", "x1", "y0", "y1", "z0", "z1"]
+    for p in 0..6u64 {
+        let from = m.own.len()
+        for s in sides {
+            if s.1 != RIM { continue }
+            let g = gates[s.2.to_u64()]
+            let a = number[into[s.0.to_u64()].to_u64()]
+            if a == RIM || 2*g.way.to_u64()+(if g.back { 0 } else { 1 }) != p { continue }
+            let o: view Opening = opens[s.2.to_u64()]
+            let w = o.windows[s.3.to_u64()]
+            m.own.push(a); m.far.push(RIM); m.at.push(w.at)
+            m.area.push(axis(g.way.to_u64(), if g.back { -w.area } else { w.area }))
+            let edges: Vec<(bw.math.Vec3, bw.math.Vec3)> = [(e.from, e.to) for e in o.stretches if e.part == s.3]
+            if edges.is_empty() {
+                let q = t.square(g)
+                let c = [q.point(0.0, 0.0), q.point(q.size, 0.0), q.point(q.size, q.size), q.point(0.0, q.size)]
+                for k in 0..4u64 { edges.push((c[k], c[(k+1)%4])) }
+            }
+            for (a, b) in edges { m.triangle(w.at, if g.back { b } else { a }, if g.back { a } else { b }) }
+            m.corner_first.push(m.corner.len().to_u32())
+        }
+        m.patches.push(Patch { name: labels[p].clone(), from, to: m.own.len() })
+    }
+    let by_face = [std.Vec.new<(u32, u32)>() for _ in names]
+    for i in 0..bits.len() { for k in 0..bits[i].pieces.len() { by_face[bits[i].pieces[k].face.to_u64()].push((i.to_u32(), k.to_u32())) } }
+    for p in 0..names.len() {
+        let from = m.own.len()
+        for (i, k) in by_face[p] {
+            let q: view Piece = bits[i.to_u64()].pieces[k.to_u64()]
+            let a = number[into[(first[i.to_u64()]+q.cell).to_u64()].to_u64()]
+            if a == RIM || !(q.size > 0.0) { continue }
+            m.own.push(a); m.far.push(RIM); m.area.push(q.area); m.at.push(q.at.scale(1.0/q.size))
+            let c: u64 = 0
+            while c < q.corners.len() { m.triangle(q.corners[c], q.corners[c+2], q.corners[c+1]); c += 3 }
+            m.corner_first.push(m.corner.len().to_u32())
+        }
+        m.patches.push(Patch { name: names[p].clone(), from, to: m.own.len() })
+    }
+    m.number()
+    m
+}
+
+priv fn Mesh.triangle(mut m: Mesh, a: bw.math.Vec3, b: bw.math.Vec3, c: bw.math.Vec3) {
+    for v in [a, b, c] { m.corner.push(m.points.len().to_u32()); m.points.push(v) }
+}

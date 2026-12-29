@@ -1,0 +1,362 @@
+/// Multigrid for the pressure equation. Cells are joined in pairs along their strongest links,
+/// three times per level, so thin wall cells merge across the layer first. Each coarse level is
+/// solved by two steps of conjugate gradients, which keeps the step count nearly the same on any grid.
+namespace bw.fluid
+
+struct Level {
+    a: System
+    /// Coarse cell of each cell here. Empty on the last level.
+    group: Vec<u32>
+    /// Cells of each coarse cell.
+    first: Vec<u32>
+    member: Vec<u32>
+    /// Links here that add up to each coarse link.
+    link_first: Vec<u32>
+    link_member: Vec<u32>
+    x: Vec<f64>
+    b: Vec<f64>
+    old: Vec<f64>
+    rest: Vec<f64>
+    step: Vec<f64>
+    image: Vec<f64>
+}
+
+struct Multigrid {
+    levels: Vec<Level>
+    /// Cholesky factor of the last level.
+    factor: Vec<f64>
+}
+
+priv const NONE: u32 = 4294967295u32
+priv const LAST_LEVEL: u64 = 100
+
+/// Join each cell with its strongest free neighbour, unless that link is weaker than `least` of its strongest. Returns the pair of each cell and the pair count.
+priv fn paired(a: System, least: f64 = 0.25) -> (Vec<u32>, u64) {
+    let n = a.size()
+    let pair = Vec.filled(n, NONE)
+    let count: u32 = 0
+    for i in 0..n {
+        if pair[i] != NONE { continue }
+        let best = i
+        let most: f64 = 0.0
+        let (strong, there): (f64, u64) = (0.0, i)
+        for e in a.start[i].to_u64()..a.start[i+1].to_u64() {
+            let j = a.col[e].to_u64()
+            if a.link[e] > strong { strong = a.link[e]; there = j }
+            if pair[j] == NONE && j != i && a.link[e] > most { most = a.link[e]; best = j }
+        }
+        // A cell left alone by its strong neighbours joins the pair of the strongest, so no level stalls.
+        if most <= least*strong && there != i && pair[there] != NONE { pair[i] = pair[there]; continue }
+        pair[i] = count
+        if best != i { pair[best] = count }
+        count += 1u32
+    }
+    (pair, count.to_u64())
+}
+
+/// Cells of each group, in order.
+priv fn members(group: [u32], count: u64) -> (Vec<u32>, Vec<u32>) {
+    let first = Vec.filled(count+1, 0u32)
+    for g in group { first[g.to_u64()+1] += 1u32 }
+    for g in 0..count { first[g+1] += first[g] }
+    let at = first.clone()
+    let member = Vec.filled(group.len(), 0u32)
+    for i in 0..group.len() {
+        let g = group[i].to_u64()
+        member[at[g].to_u64()] = i.to_u32()
+        at[g] += 1u32
+    }
+    (first, member)
+}
+
+/// The system of the groups: links between groups add up and links inside a group drop out.
+/// Also returns, for each link here, the coarse link it joins.
+priv fn grouped(a: System, group: [u32], count: u64) -> (System, Vec<u32>) {
+    let (first, member) = members(group, count)
+    let start = Vec.with_capacity<u32>(count+1)
+    start.push(0u32)
+    let col: Vec<u32> = []
+    let link: Vec<f64> = []
+    let diag = Vec.filled(count, 0.0f64)
+    let into = Vec.filled(a.link.len(), NONE)
+    let seen = Vec.filled(count, NONE)
+    for g in 0..count {
+        let from = col.len()
+        for m in first[g].to_u64()..first[g+1].to_u64() {
+            let i = member[m].to_u64()
+            diag[g] += a.diag[i]
+            for e in a.start[i].to_u64()..a.start[i+1].to_u64() {
+                let h = group[a.col[e].to_u64()].to_u64()
+                if h == g { diag[g] -= a.link[e]; continue }
+                if seen[h] == NONE || seen[h].to_u64() < from {
+                    seen[h] = col.len().to_u32()
+                    col.push(h.to_u32())
+                    link.push(0.0)
+                }
+                link[seen[h].to_u64()] += a.link[e]
+                into[e] = seen[h]
+            }
+        }
+        start.push(col.len().to_u32())
+    }
+    (System { start, col, link, diag }, into)
+}
+
+/// An order of the cells that keeps strongly linked ones together: pairs, pairs of pairs and so on.
+/// Pieces of the grid then cut few strong links, and neighbours are near in memory.
+fn nested_order(a: System) -> Vec<u32> {
+    let ladder: Vec<(Vec<u32>, u64)> = []
+    let here = a.clone()
+    while here.size() > 1 {
+        let (pair, count) = paired(here, 0.0)
+        // What no longer joins is in separate parts.
+        if count*20 > here.size()*19 { break }
+        let (next, _) = grouped(here, pair, count)
+        ladder.push((pair, count))
+        here = next
+    }
+    let order = [i.to_u32() for i in 0..here.size()]
+    for k in 0..ladder.len() {
+        let (pair, count) = ladder[ladder.len()-1-k]
+        let (first, member) = members(pair, count)
+        let finer = Vec.with_capacity<u32>(pair.len())
+        for g in order { for j in first[g.to_u64()].to_u64()..first[g.to_u64()+1].to_u64() { finer.push(member[j]) } }
+        order = finer
+    }
+    order
+}
+
+/// The same system with row k taken from row order[k].
+fn System.ordered(a: System, order: [u32]) -> System {
+    let place = Vec.filled(order.len(), 0u32)
+    for k in 0..order.len() { place[order[k].to_u64()] = k.to_u32() }
+    let start: Vec<u32> = [0u32]
+    let col: Vec<u32> = []
+    let link: Vec<f64> = []
+    let diag: Vec<f64> = []
+    for o in order {
+        let i = o.to_u64()
+        for e in a.start[i].to_u64()..a.start[i+1].to_u64() { col.push(place[a.col[e].to_u64()]); link.push(a.link[e]) }
+        diag.push(a.diag[i])
+        start.push(col.len().to_u32())
+    }
+    System { start, col, link, diag }
+}
+
+fn Multigrid.build(move a: System, least: f64 = 0.25) -> Multigrid {
+    let levels: Vec<Level> = []
+    let here = a
+    while true {
+        let n = here.size()
+        let group: Vec<u32> = [i.to_u32() for i in 0..n]
+        let count = n
+        if n > LAST_LEVEL {
+            let (pair, pairs) = paired(here, least)
+            group = pair
+            count = pairs
+            for _ in 0..2u64 {
+                if count <= LAST_LEVEL/4 { break }
+                let (mid, _) = grouped(here, group, count)
+                let (next, fewer) = paired(mid, least)
+                for i in 0..n { group[i] = next[group[i].to_u64()] }
+                count = fewer
+            }
+        }
+        // Cells that no longer join end the ladder.
+        let last = n <= LAST_LEVEL || count*10 > n*9
+        let level = Level {
+            a: here.clone(), group: [], first: [], member: [], link_first: [], link_member: []
+            x: Vec.filled(n, 0.0f64), b: Vec.filled(n, 0.0f64), old: Vec.filled(n, 0.0f64), rest: Vec.filled(n, 0.0f64)
+            step: Vec.filled(n, 0.0f64), image: Vec.filled(n, 0.0f64)
+        }
+        if last { levels.push(level); break }
+        let (coarse, into) = grouped(here, group, count)
+        let (first, member) = members(group, count)
+        level.group = group
+        level.first = first
+        level.member = member
+        let kept = coarse.link.len()
+        let link_first = Vec.filled(kept+1, 0u32)
+        for t in into { if t != NONE { link_first[t.to_u64()+1] += 1u32 } }
+        for k in 0..kept { link_first[k+1] += link_first[k] }
+        let at = link_first.clone()
+        let link_member = Vec.filled(link_first[kept].to_u64(), 0u32)
+        for e in 0..into.len() {
+            if into[e] == NONE { continue }
+            let t = into[e].to_u64()
+            link_member[at[t].to_u64()] = e.to_u32()
+            at[t] += 1u32
+        }
+        level.link_first = link_first
+        level.link_member = link_member
+        levels.push(level)
+        here = coarse
+    }
+    Multigrid { factor: factored(levels[levels.len()-1].a), levels }
+}
+
+/// Dense Cholesky factor. A whisper on the diagonal settles systems that fix x only up to a constant.
+priv fn factored(a: System) -> Vec<f64> {
+    let n = a.size()
+    let l = Vec.filled(n*n, 0.0f64)
+    for i in 0..n {
+        l[i*n+i] = a.diag[i]*(1.0+1e-10)
+        for e in a.start[i].to_u64()..a.start[i+1].to_u64() {
+            let j = a.col[e].to_u64()
+            if j < i { l[i*n+j] -= a.link[e] }
+        }
+    }
+    for i in 0..n {
+        for j in 0..=i {
+            let s = l[i*n+j]
+            for k in 0..j { s -= l[i*n+k]*l[j*n+k] }
+            l[i*n+j] = if i == j { s.max(1e-14*a.diag[i]).sqrt() } else { s/l[j*n+j] }
+        }
+    }
+    l
+}
+
+priv fn back_solve(l: [f64], b: [f64], mut x: [f64]) {
+    let n = b.len()
+    for i in 0..n {
+        let s = b[i]
+        for k in 0..i { s -= l[i*n+k]*x[k] }
+        x[i] = s/l[i*n+i]
+    }
+    for r in 0..n {
+        let i = n-1-r
+        let s = x[i]
+        for k in i+1..n { s -= l[k*n+i]*x[k] }
+        x[i] = s/l[i*n+i]
+    }
+}
+
+/// Take new values on the same links. The groups stay.
+fn Multigrid.refresh(mut m: Multigrid, link: [f64], diag: [f64]) needs { std.tasks.Tasks } {
+    copy(link, mut m.levels[0].a.link)
+    copy(diag, mut m.levels[0].a.diag)
+    for k in 1..m.levels.len() {
+        let links = std.mem.take(mut m.levels[k].a.link)
+        let diags = std.mem.take(mut m.levels[k].a.diag)
+        let p = piece(links.len())
+        std.tasks.par_for_chunks_mut(mut links, p, { c, mut part =>
+            let f: view Level = m.levels[k-1]
+            for i in 0..part.len() {
+                let s: f64 = 0.0
+                for e in f.link_first[c*p+i].to_u64()..f.link_first[c*p+i+1].to_u64() { s += f.a.link[f.link_member[e].to_u64()] }
+                part[i] = s
+            }
+        })
+        let q = piece(diags.len())
+        std.tasks.par_for_chunks_mut(mut diags, q, { c, mut part =>
+            let f: view Level = m.levels[k-1]
+            for i in 0..part.len() {
+                let s: f64 = 0.0
+                let g = c*q+i
+                for j in f.first[g].to_u64()..f.first[g+1].to_u64() {
+                    let r = f.member[j].to_u64()
+                    s += f.a.diag[r]
+                    for e in f.a.start[r].to_u64()..f.a.start[r+1].to_u64() {
+                        if f.group[f.a.col[e].to_u64()].to_u64() == g { s -= f.a.link[e] }
+                    }
+                }
+                part[i] = s
+            }
+        })
+        m.levels[k].a.link = links
+        m.levels[k].a.diag = diags
+    }
+    m.factor = factored(m.levels[m.levels.len()-1].a)
+}
+
+/// x = roughly the solution of level k for b: smooth, solve the rest one level up, smooth back.
+priv fn Multigrid.cycle(mut m: Multigrid, k: u64, b: [f64], mut x: [f64]) needs { std.tasks.Tasks } {
+    if k+1 == m.levels.len() { back_solve(m.factor, b, mut x); return }
+    let old = std.mem.take(mut m.levels[k].old)
+    let rest = std.mem.take(mut m.levels[k].rest)
+    let p = piece(old.len())
+    std.tasks.par_for_chunks_mut(mut old, p, { _, mut part => std.slice.fill(mut part, 0.0) })
+    std.tasks.par_for_chunks_mut(mut x, p, { _, mut part => std.slice.fill(mut part, 0.0) })
+    m.levels[k].a.sweep(b, old, false, mut x)
+    m.levels[k].a.rest(b, x, mut rest)
+    let up = std.mem.take(mut m.levels[k+1].b)
+    let q = piece(up.len())
+    std.tasks.par_for_chunks_mut(mut up, q, { c, mut part =>
+        let l: view Level = m.levels[k]
+        for i in 0..part.len() {
+            let s: f64 = 0.0
+            for j in l.first[c*q+i].to_u64()..l.first[c*q+i+1].to_u64() { s += rest[l.member[j].to_u64()] }
+            part[i] = s
+        }
+    })
+    let found = std.mem.take(mut m.levels[k+1].x)
+    m.climb(k+1, mut up, mut found)
+    std.tasks.par_for_chunks_mut(mut old, p, { c, mut part =>
+        let l: view Level = m.levels[k]
+        for i in 0..part.len() { part[i] = x[c*p+i]+found[l.group[c*p+i].to_u64()] }
+    })
+    copy(old, mut x)
+    m.levels[k].a.sweep(b, old, true, mut x)
+    m.levels[k+1].b = up
+    m.levels[k+1].x = found
+    m.levels[k].old = old
+    m.levels[k].rest = rest
+}
+
+/// Solve a coarse level by one or two conjugate steps with the cycle as preconditioner
+/// (Notay, 2010, "An aggregation-based algebraic multigrid method"). b is used up.
+priv fn Multigrid.climb(mut m: Multigrid, k: u64, mut b: [f64], mut x: [f64]) needs { std.tasks.Tasks } {
+    m.cycle(k, b, mut x)
+    if k+1 == m.levels.len() { return }
+    let step = std.mem.take(mut m.levels[k].step)
+    let image = std.mem.take(mut m.levels[k].image)
+    m.levels[k].a.times(x, mut image)
+    let bend = dot(x, image)
+    let gain = dot(x, b)
+    let before = dot(b, b)
+    if !(bend > 0.0) { m.levels[k].step = step; m.levels[k].image = image; return }
+    blend(-gain/bend, image, 1.0, mut b)
+    if dot(b, b) <= 0.0625*before {
+        let t = gain/bend
+        blend(0.0, image, t, mut x)
+    } else {
+        m.cycle(k, b, mut step)
+        let across = dot(step, image)
+        let gain2 = dot(step, b)
+        m.levels[k].a.times(step, mut image)
+        let bend2 = dot(step, image)-across*across/bend
+        if bend2 > 0.0 { blend(gain2/bend2, step, gain/bend-across*gain2/(bend*bend2), mut x) }
+        else { blend(0.0, step, gain/bend, mut x) }
+    }
+    m.levels[k].step = step
+    m.levels[k].image = image
+}
+
+/// Reduce the rest of A x = b by `factor`, starting from x. Returns the steps taken.
+fn Multigrid.solve(mut m: Multigrid, b: [f64], factor: f64, limit: u64, mut x: [f64]) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let n = b.len()
+    let rest = Vec.filled(n, 0.0f64)
+    let help = Vec.filled(n, 0.0f64)
+    let dir = Vec.filled(n, 0.0f64)
+    let image = Vec.filled(n, 0.0f64)
+    m.levels[0].a.rest(b, x, mut rest)
+    let goal = factor*factor*dot(rest, rest)
+    let bend: f64 = 1.0
+    for k in 0..=limit {
+        let size = dot(rest, rest)
+        if !size.is_finite() { fail .Unstable }
+        if size <= goal { return k }
+        if k == limit { return k }
+        m.cycle(0, rest, mut help)
+        // The cycle changes a little from step to step, so make each direction conjugate to the last by hand.
+        let turn = if k == 0 { 0.0 } else { -dot(help, image)/bend }
+        blend(1.0, help, turn, mut dir)
+        m.levels[0].a.times(dir, mut image)
+        bend = dot(dir, image)
+        if !(bend > 0.0) { fail .Unstable }
+        let step = dot(dir, rest)/bend
+        blend(step, dir, 1.0, mut x)
+        blend(-step, image, 1.0, mut rest)
+    }
+    limit
+}

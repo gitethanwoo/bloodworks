@@ -147,6 +147,14 @@ The separate [moving-blade path](docs/moving-blades.md) passes `BladeStudy` cont
 
 The [2D cascade](docs/cascade.md) shares the section geometry, neighbor indexing and periodic transform primitives. `solve_cascade` projects a planar staggered velocity field and blade fluxes together. `solve_panels` supplies an independent inviscid reference. The [viscous comparison](docs/cascade-reference.md) uses body-fitted triangles, a separate pressure solve and matched time windows. The CLI runs refinement and sensitivity cases concurrently and applies acceptance limits outside the kernel. The new wall and transport choices remain confined to this benchmark.
 
+### Layer 6 — General 3D flow (`pkg/fluid`, `bw.fluid`)
+
+`Case.settle` solves steady incompressible flow, laminar or with the Spalart-Allmaras model, on any grid of cells with flat sides, still or turning about z, with a joined sector or without. It is a coupled-by-correction finite volume method, second order in space. An aggregation multigrid (`System`, `Multigrid`) solves the pressure, so rounds and steps stay about level as cells are added.
+
+`Block.mesh` gives graded blocks. `Room.fill` grids the space round or inside any `bw.solid.Solid` by itself: cubes within cubes, cut exactly along the surface, so cell volumes add up to the room less the solid. Each named face becomes a patch that takes a rim and reports its load. Walls thinner than a cell keep their two sides apart, except in the cells that hold their edges.
+
+Tests hold it to exact pipe and turning-cylinder flow, a published lid-driven box and NASA's flat plate. Heat, compression, flow that changes in time and a k-omega model are not in it.
+
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.
 - **Questions about any STEP file (`app/bw`):** `inspect`, `pick`, `verify`, `compare` and `draw` read our files and foreign ones. `verify` never says CLEAN when a check could not run. Exit codes: 0 good, 1 faults or differences, 2 called wrongly, 3 something could not be checked, 4 bad file. `inspect` weighs by the true faces and says so where it could not. `catalog` finds calls by plain words in a list made from the source (`bw index`), which a test holds against the code; materials and standard parts are asked of the engine itself.

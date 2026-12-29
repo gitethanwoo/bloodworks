@@ -1,0 +1,111 @@
+/// Sparse systems of a flow grid, and the loops over them. A row reads
+/// `diag[i]*x[i] - sum(link[e]*x[col[e]]) = b[i]`, with links that are positive for diffusion.
+/// Every parallel loop splits by a fixed length, so answers do not depend on the core count.
+namespace bw.fluid
+
+@derive(Copy, Show)
+pub enum Error {
+    BadGrid
+    BadInput
+    Unstable
+    Unconverged
+}
+
+struct System {
+    start: Vec<u32>
+    col: Vec<u32>
+    link: Vec<f64>
+    diag: Vec<f64>
+}
+
+fn System.size(a: System) -> u64 { a.diag.len() }
+
+/// Rows per parallel piece. Starting a parallel loop costs about 30 µs, so a short loop is one piece on one core.
+fn piece(n: u64) -> u64 { if n <= 32768 { std.num.max(n, 1) } else { 16384 } }
+
+priv fn dot_part(a: [f64], b: [f64]) -> f64 {
+    let s = std.simd.f64x4.splat(0.0)
+    let n = a.len()/4*4
+    let i: u64 = 0
+    while i < n {
+        s = std.simd.f64x4.fma(std.simd.f64x4.load_slice(a, i), std.simd.f64x4.load_slice(b, i), s)
+        i += 4
+    }
+    let sum = std.simd.f64x4.reduce_add(s)
+    while i < a.len() { sum += a[i]*b[i]; i += 1 }
+    sum
+}
+
+fn dot(x: [f64], y: [f64]) -> f64 needs { std.tasks.Tasks } {
+    let p = piece(x.len())
+    let sums = Vec.filled((x.len()+p-1)/p, 0.0f64)
+    std.tasks.par_for_chunks_mut(mut sums, 1, { k, mut s =>
+        let to = std.num.min((k+1)*p, x.len())
+        s[0] = dot_part(x[k*p..to], y[k*p..to])
+    })
+    let sum: f64 = 0.0
+    for s in sums { sum += s }
+    sum
+}
+
+/// y = c*y + a*x
+fn blend(a: f64, x: [f64], c: f64, mut y: [f64]) needs { std.tasks.Tasks } {
+    let p = piece(y.len())
+    std.tasks.par_for_chunks_mut(mut y, p, { k, mut part =>
+        let q = x[k*p..k*p+part.len()]
+        for i in 0..part.len() { part[i] = c*part[i]+a*q[i] }
+    })
+}
+
+fn copy(x: [f64], mut y: [f64]) needs { std.tasks.Tasks } {
+    let p = piece(y.len())
+    std.tasks.par_for_chunks_mut(mut y, p, { k, mut part =>
+        let _ = std.slice.copy_from(mut part, x[k*p..k*p+part.len()])
+    })
+}
+
+/// y = b - A x
+fn System.rest(a: System, b: [f64], x: [f64], mut y: [f64]) needs { std.tasks.Tasks } {
+    let p = piece(y.len())
+    std.tasks.par_for_chunks_mut(mut y, p, { k, mut part =>
+        for i in 0..part.len() {
+            let r = k*p+i
+            let s = b[r]-a.diag[r]*x[r]
+            for e in a.start[r].to_u64()..a.start[r+1].to_u64() { s += a.link[e]*x[a.col[e].to_u64()] }
+            part[i] = s
+        }
+    })
+}
+
+/// y = A x
+fn System.times(a: System, x: [f64], mut y: [f64]) needs { std.tasks.Tasks } {
+    let p = piece(y.len())
+    std.tasks.par_for_chunks_mut(mut y, p, { k, mut part =>
+        for i in 0..part.len() {
+            let r = k*p+i
+            let s = a.diag[r]*x[r]
+            for e in a.start[r].to_u64()..a.start[r+1].to_u64() { s -= a.link[e]*x[a.col[e].to_u64()] }
+            part[i] = s
+        }
+    })
+}
+
+/// One Gauss-Seidel pass inside each piece. `old` holds x from before the pass and is read across
+/// pieces. Backward passes undo the order, so a forward and a backward pass make a symmetric pair.
+fn System.sweep(a: System, b: [f64], old: [f64], backward: bool, mut x: [f64]) needs { std.tasks.Tasks } {
+    let p = piece(x.len())
+    std.tasks.par_for_chunks_mut(mut x, p, { k, mut part =>
+        let from = k*p
+        let n = part.len()
+        for j in 0..n {
+            let i = if backward { n-1-j } else { j }
+            let r = from+i
+            let s = b[r]
+            for e in a.start[r].to_u64()..a.start[r+1].to_u64() {
+                let c = a.col[e].to_u64()
+                s += a.link[e]*(if c >= from && c < from+n { part[c-from] } else { old[c] })
+            }
+            part[i] = s/a.diag[r]
+        }
+    })
+}
