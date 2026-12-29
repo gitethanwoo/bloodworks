@@ -1,0 +1,75 @@
+/// One versioned parameter API for direct manipulation and local chat or voice tools.
+namespace view
+
+const PARAMETERS: str = "/parameters"
+const MOST_EDIT: u64 = 1024
+
+@derive(std.Json)
+struct Change { design: str, version: u64, key: str, value: f64, unit: str }
+
+@derive(std.Json)
+struct Refusal { error: str }
+
+fn refused(status: str, error: str) -> Answer {
+    Answer { status: status.clone(), kind: "application/json", body: std.bytes.of_str(std.json.encode(Refusal { error: error.clone() })) }
+}
+
+/// Exactly one JSON object with one of each field. No unknown options, duplicate keys or trailing text.
+fn change_of(body: Vec<u8>) -> Option<Change> {
+    if body.is_empty() || body.len() > MOST_EDIT { return .None }
+    try {
+        let edit = std.json.decode_bytes<Change>(body)?
+        let fields: Vec<str> = ["design", "version", "key", "value", "unit"]
+        let seen: Set<str> = Set.new()
+        let c = std.json.Cursor.new(body)
+        while c.next_field()? is .Some(field) {
+            let key = std.text.from_utf8_slice(field.key_raw)?
+            if !fields.contains(key) || !seen.insert(key.clone()) { return .None }
+        }
+        if seen.len() != fields.len() || !edit.value.is_finite() { return .None }
+        .Some(edit)
+    } catch { std.Malformed { .. } | std.json.Bad { .. } => .None }
+}
+
+fn Shown.parameters(s: Shown) -> bw.show.Parameters {
+    bw.show.Parameters { design: s.told.design.clone(), version: .Some(s.told.version), sizes: s.sizes.clone() }
+}
+
+/// Verify the model and acquire the writer together, so a source save cannot race a drag in progress.
+fn Shown.propose(mut s: Shown, edit: Change) -> Result<Vec<bw.show.Size>, Answer> {
+    if edit.design != s.told.design || s.told.version == 0 || edit.version != s.told.version || s.broken || s.told.busy {
+        return .Err(refused("409 Conflict", "wait for a successful build and request the current dimensions again"))
+    }
+    let next = bw.show.changed(s.sizes, edit.key, edit.value, .Some(edit.unit.clone())) catch {
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => return .Err(refused("400 Bad Request", message))
+        bw.solid.Error.Empty => return .Err(refused("400 Bad Request", "no dimensions"))
+    }
+    s.told.busy = true
+    .Ok(next)
+}
+
+fn parameters(request: Asked, design: str, shown: std.sync.Mutex<Shown>) -> Answer needs { std.sys.Fs, std.sys.Process } {
+    if request.head.starts_with("GET ") {
+        let snapshot = shown.with { mut s => s.parameters() }
+        return as_json(std.json.encode(snapshot))
+    }
+    if length_of(request.head) != request.body.len() || request.head.lower().contains("\r\ntransfer-encoding:") {
+        return refused("400 Bad Request", "send a complete JSON object with Content-Length")
+    }
+    let .Some(edit) = change_of(request.body) else {
+        return refused("400 Bad Request", "send design, version, key, numeric value and unit in a JSON object")
+    }
+    let next = match shown.with({ mut s => s.propose(edit) }) {
+        .Err(why) => return why
+        .Ok(sizes) => sizes
+    }
+    let why = rebuild(design, next, shown, true)
+    let result = shown.with { mut s => {
+        s.told.busy = false
+        s.told.tries += 1
+        if why.is_empty() { s.told.trouble = "" }
+        s.parameters()
+    } }
+    if !why.is_empty() { return refused("422 Unprocessable Entity", why) }
+    as_json(std.json.encode(result))
+}

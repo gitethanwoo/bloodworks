@@ -1,0 +1,54 @@
+# Edit a live dimension
+
+Start the viewer at the repository root with `blood run view.main --release -- sconce.show` or `blood run view.main --release -- fan.show`. Use the loopback address it prints. Open **Design Dimensions** to see which sizes can change.
+
+| Design | Editable keys |
+| --- | --- |
+| `sconce.show` | `plate_width`, `plate_grown`, `glass_wall`, `glass_lip`, `lamp_radius`, `lamp_length` |
+| `fan.show` | `blades`, `tip_radius`, `blade_turn`, `lid` |
+
+## Chat, voice and the browser
+
+A local client uses `GET /parameters` to read `design`, `version` and `sizes`. Wait for a successful build before editing. `GET /state` reports `busy` and `trouble`. The model header carries the same sizes. For example, the fan lid starts with this row.
+
+```json
+{"group":"Stand","name":"Lid thickness","value":3.5,"unit":"mm","edit":{"key":"lid","min":3,"max":4,"step":0.1,"initial":3.5}}
+```
+
+Only rows with `edit` are writable. Use `edit.key` to identify a dimension. Resolve spoken or typed names against the current group and label. Ask for clarification when more than one row fits. For “make the lid a tenth of a millimetre thicker”, add 0.1 to the current value, check the inclusive bounds and steps from `min`, then send one absolute value. Use the exact unit given by the row. Send `edit.initial` to reset it.
+
+For a fan at version 1 on port 4177, a local client could run the following commands.
+
+```sh
+base=http://127.0.0.1:4177
+curl "$base/parameters"
+curl "$base/parameters" -H "Origin: $base" \
+  -H 'Content-Type: application/json' -H 'X-Bloodworks: edit' \
+  --data '{"design":"fan.show","version":1,"key":"lid","value":3.6,"unit":"mm"}'
+```
+
+Use the actual design and version returned by discovery. Browser requests supply their own Origin. The server listens on loopback and requires that Origin match the local Host and port. A POST accepts exactly the five fields above, with a numeric value and a body of at most 1024 bytes. The endpoint accepts no speech, scripts, paths or program names to run. A chat or voice client handles transcription and intent.
+
+A successful POST returns HTTP 200 with the new snapshot after rebuilding. Other clients see the new model on the next version poll. Failures return an `error` string and leave the prior model and sizes available.
+
+| Status | How to recover |
+| --- | --- |
+| 400 | Check fields, key, unit, range and step. |
+| 403 | Use the viewer's origin and the required headers. |
+| 409 | Wait for the build, rediscover and reconsider the edit against the new version. |
+| 422 | The design could not rebuild at these settings. Read the reason and revise the edit. |
+
+Live changes persist across source saves, library updates and print sheet requests in the same viewer process. Unchanged sizes follow the source. Restarting the viewer clears the overrides. The API never edits source files. A successful build checks the shape and its traceable faces. Run the design's engineering checks separately before manufacturing.
+
+## Repeat a design from the command line
+
+The two `.show` programs also accept `--params` for discovery without a model build and `--set key=value` once per key. Command-line values use the listed unit. The resulting edited design can be written as a viewer model, a STEP file or a folder of sheets.
+
+```sh
+blood run fan.show.main --release -- --params
+blood run fan.show.main --release -- target/fan.step --step --set lid=3.6 --set blades=6
+blood run sconce.show.main --release -- target/sconce.model --set glass_wall=3.2
+blood run sconce.show.main --release -- target/sconce-pages --pages --set plate_width=125
+```
+
+The fan's existing `fan.main --live` program remains a separate study session. It has its own saved sizes and engineering checks.

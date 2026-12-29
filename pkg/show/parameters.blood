@@ -1,0 +1,95 @@
+/// Dimensions offered by a design to the viewer, a command line, or a local chat or voice client.
+namespace bw.show
+
+/// A stable name and the values a design accepts in the size's unit. Steps start at min. The source sets initial.
+@derive(std.Json)
+pub struct Edit { pub key: str, pub min: f64, pub max: f64, pub step: f64, pub initial: f64 }
+
+/// Declare one editable dimension beside the ordinary read-only sizes.
+pub fn dimension(group: str, name: str, key: str, value: f64, initial: f64, min: f64, max: f64, step: f64, unit: str = "mm") -> Size {
+    Size { group: group.clone(), name: name.clone(), value, unit: unit.clone(), edit: .Some(Edit { key: key.clone(), min, max, step, initial }) }
+}
+
+/// A snapshot. A live model has a version. A command line can ask for the sizes without building the model.
+@derive(std.Json)
+pub struct Parameters {
+    pub design: str
+    @std.Json(omit_empty)
+    pub version: Option<u64> = .None
+    pub sizes: Vec<Size>
+}
+
+fn valid_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 64 { return false }
+    for b in std.bytes.of_str(key) {
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_') { return false }
+    }
+    true
+}
+
+fn Edit.allows(e: Edit, value: f64) -> bool {
+    if !value.is_finite() || value < e.min || value > e.max { return false }
+    if e.step == e.step.round() && e.min == e.min.round() && value != value.round() { return false }
+    let n = (value - e.min) / e.step
+    // A decimal step such as 0.1 rounds in binary. The bounds above remain exact.
+    n.is_finite() && (n - n.round()).abs() <= 1e-12
+}
+
+fn check_sizes(sizes: Vec<Size>) fails { bw.solid.Error } {
+    let known: Set<str> = Set.new()
+    for s in sizes {
+        if !s.value.is_finite() { fail bw.solid.Error.BadInput { message: "non-finite dimension" } }
+        let .Some(e) = s.edit else { continue }
+        if !valid_key(e.key) || !known.insert(e.key.clone()) || s.unit.is_empty() || !e.min.is_finite() || !e.max.is_finite() ||
+            !(e.step.is_finite() && e.step > 0.0 && e.min < e.max) || !e.allows(e.initial) || !e.allows(e.max) || !e.allows(s.value) {
+            fail bw.solid.Error.BadInput { message: "invalid dimension or repeated key for ${s.name}" }
+        }
+    }
+}
+
+/// A single absolute edit. Use the unit from discovery. Only the local command line can leave it implicit.
+pub fn changed(sizes: Vec<Size>, key: str, value: f64, unit: Option<str> = .None) -> Vec<Size> fails { bw.solid.Error } {
+    check_sizes(sizes)?
+    for i in 0..sizes.len() {
+        let s = sizes[i]
+        let .Some(e) = s.edit else { continue }
+        if e.key != key { continue }
+        if unit is .Some(given) && given != s.unit { fail bw.solid.Error.BadInput { message: "$key requires ${s.unit}" } }
+        if !e.allows(value) {
+            fail bw.solid.Error.BadInput { message: "$key must be ${e.min} to ${e.max} ${s.unit} in steps of ${e.step}" }
+        }
+        let out = sizes.clone()
+        out[i].value = value
+        return out
+    }
+    fail bw.solid.Error.BadInput { message: "unknown or read-only dimension. Choose an edit key from the current sizes" }
+}
+
+/// Only explicit changes travel to the next build. A value returned to initial follows the source again.
+pub fn settings(sizes: Vec<Size>) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for s in sizes {
+        if s.edit is .Some(e) && s.value != e.initial { out.push((e.key.clone(), s.value)) }
+    }
+    out
+}
+
+/// Read the dimensions from the very model being shown. Refuse a truncated heading or mesh.
+pub fn sizes_in(model: Vec<u8>) -> Vec<Size> fails { bw.solid.Error } {
+    let bad = bw.solid.Error.BadInput { message: "the program did not write a complete viewer model" }
+    if model.len() < 4 { fail bad }
+    let end: u64 = 4
+    for i in 0..4 { end += model[i].to_u64() << (8 * i) }
+    if end > model.len() || end % 4 != 0 { fail bad }
+    let head = std.json.decode_bytes<Heading>(model.view_of()[4..end]) catch { std.json.Bad { .. } => fail bad }
+    let left = model.len() - end
+    for p in head.parts {
+        for (count, width) in [(p.corners, 16u64), (p.tris, 12u64), (p.lines, 24u64)] {
+            if count > left / width { fail bad }
+            left -= count * width
+        }
+    }
+    if left != 0 || head.parts.is_empty() { fail bad }
+    check_sizes(head.sizes)?
+    head.sizes.clone()
+}
