@@ -1,0 +1,181 @@
+namespace bw.flow
+
+// Exact reduction on periodic shear layers. Opposite centred currents
+// cancel. The two upstream curvatures differ by a third difference.
+priv fn shear_flux(u: [f64], i: u64, width: f64, upwind: bool, nu: f64) -> f64 {
+    let n = u.len()
+    let right = u[(i+1)%n]
+    let jump = right-u[i]
+    let viscous = -nu*jump/width
+    if !upwind { return viscous }
+    let third = u[(i+2)%n]-u[(i+n-1)%n]-3.0*jump
+    viscous+(u[i]+right).abs()*third/24.0
+}
+
+priv fn shear_step(u: [f64], width: f64, dt: f64, upwind: bool, nu: f64, mut next: Vec<f64>) -> f64 {
+    let left = shear_flux(u,u.len()-1,width,upwind,nu)
+    let peak: f64 = 0.0
+    for i in 0..u.len() {
+        let right = shear_flux(u,i,width,upwind,nu)
+        next[i] = u[i]+(dt/width)*(left-right)
+        left = right
+        peak = peak.max(u[i].abs())
+    }
+    peak
+}
+
+// P = 1 m. Initial tangent speeds 2 and 1 m/s, density 1.25 kg/m³.
+// Return lost impulse per sheet area after 1/8 s, total speed drift
+// and an upper bound on the largest stage CFL.
+priv fn shear_impulse(n: u64, diagonal: bool, advect: bool, nu: f64, steps: u64) -> (f64,f64,f64) {
+    let h = 1.0/n.to_f64()
+    let ratio = if diagonal { 2.0f64.sqrt() } else { 1.0f64 }
+    let width = h/ratio
+    let dt = 0.125/steps.to_f64()
+    let u = [if i < n/2 { 2.0f64 } else { 1.0f64 } for i in 0..n]
+    let tmp = Vec.filled(n,0.0f64)
+    let next = Vec.filled(n,0.0f64)
+    let peak: f64 = 0.0
+    for k in 0..steps {
+        peak = peak.max(shear_step(u,width,dt,diagonal && advect,nu,mut tmp))
+        peak = peak.max(shear_step(tmp,width,dt,diagonal && advect,nu,mut next))
+        for i in 0..n { u[i] = 0.5*(u[i]+next[i]) }
+    }
+    let lost: f64 = 0.0
+    let drift: f64 = 0.0
+    for i in 0..n {
+        if i < n/2 { lost += 2.0-u[i] }
+        drift += u[i]-1.5
+    }
+    (1.25*width*lost/2.0,drift,dt*(ratio*peak+4.0*nu/h)/h)
+}
+
+// Integrate the periodic heat equation over the faster half-period.
+// For these parameters the omitted odd modes contribute < 1e-69 Pa s.
+priv fn shear_heat(diagonal: bool) -> f64 {
+    let period = if diagonal { 1.0/2.0f64.sqrt() } else { 1.0f64 }
+    let lost = 0.125f64
+    for j in 0..32u64 {
+        let k = std.f64.PI*(2*j+1).to_f64()
+        let rate = 4.0*k*k*0.0078125/(period*period)
+        lost -= (-0.125*rate).exp()/(k*k)
+    }
+    1.25*period*lost
+}
+
+// On the discrete line only odd modes of the A mask contribute. Their
+// squared Fourier weights are 1/(N sin(πj/N))². Apply the Heun gain of
+// the second difference to each mode independently of the time march.
+priv fn shear_discrete_heat(n: u64, diagonal: bool, steps: u64) -> f64 {
+    let period = if diagonal { 1.0/2.0f64.sqrt() } else { 1.0f64 }
+    let dt = 0.125/steps.to_f64()
+    let lost: f64 = 0.0
+    for i in 0..n/2 {
+        let k = n.to_f64()*(std.f64.PI*(2*i+1).to_f64()/n.to_f64()).sin()
+        let r = 4.0*0.0078125*dt*k*k/(period*period)
+        let gain = (1.0-r+0.5*r*r).pow(steps.to_f64())
+        lost += (1.0-gain)/(k*k)
+    }
+    0.5*1.25*period*lost
+}
+
+test "cascade shear layer flux reproduces a projected MAC stage with reversing carriers" {
+    let g = row_grid(16,1.0,0.0,0.0)
+    let u = [((17*i+1)%13).to_f64()/4.0-1.5 for i in 0..g.n]
+    let mean: f64 = 0.0
+    for a in u { mean += a/g.n.to_f64() }
+    let tmp = Vec.filled(g.n,0.0f64)
+    let phi = Vec.filled(g.size,0.0f64)
+    let next = row_field(g)
+    let dt = 0.05*g.h
+    for diagonal in [false,true] {
+        let q = shear_profile(g,diagonal,u)
+        let wall = shear_wall(g,diagonal,0.25)?
+        let bulk = if diagonal { mean/2.0f64.sqrt() } else { 0.0 }
+        let width = if diagonal { g.h/2.0f64.sqrt() } else { g.h }
+        for nu in [0.0f64,0.0078125] {
+            let _ = shear_step(u,width,dt,diagonal,nu,mut tmp)
+            let expected = shear_profile(g,diagonal,tmp)
+            let _ = row_advance(g,q,dt,nu,false,mut next)
+            let _ = constrain_row(g,q,mut wall,mut next,mut phi,bulk,0.0,dt)
+            for i in 0..g.size {
+                assert (next.v[i]-expected.v[i]).abs() < 1e-13
+                assert (next.w[i]-expected.w[i]).abs() < 1e-13
+            }
+        }
+    }
+}
+
+test "cascade shear fixed-time impulse matches the full two-stage projected grid" {
+    let g = row_grid(16,1.0,0.0,0.0)
+    let steps = 2*g.n+g.n*g.n/64
+    let dt = 0.125/steps.to_f64()
+    let phi = Vec.filled(g.size,0.0f64)
+    let start = row_field(g)
+    let next = row_field(g)
+    let pure = row_field(g)
+    for diagonal in [false,true] {
+        let wall = shear_wall(g,diagonal,0.0)?
+        let bulk = if diagonal { 1.5/2.0f64.sqrt() } else { 0.0 }
+        let length = if diagonal { 4.0*2.0f64.sqrt() } else { 4.0 }
+        let side = shear_field(g,diagonal,0.0,1.0,0.0)
+        let initial = shear_field(g,diagonal,0.0,2.0,1.0)
+        for (advect,nu) in [(true,0.0f64),(false,0.0078125),(true,0.0078125)] {
+            let q = initial.clone()
+            for k in 0..steps {
+                for i in 0..g.size { start.v[i] = q.v[i]; start.w[i] = q.w[i] }
+                for stage in 0..2u64 {
+                    assert dt*row_rate(g,q,nu)? < 0.35
+                    let _ = row_advance(g,q,dt,nu,false,mut next)
+                    if !advect {
+                        // Remove only advection, evaluated on the same input.
+                        let _ = row_advance(g,q,dt,0.0,false,mut pure)
+                        for i in 0..g.size {
+                            next.v[i] = q.v[i]+(next.v[i]-pure.v[i])
+                            next.w[i] = q.w[i]+(next.w[i]-pure.w[i])
+                        }
+                    }
+                    let _ = constrain_row(g,q,mut wall,mut next,mut phi,bulk,0.0,dt)
+                    std.mem.swap(mut q,mut next)
+                }
+                for i in 0..g.size {
+                    q.v[i] = 0.5*(q.v[i]+start.v[i])
+                    q.w[i] = 0.5*(q.w[i]+start.w[i])
+                }
+            }
+            let actual = 1.25*g.h*g.h*shear_loss(initial,q,side)/length
+            let (predicted,_,_) = shear_impulse(g.n,diagonal,advect,nu,steps)
+            assert (actual-predicted).abs() < 1e-12
+            for p in wall.check { assert row_normal(p,q).abs() < 1e-12 }
+        }
+    }
+}
+
+test "cascade shear viscosity approaches connected fluid impulse while upwind alone shrinks" {
+    for diagonal in [false,true] {
+        let heat = shear_heat(diagonal)
+        assert heat > 0.0
+        for (advect,nu) in [(true,0.0f64),(false,0.0078125),(true,0.0078125)] {
+            let prior = 1.0f64
+            for n in [16u64,32,64,128,256,512] {
+                let steps = 2*n+n*n/64
+                let (impulse,drift,cfl) = shear_impulse(n,diagonal,advect,nu,steps)
+                let (half,drift2,cfl2) = shear_impulse(n,diagonal,advect,nu,2*steps)
+                assert cfl.max(cfl2) < 0.35 && drift.abs().max(drift2.abs()) < 1e-11
+                if !advect {
+                    assert (impulse-shear_discrete_heat(n,diagonal,steps)).abs() < 1e-12
+                    assert (half-shear_discrete_heat(n,diagonal,2*steps)).abs() < 1e-12
+                }
+                if nu == 0.0 && !diagonal {
+                    assert impulse == 0.0 && half == 0.0
+                    continue
+                }
+                let error = if nu == 0.0 { impulse } else { (impulse-heat).abs() }
+                assert impulse > 0.0 && error < prior
+                assert (half-impulse).abs() < 0.01*error
+                prior = error
+            }
+            if nu > 0.0 { assert prior < 0.001*heat }
+        }
+    }
+}

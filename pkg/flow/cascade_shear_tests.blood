@@ -1,0 +1,122 @@
+namespace bw.flow
+
+// Two constant tangent speeds, separated by periodic parallel sheets.
+// Along the normal, layer s covers [s,s+1] in units of the layer width.
+// The first and last partial faces see both speeds when phase is nonzero.
+priv fn shear_layer(n: u64, s: u64, phase: f64, a: f64, b: f64) -> f64 {
+    let here = if s < n/2 { a } else { b }
+    let prior = if (s+n-1)%n < n/2 { a } else { b }
+    (1.0-phase)*here+phase*prior
+}
+
+priv fn shear_profile(g: RowGrid, diagonal: bool, speeds: [f64]) -> RowField {
+    let q = row_field(g)
+    for i in 0..g.size {
+        let k = i/g.n
+        if diagonal {
+            let s = (k+g.n-i%g.n-1)%g.n
+            q.v[i] = speeds[s]/2.0f64.sqrt()
+            q.w[i] = speeds[(s+1)%g.n]/2.0f64.sqrt()
+        } else { q.v[i] = speeds[k%g.n] }
+    }
+    q
+}
+
+priv fn shear_field(g: RowGrid, diagonal: bool, phase: f64, a: f64, b: f64) -> RowField {
+    shear_profile(g,diagonal,[shear_layer(g.n,s,phase,a,b) for s in 0..g.n])
+}
+
+// Four horizontal loops, or two diagonals winding twice around pitch.
+// The axial mean fixes each horizontal loop flux. The first diagonal
+// fixes the pitch mean too. Check all panels, including dependent ones.
+priv fn shear_wall(g: RowGrid, diagonal: bool, phase: f64) -> RowWall fails { Error } {
+    let points: Vec<RowMarker> = []
+    let check: Vec<RowMarker> = []
+    let count = if diagonal { 2*g.n } else { g.n }
+    let slope = if diagonal { 1.0f64 } else { 0.0f64 }
+    let ds = (1.0+slope*slope).sqrt()*g.h
+    for line in 0..4*g.n/count {
+        for j in 0..count {
+            let x = j.to_f64()
+            let z = phase+(line*g.n/2).to_f64()+slope*x
+            let p = row_arc(g,x,z,x+1.0,z+slope,ds)
+            check.push(p.clone())
+            if j+1 < count || (diagonal && line == 0) { points.push(p.clone()) }
+        }
+    }
+    let factor = row_factor(g,points)?
+    let impulse = Vec.filled(check.len(),0.0f64)
+    RowWall { mask: row_field(g), sites: [], points, check, factor, impulse }
+}
+
+// Independent tangential momentum on either side, weighted by exact
+// overlap with the staggered faces. The returned sum is in cell units.
+priv fn shear_loss(start: RowField, end: RowField, side: RowField) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..start.v.len() {
+        total += side.v[i]*(start.v[i]-end.v[i])+side.w[i]*(start.w[i]-end.w[i])
+    }
+    total
+}
+
+// Two normal jumps per period. Opposed upwind fluxes on a diagonal
+// leave the third difference times the absolute mean carrier speed.
+// Only four face pairs have nonzero overlap differences. See the
+// derivation in docs/cascade-shear.md, including opposite signs.
+priv fn shear_upwind(a: f64, b: f64, phase: f64) -> f64 {
+    let p = 1.0-phase
+    let q = phase
+    let d = (a-b).abs()
+    let s = (a+b).abs()
+    (a-b)*(p*(2.0*p-q)*s.max(q*d)+q*(2.0*q-p)*s.max(p*d))/24.0
+}
+
+test "cascade shear transfers tangent momentum across zero-flux sheets at the exact spatial rate" {
+    let rho = 1.25f64
+    for n in [16u64,32] {
+        let g = row_grid(n,1.0,0.0,0.0)
+        let dt = 0.05*g.h
+        let phi = Vec.filled(g.size,0.0f64)
+        let next = row_field(g)
+        for diagonal in [false,true] {
+            let ratio = if diagonal { 2.0f64.sqrt() } else { 1.0f64 }
+            let width = g.h/ratio
+            let length = 4.0*g.n.to_f64()*g.h*ratio
+            let scale = rho*g.h*g.h/(dt*length)
+            for phase in [0.0f64,0.25,0.5,0.75] {
+                let wall = shear_wall(g,diagonal,phase)?
+                let left = shear_field(g,diagonal,phase,1.0,0.0)
+                let right = shear_field(g,diagonal,phase,0.0,1.0)
+                for (a,b) in [(2.0f64,1.0f64),(-2.0,-1.0),(1.0,2.0),(1.0,-1.0),(2.0,0.0),(3.0,-1.0),(1.0,1.0)] {
+                    let q = shear_field(g,diagonal,phase,a,b)
+                    assert row_divergence(g,q) < 1e-12
+                    for p in wall.check { assert row_normal(p,q).abs() < 1e-13 }
+                    let bulk = if diagonal { 0.5*(a+b)/ratio } else { 0.0 }
+                    let up = if diagonal { rho*shear_upwind(a,b,phase) } else { 0.0 }
+                    for nu in [0.0f64,0.0078125] {
+                        assert dt*row_rate(g,q,nu)? < 0.35
+                        let visc = rho*nu*(a-b)*(1.0-2.0*phase*(1.0-phase))/width
+                        let (advance,diffuse) = row_advance(g,q,dt,nu,false,mut next)
+                        assert (scale*advance-up*(a-b)).abs() < 1e-12
+                        assert (scale*diffuse-visc*(a-b)).abs() < 1e-12
+                        let before = shear_loss(q,next,left)
+                        let (x,z,work) = constrain_row(g,q,mut wall,mut next,mut phi,bulk,0.0,dt)
+                        assert scale*x.abs() < 1e-11 && scale*z.abs() < 1e-11
+                        assert (if diagonal { x+z } else { x }) == 0.0
+                        assert scale*work.abs() < 1e-12
+                        for p in wall.check { assert row_normal(p,next).abs() < 1e-12 }
+                        assert (scale*before-up-visc).abs() < 1e-11
+                        assert (scale*shear_loss(q,next,left)-up-visc).abs() < 1e-11
+                        assert (scale*shear_loss(q,next,right)+up+visc).abs() < 1e-11
+                        if diagonal && phase == 0.0 && a == 1.0 && b == -1.0 && nu == 0.0 {
+                            // Zero carrier at the jump. The next face within A
+                            // still uses a curvature reaching across the sheet.
+                            assert up == 0.0
+                            assert (next.w[0]-q.w[0]+dt/(6.0*g.h)).abs() < 1e-13
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
