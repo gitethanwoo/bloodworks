@@ -1,0 +1,83 @@
+/// Rounded centreline lengths exclude the terminal fan-outs. The two routed states use 45 and 90 degree turns.
+namespace turntable
+
+fn Route.length(w: Route) -> f64 fails { bw.solid.Error } {
+    if w.points.len() < 2 { fail bw.solid.Error.BadInput { message: "missing wire run" } }
+    let run = 0.0f64
+    for k in 1..w.points.len() {
+        let a = w.points[k].sub(w.points[k - 1])
+        if a.length() <= 0.0 { fail bw.solid.Error.BadInput { message: "zero-length leg on ${w.name}" } }
+        run += a.length()
+        if k + 1 < w.points.len() {
+            let b = w.points[k + 1].sub(w.points[k])
+            let cosine = a.dot(b) / (a.length() * b.length())
+            if cosine.abs() < 1e-10 { run -= w.bend * (2.0 - std.f64.PI * 0.5) }
+            else if (cosine - 0.5f64.sqrt()).abs() < 1e-10 {
+                run -= w.bend * (2.0 * (2.0f64.sqrt() - 1.0) - std.f64.PI * 0.25)
+            } else { fail bw.solid.Error.BadInput { message: "unsupported bend on ${w.name}" } }
+        }
+    }
+    run
+}
+
+/// Displace the bottom corner of each pair inward, leaving both ends and the guide passage unchanged.
+/// The phase bundle has a shallow service loop on the motor side of the DC guide.
+fn Route.shortened(w: Route) -> Route fails { bw.solid.Error } {
+    let taut = w.clone()
+    if w.name == "Motor leads" && w.points.len() == 4 {
+        taut.points = [w.points[0], wire_at(-34.7, 0.0), wire_at(-34.7, 35.0), w.points[3]]
+    } else if (w.name == "DC pair" || w.name == "Switch pair") && w.points.len() == 5 {
+        let side = if w.name == "DC pair" { -1.0f64 } else { 1.0f64 }
+        taut.points = [w.points[0], w.points[1], wire_at(side * 27.0, -34.0), wire_at(side * GUIDE_X, -19.0), w.points[3], w.points[4]]
+    } else { fail bw.solid.Error.BadInput { message: "unknown harness branch ${w.name}" } }
+    taut
+}
+
+fn Table.reserve(t: Table, w: Route, mut r: bw.report.Report) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let taut = w.shortened()?
+    let body = taut.body()?
+    let obstacles = t.group()?.without([w.name.clone()])?
+    let free = body.ready("relaxed route")?
+    let checked: u64 = 0
+    for i in 0..obstacles.names.len() {
+        let other = obstacles.parts[i].ready(obstacles.names[i])?
+        let c = free.clearance(other, (0, 0))
+        if c.state == .Overlapping { r.asked("wiring", "${w.name} shorter route vs ${obstacles.names[i]}", false, "${c.depth} mm deep", "no interference") }
+        checked += 1
+    }
+    r.asked("wiring", "${w.name} shorter route checked against other parts", checked == 41, "$checked", "41")
+    r.at_least("wiring", "${w.name} length over a clear shorter path (mm)", w.length()? - taut.length()?, if w.name == "Motor leads" { 2.5 } else { 5.0 })
+}
+
+fn Table.check_wiring(t: Table, mut r: bw.report.Report) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let g = t.group()?
+    let fixed = g.without(["Cover", "Grip ring", "Cover screw 1", "Cover screw 2", "Cover screw 3", "Cover screw 4"])?
+    let lid = g.only(["Cover"])?
+    let opening = lid.parts[0].insertion(UP, fixed.parts)?
+    r.asked("wiring", "Straight cover removal with leads still attached", opening.seats && opening.starts_clear, "${opening.short} mm short", "clear")
+    let entry = g.only(["Housing", "Cord sleeve"])?
+    let through = bw.solid.passage(entry.parts, [wire_at(0.0, -85.0), wire_at(0.0, -62.0)], 4.20)?
+    r.asked("wiring", "Bare cord through sleeve before clamping", through.reaches && through.enclosed >= 13.9, bw.report.fixed(through.largest, 3), "4.2 mm or more")
+    let motor = g.only(["Stepper"])?
+    for w in routes() {
+        let line = g.only([w.name.clone()])?
+        let air = line.parts[0].clearance(lid.parts[0])?
+        let gap = line.parts[0].clearance(motor.parts[0])?
+        let run = w.length()?
+        r.at_least("wiring", "${w.name} gap to cover (mm)", air.gap, 10.0)
+        r.at_least("wiring", "${w.name} gap to motor outside exits (mm)", gap.gap, 5.0)
+        t.reserve(w, mut r)?
+        r.notes.push("${w.name} centreline ${bw.report.fixed(run, 1)} mm before lead fan-out. Minimum bend radius ${w.bend} mm.")
+    }
+    for (one, two) in [
+        ("Cord jacket", "Cord split"), ("DC pair", "Cord split"), ("DC pair", "Terminal leads")
+        ("Switch pair", "Cord split"), ("Switch pair", "Logic leads"), ("Motor outlet", "Stepper")
+        ("Motor leads", "Motor outlet"), ("Motor leads", "Terminal leads"), ("Logic leads", "Controller")
+        ("Terminal leads", "Controller"), ("Clamp saddle", "Housing"), ("Clamp saddle", "Clamp cap")
+        ("DC guide", "Housing"), ("Switch guide", "Housing")
+    ] {
+        let pair = g.only([one.clone(), two.clone()])?
+        let c = pair.parts[0].clearance(pair.parts[1])?
+        r.asked("wiring", "$one to $two", c.state == .Touching && c.contact_area > 0.0, bw.report.fixed(c.contact_area, 2), "positive seating area (mm2)")
+    }
+}
