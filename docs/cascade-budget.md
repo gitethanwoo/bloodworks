@@ -70,3 +70,23 @@ B CD = A + V + W − T + Q + S′ − X²/(2m)
 For a short check, run `./target/bw cascade --set grid=24 --set pitches=2 --json`. J = 0.396467 N/m and H = −6.680996 N/m give X = −7.077462 N/m. Q = 6.577899 W/m and S′ = 58.346730 W/m. This deliberately short window has large momentum storage. Its values illustrate the signs and units only.
 
 Run `blood test --release -k "cascade budget"` for an [exact reset example and a one-step check](../pkg/flow/cascade_budget_tests.blood). The second test integrates the reset from velocities at the staggered face positions, evaluates advection on shared faces and diffusion from velocity differences, and recovers both forces and CD independently of the reported wall impulses.
+
+## Separate the terms over 16 passages
+
+The [three repeat runs](cascade-budget.csv) use 256 fixed probes and measure J, H, Q and S′ directly. Here J and H are N/m. Q, S′ and the turning term are W/m. Recover X as H − J, Z from the first energy balance and CD from the last. Across all three runs, the largest residuals were below 2 × 10⁻¹³ N/m in pitch momentum, 10⁻¹¹ W/m in either work identity and 7 × 10⁻¹⁴ in CD.
+
+| Grid | J | H | Q | S′ | X²/(2m) | Recovered CD |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 12.07955 | +0.00395 | 59.53417 | −0.02137 | 48.53176 | 0.033709 |
+| 384 | 12.42399 | +0.01451 | 57.35007 | −0.13602 | 51.25252 | 0.021685 |
+| 512 | 12.67204 | −0.02004 | 57.53409 | +0.07093 | 53.61349 | 0.016477 |
+
+Divide every term by its own run’s B before taking the 256-to-512 difference. Of the combined 52.00% contribution, the change in the mixed-out projection accounts for 46.99 percentage points, reset for 5.71 and storage for −0.71. The projection changes because the blade turns the flow differently on the two grids. It is a change in the direction used to resolve the force and cannot be counted as dissipated energy. Storage is small in these windows but changes sign.
+
+```sh
+blood build bw.main --release -o ./target/bw
+for n in 256 384 512
+do
+  ./target/bw cascade --field --json --set grid="$n" --set probes=256 --set pitches=16 > "target/budget-$n.json"
+done
+```
