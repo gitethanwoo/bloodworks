@@ -1,0 +1,86 @@
+/// The 3D solver gets literal bands. Each grip measures the resultant on just its own area.
+namespace actuator
+
+fn Collar.spring_slice(c: Collar, lo: f64, hi: f64, fraction: f64) -> bw.fea.Support {
+    let size = point(2.0 * c.b, 2.0 * c.b, hi - lo)
+    let centre = on_axis(0.5 * (hi + lo))
+    .Soft { face: "bore side", press: c.press * fraction, shear: c.shear * fraction, within: .Some(.Box { centre, size }) }
+}
+
+fn TransferLaw.slices(b: TransferLaw, gauge: f64) -> Vec<bw.fea.Support> fails { bw.solid.Error } {
+    if !b.valid() || !(gauge > 0.0 && gauge < 1.0) || (b.rise > 0.0 && (b.pieces == 0 || b.rise != gauge)) {
+        fail refusal("the 3D collar needs explicit spring bands filling the first gauge")
+    }
+    let c = b.c
+    let out: Vec<bw.fea.Support> = []
+    if b.pieces == 0 { out.push(c.spring_slice(c.start, c.start + gauge, 1.0)) }
+    for j in 0..b.pieces {
+        let lo = j.to_f64() / b.pieces.to_f64()
+        let hi = (j + 1).to_f64() / b.pieces.to_f64()
+        let k = 0.5 * (1.0 - (0.5 * PI * (lo + hi)).cos())
+        out.push(c.spring_slice(c.start + gauge * lo, c.start + gauge * hi, k))
+    }
+    out.push(c.spring_slice(c.start + gauge, c.start + 1.0, 1.0))
+    out.push(c.spring_slice(c.start + 1.0, c.h, 1.0))
+    out
+}
+
+test "collar transfer in 3D compares measured grip torques with the actual band law" {
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        let c = collar_of(s.layout, 1.0)?
+        let gauge = melted(.M4)?
+        let mesh = c.mesh(0.9, 14.0)?
+        let torque = on_axis(c.torque())
+        // A smooth rise is not a supported 3D boundary condition. Declare the approximation explicitly.
+        assert (try TransferLaw { c, rise: gauge }.slices(gauge)).is_err()
+        for b in [TransferLaw { c, rise: 0.0 }, TransferLaw { c, rise: gauge, pieces: 7 }] {
+            let target = b.readings(gauge, b.modes(512)?)?
+            let study = bw.fea.StressStudy {
+                material: s.layout.process.material(), supports: b.slices(gauge)?, clear_of: .Some(0.01)
+                loads: [.Torque { face: "sleeve side", total: torque }]
+            }
+            let r = bw.fea.solve_stress_parallel(mesh, study)?
+            let .Some(kept) = r.clear else { fail refusal("missing retained collar peak") }
+            let (carried, area) = (bw.solid.ORIGIN, 0.0f64)
+            let end = r.grips.len()
+            assert end == study.supports.len() && end >= 3
+            let (first, second) = (0.0f64, 0.0f64)
+            for i in 0..end {
+                let g = r.grips[i]
+                // Grip moments refer to each patch centre. Transfer each to the bore axis before summing.
+                carried = carried.sub(g.torque.add(g.at.cross(g.force)))
+                area += g.area_mm2
+                if i + 3 == end {
+                    assert (area / (2.0 * PI * c.a * gauge) - 1.0).abs() < 0.001
+                    first = carried.z
+                }
+                if i + 2 == end {
+                    assert (area / (2.0 * PI * c.a) - 1.0).abs() < 0.001
+                    second = carried.z
+                }
+            }
+            // Count nodes within the same distance of the ideal bore band or either loaded outer rim.
+            // Leave the reported peak, skipped nodes and warning alone.
+            let ideal = 0u64
+            for p in r.nodes {
+                let radius = (p.x * p.x + p.y * p.y).sqrt()
+                let dz = (c.start - p.z).max(p.z - c.h).max(0.0)
+                let band = (radius - c.a) * (radius - c.a) + dz * dz
+                let end_gap = p.z.abs().min((p.z - c.h).abs())
+                let rim = (radius - c.b) * (radius - c.b) + end_gap * end_gap
+                if band.min(rim) <= kept.distance * kept.distance { ideal += 1 }
+            }
+            let why = if r.suspect is .Some(w) { "$w" } else { "none" }
+            let after = if kept.suspect is .Some(w) { "$w" } else { "none" }
+            std.sys.Stdio.eprintln("3D pieces=${b.pieces} tets=${mesh.tets.len()} first=$first second=$second total=${carried.z} area=$area")
+            std.sys.Stdio.eprintln("raw=${r.most_stressed.value} at=${r.most_stressed.place.text()} warning=$why")
+            std.sys.Stdio.eprintln("clear=${kept.most_stressed.value} skipped=${kept.skipped} ideal=$ideal warning=$after")
+            assert carried.sub(torque).length() < 1e-5 && r.reaction.length() < 1e-6
+            assert reaction_moment(r, bw.solid.ORIGIN).add(torque).length() < 1e-5
+            assert (area / (2.0 * PI * c.a * (c.h - c.start)) - 1.0).abs() < 0.001
+            assert r.suspect == .Some(.HeldEdge { face: "bore side" }) && kept.suspect == r.suspect
+            assert (first / target.first - 1.0).abs() < 0.05 && (second / target.second - 1.0).abs() < 0.02
+        }
+    }
+}

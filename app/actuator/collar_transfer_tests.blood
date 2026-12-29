@@ -1,0 +1,124 @@
+/// Load transferred onto two fixed lengths of the bore. See docs/elastic-transfer.md.
+namespace actuator
+
+/// Zero rise gives a step. Positive rise gives a raised cosine over that length in mm.
+/// With pieces, use constant stiffness at the midpoint of each piece of the rise.
+struct TransferLaw { c: Collar, rise: f64, pieces: u64 = 0 }
+
+/// Cumulative torque over the gauge, the first millimetre and the whole supported length, N mm.
+@derive(Copy)
+struct BoreTorques { first: f64, second: f64, total: f64 }
+
+fn TransferLaw.valid(b: TransferLaw) -> bool {
+    let c = b.c
+    c.ramp == 0.0 && c.shear > 0.0 && c.a > 0.0 && c.a < c.b && c.start >= 0.0 &&
+        c.start + 1.0 < c.h && b.rise >= 0.0 && b.rise < 1.0 && (b.pieces == 0 || b.rise > 0.0)
+}
+
+/// Integral of cos(phase + q x) for 0 <= x <= d, including a zero difference frequency.
+fn transfer_cosine(q: f64, phase: f64, d: f64) -> f64 {
+    let x = 0.5 * q * d
+    let sinc = if x == 0.0 { 1.0 } else { x.sin() / x }
+    d * sinc * (phase + x).cos()
+}
+
+/// Integral of the stiffness fraction times one cosine on the first length of the bore.
+fn TransferLaw.moment(b: TransferLaw, i: u64, length: f64) -> f64 {
+    let q = PI * i.to_f64() / b.c.h
+    let phase = q * b.c.start
+    let d = length.min(b.rise)
+    let sum = transfer_cosine(q, phase + q * d, length - d)
+    if d == 0.0 { return sum }
+    let w = PI / b.rise
+    if b.pieces == 0 {
+        return sum + 0.5 * transfer_cosine(q, phase, d) -
+            0.25 * (transfer_cosine(q - w, phase, d) + transfer_cosine(q + w, phase, d))
+    }
+    let width = b.rise / b.pieces.to_f64()
+    for j in 0..b.pieces {
+        let x = j.to_f64() * width
+        if x >= d { break }
+        let fraction = 0.5 * (1.0 - (w * (x + 0.5 * width)).cos())
+        sum += fraction * transfer_cosine(q, phase + q * x, width.min(d - x))
+    }
+    sum
+}
+
+fn TransferLaw.transferred(b: TransferLaw, angles: Vec<f64>, length: f64) -> f64 {
+    let a = b.c.a
+    let sum = 0.0f64
+    for i in 0..angles.len() { sum += angles[i] * b.moment(i, length) }
+    2.0 * PI * a * a * a * b.c.shear * sum
+}
+
+fn TransferLaw.modes(b: TransferLaw, n: u64) -> Vec<f64> fails { bw.math.LinearError } {
+    if !b.valid() { fail .DimensionMismatch }
+    let integrals = [b.moment(i, b.c.h - b.c.start) for i in 0..2 * n]
+    b.c.project_bore(integrals, 12.0)?
+}
+
+fn TransferLaw.readings(b: TransferLaw, gauge: f64, angles: Vec<f64>) -> BoreTorques fails { bw.math.LinearError } {
+    if !(gauge > 0.0 && gauge < 1.0) || angles.is_empty() { fail .DimensionMismatch }
+    BoreTorques {
+        first: b.transferred(angles, gauge), second: b.transferred(angles, 1.0)
+        total: b.transferred(angles, b.c.h - b.c.start)
+    }
+}
+
+test "collar transfer modal gauges preserve uniform torque and resolve the end of the insert" {
+    provide { std.sys.SystemStdio } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        let c = collar_of(s.layout, 1.0)?
+        let gauge = melted(.M4)?
+        let step = TransferLaw { c, rise: 0.0 }
+        let full = TransferLaw { c: Collar { start: 0.0, ..c }, ..step.clone() }
+        let uniform = full.readings(gauge, full.modes(32)?)?
+        let line = 2.0 * PI * c.a * c.a
+        assert (uniform.first - line * gauge).abs() < 1e-10 && (uniform.second - line).abs() < 1e-10
+        assert (try TransferLaw { rise: -gauge, ..step.clone() }.modes(32)).is_err()
+        assert (try step.readings(0.0, [1.0])).is_err() && (try step.modes(0)).is_err()
+        assert (try TransferLaw { pieces: 4, ..step.clone() }.modes(32)).is_err()
+        for i in 0..128 { assert (step.moment(i, c.h - c.start) - c.active(i)).abs() < 1e-12 }
+        // If q = pi/rise the two cosines have a constant product term.
+        let matched = TransferLaw { c: Collar { start: 0.0, ..c }, rise: 0.5 }
+        assert (matched.moment(20, 0.5) + 0.125).abs() < 1e-14
+        for b in [step, TransferLaw { c, rise: gauge }, TransferLaw { c, rise: gauge, pieces: 7 }] {
+            assert (b.moment(0, gauge) - (gauge - 0.5 * b.rise)).abs() < 1e-12
+            let last = b.readings(gauge, b.modes(64)?)?
+            for n in [128u64, 256, 512] {
+                let angles = b.modes(n)?
+                let t = b.readings(gauge, angles)?
+                std.sys.Stdio.eprintln("modes=$n rise=${b.rise} pieces=${b.pieces} first=${t.first} second=${t.second} total=${t.total}")
+                assert (t.total - c.torque()).abs() < 1e-8 && t.first > 0.0 && t.first < t.second && t.second < t.total
+                let limit = if n == 128 { 0.01 } else if n == 256 { 0.001 } else { 0.0002 }
+                assert (t.first / last.first - 1.0).abs() < limit && (t.second / last.second - 1.0).abs() < limit
+                last = t
+            }
+        }
+    }
+}
+
+test "collar transfer with a delayed sharp edge isolates the change in integrated stiffness" {
+    provide { std.sys.SystemStdio } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        let c = collar_of(s.layout, 1.0)?
+        let gauge = melted(.M4)?
+        let smooth = TransferLaw { c, rise: gauge }
+        let shift = 0.5 * gauge
+        let later = TransferLaw { c: Collar { start: c.start + shift, ..c }, rise: 0.0 }
+        assert (smooth.moment(0, c.h - c.start) - later.c.active(0)).abs() < 1e-12
+        // Collar.angles uses nominal length to choose torque. Restore the original load and gauge endpoints.
+        let scale = c.torque() / later.c.torque()
+        for n in [256u64, 512] {
+            let angles = later.c.angles(n)?
+            let total = scale * later.transferred(angles, c.h - later.c.start)
+            let first = scale * later.transferred(angles, gauge - shift)
+            let second = scale * later.transferred(angles, 1.0 - shift)
+            let jump = scale * c.shear * later.c.sample(angles, c.a, later.c.start).movement
+            std.sys.Stdio.eprintln("delayed N=$n first=$first second=$second total=$total jump=$jump")
+            assert (total - c.torque()).abs() < 1e-8 && jump > 1.0
+            let t = smooth.readings(gauge, smooth.modes(n)?)?
+            assert first < t.first && first > 0.9 * t.first && second < t.second && second > 0.98 * t.second
+        }
+    }
+}
