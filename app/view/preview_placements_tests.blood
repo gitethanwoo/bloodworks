@@ -1,0 +1,65 @@
+namespace view
+
+/// Run the viewer against prepared model bytes without starting a design, opening a library or using the disk.
+layer PreviewProgram: std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Fs.write_atomic("arguments.json", std.bytes.of_str(std.json.encode(cmd.args)))?
+        if cmd.args.contains("--pages") {
+            std.sys.Fs.make_dir_all(cmd.args[0])?
+            std.sys.Fs.write_atomic("${cmd.args[0]}/index.html", std.bytes.of_str("sheet"))?
+        } else if cmd.args.contains("--step") {
+            std.sys.Fs.write_atomic(cmd.args[0], std.bytes.of_str("part"))?
+        } else {
+            std.sys.Fs.write_atomic(cmd.args[0], std.sys.Fs.read("next.model")?)?
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+fn preview_model(lid: f64, placed: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let sizes = bw.show.changed(sample_model().sizes, "lid", lid)?
+    let parts: Vec<bw.show.Piece> = [bw.show.Piece { name: "lid", solid: bw.solid.Solid.block(width: 20.0, depth: 20.0, height: lid)?, colour: (0.5, 0.5, 0.5) }]
+    if placed {
+        let block = bw.solid.Solid.block(width: 3.0, depth: 3.0, height: 1.0)?
+        parts.push(bw.show.Piece { name: "pad", solid: block.moved(bw.solid.v3(0.0, 0.0, lid))?, colour: (0.2, 0.2, 0.2) })
+    }
+    bw.show.pack("Foot", parts, sizes, false, if placed { ["pad"] } else { [] })
+}
+
+test "preview placements survive live rebuild, edit, failed replacement and export until removed" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, PreviewProgram } {
+        let design = "fan.show"
+        let get = Asked { head: "GET /parameters HTTP/1.1", body: [] }
+        let post = Asked { head: "POST /parameters HTTP/1.1\r\nContent-Length: ${CHANGE.len()}", body: std.bytes.of_str(CHANGE) }
+        std.sys.Fs.make_dir_all(FOLDER)?
+        let shown = std.sync.Mutex.new(Shown { told: Told { design: design.clone(), version: 2 }, model: [], placed: 7 })
+        defer { let _ = std.sync.Mutex.into_inner(move shown) }
+        std.sys.Fs.write_atomic("next.model", preview_model(3.5, true)?)?
+        assert rebuild(design, [], shown).is_empty()
+        let before = parameters(get, design, shown)
+        let first = std.json.decode_bytes<bw.show.Parameters>(before.body)?
+        assert first.version == .Some(3) && first.placed_count == .Some(1)
+        // A build which ignored the edit must not publish its model or discard the placement.
+        std.sys.Fs.write_atomic("next.model", preview_model(3.5, false)?)?
+        assert parameters(post, design, shown).status == "422 Unprocessable Entity"
+        assert parameters(get, design, shown).body == before.body
+        std.sys.Fs.write_atomic("next.model", preview_model(3.6, true)?)?
+        let edited = parameters(post, design, shown)
+        assert edited.status == "200 OK" && parameters(get, design, shown).body == edited.body
+        let now = std.json.decode_bytes<bw.show.Parameters>(edited.body)?
+        assert now.version == .Some(4) && now.placed_count == .Some(1) && now.sizes[0].value == 3.6
+        let both: Vec<str> = ["--with", placed_file(design), "--set", "lid=3.6"]
+        assert std.json.decode<Vec<str>>(std.sys.Fs.read_text("arguments.json")?)?.slice(1, 5) == both
+        assert step_of_part(design, "pad", now.sizes)? == "part"
+        let step = std.json.decode<Vec<str>>(std.sys.Fs.read_text("arguments.json")?)?
+        assert step.slice(1, 5) == both && step.slice(5, step.len()) == ["--step", "--part", "pad"]
+        assert sheet_answer("/pages/index.html", design, shown).status == "200 OK"
+        let pages = std.json.decode<Vec<str>>(std.sys.Fs.read_text("arguments.json")?)?
+        assert pages.slice(1, 5) == both && pages[5] == "--pages"
+        std.sys.Fs.write_atomic("next.model", preview_model(3.6, false)?)?
+        assert rebuild(design, now.sizes, shown).is_empty()
+        let base = bw.show.Parameters { design: design.clone(), version: .Some(5), sizes: now.sizes.clone() }
+        assert parameters(get, design, shown).body == std.bytes.of_str(std.json.encode(base))
+    }
+}
