@@ -1,0 +1,124 @@
+/// Test-only limit cases for the 6001 raised register. Keep R3 and the release hold unchanged.
+namespace turntable
+
+/// Largest lever for a downward force in the screw pattern opposing this offset.
+fn screw_reach(direction: bw.solid.V3) -> f64 {
+    let reach = 0.0f64
+    for i in 0..3 { reach = reach.max(-flange_screw(i, 0.0).dot(direction)) }
+    reach
+}
+
+test "6001 restraint bounds the loaded screw resultant for every azimuth" {
+    let r = flange_screw(0, 0.0).length()
+    assert (screw_reach(bw.solid.V3.X) - 0.5 * r).abs() < 1e-10
+    assert (screw_reach(bw.solid.V3.X.scale(-1.0)) - r).abs() < 1e-10
+    for i in 0..360 {
+        let direction = bw.solid.V3.around(1.0, i, 360, 0.0, 0.0)
+        let reach = screw_reach(direction)
+        assert reach >= 0.5 * r - 1e-9 && reach <= r + 1e-9
+    }
+    // For load at +X the two opposing screws can share equally, so the half-radius case is sharp.
+    let pair = flange_screw(1, 0.0).add(flange_screw(2, 0.0))
+    assert pair.add(flange_screw(0, 0.0)).length() < 1e-9
+}
+
+/// Full-contact limit at the upstream edge of the D-cut seat. Sign denotes load direction on X.
+fn full_arm(sign: f64) -> f64 {
+    let a = right_seat(-CONTACT_EDGE)
+    (a.second + sign * a.first * CONTACT_EDGE) / (a.area * CONTACT_EDGE + sign * a.first)
+}
+
+/// Transfer fraction d of one dry tension to the other two, equally. While all contacts are
+/// closed, only the dry moment changes. Check the predicted first lift on both sides.
+fn lift_threshold(weight: f64, bias: f64, preload: f64, area: f64, moment: f64, equal: SeatPlane) -> f64 {
+    let s = right_seat(-CONTACT_EDGE)
+    let r = flange_screw(0, 0.0).length()
+    let loss = 1.5 * r * preload * (CONTACT_EDGE * s.area - s.first) / (s.area * s.second - s.first * s.first)
+    let limit = equal.at(CONTACT_EDGE) / loss
+    assert limit > 0.0 && limit < 1.0
+    for d in [limit - 0.0001, limit + 0.0001] {
+        let j = seat_clamp(weight, bias, preload * (1.0 - d), preload * (1.0 + 0.5 * d), area)
+        let p = j.loaded(weight + GRAVITY * PAYLOAD, moment)
+        assert (p.at(CONTACT_EDGE) > 0.0) == (d < limit)
+        for k in 0..3 { assert j.tension(k, p) > 0.0 }
+    }
+    limit
+}
+
+/// Independent of the stiffness law once the three tensions, plate loads and open flanks are known.
+/// If all remaining support is at x ≤ last, a positive residual moment there is impossible.
+fn flank_error(j: SeatClamp, p: SeatPlane, weight: f64, moment: f64, last: f64) -> f64 {
+    let residual = moment - last * weight
+    let arms = 0.0f64
+    for i in 0..3 {
+        let arm = flange_screw(i, 0.0).x - last
+        residual += j.tension(i, p) * arm
+        arms += arm.abs()
+    }
+    residual / arms
+}
+
+test "6001 restraint loses both weak screw sectors despite the same total dry preload" {
+    provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let t = register_trial().product()?
+        let pair = t.group()?.only(["Spindle", "Platter"])?
+        let flat = pair.parts[0].clearance(pair.parts[1])?
+        assert flat.state == .Touching && (flat.contact_area - right_seat(-CONTACT_EDGE).area).abs() < 1.0
+        t.pieces = [p.clone() for p in t.pieces if p.name == "Platter" || p.name == "Photo surface"]
+        let disk = t.rotor(t.items()?)?
+        let weight = GRAVITY * disk.mass_g
+        let bias = weight * disk.centre.x
+        assert (weight * disk.centre.y).abs() < 1e-7
+        let loaded = weight + PAYLOAD * GRAVITY
+        let seat = right_seat(-CONTACT_EDGE)
+        let r = flange_screw(0, 0.0).length()
+        let critical = ((RADIUS * PAYLOAD * GRAVITY - bias) / full_arm(-1.0) - loaded) / 3.0
+        let preload = 1.10 * critical
+        let big = (0.5 * (bw.parts.Metric.M3.sizes().normal + METAL_TOL) / (r - METAL_TOL)).asin()
+        let outer = big + register_fractions()?[2] * std.f64.PI / 3.0
+        let weak = BOSS_CLAMP * outer.cos()
+        let nearest = BOSS_CLAMP * (2.0 * std.f64.PI / 3.0 - outer).cos()
+        std.sys.Stdio.eprintln("dry=$weight area=${seat.area} first=${seat.first} second=${seat.second} arm=${full_arm(-1.0)} critical=$critical")
+        assert weak > 21.09 && nearest < -8.76 && critical > 21.70 && critical < 21.71
+        for offset in [0.0f64, 60.0, RADIUS] {
+            let m = PAYLOAD * GRAVITY * offset
+            let lower = (m + bias - loaded * CONTACT_EDGE) / (CONTACT_EDGE + screw_reach(bw.solid.V3.X))
+            let loose = BOSS_RADIUS + REGISTER_ROOM + 0.005
+            let relaxed = (m + bias - loaded * loose) / (loose + 0.5 * r + register_eccentricity())
+            assert (relaxed > 2.7) == (offset > 0.0) && (relaxed > 6.2) == (offset == RADIUS)
+            std.sys.Stdio.eprintln("offset=$offset minimum=${lower.max(0.0)} relaxed=${relaxed.max(0.0)}")
+            for ratio in [0.0f64, 0.01, 0.10, 1.0] {
+                let area = ratio * seat.area / 3.0
+                let j = seat_clamp(weight, bias, 0.75 * preload, 1.125 * preload, area)
+                let balanced = seat_clamp(weight, bias, preload, preload, area)
+                let equal = balanced.loaded(loaded, bias - m)
+                let reverse = j.loaded(loaded, bias + m)
+                let p = j.loaded(loaded, bias - m)
+                check_contact(balanced, equal, loaded, bias - m)
+                check_contact(j, reverse, loaded, bias + m)
+                check_contact(j, p, loaded, bias - m)
+                assert equal.level > CONTACT_EDGE * equal.lean.abs()
+                assert reverse.level > CONTACT_EDGE * reverse.lean.abs()
+                if offset == 0.0 {
+                    assert p.at(CONTACT_EDGE) > 0.0
+                    continue
+                }
+                let limit = lift_threshold(weight, bias, preload, area, bias - m, equal)
+                assert (p.at(CONTACT_EDGE) < 0.0) == (limit < 0.25)
+                let arc = (-p.level / (p.lean.abs() * BOSS_CLAMP)).clamp(-1.0, 1.0).acos() / std.f64.PI
+                let s = p.seated()
+                let centre = (s.first * p.level + s.second * p.lean) / (s.area * p.level + s.first * p.lean)
+                // All of the flanks at +X are open. The other four cannot carry this resultant alone.
+                if ratio <= 0.01 {
+                    assert p.lean < 0.0 && p.at(weak) < 0.0 && p.at(nearest) > 0.0 && centre > nearest
+                    assert arc > 0.73 && arc < 0.87 && j.tension(0, p) > 0.0
+                    let error = flank_error(j, p, loaded, bias - m, nearest)
+                    assert error > 1.0
+                    std.sys.Stdio.eprintln("tension uncertainty limit=$error")
+                }
+                if ratio == 1.0 { assert p.at(CONTACT_EDGE) > 0.0 }
+                std.sys.Stdio.eprintln("ratio=$ratio firstLift=$limit arc=$arc centre=$centre weak=${p.at(weak)} bolt=${j.tension(0, p)}")
+            }
+        }
+    }
+}

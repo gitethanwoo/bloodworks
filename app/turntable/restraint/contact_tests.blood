@@ -1,0 +1,139 @@
+/// Two load directions in the D socket's plane of symmetry. Units N and mm.
+namespace turntable
+
+const CONTACT_EDGE: f64 = BOSS_RADIUS - 0.20
+const SOCKET_FLAT: f64 = 2.0 + FLAT_GAP
+
+/// Normalised approach. Divide by the assumed foundation stiffness k (N/mm³) for displacement.
+@derive(Copy)
+struct SeatPlane { level: f64, lean: f64 }
+
+fn SeatPlane.at(p: SeatPlane, x: f64) -> f64 { p.level + p.lean * x }
+
+@derive(Copy)
+struct SeatArea { area: f64, first: f64, second: f64 }
+
+fn SeatArea.less(a: SeatArea, b: SeatArea) -> SeatArea {
+    SeatArea { area: a.area - b.area, first: a.first - b.first, second: a.second - b.second }
+}
+
+fn SeatArea.balance(a: SeatArea, force: f64, moment: f64) -> SeatPlane {
+    let det = a.area * a.second - a.first * a.first
+    assert det > 0.0 && a.area > 0.0
+    SeatPlane { level: (force * a.second - moment * a.first) / det, lean: (moment * a.area - force * a.first) / det }
+}
+
+/// Integrals of 1, x, x² over the part of a disk to the right of x.
+fn right_segment(radius: f64, x: f64) -> SeatArea {
+    let h = x.clamp(-radius, radius)
+    let rr = radius * radius
+    let side = (rr - h * h).sqrt()
+    let arc = (h / radius).acos()
+    SeatArea {
+        area: rr * arc - h * side
+        first: 2.0 * side * side * side / 3.0
+        second: 0.25 * (rr * rr * arc + h * (rr - 2.0 * h * h) * side)
+    }
+}
+
+/// Subtract the actual D opening. The part of the small circle past the flat stays steel.
+fn right_seat(x: f64) -> SeatArea {
+    let hole = right_segment(SOCKET_RADIUS, x).less(right_segment(SOCKET_RADIUS, x.max(SOCKET_FLAT)))
+    right_segment(CONTACT_EDGE, x).less(hole)
+}
+
+fn SeatPlane.seated(p: SeatPlane) -> SeatArea {
+    let full = right_seat(-CONTACT_EDGE)
+    if p.lean == 0.0 { return if p.level > 0.0 { full } else { full.less(full) } }
+    let right = right_seat(-p.level / p.lean)
+    if p.lean > 0.0 { right } else { full.less(right) }
+}
+
+@derive(Copy)
+struct SeatClamp {
+    dry: SeatPlane
+    first: f64
+    pair: f64
+    ratio: f64   // bolt stiffness divided by k, in mm²
+}
+
+fn seat_clamp(weight: f64, moment: f64, first: f64, pair: f64, ratio: f64) -> SeatClamp {
+    assert first >= 0.0 && pair >= 0.0 && ratio >= 0.0
+    let force = weight
+    let arm = moment
+    for i in 0..3 {
+        let preload = if i == 0 { first } else { pair }
+        force += preload
+        arm += preload * flange_screw(i, 0.0).x
+    }
+    let dry = right_seat(-CONTACT_EDGE).balance(force, arm)
+    assert dry.level > CONTACT_EDGE * dry.lean.abs()
+    SeatClamp { dry, first, pair, ratio }
+}
+
+fn SeatClamp.tension(j: SeatClamp, i: u64, p: SeatPlane) -> f64 {
+    let x = flange_screw(i, 0.0).x
+    let initial = if i == 0 { j.first } else { j.pair }
+    (initial - j.ratio * (p.at(x) - j.dry.at(x))).max(0.0)
+}
+
+/// Each iteration solves both equilibrium equations over the currently active seat and bolts.
+fn SeatClamp.loaded(j: SeatClamp, weight: f64, moment: f64) -> SeatPlane {
+    loop (step: u64 = 0, p: SeatPlane = j.dry) {
+        assert step < 24
+        let s = p.seated()
+        let force = weight - p.level * s.area - p.lean * s.first
+        let arm = moment - p.level * s.first - p.lean * s.second
+        for i in 0..3 {
+            let x = flange_screw(i, 0.0).x
+            let bolt = j.tension(i, p)
+            if bolt == 0.0 { continue }
+            force += bolt
+            arm += bolt * x
+            s.area += j.ratio
+            s.first += j.ratio * x
+            s.second += j.ratio * x * x
+        }
+        if force.abs() < 1e-9 && arm.abs() < 1e-8 { return p }
+        let correction = s.balance(force, arm)
+        continue(step + 1, SeatPlane { level: p.level + correction.level, lean: p.lean + correction.lean })
+    }
+}
+
+/// Independent pressure quadrature using x = r cos(t), with the socket truncated at its flat.
+fn check_contact(j: SeatClamp, p: SeatPlane, weight: f64, moment: f64) {
+    let (force, arm, across) = (weight, moment, 0.0f64)
+    for i in 0..3 {
+        let pos = flange_screw(i, 0.0)
+        let bolt = j.tension(i, p)
+        force += bolt
+        arm += bolt * pos.x
+        across += bolt * pos.y
+    }
+    for (radius, start, sign) in [(CONTACT_EDGE, 0.0f64, 1.0f64), (SOCKET_RADIUS, (SOCKET_FLAT / SOCKET_RADIUS).acos(), -1.0)] {
+        let step = (std.f64.PI - start) / 2048.0
+        for i in 0..2048 {
+            let t = start + (i.to_f64() + 0.5) * step
+            let x = radius * t.cos()
+            let y = radius * t.sin()
+            let pressure = p.at(x).max(0.0)
+            let reaction = sign * 2.0 * y * y * step * pressure
+            force -= reaction
+            arm -= reaction * x
+        }
+    }
+    assert force.abs() < 0.0001 && arm.abs() < 0.002 && across.abs() < 1e-8
+}
+
+test "6001 restraint recovers the full disk and a clipped half without forcing a screw to push" {
+    let r = CONTACT_EDGE
+    let half = right_segment(r, 0.0)
+    assert (half.area - std.f64.PI * r * r / 2.0).abs() < 1e-9
+    assert (half.second - std.f64.PI * r * r * r * r / 8.0).abs() < 1e-9
+    let seat = right_seat(-r)
+    assert seat.first > 0.0 && seat.area > std.f64.PI * (r * r - SOCKET_RADIUS * SOCKET_RADIUS)
+    let j = seat_clamp(4.0, 0.0, 1.0, 1.0, seat.area)
+    let p = j.loaded(9.0, 0.0)
+    check_contact(j, p, 9.0, 0.0)
+    for i in 0..3 { assert j.tension(i, p) == 0.0 }
+}
