@@ -1,0 +1,162 @@
+/// An independent plane-stress solution for the L in the yz plane. No tetrahedra,
+/// beam formulas, shared element code or iterative linear solver.
+namespace bw
+
+/// Half steps of the nine-node square mesh. Number the long columns of the web
+/// before the shorter columns of the flange, with two displacements at each site.
+struct PlaneGrid { length: u64, height: u64, wall: u64, step: f64 }
+
+fn PlaneGrid.row(g: PlaneGrid, y: u64, z: u64) -> u64 {
+    let tall = std.num.min(y, g.wall + 1)
+    2 * (tall * (g.height + 1) + (y - tall) * (g.wall + 1) + z)
+}
+
+/// Each row stores just its diagonal and following band. Eliminate below each
+/// pivot in place, making the same changes to the load, then solve backwards.
+struct PlaneSystem { band: u64, stiffness: Vec<f64>, load: Vec<f64> }
+
+fn PlaneSystem.solve(mut s: PlaneSystem) fails { bw.solid.Error } {
+    let (n, width) = (s.load.len(), s.band)
+    for i in 0..n {
+        let pivot = s.stiffness[i * width]
+        if !(pivot > 0.0 && pivot.is_finite()) { fail bw.solid.Error.BadInput { message: "singular plane problem" } }
+        let end = std.num.min(i + width, n)
+        for j in i + 1..end {
+            let ratio = s.stiffness[i * width + (j - i)] / pivot
+            if ratio == 0.0 { continue }
+            s.load[j] -= ratio * s.load[i]
+            for k in j..end { s.stiffness[j * width + (k - j)] -= ratio * s.stiffness[i * width + (k - i)] }
+        }
+    }
+    for back in 1..=n {
+        let i = n - back
+        let v = s.load[i]
+        for j in i + 1..std.num.min(i + width, n) { v -= s.stiffness[i * width + (j - i)] * s.load[j] }
+        s.load[i] = v / s.stiffness[i * width]
+    }
+}
+
+/// One-dimensional quadratic interpolation at -1, 0, 1 and its derivative.
+priv fn quadratic_basis(x: f64) -> ([f64; 3], [f64; 3]) {
+    ([0.5 * x * (x - 1.0), 1.0 - x * x, 0.5 * x * (x + 1.0)], [x - 0.5, -2.0 * x, x + 0.5])
+}
+
+/// Strains (yy, zz, engineering shear yz) from unit displacement in one direction.
+/// Derivatives in natural coordinates. Divide by the half-step for derivatives in mm.
+priv fn plane_strains(y: f64, z: f64) -> [bw.solid.V3; 18] {
+    let (a, da) = quadratic_basis(y)
+    let (b, db) = quadratic_basis(z)
+    let out: [bw.solid.V3; 18] = [bw.solid.ORIGIN; 18]
+    for i in 0u64..3 { for j in 0u64..3 {
+        let (dy, dz) = (da[i] * b[j], a[i] * db[j])
+        out[6 * i + 2 * j] = bw.solid.v3(dy, 0.0, dz)
+        out[6 * i + 2 * j + 1] = bw.solid.v3(0.0, dz, dy)
+    } }
+    out
+}
+
+priv fn plane_stress(strain: bw.solid.V3, e: f64, nu: f64) -> bw.solid.V3 {
+    let d = e / (1.0 - nu * nu)
+    bw.solid.v3(d * (strain.x + nu * strain.y), d * (strain.y + nu * strain.x), e * strain.z / (2.0 * (1.0 + nu)))
+}
+
+/// All cells are identical. The two derivative scale factors cancel the square's
+/// area factor. A three-point Gauss rule in both directions integrates B^T D B.
+priv fn plane_cell(width: f64, e: f64, nu: f64) -> Vec<f64> {
+    let local = Vec.filled<f64>(18 * 18, 0.0)
+    let a = 0.6f64.sqrt()
+    let rule = [(-a, 5.0f64 / 9.0), (0.0, 8.0 / 9.0), (a, 5.0 / 9.0)]
+    for (y, wy) in rule { for (z, wz) in rule {
+        let b = plane_strains(y, z)
+        for i in 0u64..18 {
+            let t = plane_stress(b[i], e, nu).scale(width * wy * wz)
+            for j in i..18 { local[i * 18 + j] += t.dot(b[j]) }
+        }
+    } }
+    local
+}
+
+/// The clamped web is at y=0. Spread the transverse tip force with the
+/// work-equivalent Simpson weights of each quadratic edge.
+fn PlaneGrid.loaded(g: PlaneGrid, cell: Vec<f64>, down: f64) -> PlaneSystem {
+    let count = g.row(g.length, g.wall) + 2
+    let band = 4 * (g.height + 1) + 6
+    let out = PlaneSystem { band, stiffness: Vec.filled(count * band, 0.0), load: Vec.filled(count, 0.0) }
+    let fixed = g.row(1, 0)
+    for i in 0..fixed { out.stiffness[i * band] = 1.0 }
+    for col in 0..g.length / 2 {
+        let rows = if 2 * col < g.wall { g.height } else { g.wall }
+        for row in 0..rows / 2 {
+            let ids = [g.row(2 * col + i / 6, 2 * row + i % 6 / 2) + i % 2 for i in 0u64..18]
+            for i in 0u64..18 {
+                if ids[i] < fixed { continue }
+                for j in i..18 {
+                    out.stiffness[ids[i] * band + (ids[j] - ids[i])] += cell[18 * i + j]
+                }
+            }
+        }
+    }
+    for row in 0..g.wall / 2 {
+        for k in 0u64..3 {
+            let part = if k == 1 { 4.0f64 } else { 1.0 }
+            out.load[g.row(g.length, 2 * row + k) + 1] -= down * part / (3.0 * g.wall.to_f64())
+        }
+    }
+    out
+}
+
+/// Upper surface stress at the middle of the flange's overall length. Average
+/// the two one-sided limits at the join between the left and right squares.
+fn PlaneGrid.read(g: PlaneGrid, displacement: Vec<f64>, e: f64, nu: f64) -> (f64, f64) {
+    let at = g.length / 2
+    let strain = bw.solid.ORIGIN
+    for (col, y) in [(at - 2, 1.0f64), (at, -1.0)] {
+        let b = plane_strains(y, 1.0)
+        for i in 0u64..18 {
+            let row = g.row(col + i / 6, g.wall - 2 + i % 6 / 2) + i % 2
+            strain = strain.add(b[i].scale(displacement[row] / (2.0 * g.step)))
+        }
+    }
+    (plane_stress(strain, e, nu).x, displacement[g.row(at, g.wall) + 1])
+}
+
+fn plane_bracket(p: BracketParams, step: f64) -> (f64, f64) fails { bw.solid.Error } {
+    let (s, e, nu) = (p.spec, p.material.youngs_modulus_mpa, p.material.poisson_ratio)
+    // Bound this test grid by the finest reference solve.
+    if !(step > 0.0 && step.is_finite() && s.flaw() is .None && s.flange_len_mm / step <= 160.0 && s.web_height_mm / step <= 120.0) {
+        fail bw.solid.Error.BadInput { message: "invalid grid or L" }
+    }
+    let g = PlaneGrid { length: (s.flange_len_mm / step).to_u64(), height: (s.web_height_mm / step).to_u64(), wall: (s.thickness_mm / step).to_u64(), step }
+    if g.length % 4 != 0 || g.height % 2 != 0 || g.wall % 2 != 0 || g.wall == 0 || g.wall >= g.length / 2 ||
+        g.length.to_f64() * step != s.flange_len_mm || g.height.to_f64() * step != s.web_height_mm || g.wall.to_f64() * step != s.thickness_mm {
+        fail bw.solid.Error.BadInput { message: "grid must fit the L, its inside corner and the reading point" }
+    }
+    let system = g.loaded(plane_cell(s.width_mm, e, nu), p.load_n)
+    system.solve()?
+    g.read(system.load, e, nu)
+}
+
+test "stress check plane solver recovers the bending stress and settles on refinement" {
+    let p = BracketParams.default()
+    let (sa, a) = plane_bracket(p, 2.0)?
+    let (sb, b) = plane_bracket(p, 1.0)?
+    let (sc, c) = plane_bracket(p, 0.5)?
+    // Independent statics of the rectangular section. A positive value is tension at the top.
+    let t = p.spec.thickness_mm
+    let bending = 6.0 * p.load_n * (p.spec.flange_len_mm / 2.0) / (p.spec.width_mm * t * t)
+    for s in [sa, sb, sc] { assert (s / bending - 1.0).abs() < 1e-6 }
+    assert c < b && b < a && a < 0.0
+    assert (c - b).abs() < (b - a).abs() && (b / c - 1.0).abs() < 0.005
+}
+
+test "stress check plane solver reverses the load, responds to stiffness and rejects a misfit grid" {
+    let p = BracketParams.default()
+    let (stress, dz) = plane_bracket(p, 2.0)?
+    p.load_n *= -1.0
+    p.material.youngs_modulus_mpa *= 2.0
+    let (other, moved) = plane_bracket(p, 2.0)?
+    assert (other / stress + 1.0).abs() < 1e-9 && (moved / dz + 0.5).abs() < 1e-9
+    assert (try plane_bracket(p, 1.5)) is .Err(_)
+    let singular = PlaneSystem { band: 2, stiffness: [1.0, 1.0, 1.0, 0.0], load: [1.0, 0.0] }
+    assert (try singular.solve()) is .Err(_)
+}

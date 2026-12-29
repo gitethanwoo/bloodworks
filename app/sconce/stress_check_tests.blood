@@ -1,0 +1,94 @@
+/// Full Y-up arm. Compare fixed physical points in the straight, hollow portion.
+namespace sconce
+
+/// Only flat-sided elements are admissible for these probes. Find each midside node
+/// by its physical location, independently of the solver's numbering of edges.
+fn at_arm_point(mesh: bw.tet.TetMesh, r: bw.fea.StressResult, p: bw.solid.V3) -> (f64, f64, bw.solid.V3) fails { bw.solid.Error } {
+    for t in mesh.tets {
+        let (a, b, c, d) = (mesh.nodes[t.a].sub(p), mesh.nodes[t.b].sub(p), mesh.nodes[t.c].sub(p), mesh.nodes[t.d].sub(p))
+        let w = [b.dot(c.cross(d)), -a.dot(c.cross(d)), a.dot(b.cross(d)), -a.dot(b.cross(c))]
+        if w[0] < 0.0 || w[1] < 0.0 || w[2] < 0.0 || w[3] < 0.0 { continue }
+        let total = w[0] + w[1] + w[2] + w[3]
+        let k = [t.a, t.b, t.c, t.d]
+        let stress = r.stress[t.a].scale(0.0)
+        let moved = bw.solid.ORIGIN
+        for i in 0u64..4 {
+            let u = w[i] / total
+            let part = u * (2.0 * u - 1.0)
+            stress = stress.add(r.stress[k[i]].scale(part))
+            moved = moved.add(r.moved[k[i]].scale(part))
+            for j in i + 1..4 {
+                let mid = r.nodes[k[i]].add(r.nodes[k[j]]).scale(0.5)
+                let id: Option<u64> = for h in mesh.nodes.len()..r.nodes.len() {
+                    let q = r.nodes[h]
+                    if q.x == mid.x && q.y == mid.y && q.z == mid.z { break .Some(h) }
+                } else { .None }
+                let .Some(edge) = id else { fail bw.solid.Error.BadInput { message: "curved element in probe region" } }
+                let share = 4.0 * u * w[j] / total
+                stress = stress.add(r.stress[edge].scale(share))
+                moved = moved.add(r.moved[edge].scale(share))
+            }
+        }
+        return (stress.zz, stress.von_mises(), moved)
+    }
+    fail bw.solid.Error.BadInput { message: "point off mesh" }
+}
+
+/// Count tetrahedra by centroid in the lower wall, away from both ends.
+fn lower_wall_cells(mesh: bw.tet.TetMesh) -> u64 {
+    let n: u64 = 0
+    for t in mesh.tets {
+        let p = mesh.nodes[t.a].add(mesh.nodes[t.b]).add(mesh.nodes[t.c]).add(mesh.nodes[t.d]).scale(0.25)
+        if p.x.abs() <= 15.0 && p.z >= 75.0 && p.z <= 95.0 && p.y <= 9.0 { n += 1 }
+    }
+    n
+}
+
+fn sample_arm(size: f64) needs { std.test.Asserts, std.tasks.Tasks } fails { bw.solid.Error, bw.tet.TetMesh.Error, bw.fea.StressError } {
+    let shape = oriented(arm(Params {})?, true)?
+    let force = bw.solid.v3(0.0, -100.0, 0.0)
+    let study = bw.fea.StressStudy {
+        material: bw.fea.Material.al_6061_t6()
+        supports: [.Fixed { face: "spigot bore side" }]
+        loads: [.Force { face: "arm seat", total: force }]
+    }
+    // After 12 mm, hold the refinement limit at 1.2 mm to refine the gauge
+    // without spending almost all the additional elements on small curved faces.
+    let mesh = bw.tet.TetMesh.fill(shape, size: size, finest: if size < 12.0 { .Some(1.2) } else { .None })?
+    let cells = lower_wall_cells(mesh)
+    if size == 3.0 { assert cells > 1000 } else if size == 4.0 { assert cells > 400 && cells < 800 } else { assert cells > 0 && cells < 200 }
+    let result = bw.fea.solve_stress_parallel(mesh, study)?
+    let grip = result.grips[0]
+    let moment = grip.at.cross(grip.force).add(grip.torque)
+    let seat = seat_centre(shape)?
+    assert result.load.sub(force).length() < 1e-8 && result.reaction.add(force).length() < 1e-7
+    // The original and remeshed seat differ by small facets at the holes.
+    assert moment.add(seat.cross(force)).length() < 0.5
+    let (start, _, a) = at_arm_point(mesh, result, bw.solid.v3(0.0, 4.0, 80.0))?
+    let (end, mises, b) = at_arm_point(mesh, result, bw.solid.v3(0.0, 4.0, 90.0))?
+    let (bend, _, _) = at_arm_point(mesh, result, bw.solid.v3(0.0, 4.0, 100.0))?
+    for (z, measured) in [(80.0f64, start), (90.0, end), (100.0, bend)] {
+        let predicted = arm_section(shape, z)?.normal(4.0, 100.0 * (seat.z - z))
+        let error = (measured / predicted - 1.0).abs()
+        // At the approaching bend this simple model must *fail* the same comparison.
+        if z == 100.0 { assert error > 0.2 && measured < 0.0 } else { assert error < 0.05 }
+    }
+    let delta = shortening(shape, seat.z, 100.0, study.material.youngs_modulus_mpa, 8)?
+    assert ((b.z - a.z) / delta - 1.0).abs() < 0.02
+    // The same intervals on every mesh bound the spread across all four runs.
+    assert (end / -0.58575 - 1.0).abs() < 0.002
+    assert (mises / 0.6281 - 1.0).abs() < 0.002
+    assert ((b.z - a.z) / -0.00009273 - 1.0).abs() < 0.002
+    if size >= 12.0 {
+        assert (b.y / -0.0008554 - 1.0).abs() < 0.002
+    } else {
+        assert (b.y / -0.0008585 - 1.0).abs() < 0.001
+    }
+    assert (try at_arm_point(mesh, result, bw.solid.v3(0.0, 20.0, 90.0))) is .Err(_)
+}
+
+// Separate tests keep the full 3D solves under the gate's per-test time limit.
+test "stress check arm at 25 mm" { provide { std.tasks.PoolTasks } { sample_arm(25.0)? } }
+test "stress check arm at 12 mm" { provide { std.tasks.PoolTasks } { sample_arm(12.0)? } }
+test "stress check refined arm at 4 mm" { provide { std.tasks.PoolTasks } { sample_arm(4.0)? } }
+test "stress check refined arm at 3 mm" { provide { std.tasks.PoolTasks } { sample_arm(3.0)? } }
