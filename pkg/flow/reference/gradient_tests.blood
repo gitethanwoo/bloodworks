@@ -8,16 +8,29 @@ priv struct GradientLoad {
     velocity: Vec<bw.math.Vec2>
     phi: Vec<f64>
     drive: f64
+    wall_force: Vec<bw.math.Vec2>
+    offset: Vec<f64>
 }
 
 // On this channel without reset, the projection is linear in the velocity
 // and requested discharge. Project the unit source once at ZERO discharge
 // and add its response to every stage, including its pressure impulse.
-priv fn gradient_load(g: FittedMesh, op: FittedTransport) -> GradientLoad {
+priv fn gradient_load(g: FittedMesh, op: FittedTransport, split: bool = false) -> GradientLoad fails { Error } {
     let velocity = Vec.filled(g.edges.len(),bw.math.Vec2.new(1.0,0.0))
     let phi = Vec.filled(g.cells.len(),0.0f64)
+    let wall_force = [bw.math.Vec2.new(g.edges[i].area,0.0) for i in g.wall]
+    let offset = Vec.filled(g.wall.len(),0.0f64)
+    if split {
+        let load = drive_load(g,Vec.filled(g.cells.len(),bw.math.Vec2.new(1.0,0.0)))?
+        for i in 0..velocity.len() { velocity[i] = load.force[i].scale(1.0/g.edges[i].area) }
+        for j in 0..g.wall.len() {
+            let i = g.wall[j]
+            wall_force[j] = load.force[i]
+            offset[j] = load.trace[i]-load.pressure[g.edges[i].left]
+        }
+    }
     let drive = fitted_drive(g,op.projection,0.0,mut velocity,mut phi)
-    GradientLoad { velocity, phi, drive }
+    GradientLoad { velocity, phi, drive, wall_force, offset }
 }
 
 priv fn gradient_stage(g: FittedMesh, op: FittedTransport, load: GradientLoad,
@@ -28,7 +41,10 @@ priv fn gradient_stage(g: FittedMesh, op: FittedTransport, load: GradientLoad,
     for i in 0..work.phi.len() { work.phi[i] += step.dt*load.phi[i] }
     step.drive += step.dt*load.drive
     // The reaction cancels the unprojected source at constrained edges too.
-    for i in g.wall { work.force[i].x += g.edges[i].area }
+    for j in 0..g.wall.len() {
+        let i = g.wall[j]
+        work.force[i] = work.force[i].add(load.wall_force[j])
+    }
     if weight > 0.0 { fitted_collect(g,q,work,step,weight,op.nu,mut sum) }
     step
 }
@@ -38,7 +54,7 @@ test "fitted gradient superposition agrees with adding a body impulse before pro
     g.slip = true
     let inlet = bw.math.Vec2.new(0.0,1.0)
     let op = fitted_transport(g,inlet,1.0e-5,1.0,false,true)?
-    let load = gradient_load(g,op)
+    let load = gradient_load(g,op)?
     let q = [slip_profile(e,0.2) for e in g.edges]
     let next = q.clone()
     let work = fitted_work(g)
@@ -57,7 +73,10 @@ test "fitted gradient superposition agrees with adding a body impulse before pro
 }
 
 @derive(Copy)
-priv struct GradientError { speed: f64, pressure: f64, upwind: f64 }
+priv struct GradientError {
+    speed: f64, pressure: f64, upwind: f64, traced: f64
+    reaction: f64, axial_drive: f64, steps: u64
+}
 
 test "fitted gradient distinguishes exact cell means from pressure on the wall" {
     // A geometric control independent of how the solver recovers traction.
@@ -77,7 +96,7 @@ test "fitted gradient distinguishes exact cell means from pressure on the wall" 
     }
 }
 
-priv fn gradient_channel(n: u64) -> GradientError fails { Error } {
+priv fn gradient_measure(n: u64, split: bool, skew: bool) -> GradientError fails { Error } {
     let s = fitted_case(16)
     let pitch = s.pitch_mm*0.001
     let w = s.axial_m_s
@@ -85,11 +104,11 @@ priv fn gradient_channel(n: u64) -> GradientError fails { Error } {
     let nu = s.fluid.viscosity_pa_s/(rho*pitch*w)
     // Warm up for eight blade passages. Measure for another eight.
     let window = 8.0*w/s.tangential_m_s
-    let g = fitted_channel(n)?
+    let g = if skew { drive_channel(n)? } else { fitted_channel(n)? }
     g.slip = true
     let inlet = bw.math.Vec2.new(0.0,1.0)
     let op = fitted_transport(g,inlet,nu,1.0,false,true)?
-    let load = gradient_load(g,op)
+    let load = gradient_load(g,op,split)?
     let state = fitted_start(g,op,Vec.filled(g.edges.len(),inlet))
     let sum = fitted_sum(g)
     let time: f64 = 0.0
@@ -120,13 +139,24 @@ priv fn gradient_channel(n: u64) -> GradientError fails { Error } {
     let wall = fitted_surface(g,sum,gauge,0.5)?
     let pressure: f64 = 0.0
     for e in wall { pressure += 0.001*e.length_mm*e.normal_x*e.pressure_pa }
+    let traced = pressure
+    for j in 0..wall.len() { traced += 0.001*wall[j].length_mm*wall[j].normal_x*load.offset[j] }
     let reaction = sum.reaction.scale(1.0/window)
-    assert reaction.sub(bw.math.Vec2.new(-1.0,0.0)).norm() < 1e-10
-    assert (sum.drive/window).abs() < 1e-10
     GradientError {
+        traced: (traced+1.0).abs(), steps
+        reaction: reaction.sub(bw.math.Vec2.new(-1.0,0.0)).norm(), axial_drive: (sum.drive/window).abs()
         speed: w*(square/window).sqrt(), pressure: (pressure+1.0).abs()
         upwind: rho*pitch*w*w*w*loss/window
     }
+}
+
+// Keep the original limits on the baseline and split cases. The separate
+// measurement lets a diagnostic replay report failed skew controls.
+priv fn gradient_channel(n: u64, split: bool = false, skew: bool = false) -> GradientError fails { Error } {
+    let measured = gradient_measure(n,split,skew)?
+    assert measured.reaction < 1e-10
+    assert measured.axial_drive < 1e-10
+    measured
 }
 
 test "fitted gradient channel resolves pressure force and velocity under refinement" {
