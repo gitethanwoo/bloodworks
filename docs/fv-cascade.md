@@ -45,19 +45,19 @@ Changes are relative to the finer grid. The Milestone 3 limits are 2% in lift, 5
 
 Loads are constant to four digits from the tenth passage. Half CFL at `H = 64` over eight passages changes lift and drag by less than 0.001%.
 
-That table is from the time stepper, on the grid before its rays were smoothed outward (see "Against measured blades"). On that grid the steady solver matched it within 0.05% at all four sizes. On the present grid the steady solver gives:
+That table is from the time stepper, on an earlier grid, before its rays were smoothed outward and then straightened (see "Against measured blades" and "Crowded rows"). On that grid the steady solver matched it within 0.05% at all four sizes. On the present grid the steady solver gives:
 
 | Mesh | Cells | Rounds | Time, one core | `C_L` | `C_D` |
 |---|---|---|---|---|---|
-| `H = 32` | 2,244 | 200 | 0.3 s | `1.1062` | `0.03572` |
-| `H = 48` | 4,998 | 275 | 0.8 s | `1.1299` | `0.03001` |
-| `H = 64` | 8,840 | 428 | 2.2 s | `1.1387` | `0.02878` |
-| `H = 96` | 19,788 | 799 | 9.6 s | `1.1400` | `0.02810` |
-| `H = 128` | 35,088 | 1,304 | 28 s | `1.1404` | `0.02790` |
+| `H = 32` | 2,244 | 199 | 0.3 s | `1.1132` | `0.03510` |
+| `H = 48` | 4,998 | 277 | 0.8 s | `1.1328` | `0.02966` |
+| `H = 64` | 8,840 | 429 | 2.2 s | `1.1405` | `0.02850` |
+| `H = 96` | 19,788 | 800 | 9.6 s | `1.1412` | `0.02793` |
+| `H = 128` | 35,088 | 1,306 | 28 s | `1.1412` | `0.02778` |
 
-The time stepper was run again on this grid at `H = 32`: `1.1063` and `0.03570` after 54,184 steps, within 0.02% in lift and 0.05% in drag.
+The time stepper was run again on this grid at `H = 32`: `1.11323` and `0.035096` after 54,375 steps, within 0.01% of the steady solver in both.
 
-**The full doubling from `H = 64` to `128` changes lift by 0.15% and drag by 3.2%, within both limits.** The doubling before it, `H = 48` to `96`, changes them by 0.89% and 6.8%.
+**The full doubling from `H = 64` to `128` changes lift by 0.07% and drag by 2.6%, within both limits.** The doubling before it, `H = 48` to `96`, changes them by 0.74% and 6.2%.
 
 ### The steady solver
 
@@ -84,30 +84,30 @@ Herrig, Emery and Erwin tested NACA 65-series blade rows in a low-speed cascade 
 
 | Row | Attack | Turning, measured | Ours | `C_L`, measured | Ours | `C_D`, measured | Ours |
 |---|---|---|---|---|---|---|---|
-| 65-(12)10, 60° | 1.3° | 4.6° | 5.3° | `0.503` | `0.572` | `0.0162` | `0.0173` |
-| 65-(12)10, 60° | 3.3° | 5.8° | 6.7° | `0.624` | `0.687` | `0.0167` | `0.0168` |
-| 65-(12)10, 60° | 5.3° | 7.3° | 7.9° | `0.705` | `0.785` | `0.0121` | `0.0173` |
-| 65-(12)10, 60° | 7.3° | 8.3° | 9.1° | `0.807` | `0.871` | `0.0135` | `0.0183` |
+| 65-(12)10, 60° | 1.3° | 4.6° | 5.3° | `0.503` | `0.572` | `0.0162` | `0.0172` |
+| 65-(12)10, 60° | 3.3° | 5.8° | 6.7° | `0.624` | `0.687` | `0.0167` | `0.0167` |
+| 65-(12)10, 60° | 5.3° | 7.3° | 7.9° | `0.705` | `0.785` | `0.0121` | `0.0172` |
+| 65-(12)10, 60° | 7.3° | 8.3° | 9.1° | `0.807` | `0.871` | `0.0135` | `0.0182` |
 | 65-(12)10, 60° | 9.2° | 9.5° | 10.2° | `0.886` | `0.943` | `0.0156` | `0.0197` |
 | 65-(12)10, 60° | 11.2° | 10.8° | 11.3° | `0.970` | `1.007` | `0.0143` | `0.0220` |
-| 65-(12)10, 60° | 13.2° | 12.0° | 12.2° | `1.059` | `1.052` | `0.0134` | `0.0260` |
-| 65-(12)10, 60° | 15.1° | 12.7° | 12.6° | `1.113` | `1.067` | `0.0208` | `0.0330` |
-| 65-(12)10, 60° | 17.1° | 12.4° | 12.9° | `1.066` | `1.066` | `0.0518` | `0.0442` |
+| 65-(12)10, 60° | 13.2° | 12.0° | 12.1° | `1.059` | `1.051` | `0.0134` | `0.0260` |
+| 65-(12)10, 60° | 15.1° | 12.7° | 12.6° | `1.113` | `1.066` | `0.0208` | `0.0330` |
+| 65-(12)10, 60° | 17.1° | 12.4° | 12.8° | `1.066` | `1.065` | `0.0518` | `0.0443` |
 | 65-(12)10, 45° | 3.4° | 6.8° | 8.1° | `0.582` | `0.645` | `0.0192` | `0.0172` |
-| 65-(12)10, 45° | 5.4° | 8.6° | 9.6° | `0.668` | `0.744` | `0.0154` | `0.0174` |
+| 65-(12)10, 45° | 5.4° | 8.6° | 9.6° | `0.668` | `0.744` | `0.0154` | `0.0173` |
 | 65-(12)10, 45° | 7.3° | 9.6° | 10.9° | `0.754` | `0.830` | `0.0149` | `0.0179` |
 | 65-(12)10, 45° | 9.4° | 11.1° | 12.4° | `0.841` | `0.917` | `0.0164` | `0.0190` |
 | 65-(12)10, 45° | 11.4° | 12.7° | 13.7° | `0.936` | `0.992` | `0.0164` | `0.0203` |
-| 65-(12)10, 45° | 13.4° | 14.0° | 15.0° | `1.016` | `1.060` | `0.0150` | `0.0222` |
+| 65-(12)10, 45° | 13.4° | 14.0° | 15.0° | `1.016` | `1.059` | `0.0150` | `0.0222` |
 | 65-(12)10, 45° | 15.5° | 15.4° | 16.2° | `1.087` | `1.120` | `0.0171` | `0.0255` |
-| 65-(12)10, 45° | 17.6° | 15.8° | 17.1° | `1.100` | `1.163` | `0.0235` | `0.0312` |
-| 65-410, 60° | 2.1° | 1.9° | 2.7° | `0.188` | `0.315` | `0.0066` | `0.0139` |
-| 65-410, 60° | 4.0° | 2.8° | 3.9° | `0.374` | `0.441` | `0.0103` | `0.0140` |
+| 65-(12)10, 45° | 17.6° | 15.8° | 17.1° | `1.100` | `1.161` | `0.0235` | `0.0313` |
+| 65-410, 60° | 2.1° | 1.9° | 2.7° | `0.188` | `0.316` | `0.0066` | `0.0138` |
+| 65-410, 60° | 4.0° | 2.8° | 3.9° | `0.374` | `0.441` | `0.0103` | `0.0139` |
 | 65-410, 60° | 6.0° | 4.2° | 5.2° | `0.479` | `0.560` | `0.0087` | `0.0144` |
-| 65-410, 60° | 7.8° | 5.5° | 6.3° | `0.592` | `0.655` | `0.0100` | `0.0154` |
+| 65-410, 60° | 7.8° | 5.5° | 6.3° | `0.592` | `0.655` | `0.0100` | `0.0153` |
 | 65-410, 60° | 9.8° | 6.3° | 7.4° | `0.683` | `0.747` | `0.0126` | `0.0172` |
 | 65-410, 60° | 13.0° | 7.4° | 9.0° | `0.744` | `0.852` | `0.0302` | `0.0244` |
-| 65-410, 60° | 15.1° | 8.2° | 9.4° | `0.746` | `0.866` | `0.0462` | `0.0369` |
+| 65-410, 60° | 15.1° | 8.2° | 9.4° | `0.746` | `0.865` | `0.0462` | `0.0370` |
 
 Over the 24 points:
 
@@ -121,6 +121,12 @@ At `H = 96` four of these points move by at most 0.1 degrees, 0.7% in lift and 4
 The likely cause is that the tested blades kept laminar flow, with separation bubbles, over much of the convex side, and this model is turbulent from the nose. That is not proven: the few points tested with a roughened nose turned the air no further. A transition model would show it. Until then, expect lift and turning to be somewhat high and drag to be about a third high near design.
 
 The first try could not grid 27 of 72 such blades. Rays from the hollow side crossed near the thin tail. Smoothing that grows outward fixed all of them. The laminar and free-slip tables below are from the earlier grid.
+
+### Crowded rows
+
+Toward the hub the blades stand closer than one chord. At 124 mm the space between them is 18 mm. The grid used to refuse a pitch under 1.8 chords. It now takes 0.8 to 4: the wall layers take at most 55% of half the gap, the box grows with the depth of the blade, and straight rays join the two. Straight rays replaced ray tracing around one centre, which could not see a tight row. They also moved the `H = 32` loads closer to the fine grid. `H = 32` is not enough near the hub, where it fails to settle.
+
+[The whole fan](fan01.md#the-fan-from-viscous-slices) adds such slices up.
 
 ### 2. Model-Free Laminar No-Slip (`Re_c = 1,322`, `nu_scale = 100`, pure `.Central` zero upwind)
 
