@@ -71,4 +71,33 @@ Errors are final L² differences relative to the exact fluctuation, measured sep
 
 The last refinement gives orders 2.12, 3.00, 1.89 and 1.80 respectively. The stationary case has a special symmetry. These orders apply only to the stated controls. Both two-dimensional cases retain θ = 1 throughout. At N = 128 the accumulated `donor_loss` on the same incoming states is 0.05926 and 0.01249 of the initial energy respectively.
 
-The [wall controls](../pkg/flow/cut/transport_controls_tests.blood) show why area alone cannot set dt. In a ribbon the opening length shrinks with its area, leaving a turnover time h/|speed|. In a circulation around a grid corner a triangular piece has area (εh)²/2 and flow εh × 1 m/s. At h = 0.25 m and ε = 2⁻²⁰ the largest stable step from this bound is 1.19209 × 10⁻⁷ s. The control accepts that step and rejects one a part per million larger. It performs no merging or redistribution. Feasibility on a blade grid therefore depends on measured fragment flows.
+The [wall controls](../pkg/flow/cut/transport_controls_tests.blood) show why area alone cannot set dt. In a ribbon the opening length shrinks with its area, leaving a turnover time h/|speed|. In a circulation around a grid corner a triangular piece has area (εh)²/2 and flow εh × 1 m/s. At h = 0.25 m and ε = 2⁻²⁰ the largest stable step from this bound is 1.19209 × 10⁻⁷ s. The control accepts that step and rejects one a part per million larger. The raw path performs no merging or redistribution.
+
+## Grouped steps on a projected flow
+
+The [grouped control](../pkg/flow/cut/transport_groups_tests.blood) keeps the original pressure graph and accepts a [grouping](cascade-groups.md) for transport. Neighbouring groups can have anchor cells more than one square apart. The raw check still requires consecutive squares. The grouped path instead validates each retained opening against the two original fragments, including its orientation, length, centre and position in the map.
+
+```blood
+let r = piece_groups(g,least)?
+let f = grouped_flow(g,r,speed,tolerance,least)?
+let dt = if f.rate > 0.0 { (0.4/f.rate).min(remaining) } else { remaining }
+let vx = f.step(qx,dt)?
+let vz = f.step(qz,dt)?
+```
+
+Supply the full projected `speed` in original link order. The optional tolerance defaults to zero and `least` to 0.5, giving a minimum area of 0.5 h². Both inputs q and returned values are **averages per group** in `r.grid.pieces` order. `f.speed[j]` equals `speed[r.links[j]]` and each returned flux uses that same retained interval order. Treat f as a frozen snapshot and rebuild it when the carrier changes.
+
+The same tolerance applies twice. The original check catches imbalance on openings that disappear inside groups. The second check uses only the external openings of each group. Its shorter perimeter can raise the residual even if every original piece passes. The snapshot reports `raw_rate`, `raw_residual`, `raw_divergence` before grouping and `rate`, `residual`, `divergence` afterwards. Step limits, energy and defect accounting use the latter graph. Any loss from forming group averages is separate from `loss`.
+
+For the triangular circulation, move the pieces off the seams and choose `least` = ε/4 so only the smallest triangle joins a neighbour. At the same throughflow the limiting rate falls from 2/(εh) to 4/h. The code checks the retained transfers, accepts dt = h/4 and rejects a step one part per million larger.
+
+For the blade section at 189 mm radius, project the uniform design inlet speeds on the original open intervals at fixed design axial discharge. Use a tolerance of 10⁻¹¹ times the larger inlet speed, the default grouping and one step of 0.4/rate. Integrating the signed outward normal flux times the position relative to the group centroid gives two component means after division by area. This quadrature assumes constant speed on each opening. The test independently checks the predictor displacement against those means, then checks both scalar updates for local balance, bounds and energy.
+
+| Cells per pitch | Phase (cells) | Pieces → groups | Links → retained | Raw rate (s⁻¹) | Group rate (s⁻¹) | Step ratio | Group dt (µs) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 24 | 0 | 1,159 → 1,142 | 2,303 → 2,286 | 639,205 | 8,958.33 | 71.35 | 44.65 |
+| 24 | 0.5 | 1,159 → 1,142 | 2,304 → 2,287 | 218,355 | 8,632.85 | 25.29 | 46.33 |
+| 64 | 0 | 8,167 → 8,120 | 16,293 → 16,246 | 1,020,061 | 29,209.94 | 34.92 | 13.69 |
+| 64 | 0.5 | 8,164 → 8,124 | 16,286 → 16,246 | 350,017 | 26,986.10 | 12.97 | 14.82 |
+
+Shifting by half a cell changes the raw rate by nearly a factor of three on each grid. The grouped rate falls by 3.6% at 24 and 7.6% at 64 relative to phase zero. These ratios compare allowable transport steps on frozen fields. They do not measure runtime, convergence of blade loads or the step limit of a coupled solver.
