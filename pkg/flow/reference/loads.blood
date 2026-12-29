@@ -1,6 +1,6 @@
-/// Two force estimates. Surface traction uses the pressure and tangential
-/// velocity derivative on the fitted wall. Reaction also counts numerical
-/// momentum transfer into fixed edge degrees of freedom.
+/// Two force estimates. Surface traction uses pressure and the viscous flux
+/// for the chosen wall condition. Reaction also counts numerical momentum
+/// transfer into constrained edge degrees of freedom.
 namespace bw.flow
 
 /// Clockwise wall edge, midpoint and outward normal from the blade.
@@ -10,10 +10,14 @@ pub struct FittedWall {
     pub x_mm: f64, pub z_mm: f64, pub length_mm: f64
     pub normal_x: f64, pub normal_z: f64
     pub pressure_pa: f64, pub cp: f64, pub shear_pa: f64
+    /// Slip control only. Viscous normal traction on the fluid, positive
+    /// along the outward normal from the blade.
+    @std.Json(omit_empty)
+    pub normal_viscous_pa: Option<f64> = .None
 }
 
 /// Forces on the fluid per metre of span. Lift and drag come from the
-/// integrated pressure and tangential shear, in the mixed-out frame.
+/// integrated pressure and viscous traction, in the mixed-out frame.
 @derive(std.Json)
 pub struct FittedMean {
     pub lift: f64, pub drag: f64
@@ -29,6 +33,7 @@ struct FittedSum {
     planes: Vec<FittedPlane> = []
     phi: Vec<f64>
     shear: Vec<f64>
+    normal: Vec<f64> = []
     reaction: bw.math.Vec2
     reset: bw.math.Vec2
     storage: bw.math.Vec2
@@ -38,6 +43,7 @@ struct FittedSum {
 fn fitted_sum(g: FittedMesh) -> FittedSum {
     FittedSum {
         phi: Vec.filled(g.cells.len(),0.0), shear: Vec.filled(g.wall.len(),0.0)
+        normal: if g.slip { Vec.filled(g.wall.len(),0.0) } else { [] }
         reaction: bw.math.Vec2.zero(), reset: bw.math.Vec2.zero(), storage: bw.math.Vec2.zero()
     }
 }
@@ -47,6 +53,7 @@ fn fitted_join(mut a: FittedSum, b: FittedSum) {
     else { for i in 0..b.planes.len() { fitted_cross_join(mut a.planes[i],b.planes[i]) } }
     for i in 0..a.phi.len() { a.phi[i] += b.phi[i] }
     for j in 0..a.shear.len() { a.shear[j] += b.shear[j] }
+    for j in 0..a.normal.len() { a.normal[j] += b.normal[j] }
     a.reaction = a.reaction.add(b.reaction)
     a.reset = a.reset.add(b.reset)
     a.storage = a.storage.add(b.storage)
@@ -70,6 +77,18 @@ fn fitted_collect(g: FittedMesh, q: [bw.math.Vec2], work: FittedWork, step: Fitt
         let e = g.edges[i]
         let c = g.cells[e.left]
         let n = e.normal
+        if g.slip {
+            // The natural tangential flux is zero. On the blade normal
+            // -n/|n| the vector-Laplacian flux has component -mu*d_n u_n.
+            let gradient = c.na.scale(n.dot(q[c.a])).add(c.nb.scale(n.dot(q[c.b]))).add(c.nc.scale(n.dot(q[c.c])))
+            sum.normal[j] -= weight*step.dt*nu*gradient.dot(n)/(n.norm_sq()*c.area)
+            // Only the normal impulse is constrained. The tangential part
+            // of transport, diffusion and the uniform drive stays in q.
+            let free = step.dt*n.dot(work.force[i])+n.y*step.drive*e.area
+            let reaction = n.scale(work.phi[e.left]+free/n.norm_sq())
+            sum.reaction = sum.reaction.sub(reaction.scale(weight))
+            continue
+        }
         // n points out of the fluid. At a stationary no-slip wall the
         // tangential part of grad(u)^T n vanishes for a smooth solution.
         let t = bw.math.Vec2.new(-n.y,n.x)
@@ -90,11 +109,13 @@ fn fitted_surface(g: FittedMesh, sum: FittedSum, pa: FittedGauge, dynamic: f64) 
         let length = e.normal.norm()
         let p = pa.pressure(sum.phi[e.left],e.mid.y)
         let shear = pa.scale*sum.shear[j]
-        if !(p/dynamic+shear).is_finite() { fail .Unstable }
+        let normal = if g.slip { pa.scale*sum.normal[j] } else { 0.0 }
+        if !(p/dynamic+shear+normal).is_finite() { fail .Unstable }
         wall.push(FittedWall {
             x_mm: e.mid.x*1000.0, z_mm: e.mid.y*1000.0, length_mm: length*1000.0
             normal_x: -e.normal.x/length, normal_z: -e.normal.y/length
             pressure_pa: p, cp: p/dynamic, shear_pa: shear
+            normal_viscous_pa: if g.slip { .Some(normal) } else { .None }
         })
     }
     wall
@@ -108,6 +129,7 @@ fn fitted_mean(s: FittedStudy, g: FittedMesh, sum: FittedSum, wall: [FittedWall]
         let n = bw.math.Vec2.new(e.normal_x,e.normal_z).scale(e.length_mm*0.001)
         pressure = pressure.add(n.scale(e.pressure_pa))
         viscous = viscous.add(bw.math.Vec2.new(n.y,-n.x).scale(e.shear_pa))
+        if e.normal_viscous_pa is .Some(normal) { viscous = viscous.add(n.scale(normal)) }
     }
     let force = pressure.add(viscous)
     let reaction = sum.reaction.scale(scale)
