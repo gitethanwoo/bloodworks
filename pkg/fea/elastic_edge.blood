@@ -1,0 +1,80 @@
+/// A tangential spring can stop abruptly on an otherwise continuous surface.
+/// These marks only qualify a reported stress. They do not remove nodes or change the support.
+namespace bw.fea
+
+/// Sum the shear stiffness of all supports on each skin triangle. On a uniform triangle
+/// every barycentric coordinate averages 1/3 and its square averages 1/6. Test the moments
+/// after summing so two adjoining patches of the same stiffness do not invent an edge.
+@derive(Copy)
+priv struct SpringSkin {
+    support: u64 = 0
+    mean: f64 = 0.0
+    first: [f64; 3] = [0.0; 3]
+    second: [f64; 3] = [0.0; 3]
+}
+
+priv fn SpringSkin.add(mut s: SpringSkin, c: Cushion) {
+    s.support = c.support
+    for d in c.dabs {
+        let w = c.shear * d.part
+        s.mean += w
+        for k in 0..3 {
+            s.first[k] += w * (3.0 * d.at[k] - 1.0)
+            s.second[k] += w * (6.0 * d.at[k] * d.at[k] - 1.0)
+        }
+    }
+}
+
+/// Ignore roundoff in the coverage integrals and in zero tangential motion.
+const SPRING_NOISE: f64 = 1e-9
+
+priv fn SpringSkin.crossed(s: SpringSkin) -> bool {
+    if s.mean == 0.0 { return false }
+    let noise = SPRING_NOISE * s.mean
+    for k in 0..3 { if s.first[k].abs() > noise || s.second[k].abs() > noise { return true } }
+    false
+}
+
+/// Only movement parallel to the surface engages the tangential springs.
+priv fn shearing(m: ElementMesh, r: StressResult, tri: u64, at: [f64; 3], jump: f64) -> bool {
+    let n = bw.tet.tangent_normal(six_of(m, tri), at).unit()
+    let weights = if m.skin_per == 6 { six_weights(at) } else { [at[0], at[1], at[2], 0.0, 0.0, 0.0] }
+    let u = bw.solid.ORIGIN
+    for i in 0..m.skin_per { u = u.add(r.moved[m.skin[tri * m.skin_per + i]].scale(weights[i])) }
+    jump * u.cross(n).length() > SPRING_NOISE * r.most_stressed.value.max(jump * u.length())
+}
+
+priv fn mark_springs(mut out: Edges, x: Model, skin: Vec<SkinEdge>, is_cut: Vec<bool>, r: StressResult) {
+    if !x.ties.cushions.any({ c => c.shear > 0.0 }) { return }
+    let m = x.mesh
+    let bed = Vec.filled(m.face.len(), SpringSkin {})
+    for c in x.ties.cushions { if c.shear > 0.0 { bed[c.tri].add(c) } }
+    // The first reasons in out.all are the supports in study order.
+    for i in 0..bed.len() {
+        if !bed[i].crossed() { continue }
+        for (at, _) in bw.tet.TRIANGLE_SAMPLES {
+            if !shearing(m, r, i, at, bed[i].mean) { continue }
+            for node in m.skin[i * m.skin_per..(i + 1) * m.skin_per] { note(mut out, node, bed[i].support) }
+            break
+        }
+    }
+    for e in skin {
+        if e.turn >= SQUARE || bed[e.one].crossed() || bed[e.two].crossed() { continue }
+        let (a, b) = if bed[e.one].mean > bed[e.two].mean { (e.one, e.two) } else { (e.two, e.one) }
+        let jump = bed[a].mean - bed[b].mean
+        if is_cut[b] || jump <= SPRING_NOISE * bed[a].mean { continue }
+        // Slip can reverse across the midpoint. Sample a quadratic at three places along the edge.
+        for t in [0.25f64, 0.5, 0.75] {
+            let at: [f64; 3] = [0.0; 3]
+            for j in 0..3 {
+                let k = m.skin[a * m.skin_per + j]
+                if k == e.a { at[j] = t }
+                if k == e.b { at[j] = 1.0 - t }
+            }
+            if shearing(m, r, a, at, jump) {
+                note_edge(mut out, e, bed[a].support)
+                break
+            }
+        }
+    }
+}
