@@ -114,14 +114,15 @@ fn Params.look_or_why(p: Params) -> (Option<(Report, f64)>, str) needs { std.tas
 fn told(failed: Vec<Finding>) -> Vec<str> {
     let (out, names, counts): (Vec<str>, Vec<str>, Vec<u64>) = ([], [], [])
     for f in failed {
-        let name = "${f.check} ${f.about()}"
+        let name = "${f.check} ${f.what} ${f.measured} ${f.limit}"
         if names.find_index({ n => n == name }) is .Some(i) {
             counts[i] += 1
             continue
         }
         names.push(name)
         counts.push(1)
-        out.push("${f.check}, ${f.what}: ${f.measured}, wanted ${f.limit}; ${f.mending()}")
+        let advice = if f.advice.is_empty() { "this check gives no adjustment" } else { f.mending() }
+        out.push("${f.check}, ${f.what}: ${f.measured}, wanted ${f.limit}. $advice")
     }
     [if counts[i] > 1 { "${out[i]} (and ${counts[i] - 1} more like it)" } else { out[i].clone() } for i in 0..out.len()]
 }
@@ -160,8 +161,13 @@ pub struct Search {
     pub designs: Vec<Design> = []
     pub roots: u64 = 0
     pub by_formula: u64 = 0
+    /// Every position was considered by formula. A passing candidate still needs quick and full checks.
+    pub all_by_formula: bool = false
     pub cut_short: u64 = 0
     pub built: u64 = 0
+    /// Retained candidates still waiting for a quick build when the search stopped.
+    @std.Json(omit_empty)
+    pub not_built: Option<u64> = .None
     pub fully_checked: u64 = 0
     pub dropped: Vec<Dropped> = []
     pub dropped_when_built: Vec<Design> = []
@@ -200,6 +206,12 @@ fn Space.mended(s: Space, d: Judged, failed: Vec<Finding>) -> Vec<Judged> {
 
 fn Params.same(p: Params, q: Params) -> bool { KEYS.all({ k => p.text_of(k.name) == q.text_of(k.name) }) }
 
+/// Repairs can leave a partial batch, even when the original budget was a multiple of the batch size.
+fn quick_count(built: u64, waiting: u64) -> u64 {
+    if built >= MOST_BUILT { return 0 }
+    std.num.min(waiting, std.num.min(AT_ONCE, MOST_BUILT - built))
+}
+
 /// The search from the task to the machine that passed every check. The files of the last one that had all checks are in the folder of `job`.
 fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bw.solid.Error, bw.kin.Error, std.sys.IoError, std.json.Bad } {
     let s = goal.space
@@ -208,6 +220,7 @@ fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, s
     let found = s.search(KEPT)
     out.roots = found.roots
     out.by_formula = found.tried
+    out.all_by_formula = found.all_by_formula
     out.cut_short = found.cut_short
     out.dropped = found.dropped.clone()
     std.sys.Stdio.eprintln("${found.tried} designs by formula, ${found.best.len()} kept")
@@ -220,11 +233,10 @@ fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, s
     while winner.is_none() && (!pool.is_empty() || !good.is_empty()) {
         pool.sort_by { a, b => lighter(a.mass, b.mass) }
         good.sort_by { a, b => lighter(a.mass, b.mass) }
-        let more = !pool.is_empty() && out.built < MOST_BUILT && (good.is_empty() || pool[0].mass < good[0].mass * (1.0 + MASS_ERROR))
-        if more {
-            let now: Vec<Judged> = []
-            for i in 0..pool.len() { if i < AT_ONCE { now.push(Judged { ..pool[i].clone() }) } }
-            pool = [Judged { ..pool[i].clone() } for i in now.len()..pool.len()]
+        let take = quick_count(out.built, pool.len())
+        if take > 0 && (good.is_empty() || pool[0].mass < good[0].mass * (1.0 + MASS_ERROR)) {
+            let now = pool.slice(0, take)
+            pool = pool.slice(take, pool.len())
             let looks = std.tasks.par_map_dynamic(now, 1) { d => d.params.look_or_why() }
             for i in 0..now.len() {
                 out.built += 1
@@ -238,6 +250,7 @@ fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, s
                             continue
                         }
                         out.dropped_when_built.push(now[i].params.as_design(mass, "quick checks", failed))
+                        if out.all_by_formula { continue }
                         for d in s.mended(now[i], failed) { if !seen.any({ p => p.same(d.params) }) {
                             seen.push(Params { ..d.params.clone() })
                             pool.push(Judged { ..d.clone() })
@@ -257,12 +270,14 @@ fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, s
         else {
             let failed = [Finding { ..f.clone() } for f in report.findings if !f.passed]
             out.dropped_when_built.push(first.judged.params.as_design(first.mass, "all checks", failed))
+            if out.all_by_formula { continue }
             for d in s.mended(first.judged, failed) { if !seen.any({ p => p.same(d.params) }) {
                 seen.push(Params { ..d.params.clone() })
                 pool.push(Judged { ..d.clone() })
             } }
         }
     }
+    if !pool.is_empty() { out.not_built = .Some(pool.len()) }
     let .Some(best) = winner else {
         if found.best.is_empty() {
             if s.all_but(found.closest) is .Some(d) { out.closest = .Some(d.params.as_design(d.mass, "calculation", d.failed)) }
@@ -461,7 +476,13 @@ const COLUMNS: [(str, str); 12] = [
 ]
 
 pub fn Search.text(s: Search) -> str {
-    let out = "Task: ${s.goal}\nThe lightest machine whose safety factors are all at least ${bw.report.fixed(SAFETY, 1)} and that fails no check, with a ratio from ${bw.report.fixed(s.ratio_between[0], 2)} to ${bw.report.fixed(s.ratio_between[1], 2)}.\n\n"
+    let out = "Task: ${s.goal}\nSeek a light machine that meets the safety factor target of ${bw.report.fixed(SAFETY, 1)} and passes every check, with a ratio from ${bw.report.fixed(s.ratio_between[0], 2)} to ${bw.report.fixed(s.ratio_between[1], 2)}.\n"
+    if s.all_by_formula {
+        out.push("The grid fits within $TINY_GRID designs. Each was evaluated by formula. Quick checks cover every survivor, then full checks run in order of built mass until one passes.\n")
+    } else {
+        out.push("The bounded search starts with at most $KEPT candidates, one per root, and allows up to $MOST_BUILT builds including repairs. It may miss a passing design.\n")
+    }
+    out.push("This search does not establish a global optimum.\n\n")
     if s.met {
         out.push("The best designs. Only the first had every check; its files are in this folder.\n\n${bw.report.column("mass", 10)}${bw.report.column("ratio", 8)}${bw.report.column("sun/planet in ring", 27)}")
         for (_, head) in COLUMNS { out.push(bw.report.column(head, 11)) }
@@ -472,7 +493,7 @@ pub fn Search.text(s: Search) -> str {
             out.push("${d.level}\n")
         }
     } else if s.nearest.is_empty() { out.push("No design passed. That does not prove that there is none: see below what failed.\n") } else {
-        out.push("The task cannot be met: no design in the range of the search passes even the calculation. No limit was bent.\n")
+        out.push("The search found no design that passes the calculation. Every limit was kept.\n")
         if s.closest is .Some(d) {
             out.push("\nThe lightest design that passes all else, with ${bw.report.fixed(d.mass, 0)} g, ratio ${bw.report.fixed(d.ratio, 2)}, ${d.teeth}, module ${std.text.join([n.text.clone() for n in d.parameters if n.name == "module"], "")}:\n")
             for f in d.failed { out.push("  $f\n") }
@@ -481,14 +502,24 @@ pub fn Search.text(s: Search) -> str {
         for n in s.nearest { out.push("  ${n.change}; ${if n.mass.is_some() { "about " } else { "" }}${grams(n.mass)}\n") }
     }
     out.push("\nWhat was tried: ${s.roots} choices of motor, housing, module, teeth, bearing and screws; ${s.by_formula} designs by formula; ${s.built} built with the quick checks; ${s.fully_checked} with every check.\n")
+    if s.not_built is .Some(count) {
+        let why = if s.built >= MOST_BUILT { "The build limit was reached." } else { "A design passed." }
+        out.push("$why $count retained candidates reached calculation only. Their feasibility is unknown.\n")
+    }
     if s.cut_short > 0 { out.push("${s.cut_short} choices were given up after $MOST_STEPS designs each, so a lighter one may be among them.\n") }
-    out.push("Why choices were dropped by formula (the reason of the design that came furthest):\n")
+    if !s.dropped.is_empty() { out.push(if s.all_by_formula { "Designs rejected by formula:\n" } else { "Why choices were dropped by formula (the reason of the design that came furthest):\n" }) }
     for d in s.dropped { out.push("  ${bw.report.column("${d.count}", 8)}${d.why}\n") }
     if !s.dropped_when_built.is_empty() {
         out.push("Designs that passed the calculation and then failed:\n")
         // The lightest of those with the same trouble speaks for the others.
         let (names, first, counts): (Vec<str>, Vec<Design>, Vec<u64>) = ([], [], [])
         for d in s.dropped_when_built {
+            if s.all_by_formula {
+                let changes = ["${n.name}=${n.text}" for n in d.parameters if s.designs.is_empty() || !s.designs[0].parameters.any({ p => p.name == n.name && p.text == n.text })]
+                out.push("  ${bw.report.fixed(d.mass, 2)} g, ${d.teeth}, ${d.level}, ${std.text.join(changes, ", ")}\n")
+                for f in d.failed { out.push("      $f\n") }
+                continue
+            }
             let name = "${d.level} ${std.text.join([about(f) for f in d.failed], " ")}"
             if names.find_index({ n => n == name }) is .Some(i) { counts[i] += 1 } else {
                 names.push(name)
@@ -512,7 +543,7 @@ pub fn Search.text(s: Search) -> str {
         for n in s.loosened { out.push("  ${bw.report.column(grams(n.mass), 14)}${n.change}\n") }
     }
     if s.comparison is .Some(c) {
-        out.push("\nAgainst an exhaustive search: of all ${c.designs} designs of a smaller grid ${c.passed} pass the calculation, and the lightest has ${if c.lightest is .Some(m) { "${bw.report.fixed(m, 2)} g" } else { "no mass, as none passes" }}. The search on the same grid finds ${if c.search is .Some(m) { "${bw.report.fixed(m, 2)} g" } else { "none" }} after ${c.tried_by_search} designs.${c.verdict()}\n  Grid: ${c.grid}.\n")
+        out.push("\nFormula comparison only. Of all ${c.designs} designs on the local grid, ${c.passed} pass the calculation, and the lightest has ${if c.lightest is .Some(m) { "${bw.report.fixed(m, 2)} g" } else { "no mass, as none passes" }}. The search on the same grid finds ${if c.search is .Some(m) { "${bw.report.fixed(m, 2)} g" } else { "none" }} after ${c.tried_by_search} designs.${c.verdict()}\n  Grid: ${c.grid}.\n")
     }
     out.push("\nWhat this rests on: the motor torque, all masses of bought motors and bearings, load ratings, strengths of steels, bronze, bond and screws, the share of the worst planet ($SHARE), the efficiency of a stage ($EFFICIENCY) and the size errors of the housing are from memory or estimates. The motor has a reserve of ${bw.report.fixed(MOTOR_RESERVE, 1)}, not ${bw.report.fixed(SAFETY, 1)}, because it stands still and does not break. Heat, wear, shocks from the machine and the stiffness of the whole were not looked at.\n")
     out
