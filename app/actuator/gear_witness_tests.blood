@@ -1,0 +1,180 @@
+/// Transverse cuts through the generated gear surfaces. Compare exact angular
+/// windows for material, independently of the line of action calculation.
+namespace actuator
+
+@derive(Copy, Eq)
+enum FlankRead { Patch, Involute, Chords }
+
+struct ToothCut {
+    pitch: f64, repeat: f64, tip: f64, root: f64, form: f64
+    flank: bw.solid.Patch, foot: Option<bw.solid.Patch>
+    hole: bool, corner: bw.solid.V3, radius: f64
+    how: FlankRead, alpha: f64, half_pitch: f64
+    edges: Vec<(bw.solid.V3, bw.solid.V3)>
+}
+
+/// The sign of d|q|²/du is that of q·q'. The sign of dθ/du is
+/// that of (q×q').z. Multiply cubic and quadratic Bernstein bases
+/// on each span and check all six coefficients of both products.
+fn ordered_flank(p: bw.solid.Patch) -> bool {
+    let a = [1.0f64, 3.0, 3.0, 1.0]
+    let b = [1.0f64, 2.0, 1.0]
+    for k in 0..p.us.len() - 1 {
+        let q = [p.net[(3*k + i) * p.row()] for i in 0u64..4]
+        for n in 0u64..6 {
+            let (radial, angle) = (0.0f64, 0.0f64)
+            for i in 0u64..4 {
+                if i > n || n-i >= 3 { continue }
+                let j = n-i
+                let d = q[j+1].sub(q[j]).scale(a[i]*b[j])
+                radial += q[i].dot(d)
+                angle += q[i].cross(d).z
+            }
+            if !(radial > 0.0 && angle > 0.0) { return false }
+        }
+    }
+    true
+}
+
+fn tooth_cut(g: bw.parts.Gear, thick: f64, how: FlankRead = .Patch) -> ToothCut fails { bw.solid.Error } {
+    let gear = bw.parts.Gear { backlash: g.backlash - thick, ..g.clone() }
+    if how == .Chords { gear.tolerance = 0.0001 }
+    let body = gear.solid()?
+    let hole = gear.ring.is_some()
+    let alpha = gear.pressure_angle * PI / 180.0
+    let half_pitch = PI * gear.module / 4.0 + gear.shift * gear.module * alpha.tan() + (if hole { 0.5 } else { -0.5 }) * gear.backlash
+    let face = if hole { "${g.name} tooth 1 left" } else { "${g.name} tooth 1 right" }
+    let .Some(f) = face_of(body, "$face flank") else { fail refusal("no flank") }
+    let .Some(k) = face_of(body, "$face root") else { fail refusal("no root") }
+    let .Some(flank) = body.faces[f].patch else { fail refusal("no cubic flank") }
+    if !ordered_flank(flank) { fail refusal("cannot certify a monotone flank") }
+    let form = flank.at(if hole { flank.us[flank.us.len() - 1] } else { 0.0 }, 0.0).p.length()
+    let out = ToothCut {
+        pitch: 0.5 * gear.pitch_diameter()?, repeat: PI * gear.module
+        tip: 0.5 * gear.tip_diameter()?, root: 0.5 * gear.root_diameter()?, form
+        flank: flank.clone(), foot: body.faces[k].patch.clone(), hole, corner: bw.solid.ORIGIN, radius: 0.0
+        how, alpha, half_pitch, edges: []
+    }
+    if how == .Chords {
+        for i in 0..body.tris.len() {
+            if body.face[i] != f { continue }
+            let t = body.tris[i]
+            for (a,b) in [(t.a,t.b), (t.b,t.c), (t.c,t.a)] {
+                let (p,q) = (body.verts[a], body.verts[b])
+                if p.z == 0.0 && q.z == 0.0 {
+                    let (lo,hi) = if p.length() < q.length() { (p,q) } else { (q,p) }
+                    if lo.dot(hi.sub(lo)) <= 0.0 || lo.cross(hi).z <= 0.0 { fail refusal("non-monotone involute chord") }
+                    out.edges.push((lo,hi))
+                }
+            }
+        }
+    }
+    if hole {
+        let .Cylinder { origin, radius, .. } = body.faces[k].kind else { fail refusal("no ring fillet") }
+        out.corner = origin
+        out.radius = radius
+    } else if out.foot.is_none() { fail refusal("no rolled root") }
+    out
+}
+
+fn ToothCut.read_flank(c: ToothCut, r: f64) -> f64 {
+    if c.how == .Involute {
+        let work = (c.pitch * c.alpha.cos() / r).acos()
+        return c.half_pitch + c.pitch * (c.alpha.tan() - c.alpha - work.tan() + work)
+    }
+    let angle = if c.how == .Chords {
+        let theta = std.f64.NAN
+        for (a,b) in c.edges {
+            if r < a.length() || r > b.length() { continue }
+            let t = b.sub(a).unit()
+            let h = a.dot(t)
+            let q = a.add(t.scale((h*h + r*r - a.dot(a)).sqrt() - h))
+            theta = q.y.atan2(q.x)
+        }
+        theta
+    } else { cut_angle(c.flank, r) }
+    (if c.hole { c.repeat * 0.5 } else { 0.0 }) - c.pitch * angle
+}
+
+fn cut_angle(p: bw.solid.Patch, radius: f64) -> f64 {
+    let (lo, hi) = (0.0f64, p.us[p.us.len() - 1])
+    for _ in 0..45 {
+        let mid = 0.5 * (lo + hi)
+        if p.at(mid, 0.0).p.length() < radius { lo = mid } else { hi = mid }
+    }
+    let q = p.at(0.5 * (lo + hi), 0.0).p
+    q.y.atan2(q.x)
+}
+
+/// Half the arc of a tooth or ring space, expressed on its reference pitch circle.
+fn ToothCut.half(c: ToothCut, r: f64) -> f64 {
+    if c.hole {
+        if r <= c.form { return c.read_flank(r) }
+        let d = c.corner.length()
+        let angle = c.corner.y.atan2(c.corner.x) - ((r*r + d*d - c.radius*c.radius) / (2.0*r*d)).clamp(-1.0, 1.0).acos()
+        return c.repeat * 0.5 - c.pitch * angle
+    }
+    if r < c.form && c.foot is .Some(p) { return -c.pitch * cut_angle(p, r) }
+    c.read_flank(r)
+}
+
+fn tooth_remainder(coordinate: f64, repeat: f64) -> f64 {
+    (coordinate + 0.5 * repeat).rem_euclid(repeat) - 0.5 * repeat
+}
+
+/// a and b lie to the left and right respectively. On an internal mesh
+/// a is the ring, b the planet. Both angles are relative to +X.
+fn tooth_window(a: ToothCut, b: ToothCut, x: f64, y: f64, d: f64) -> (f64, f64, f64) {
+    let u = ((x*x + d*d - y*y) / (2.0*x*d)).clamp(-1.0, 1.0).acos()
+    let v = ((x*x - d*d - y*y) / (2.0*y*d)).clamp(-1.0, 1.0).acos()
+    let half = a.half(x)
+    let tooth = b.half(y)
+    let reach = if a.hole { half - tooth } else { 0.5 * a.repeat - half - tooth }
+    let delta = if a.hole { a.pitch * u - b.pitch * v } else { a.pitch * u + b.pitch * (v - PI) }
+    (reach - tooth_remainder(delta, a.repeat).abs(), u, v)
+}
+
+test "gear witness scans actual first stage tip against rounded roots" {
+    provide { std.sys.SystemStdio } {
+        let g = Params {}.layout()?.first
+        for thick in [0.015f64, 0.0] {
+            let sun = tooth_cut(g.sun, thick)?
+            let planet = tooth_cut(g.planet, thick)?
+            let ring = tooth_cut(g.ring, thick)?
+            for a in [sun.clone(), ring.clone()] {
+                for off in [0.0f64, 0.040, 0.0975, 0.150] {
+                    let d = g.reach + (if a.hole { off } else { -off })
+                    let left = if a.hole { g.ring.clone() } else { g.sun.clone() }
+                    let right = bw.parts.Gear { backlash: g.planet.backlash - thick, ..g.planet.clone() }
+                    left.backlash -= thick
+                    let m = if a.hole { right.meshing(left, .Some(d))? } else { left.meshing(right, .Some(d))? }
+                    let half = m.backlash * g.reach / (2.0*d)
+                    for side in [false, true] {
+                        let (root, form) = if side { (planet.root, planet.form) } else { (a.root, a.form) }
+                        let (best, at) = (1e9f64, 0.0f64)
+                        for i in 0u64..1001 {
+                            let r = root + (form - root) * i.to_f64() / 1000.0
+                            let (x, y) = if side { (a.tip, r) } else { (r, planet.tip) }
+                            if x + y < d || x - y > d { continue }
+                            let (gap, _, _) = tooth_window(a, planet, x, y, d)
+                            if gap < best { best = gap; at = r }
+                        }
+                        if best == 1e9 {
+                            assert a.hole && !side && a.form > d + planet.tip
+                            continue
+                        }
+                        assert m.runs() == (off <= 0.04)
+                        if off <= 0.04 { assert best >= half }
+                        if off == 0.0975 && !side { assert best > 0.035 && half - best > 0.008 }
+                        if off == 0.150 && !side {
+                            if a.hole || thick > 0.0 { assert best < -0.005 } else { assert best > 0.001 }
+                        }
+                        if off > 0.04 {
+                            std.sys.Stdio.eprintln("ring=${a.hole} thick=$thick off=$off planet-root=$side sample=$best at=$at flank=$half")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
