@@ -1,0 +1,120 @@
+/// An end face belongs to the bearing in its installed orientation. All radii are guaranteed flat limits after uncertainty.
+namespace turntable
+
+@derive(std.Json)
+struct SurveyRow {
+    position: str
+    revision: str
+    bearing: str
+    basis: str = ""
+    specimen: str = ""
+    evidence: str = ""
+    allowances: str = ""
+    bore_min_mm: Option<f64> = .None
+    bore_max_mm: Option<f64> = .None
+    od_min_mm: Option<f64> = .None
+    od_max_mm: Option<f64> = .None
+    top_inner_start_r_mm: Option<f64> = .None
+    top_inner_end_r_mm: Option<f64> = .None
+    top_outer_start_r_mm: Option<f64> = .None
+    top_outer_end_r_mm: Option<f64> = .None
+    bottom_inner_start_r_mm: Option<f64> = .None
+    bottom_inner_end_r_mm: Option<f64> = .None
+    bottom_outer_start_r_mm: Option<f64> = .None
+    bottom_outer_end_r_mm: Option<f64> = .None
+}
+
+fn blank_survey() -> Vec<SurveyRow> {
+    let hold = release_hold()
+    [SurveyRow { position: name.clone(), bearing: hold.bearing.clone(), revision: hold.revision.clone() } for name in ["lower", "upper"]]
+}
+
+struct RingEnd { inner_start: f64, inner_end: f64, outer_start: f64, outer_end: f64 }
+struct RingSurvey { bore_min: f64, bore_max: f64, od_min: f64, od_max: f64, top: RingEnd, bottom: RingEnd }
+
+fn survey_error(message: str) -> bw.solid.Error { bw.solid.Error.BadInput { message: message.clone() } }
+
+fn survey_label(text: str) -> bool {
+    if !identifier(text) { return false }
+    for ch in text.chars() { if std.text.is_alphanumeric(std.text.Char(ch)) { return true } }
+    false
+}
+
+/// Derive the set of required keys from the blank row. JSON field escapes must not mask a duplicate.
+fn survey_keys(entry: std.json.Cursor, blank: SurveyRow) fails { std.json.Bad, bw.solid.Error } {
+    let row = entry
+    let template = std.json.Cursor.new(std.bytes.of_str(std.json.encode(blank)))
+    let allowed: Set<str> = Set.new()
+    while template.next_field()? is .Some(f) { allowed.insert(f.key_str()?) }
+    let seen: Set<str> = Set.new()
+    while row.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !allowed.contains(key) || !seen.insert(key.clone()) { fail survey_error("${blank.position} row has an unknown or repeated field.") }
+    }
+    if seen.len() != allowed.len() { fail survey_error("${blank.position} row is missing a field. Use the complete blank template.") }
+}
+
+fn parse_survey(bytes: Vec<u8>) -> Vec<SurveyRow> fails { std.json.Bad, bw.solid.Error } {
+    let rows = std.json.decode_bytes<Vec<SurveyRow>>(bytes)?
+    let blank = blank_survey()
+    if rows.len() != 2 { fail survey_error("Provide exactly two bearing records, lower then upper.") }
+    let cursor = std.json.Cursor.new(bytes)
+    for i in 0..2 {
+        let .Some(entry) = cursor.next_elem()? else { fail survey_error("Missing bearing record.") }
+        survey_keys(entry, blank[i])?
+        let r = rows[i]
+        if r.position != blank[i].position || r.bearing != blank[i].bearing || r.revision != blank[i].revision {
+            fail survey_error("Expected ${blank[i].position} ${blank[i].bearing} at ${blank[i].revision}.")
+        }
+        if r.basis != "measured" && r.basis != "controlled" { fail survey_error("${r.position} basis must be measured or controlled.") }
+        if !survey_label(r.specimen) || !survey_label(r.evidence) || !survey_label(r.allowances) {
+            fail survey_error("${r.position} requires specimen, evidence and allowances with text and no controls or surrounding spaces.")
+        }
+    }
+    if rows[0].specimen == rows[1].specimen { fail survey_error("Provide distinct lower and upper specimen identifiers.") }
+    rows
+}
+
+/// Accept only the 0.0001 mm grid of the diameter screen. Never make a rounded input pass.
+fn survey_size(raw: Option<f64>, name: str) -> f64 fails { bw.solid.Error } {
+    let .Some(x) = raw else { fail survey_error("Missing $name.") }
+    if !x.is_finite() || x <= 0.0 || limit_mm(x) != x {
+        fail survey_error("$name must be positive finite mm, with at most four decimal places.")
+    }
+    x
+}
+
+fn SurveyRow.end(row: SurveyRow, top: bool) -> RingEnd fails { bw.solid.Error } {
+    let side = if top { "top" } else { "bottom" }
+    let at = "${row.position} $side"
+    RingEnd {
+        inner_start: survey_size(if top { row.top_inner_start_r_mm } else { row.bottom_inner_start_r_mm }, "$at inner start")?
+        inner_end: survey_size(if top { row.top_inner_end_r_mm } else { row.bottom_inner_end_r_mm }, "$at inner end")?
+        outer_start: survey_size(if top { row.top_outer_start_r_mm } else { row.bottom_outer_start_r_mm }, "$at outer start")?
+        outer_end: survey_size(if top { row.top_outer_end_r_mm } else { row.bottom_outer_end_r_mm }, "$at outer end")?
+    }
+}
+
+fn SurveyRow.ring(row: SurveyRow) -> RingSurvey fails { bw.solid.Error } {
+    let b = bw.parts.Bearing.named("6801")?
+    let r = RingSurvey {
+        bore_min: survey_size(row.bore_min_mm, "${row.position} bore minimum")?
+        bore_max: survey_size(row.bore_max_mm, "${row.position} bore maximum")?
+        od_min: survey_size(row.od_min_mm, "${row.position} OD minimum")?
+        od_max: survey_size(row.od_max_mm, "${row.position} OD maximum")?
+        top: row.end(true)?, bottom: row.end(false)?
+    }
+    if r.bore_min > r.bore_max || r.bore_max > b.bore || r.od_min > r.od_max || r.od_max > b.outside || r.bore_max >= r.od_min {
+        fail survey_error("${row.position} bore or OD bounds are reversed or outside the 12 × 21 mm survey envelope.")
+    }
+    for (side, e) in [("top", r.top.clone()), ("bottom", r.bottom.clone())] {
+        if !(e.inner_start < e.inner_end && e.inner_end < e.outer_start && e.outer_start < e.outer_end) {
+            fail survey_error("${row.position} $side requires ordered, non-overlapping inner and outer ring flats.")
+        }
+        // The radial chamfer minimum is 0.30 mm for 61801-2Z. Check both edges against adverse diameter limits.
+        if limit_mm(2.0 * e.inner_start - r.bore_max) < 0.60 || limit_mm(r.od_min - 2.0 * e.outer_end) < 0.60 {
+            fail survey_error("${row.position} $side flat extends into the minimum bearing chamfer.")
+        }
+    }
+    r
+}
