@@ -3,7 +3,7 @@
 Run `blood run view.main --release -- turntable.show` at the repository root and open the loopback address it prints. A source save rebuilds the model and keeps the current angle. A refused edit leaves the last good model in place.
 
 1. Open **Design Dimensions** and set **Platter rotation** to 90°. The round top looks much the same at any angle. Hide the photo surface and platter or use **Exploded View** to see the drive flat and the three flange screws.
-2. Compare the screws with the fixed pattern of four motor screws. Only the motor shaft, spindle, flange screws, platter and photo surface rotate. The other 35 parts stay fixed. Each bearing is a single envelope.
+2. Compare the screws with the fixed pattern of four motor screws. Of the 42 R3 parts, the motor shaft, spindle, flange screws, platter and photo surface rotate. The other 35 parts stay fixed. Each bearing is a single envelope.
 3. Slide the exploded view open from the underside. The four cover screws come away first. The view separates the grip ring and passive cover, then exposes the harness and controller. Above the housing, the flange screws lift with the deck group and the spacer lies between the bearings.
 
 The animation separates components for identification. The grip ring stays bonded to the cover during service. The flange screws enter the loose spindle and platter from below before the deck is lowered into the bearings. The diagram separates those pieces for review. Follow the [R3 fabrication and commissioning instructions](turntable.md) for actual work, including the two removable alignment tools. Neither tool belongs in the installed 42-part assembly.
@@ -14,7 +14,13 @@ The [local parameter interface](parameters.md) exposes `angle` in `deg` from 0 t
 
 The model, drawings and STEP use the R3 machining datum. Z is up, Z0 is the supporting table, the bearing bore defines the axis and the cord exits towards −Y. The packed model declares `y_up=false`. The live viewer converts `(x, y, z)` to `(−x, z, y)` for its Y-up camera. Use the original coordinates for CAD and inspection.
 
-Library additions keep the viewer's usual face placement. On the flat photo surface, an off-axis object stays at its original X and Y coordinates when the deck turns. The rotation applies only to the seven R3 drive components.
+## Place an object on the deck
+
+Drop a library part onto the photo surface. The part stays where you put it, even when the deck is already turned. Changing the angle carries its position and orientation around the bearing axis. For example, a part placed at X30, Y10 mm at 0° moves to X−10, Y30 mm at 90° and turns a quarter revolution. A full turn restores the original placement.
+
+The same rule applies to a part seated on any rotating component and to parts seated on that part. A part mounted on the housing stays fixed. The viewer flags missing or incompatible seats and leaves the affected object at its saved location.
+
+The placement record stores the world point and direction at the time of the drop. `turn_deg` records that angle in degrees, including for undo and redo. Older records and `--with` entries that omit it use 0°. Added objects are for visual review. The R3 load and clearance checks do not include them.
 
 ## Export a pose
 
