@@ -1,0 +1,128 @@
+/// Blind bundles use the original request format even for synthetic test geometry.
+namespace bw
+
+priv fn preflight_call(root: str, want: u8) -> str
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { std.Malformed }
+{
+    std.sys.Stdio.Capture.clear_stdout()
+    let code = sw_convert(["--preflight", root.clone()])
+    let out = std.sys.Stdio.Capture.stdout_text()?
+    if code != want { std.test.fail_msg("expected preflight exit $want, got $code for $root") }
+    assert out.is_empty() == (want != 0)
+    out
+}
+
+test "sw observations preflight separates repeated names, preserves repeated exports and catches swaps" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let a = boxes()?
+        let b = a.replace("fixture", "changed")
+        assert a != b && a.len() == b.len()
+        std.sys.Fs.make_dir_all("private/sconce/step")?
+        std.sys.Fs.make_dir_all("private/drawn/step")?
+        let first = "sconce/step/wall-sconce.step"
+        let other = "drawn/step/WALL-SCONCE.stp"
+        std.sys.write_text("private/$first", a)?
+        std.sys.write_text("private/$other", b)?
+        std.sys.write_text("private/copy.step", a)?
+        let raw = batch_call(["request", "--root", "private", first.clone(), other.clone(), "copy.step"], 0)?
+        std.sys.write_text("private/request.json", raw)?
+        let receipt = preflight_call("private/", 0)?
+        let r = std.json.decode<SwPreflight>(receipt)?
+        assert r.request_sha256 == oracle_digest(std.bytes.of_str(raw)) && r.files == 3 && r.distinct_exports == 2
+        assert r.bytes == 3 * a.len() && r.isolate == [first.clone(), other.clone()] && r.repeated == ["copy.step"]
+        assert !r.cad_checked && !receipt.contains("private") && !receipt.contains("fixture") && !receipt.contains("volume")
+        assert preflight_call("private", 0)? == receipt
+        std.sys.write_text("private/$first", b)?
+        let _ = preflight_call("private", 1)?
+        std.sys.write_text("private/$other", a)?
+        let _ = preflight_call("private", 1)?
+        std.sys.write_text("private/$first", a)?
+        std.sys.write_text("private/$other", b)?
+        std.sys.write_text("private/copy.step", "$a\n")?
+        let _ = preflight_call("private", 1)?
+    }
+}
+
+test "sw observations preflight rejects hidden, unlisted and stale sidecars from other readers" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = boxes()?
+        let extras: Vec<str> = [".DS_Store", "sub/a.fits.json", "sub/a.occt.json", "sub/a.solidworks.json", "sub/answer.step", "log"]
+        for i in 0..extras.len() {
+            let root = "bundle-$i"
+            std.sys.Fs.make_dir_all("$root/sub")?
+            std.sys.write_text("$root/sub/a.step", step)?
+            let request = batch_call(["request", "--root", root.clone(), "sub/a.step"], 0)?
+            std.sys.write_text("$root/request.json", request)?
+            let _ = preflight_call(root, 0)?
+            if extras[i] == "log" { std.sys.Fs.make_dir_all("$root/log")? }
+            else { std.sys.write_text("$root/${extras[i]}", "previous measurements")? }
+            let _ = preflight_call(root, 4)?
+            if i == 2 {
+                // A suffix-only check cannot detect an answer stored under another name.
+                let report = batch_call(["check", "$root/request.json", "--suffix", ".solidworks.json", "--kernel", "SOLIDWORKS"], 3)?
+                assert report.contains("MISSING") && report.contains("UNCHECKED")
+            }
+        }
+    }
+}
+
+test "sw observations preflight checks request integrity, aliases, Windows names and STEP framing" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = boxes()?
+        std.sys.Fs.make_dir_all("ok")?
+        std.sys.write_text("ok/a.step", step)?
+        let raw = batch_call(["request", "--root", "ok", "a.step"], 0)?
+        for bad in [raw.replace("a.step", "../a.step"), raw.replace("a.step", "missing.step"),
+            raw.replace("faulty_faces", "unchecked"), raw.replace("\"files\":", "\"files\":[],\"files\":"),
+            raw.replace("\"id\":", "\"expected\":23,\"id\":")] {
+            std.sys.write_text("ok/request.json", bad)?
+            let _ = preflight_call("ok", 4)?
+        }
+        for name in ["AUX.step", "con.other.STEP", "lpt3.stp", "Com³.step"] {
+            std.sys.Fs.make_dir_all(name)?
+            std.sys.write_text("$name/$name", step)?
+            std.sys.write_text("$name/request.json", raw.replace("a.step", name))?
+            let _ = preflight_call(name, 4)?
+        }
+        std.sys.Fs.make_dir_all("mix/P")?
+        std.sys.Fs.make_dir_all("mix/p")?
+        std.sys.write_text("mix/P/a.step", step)?
+        std.sys.write_text("mix/p/b.step", step)?
+        std.sys.write_text("mix/request.json", batch_call(["request", "--root", "mix", "P/a.step", "p/b.step"], 0)?)?
+        let _ = preflight_call("mix", 4)?
+        let changed = std.json.decode<StepRequest>(raw)?
+        changed.files[0].bytes = 3
+        changed.files[0].step_sha256 = oracle_digest(std.bytes.of_str("bad"))
+        std.sys.write_text("ok/a.step", "bad")?
+        std.sys.write_text("ok/request.json", std.json.encode(changed))?
+        let _ = preflight_call("ok", 4)?
+        assert sw_convert(["--preflight"]) == 2 && sw_convert(["--preflight", "ok", "extra"]) == 2
+    }
+}
+
+test "sw observations preflight refuses links at the root, directory, STEP and request" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = boxes()?
+        std.sys.Fs.make_dir_all("source/sub")?
+        std.sys.write_text("source/sub/a.step", step)?
+        let raw = batch_call(["request", "--root", "source", "sub/a.step"], 0)?
+        std.sys.write_text("source/request.json", raw)?
+        std.sys.Fs.symlink("source", "alias")?
+        let _ = preflight_call("alias/", 4)?
+        let _ = preflight_call("alias/./.", 4)?
+        let _ = preflight_call("source/./", 0)?
+        std.sys.Fs.make_dir_all("dir")?
+        std.sys.Fs.symlink("../source/sub", "dir/sub")?
+        std.sys.write_text("dir/request.json", raw)?
+        let _ = preflight_call("dir", 4)?
+        std.sys.Fs.make_dir_all("file/sub")?
+        std.sys.Fs.symlink("../../source/sub/a.step", "file/sub/a.step")?
+        std.sys.write_text("file/request.json", raw)?
+        let _ = preflight_call("file", 4)?
+        std.sys.Fs.make_dir_all("manifest/sub")?
+        std.sys.write_text("manifest/sub/a.step", step)?
+        std.sys.Fs.symlink("../source/request.json", "manifest/request.json")?
+        let _ = preflight_call("manifest", 4)?
+    }
+}
