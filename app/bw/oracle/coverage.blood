@@ -9,6 +9,7 @@ struct BatchCoverage {
     suffix: str
     verdict: str = "INCOMPLETE"
     passed: bool = false
+    @std.Json(omit_empty) problem: str = ""
     totals: BatchTotals
     @std.Json(omit_empty) fits: Option<FitTotals> = .None
     files: Vec<FileCoverage> = []
@@ -78,6 +79,12 @@ priv fn FileCoverage.observe(mut row: FileCoverage, m: StepMeasurements) {
 priv fn FileCoverage.summarize(mut row: FileCoverage, report: StepOracleReport) {
     row.status = report.verdict.clone()
     if report.fits is .Some(f) && f.status == "INVALID" { row.problem = "fits" }
+    if row.fits is .Some(summary) && report.fits is .Some(f) && f.depth.is_some() {
+        let result = summary.clone()
+        result.depth = f.depth.clone()
+        result.depth_verified = .Some(f.depth_verified)
+        row.fits = .Some(result)
+    }
     row.reference_component_count = .Some(report.reference.component_count)
     row.reference_body_count = .Some(report.reference.body_count)
     for c in report.checks {
@@ -90,10 +97,11 @@ priv fn FileCoverage.summarize(mut row: FileCoverage, report: StepOracleReport) 
     }
 }
 
-priv fn FileCoverage.inputs(mut row: FileCoverage, item: RequestedStep, root: str) -> Option<StepOracleReport> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn FileCoverage.inputs(mut row: FileCoverage, item: RequestedStep, mut source: BatchFiles) -> Option<StepOracleReport> needs { std.sys.Fs, std.tasks.Tasks } {
     row.problem = "step"
-    let data = batch_file(root, item.id) catch { std.sys.IoError { kind, .. } => {
+    let data = source.read(item.id) catch { std.sys.IoError { kind, .. } => {
         if kind is .NotFound { row.status = "MISSING" }
+        if kind is .Exists { row.problem = "repeated_step" }
         return .None
     } }
     if data.len() != item.bytes || oracle_digest(data) != item.step_sha256 {
@@ -101,8 +109,9 @@ priv fn FileCoverage.inputs(mut row: FileCoverage, item: RequestedStep, root: st
         return .None
     }
     row.problem = "measurements"
-    let record = batch_file(root, row.sidecar) catch { std.sys.IoError { kind, .. } => {
+    let record = source.read(row.sidecar) catch { std.sys.IoError { kind, .. } => {
         if kind is .NotFound { row.status = "MISSING" }
+        if kind is .Exists { row.problem = "repeated_measurements" }
         return .None
     } }
     let sample = measurements(record) catch { std.json.Bad { .. } | CommandError { .. } => return .None }
@@ -133,6 +142,7 @@ fn BatchCoverage.exit(r: BatchCoverage) -> u8 {
     if r.fits is .Some(f) && f.stale > 0 { return FOUND_FAULTS }
     if r.fits is .Some(f) && f.invalid > 0 { return BAD_FILE }
     if r.totals.unreadable > 0 { return BAD_FILE }
+    if !r.problem.is_empty() { return NOT_ALL_CHECKED }
     if r.totals.passed == r.totals.requested && r.totals.requested > 0 { 0 } else { NOT_ALL_CHECKED }
 }
 
@@ -140,20 +150,24 @@ fn coverage(request: StepRequest, root: str, suffix: str, digest: str, with_fits
     let report = BatchCoverage { request_sha256: digest.clone(), suffix: suffix.clone(), totals: BatchTotals { requested: request.files.len() } }
     let totals = FitTotals {}
     let seen: Map<str, str> = Map.new()
+    let readers: Set<(str, str)> = Set.new()
+    let source = BatchFiles { root: root.clone() }
     // Process one assembly at a time. Each STEP reader can already use all available tasks.
     for item in request.files {
         let row = FileCoverage { id: item.id.clone(), sidecar: sidecar_id(item.id, suffix) }
         if seen.lookup(item.step_sha256) is .Some(other) { row.same_export_as = other.clone() }
         else { seen.insert(item.step_sha256.clone(), item.id.clone()) }
-        let inputs = row.inputs(item, root)
+        let inputs = row.inputs(item, mut source)
         let comparison: Option<FitReport> = .None
         if with_fits {
-            let (summary, result) = batch_fits(root, item, inputs, row.interference_pairs ?? 0)
+            let (summary, result) = batch_fits(mut source, item, inputs, row.interference_pairs ?? 0)
             totals.count(summary)
             row.fits = .Some(summary)
             comparison = result
         }
         if inputs is .Some(replay) {
+            // Compare the original labels, before withholding any private paths in the summary.
+            if replay.measurements is .Some(m) { let _ = readers.insert((m.kernel.clone(), m.version.clone())) }
             replay.fits = comparison
             let _ = replay.close()
             row.summarize(replay)
@@ -163,8 +177,10 @@ fn coverage(request: StepRequest, root: str, suffix: str, digest: str, with_fits
         report.files.push(row)
     }
     report.totals.distinct_exports = seen.len()
+    if readers.len() > 1 { report.problem = "mixed_kernels_or_versions" }
     if with_fits {
         totals.depth_results(report.files)
+        if readers.len() > 1 { totals.depth_verified = false }
         report.fits = .Some(totals)
     }
     let exit = report.exit()

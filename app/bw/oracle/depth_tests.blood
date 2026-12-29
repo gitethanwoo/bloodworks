@@ -178,3 +178,57 @@ test "STEP oracle depth in a batch requires all matched pairs including legacy r
         assert legacy.fits is .Some(r) && !r.depth_verified && r.depth.is_none()
     }
 }
+
+test "STEP oracle depth retains readings but withholds verification for a changed or missing measured pose and body inventory" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (text, m, f, _) = press_fit()?
+        let fits = std.json.encode(f)
+        std.sys.write_text("a.step", text)?
+        std.sys.write_text("a.fits.json", fits)?
+        std.sys.write_text("request.json", batch_call(["request", "a.step"], 0)?)?
+        let run: Vec<str> = ["check", "request.json", "--with-fits"]
+        for issue in ["rotation", "translation", "missing pose", "missing bodies", "extra bodies", "faulty faces", "error"] {
+            let sample = m.clone()
+            let parts = sample.components.clone() ?? []
+            match issue {
+                // The cylindrical pin has the same volume and world bounds after this half turn.
+                "rotation" => { parts[0].rotation = .Some([-1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]) }
+                "translation" => { parts[0].translation_mm = .Some([0.0, 0.0, 0.001001]) }
+                "missing pose" => { parts[0].rotation = .None }
+                "missing bodies" => { parts[0].bodies = .None }
+                "extra bodies" => { parts[0].bodies = .Some(2); sample.body_count = .Some(3) }
+                "faulty faces" => { sample.faulty_faces = .Some(1) }
+                _ => { sample.errors = .Some(["failed body import"]) }
+            }
+            sample.components = .Some(parts)
+            let single = explained(sample, fits, 1)?
+            assert single.fits is .Some(x) && x.status == "SAME_PAIRS" && !x.depth_verified &&
+                x.depth is .Some(t) && t.measured == 1 && t.within_limits == 1
+            std.sys.write_text("a.measurements.json", std.json.encode(sample))?
+            let batch = std.json.decode<BatchCoverage>(batch_call(run, 1)?)?
+            assert batch.fits is .Some(x) && !x.depth_verified && x.depth is .Some(t) && t.within_limits == 1
+            assert batch.files[0].fits is .Some(row) && row.depth_verified == .Some(false)
+            assert batch.files[0].failed.lookup("interference") == .Some(1)
+        }
+        m.warnings = .Some(["review imported seam"])
+        let warning = explained(m, fits, 1)?
+        assert warning.fits is .Some(r) && r.depth_verified && warning.checks.any({ c => c.check == "diagnostics" && c.status == "UNAVAILABLE" })
+    }
+}
+
+test "STEP oracle depth keeps individual measurements separate from batch reader consistency" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (text, m, f, _) = press_fit()?
+        for stem in ["one", "two"] {
+            m.kernel = stem.clone()
+            std.sys.write_text("$stem.step", text)?
+            std.sys.write_text("$stem.measurements.json", std.json.encode(m))?
+            std.sys.write_text("$stem.fits.json", std.json.encode(f))?
+        }
+        std.sys.write_text("request.json", batch_call(["request", "one.step", "two.step"], 0)?)?
+        let r = std.json.decode<BatchCoverage>(batch_call(["check", "request.json", "--with-fits"], 1)?)?
+        assert r.verdict == "FAILED" && r.totals.failed == 2 && r.problem == "mixed_kernels_or_versions"
+        assert r.fits is .Some(summary) && !summary.depth_verified && summary.depth is .Some(t) && t.within_limits == 2
+        for row in r.files { assert row.fits is .Some(fits) && fits.depth_verified == .Some(true) }
+    }
+}
