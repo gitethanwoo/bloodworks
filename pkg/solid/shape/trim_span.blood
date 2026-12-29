@@ -1,0 +1,189 @@
+/// Compare trimmed seams between endpoints. Each interval stays in one bicubic cell.
+/// Compose the UV Bezier with that cell to bound the entire space curve, including
+/// circular arcs and cubic sketch edges. Keep the UV controls to split either side.
+namespace bw.solid
+
+/// Two original surfaces can each be 1e-6 mm from their cubic representation.
+priv const TRIM_GAP: f64 = 8e-6
+
+priv struct TrimSpan { uv: Vec<Weighted>, xyz: Vec<Weighted> }
+
+priv fn trim_point(p: Weighted) -> V3 { p.xyz.scale(1.0/p.w) }
+
+/// A circular arc of at most 15 degrees uses a rational quadratic. Its parameter
+/// need not run at constant angular speed, only in the original direction.
+priv fn trim_controls(e: ShapesEdge, a: f64, b: f64) -> Vec<Weighted> {
+    let start = Weighted { xyz: e.at(a),w: 1.0 }
+    let end = Weighted { xyz: e.at(b),w: 1.0 }
+    match e.kind {
+        .Line => [start,end]
+        .Arc => {
+            let w = ((b-a)*e.sweep*0.5).cos()
+            let mid = e.at((a+b)*0.5).add(e.centre.scale(w-1.0))
+            [start,Weighted { xyz: mid,w },end]
+        }
+        .Curve => {
+            let x = start.xyz.add(e.slope(a).scale((b-a)/3.0))
+            let y = end.xyz.sub(e.slope(b).scale((b-a)/3.0))
+            [start,Weighted { xyz: x,w: 1.0 },Weighted { xyz: y,w: 1.0 },end]
+        }
+    }
+}
+
+/// Row i is C(3,i) U^i (W-U)^(3-i) on one parameter axis in local coordinates.
+/// Multiply each Bernstein coefficient by its binomial factor up front. Then
+/// multiplication is ordinary convolution and only the final result needs division.
+priv fn trim_basis(uv: Vec<Weighted>, axis: u64, low: f64, high: f64) -> Vec<Vec<f64>> {
+    let factors = binomials(uv.len()-1)
+    let u: Vec<f64> = []
+    let other: Vec<f64> = []
+    for i in 0..uv.len() {
+        let x = (uv[i].xyz.along(axis)-low*uv[i].w)/(high-low)
+        u.push(factors[i]*x)
+        other.push(factors[i]*(uv[i].w-x))
+    }
+    let out: Vec<Vec<f64>> = []
+    for i in 0..4 {
+        let row: Vec<f64> = [if i == 0 || i == 3 { 1.0 } else { 3.0 }]
+        for j in 0..3 {
+            let next = Vec.filled<f64>(row.len()+u.len()-1,0.0)
+            for a in 0..row.len() { for b in 0..u.len() {
+                next[a+b] += row[a]*(if j < i { u[b] } else { other[b] })
+            } }
+            row = next
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn trim_span(p: Patch, e: ShapesEdge, a: f64, b: f64) -> TrimSpan fails { Error } {
+    let uv = trim_controls(e,a,b)
+    let mid = e.at((a+b)*0.5)
+    let (i,j) = (cubic_piece(p.us,mid.x),cubic_piece(p.vs,mid.y))
+    let u = trim_basis(uv,0,p.us[i],p.us[i+1])
+    let v = trim_basis(uv,1,p.vs[j],p.vs[j+1])
+    let factors = binomials(6*(uv.len()-1))
+    let xyz = Vec.filled<Weighted>(factors.len(),Weighted {})
+    for r in 0..4 { for s in 0..4 {
+        let q = p.net[(3*i+r)*p.row()+3*j+s]
+        for k in 0..u[r].len() { for m in 0..v[s].len() {
+            let w = u[r][k]*v[s][m]/factors[k+m]
+            xyz[k+m].xyz = xyz[k+m].xyz.add(q.scale(w))
+            xyz[k+m].w += w
+        } }
+    } }
+    for h in xyz {
+        if !(h.w > 0.0 && h.w.is_finite() && chk_in_reach(trim_point(h))) {
+            fail seam_error("trim sew: unreliable edge controls, split the surface")
+        }
+    }
+    TrimSpan { uv,xyz }
+}
+
+/// Split each monotone stretch at every interior patch knot it traverses.
+priv fn trim_joints(p: Patch, e: ShapesEdge) -> Vec<f64> fails { Error } {
+    let marks = trim_marks(e)
+    if marks.len() > 100000 { fail seam_error("trim sew: split a complex trim") }
+    let out = marks.clone()
+    for i in 1..marks.len() {
+        let (a,b) = (marks[i-1],marks[i])
+        let (x,y) = (e.at(a),e.at(b))
+        for axis in 0..2 {
+            let (lo,hi) = (x.along(axis).min(y.along(axis)),x.along(axis).max(y.along(axis)))
+            let knots = if axis == 0 { p.us.view_of() } else { p.vs.view_of() }
+            let from = std.slice.partition_point(knots,{ k => k <= lo })
+            for j in from..knots.len() {
+                if knots[j] >= hi { break }
+                if out.len() >= 100000 { fail seam_error("trim sew: too many knot crossings, split this trim") }
+                out.push(trim_parameter(e,a,b,axis == 0,knots[j]))
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn trim_divide(ctrl: Vec<Weighted>, t: f64) -> (Vec<Weighted>,Vec<Weighted>) {
+    let line = ctrl.clone()
+    let (left,right): (Vec<Weighted>,Vec<Weighted>) = ([],[])
+    for k in 0..ctrl.len() {
+        let end = ctrl.len()-1-k
+        left.push(line[0])
+        right.push(line[end])
+        for i in 0..end {
+            let a = line[i]
+            let b = line[i+1]
+            line[i] = Weighted { xyz: a.xyz.add(b.xyz.sub(a.xyz).scale(t)),w: a.w+(b.w-a.w)*t }
+        }
+    }
+    right.reverse()
+    (left,right)
+}
+
+priv fn trim_halves(s: TrimSpan, t: f64) -> (TrimSpan,TrimSpan) {
+    let (u,v) = trim_divide(s.uv,t)
+    let (x,y) = trim_divide(s.xyz,t)
+    (TrimSpan { uv: u,xyz: x },TrimSpan { uv: v,xyz: y })
+}
+
+/// Strictly increasing control projections make the whole rational curve
+/// monotone along d. The positive weights need not be equal.
+priv fn trim_increases(ctrl: Vec<Weighted>, d: V3) -> bool {
+    for i in 1..ctrl.len() {
+        if !(trim_point(ctrl[i]).sub(trim_point(ctrl[i-1])).dot(d) > 0.0) { return false }
+    }
+    true
+}
+
+/// Locate the point whose projection along d equals that of p. Requires
+/// increasing projections. Bisect the numerator so no weight division is needed.
+priv fn trim_fraction(ctrl: Vec<Weighted>, d: V3, p: V3) -> f64 {
+    let offsets = [h.xyz.sub(p.scale(h.w)).dot(d) for h in ctrl]
+    let work = offsets.clone()
+    let (lo,hi) = (0.0f64,1.0f64)
+    for _ in 0..52 {
+        let mid = (lo+hi)*0.5
+        for i in 0..work.len() { work[i] = offsets[i] }
+        for k in 1..work.len() { for i in 0..work.len()-k {
+            work[i] += mid*(work[i+1]-work[i])
+        } }
+        if work[0] < 0.0 { lo = mid } else { hi = mid }
+    }
+    (lo+hi)*0.5
+}
+
+/// Bound the distance between two rational curves at all equal fractions.
+/// The coefficients of (X B - Y A) / (A B) give the difference as a convex
+/// combination, with positive denominator controls. Binomial divisors cancel.
+priv fn trim_close(a: Vec<Weighted>, b: Vec<Weighted>) -> bool {
+    let (x,y) = (binomials(a.len()-1),binomials(b.len()-1))
+    let diff = Vec.filled<Weighted>(a.len()+b.len()-1,Weighted {})
+    for i in 0..a.len() { for j in 0..b.len() {
+        let factor = x[i]*y[j]
+        let d = a[i].xyz.scale(b[j].w).sub(b[j].xyz.scale(a[i].w))
+        diff[i+j].xyz = diff[i+j].xyz.add(d.scale(factor))
+        diff[i+j].w += a[i].w*b[j].w*factor
+    } }
+    for q in diff { if !(q.xyz.length() <= TRIM_GAP*q.w) { return false } }
+    true
+}
+
+/// A circle in a sketch and a rational cylinder can use different parameters.
+/// If necessary pair successive halves at a common projected midpoint. Accept
+/// only after bounding both complete halves, never on the midpoint test alone.
+priv fn trim_agree(a: Vec<Weighted>, b: Vec<Weighted>, depth: u64, mut budget: u64) -> bool {
+    if budget == 0 { return false }
+    budget -= 1
+    if trim_close(a,b) { return true }
+    if depth >= 18 { return false }
+    let x = trim_point(a[0])
+    let y = trim_point(a[a.len()-1])
+    if x.sub(trim_point(b[0])).length() > TRIM_GAP || y.sub(trim_point(b[b.len()-1])).length() > TRIM_GAP { return false }
+    let d = y.sub(x)
+    if !trim_increases(a,d) || !trim_increases(b,d) { return false }
+    let mid = x.add(y).scale(0.5)
+    let (al,ar) = trim_divide(a,trim_fraction(a,d,mid))
+    let (bl,br) = trim_divide(b,trim_fraction(b,d,mid))
+    trim_agree(al,bl,depth+1,mut budget) && trim_agree(ar,br,depth+1,mut budget)
+}
