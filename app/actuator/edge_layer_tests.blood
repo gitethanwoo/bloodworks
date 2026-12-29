@@ -1,0 +1,136 @@
+/// Bilinear displacement traces of the independent brick patch on the
+/// insert wall. Clip at all transition heights before integrating.
+namespace actuator
+
+struct EdgeSample {
+    ids: [u64; 4], weights: [f64; 4], normal: bw.solid.V3, area: f64
+}
+
+fn EdgeSample.at(q: EdgeSample, field: Vec<bw.solid.V3>) -> bw.solid.V3 {
+    let u = bw.solid.ORIGIN
+    for i in 0u64..4 { u = u.add(field[q.ids[i]].scale(q.weights[i])) }
+    u
+}
+
+fn EdgeSample.add(q: EdgeSample, c: Collar, mut matrix: bw.math.Sparse) fails { bw.math.LinearError } {
+    let k = Vec.filled<f64>(144, 0.0)
+    for i in 0u64..12 {
+        let x = i % 3
+        for j in 0u64..12 {
+            let y = j % 3
+            let diag = if x == y { c.shear } else { 0.0 }
+            let spring = diag + (c.press - c.shear) * q.normal.along(x) * q.normal.along(y)
+            k[12 * i + j] = spring * q.area * q.weights[i / 3] * q.weights[j / 3]
+        }
+    }
+    matrix.add_group(q.ids, k.view_of())?
+}
+
+fn edge_fraction(law: EdgeLaw, rise: f64, z: f64) -> f64 {
+    if law == .Rigid || z < 0.0 || (law == .Delayed && z < 0.5 * rise) { return 0.0 }
+    if law == .Smooth && z < rise { return 0.5 * (1.0 - (PI * z / rise).cos()) }
+    1.0
+}
+
+fn EdgePatch.layer(a: EdgePatch, law: EdgeLaw) -> Vec<EdgeSample> fails { bw.solid.Error } {
+    let out: Vec<EdgeSample> = []
+    if law == .Rigid { return out }
+    let rise = melted(.M4)?
+    let t = 0.5 / 3.0f64.sqrt()
+    let rule = [(0.8611363115940526f64, 0.34785484513745385f64), (0.33998104358485626, 0.6521451548625461)]
+    for k in 0..a.z.len() - 1 {
+        let (lo, hi) = (a.z[k], a.z[k + 1])
+        if hi <= 0.0 { continue }
+        // The mesh includes z = 0 and rise/2. Split the last smooth
+        // interval exactly where it first reaches full stiffness.
+        let split = rise.min(hi).max(lo)
+        for j in 0..a.across {
+            let ids = [a.node(0, j, k), a.node(0, j + 1, k), a.node(0, j, k + 1), a.node(0, j + 1, k + 1)]
+            let tangent = a.mesh.nodes[ids[1]].sub(a.mesh.nodes[ids[0]])
+            let normal = tangent.cross(bw.solid.V3.Z).unit()
+            for (begin, end) in [(lo, split), (split, hi)] {
+                if end == begin { continue }
+                for (x, weight) in rule { for s in [-x, x] {
+                    let z = begin + 0.5 * (1.0 + s) * (end - begin)
+                    let v = (z - lo) / (hi - lo)
+                    let area = 0.25 * weight * (end - begin) * tangent.length() * edge_fraction(law, rise, z)
+                    if area == 0.0 { continue }
+                    for u in [0.5 - t, 0.5 + t] {
+                        let weights = [(1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v]
+                        out.push(EdgeSample { ids, weights, normal, area })
+                    }
+                } }
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy)
+struct EdgeWork { force: bw.solid.V3, moment: bw.solid.V3, work: f64 }
+
+/// Reintegrate the spring reactions from the solved displacements,
+/// independently of the matrix product used to obtain the cut loads.
+fn EdgePatch.transfer(a: EdgePatch, layer: Vec<EdgeSample>, u: Vec<bw.solid.V3>) -> EdgeWork {
+    let result = EdgeWork { force: bw.solid.ORIGIN, moment: bw.solid.ORIGIN, work: 0.0 }
+    for q in layer {
+        let motion = q.at(u)
+        let radial = q.normal.scale(motion.dot(q.normal))
+        let shear = motion.sub(radial)
+        let f = radial.scale(a.c.press).add(shear.scale(a.c.shear)).scale(q.area)
+        result.force = result.force.add(f)
+        result.moment = result.moment.add(q.at(a.mesh.nodes).sub(a.mesh.nodes[0]).cross(f))
+        result.work += motion.dot(f)
+    }
+    result
+}
+
+fn EdgePatch.solve_edge(a: EdgePatch, law: EdgeLaw, material: bw.fea.Material, prescribed: Vec<bw.solid.V3>)
+    -> LipSolution needs { std.test.Asserts } fails { bw.math.LinearError, bw.solid.Error }
+{
+    if prescribed.len() != a.mesh.nodes.len() { fail .DimensionMismatch }
+    let elastic = lip_moduli(material)
+    a.mesh.check_lip_cells()?
+    let m = a.mesh.stiffness(elastic)?
+    let layer = a.layer(law)?
+    for q in layer { q.add(a.c, mut m)? }
+    let fixed = Vec.filled<Option<f64>>(m.size(), .None)
+    for i in 0..a.mesh.nodes.len() {
+        let k = i / (a.x.len() * (a.across + 1))
+        let j = i / a.x.len() % (a.across + 1)
+        let held = law == .Rigid && i % a.x.len() == 0 && a.z[k] >= 0.0
+        for d in 0u64..3 {
+            if held { fixed[3 * i + d] = .Some(0.0) }
+            else if a.mesh.cut[i] { fixed[3 * i + d] = .Some(prescribed[i].along(d)) }
+            else if a.shape == .Flat && (j == 0 || j == a.across) && d != 1 {
+                // Anti-plane exact control. The two out-of-plane ends
+                // can move along Y while the in-plane components vanish.
+                fixed[3 * i + d] = .Some(0.0)
+            }
+        }
+    }
+    let zero = Vec.filled<f64>(m.size(), 0.0)
+    let answer = m.solve_fixed(zero.view_of(), fixed.view_of(), bw.math.PcgOptions {})?
+    assert answer.residual <= 1e-9
+    let r: Vec<f64> = []
+    m.times(answer.x.view_of(), mut r)
+    let (force, moment, work) = (bw.solid.ORIGIN, bw.solid.ORIGIN, 0.0f64)
+    let u: Vec<bw.solid.V3> = []
+    for i in 0..a.mesh.nodes.len() {
+        let v = point(answer.x[3 * i], answer.x[3 * i + 1], answer.x[3 * i + 2])
+        u.push(v)
+        let f = [0.0f64; 3]
+        for d in 0u64..3 {
+            if fixed[3 * i + d].is_some() { f[d] = r[3 * i + d] }
+            else { assert r[3 * i + d].abs() < 1e-7 }
+        }
+        let pull = point(f[0], f[1], f[2])
+        force = force.add(pull)
+        moment = moment.add(a.mesh.nodes[i].sub(a.mesh.nodes[0]).cross(pull))
+        work += v.dot(pull)
+    }
+    let check = a.transfer(layer, u)
+    assert force.sub(check.force).length() < 1e-6 && moment.sub(check.moment).length() < 1e-6
+    assert check.work >= 0.0 && check.work <= work + 1e-9
+    LipSolution { u, elastic, work: work - check.work, steps: answer.steps }
+}

@@ -1,0 +1,76 @@
+/// A fixed gauge spanning the free and held wall. Integrate the square
+/// of von Mises stress in each clipped brick, before smoothing stresses.
+namespace actuator
+
+fn edge_range(lo: f64, hi: f64, from: f64, to: f64) -> (f64, f64) {
+    let start = lo.max(from)
+    let end = hi.min(to)
+    ((start - lo) / (hi - lo), (end - start).max(0.0) / (hi - lo))
+}
+
+fn EdgePatch.rms(a: EdgePatch, s: LipSolution, gauge: f64) -> f64
+    needs { std.test.Asserts } fails { bw.math.LinearError }
+{
+    let width = 0.8 * a.x[a.x.len() - 1]
+    if !(gauge > 0.0 && gauge <= width) { fail .DimensionMismatch }
+    let length = 0.0f64
+    for j in 0..a.across {
+        let dy = a.y[j + 1] - a.y[j]
+        let (_, part) = edge_range(a.y[j], a.y[j + 1], -gauge, gauge)
+        let arc = if a.shape == .Round { a.c.a * (dy / a.c.a).sin() } else { dy }
+        length += part * arc
+    }
+    let (volume, sum) = (0.0f64, 0.0f64)
+    let t = 0.5 / 3.0f64.sqrt()
+    let rule = [0.5 - t, 0.5 + t]
+    for k in 0..a.z.len() - 1 {
+        let (z, dz) = edge_range(a.z[k], a.z[k + 1], -gauge, gauge)
+        if dz == 0.0 { continue }
+        for j in 0..a.across {
+            let (y, v) = edge_range(a.y[j], a.y[j + 1], -gauge, gauge)
+            if v == 0.0 { continue }
+            for i in 0..a.x.len() - 1 {
+                let (x, dx) = edge_range(a.x[i], a.x[i + 1], 0.0, gauge)
+                if dx == 0.0 { continue }
+                let at = 8 * (i + (a.x.len() - 1) * (j + a.across * k))
+                for r in rule { for h in rule { for p in rule {
+                    let b = lip_basis(point(x + dx * r, y + v * h, z + dz * p))
+                    let jac = a.mesh.jacobian(at, b)?
+                    let weight = jac.det * dx * v * dz / 8.0
+                    let vm = s.stress(a.mesh.groups[at..at + 8], jac.gradient(b)).von_mises()
+                    volume += weight
+                    sum += weight * vm * vm
+                } } }
+            }
+        }
+    }
+    let shape = if a.shape == .Round { 1.0 + gauge / (2.0 * a.c.a) } else { 1.0 }
+    assert (volume - 2.0 * gauge * gauge * length * shape).abs() < 1e-9
+    (sum / volume).sqrt()
+}
+
+/// Uniform strain gives the same reading on every gauge in the curved
+/// patch, including cuts through individual bricks. Reject a missing end.
+test "housing edge physical gauge integrates constant stress on a curved sector" {
+    let l = edge_case()?.layout
+    let a = edge_patch(l, .Round, 1.25, 8, .Aligned)?
+    assert (try edge_patch(l, .Flat, 1.25, 8, .Aligned)) is .Err(_)
+    assert edge_patch(l, .Round, 1.25, 8, .Aligned16)?.across == 16
+    assert (try edge_patch(l, .Round, 1.25, 68, .Aligned16)) is .Err(_)
+    let material = l.process.material()
+    let nu = material.poisson_ratio
+    let u = [point(-nu * p.x, -nu * p.y, p.z).scale(1e-3) for p in a.mesh.nodes]
+    let q = LipSolution { u, work: 0.0, steps: 0, elastic: lip_moduli(material) }
+    let centre = a.point_at(0.0, 0.0)
+    let vm = 1e-3 * material.youngs_modulus_mpa
+    assert a.mesh.edge_peak(q, centre, vm)?.sub(centre).length() <= 0.3
+    assert (try a.mesh.edge_peak(q, centre, vm * 2.0)) is .Err(.NonConvergent)
+    provide { std.sys.SystemStdio } {
+        assert (try a.boundary([], .Step, 0.0)) is .Err(_)
+        assert (try a.boundary([], .Step, 0.1)) is .Err(_)
+    }
+    for g in [0.05f64, 0.35, 1.0] {
+        assert (a.rms(q, g)? - vm).abs() < 1e-9
+    }
+    assert (try a.rms(q, 1.01)) is .Err(.DimensionMismatch)
+}

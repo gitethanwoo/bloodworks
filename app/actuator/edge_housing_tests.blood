@@ -1,0 +1,159 @@
+/// Tetrahedral housing parents for the local brick meshes. A raised
+/// cosine here uses constant bands. The local mesh integrates it directly.
+namespace actuator
+
+@derive(Copy, Eq, Show)
+enum EdgeLaw { Rigid, Step, Delayed, Smooth }
+
+fn edge_direction() -> bw.solid.V3 { bw.solid.V3.around(1.0, 0, 1, 235.0, 0.0) }
+
+fn edge_bands(l: Layout, c: Collar, law: EdgeLaw, pieces: u64) -> Vec<bw.fea.Support> fails { bw.solid.Error } {
+    if law == .Rigid { return peak_supports(l, true)? }
+    let gauge = melted(.M4)?
+    let shift = if law == .Delayed { gauge / 2.0 } else { 0.0 }
+    let rise = if law == .Smooth { gauge } else { 0.0 }
+    let profile = TransferLaw {
+        c: Collar { start: c.start + shift, ..c }, rise
+        pieces: if law == .Smooth { pieces } else { 0 }
+    }
+    let bands = profile.slices(gauge - shift)?
+    let out: Vec<bw.fea.Support> = []
+    for i in 0..FIX_SCREWS { for band in bands {
+        let .Soft { within: .Some(.Box { centre, size, .. }), press, shear, .. } = band else {
+            fail refusal("expected a bounded elastic support")
+        }
+        let box: Option<bw.fea.Spot> = .Some(.Box { centre: centre.add(fixing_floor(l, i)), size })
+        out.push(.Soft { face: "fixing thread ${i + 1} wall", press, shear, within: box })
+    } }
+    out
+}
+
+fn edge_grips(l: Layout, c: Collar, law: EdgeLaw, r: bw.fea.StressResult)
+    needs { std.test.Asserts, std.sys.Stdio }
+    fails { bw.solid.Error }
+{
+    let (force, moment) = (bw.solid.ORIGIN, bw.solid.ORIGIN)
+    let datum = on_axis(l.z.flange_top)
+    let per = r.grips.len() / FIX_SCREWS
+    assert r.grips.len() == per * FIX_SCREWS && per > 0
+    for j in 0..FIX_SCREWS {
+        let at = fixing_floor(l, j).add(on_axis(c.h))
+        let (f, m, area) = (bw.solid.ORIGIN, bw.solid.ORIGIN, 0.0f64)
+        for i in 0..per {
+            let g = r.grips[j * per + i]
+            assert g.face == "fixing thread ${j + 1} wall"
+            f = f.add(g.force)
+            m = m.add(g.torque).add(g.at.sub(at).cross(g.force))
+            area += g.area_mm2
+            if j == 0 && i + 3 == per { std.sys.Stdio.eprintln("First 0.35 mm: ${f.text()} N") }
+        }
+        let shift = if law == .Delayed { melted(.M4)? / 2.0 } else { 0.0 }
+        if law != .Rigid {
+            assert (area / (2.0 * PI * c.a * (c.h - c.start - shift)) - 1.0).abs() < 0.002
+        }
+        force = force.add(f)
+        moment = moment.add(m).add(at.sub(datum).cross(f))
+        if j == 0 { std.sys.Stdio.eprintln("Fixing 1: ${f.text()} N, ${m.text()} N mm at mounting plane") }
+    }
+    assert force.sub(point(-200.0, 0.0, 0.0)).length() < 1e-6
+    assert moment.sub(on_axis(15000.0)).length() < 1.0
+    assert r.reaction.sub(force).length() < 1e-7
+    assert reaction_moment(r, datum).sub(moment).length() < 1e-6
+    std.sys.Stdio.eprintln("Body reaction ${force.text()} N, ${moment.text()} N mm")
+}
+
+fn edge_parent(s: Actuator, c: Collar, options: bw.tet.TetMesh.Options, law: EdgeLaw, pieces: u64)
+    -> Vec<LipTet> needs { std.tasks.Tasks, std.sys.Stdio, std.test.Asserts }
+    fails { bw.solid.Error, bw.tet.TetMesh.Error, bw.fea.StressError }
+{
+    let l = s.layout.clone()
+    let m = bw.tet.TetMesh.fill(s.housing_body()?, options)?
+    let limit = if options.size == SHELL_COARSE && law == .Rigid { 460000u64 } else { 280000u64 }
+    if m.tets.len() > limit { fail refusal("housing edge study exceeds its tetrahedron budget") }
+    let study = s.housing_study(s.params.loads(l)?)?
+    if law != .Rigid { study.supports = edge_bands(l, c, law, pieces)? }
+    let r = bw.fea.solve_stress_parallel(m, study)?
+    let a = housing_peaks(s, r.nodes, r.von_mises, true)?
+    let raw = r.most_stressed
+    let flag = if r.suspect is .Some(w) { "$w" } else { "none" }
+    std.sys.Stdio.eprintln("$law tets ${m.tets.len()} raw ${raw.value} at ${raw.place.text()} flag $flag")
+    std.sys.Stdio.eprintln("retained ${a.retained.value}, fixing ${a.fixing.value} at ${r.nodes[a.fixing.index].text()} over ${a.fixing.over} / ${a.away[0].over}")
+    edge_grips(l, c, law, r)?
+    let rim = fixing_floor(l, 0).add(on_axis(c.start))
+    let origin = rim.add(edge_direction().scale(c.a))
+    let window = lip_window(m, r, origin)
+    if r.at(m, edge_location())? is .Some(q) {
+        std.sys.Stdio.eprintln("parent archived point vm ${q.stress.von_mises()} zz ${q.stress.zz}")
+    } else {
+        std.sys.Stdio.eprintln("parent archived point outside mesh at bore")
+    }
+    for dz in [-0.5f64, -0.125, 0.0, 0.125, 0.5] {
+        let p = origin.add(edge_direction().scale(0.05)).add(on_axis(dz))
+        let .Some(q) = r.at(m, p)? else { fail refusal("unlocated housing probe") }
+        let .Some(v) = lip_motion(window, p) else { fail refusal("unlocated transfer probe") }
+        assert v.sub(q.moved).length() < 1e-10
+        std.sys.Stdio.eprintln("parent dz $dz vm ${q.stress.von_mises()} zz ${q.stress.zz}")
+    }
+    window
+}
+
+fn edge_mesh(size: str) -> bw.tet.TetMesh.Options fails { bw.solid.Error } {
+    match size {
+        "small" => bw.tet.TetMesh.Options { size: 5.0, turn: 24.0, finest: .Some(1.25) }
+        "middle" => bw.tet.TetMesh.Options { size: 3.0, turn: 16.0, finest: .Some(0.9) }
+        "large" => bw.tet.TetMesh.Options { size: 2.5, turn: 12.0, finest: .Some(0.75) }
+        "production" => bw.tet.TetMesh.Options { size: SHELL_COARSE, finest: .Some(0.3 * SHELL_COARSE) }
+        _ => fail refusal("choose small, middle, large or production housing mesh")
+    }
+}
+
+test "housing edge refined loads on the four-screw 6807 housing" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let s = edge_case()?
+        let c = collar_of(s.layout, 1.0)?
+        assert (try edge_bands(s.layout, c, .Smooth, 0)) is .Err(_)
+        for law in [EdgeLaw.Rigid, .Step, .Delayed, .Smooth] {
+            let bands = edge_bands(s.layout, c, law, 7)?
+            assert bands.len() % FIX_SCREWS == 0
+            let sum = 0.0f64
+            for b in bands {
+                if b is .Soft { shear, within: .Some(.Box { size, .. }), .. } { sum += shear * size.z / c.shear }
+            }
+            let length = match law { .Rigid => 0.0f64, .Step => 8.1, _ => 7.925 }
+            assert (sum - FIX_SCREWS.to_f64() * length).abs() < 1e-9
+        }
+        if std.sys.Env.var("BW_HOUSING_EDGE") is .Some(mode) {
+            if mode == "location" { return }
+            let parts = mode.split("-")
+            if parts.len() != 2 { fail refusal("expect size-support in BW_HOUSING_EDGE") }
+            let law = match parts[1] {
+                "rigid" => EdgeLaw.Rigid
+                "step" => EdgeLaw.Step
+                "delayed" => EdgeLaw.Delayed
+                "smooth" | "twice" => EdgeLaw.Smooth
+                _ => fail refusal("expect rigid, step, delayed, smooth or twice")
+            }
+            let pieces = if parts[1] == "twice" { 14u64 } else { 7u64 }
+            if parts[0] == "production" && law != .Rigid { fail refusal("production supports are rigid") }
+            let cells = edge_parent(s, c, edge_mesh(parts[0])?, law, pieces)?
+            for n in [8u64, 16u64, 24u64, 32u64] {
+                if n == 32 && parts[0] != "large" && parts[0] != "production" { continue }
+                edge_local(s.layout, cells, law, 1.25, n)?
+            }
+            edge_local(s.layout, cells, law, 1.10, 24)?
+            if law == .Rigid { edge_local(s.layout, cells, law, 1.25, 24, melted(.M4)?)? }
+            if parts[0] == "large" || parts[0] == "production" {
+                std.sys.Stdio.eprintln("Aligned bore ray through archived point")
+                edge_local(s.layout, cells, law, 1.25, 32, 0.0, .Aligned)?
+            }
+            if mode == "large-smooth" {
+                std.sys.Stdio.eprintln("Same outer motion, replacing only the local support")
+                for alt in [EdgeLaw.Step, .Delayed] { edge_local(s.layout, cells, alt, 1.25, 24)? }
+            }
+            if mode == "production-rigid" {
+                std.sys.Stdio.eprintln("Refining axial and radial spacing at fixed aligned angular stations")
+                for n in [32u64, 48u64, 64u64] { edge_local(s.layout, cells, law, 1.25, n, 0.0, .Aligned16)? }
+            }
+        }
+    }
+}
