@@ -1,0 +1,145 @@
+/// A maintained, purely transverse pressure gradient in a slip channel.
+/// In units of pitch and axial speed the exact solution is q=(0,1),
+/// p/rho=x+constant. Pressure and the discrete reaction must each cancel
+/// the unit body force, even when the flux through the channel is exact.
+namespace bw.flow
+
+priv struct GradientLoad {
+    velocity: Vec<bw.math.Vec2>
+    phi: Vec<f64>
+    drive: f64
+}
+
+// On this channel without reset, the projection is linear in the velocity
+// and requested discharge. Project the unit source once at ZERO discharge
+// and add its response to every stage, including its pressure impulse.
+priv fn gradient_load(g: FittedMesh, op: FittedTransport) -> GradientLoad {
+    let velocity = Vec.filled(g.edges.len(),bw.math.Vec2.new(1.0,0.0))
+    let phi = Vec.filled(g.cells.len(),0.0f64)
+    let drive = fitted_drive(g,op.projection,0.0,mut velocity,mut phi)
+    GradientLoad { velocity, phi, drive }
+}
+
+priv fn gradient_stage(g: FittedMesh, op: FittedTransport, load: GradientLoad,
+                       q: [bw.math.Vec2], mut next: Vec<bw.math.Vec2>, mut work: FittedWork,
+                       until: f64, cfl: f64, weight: f64, mut sum: FittedSum) -> FittedStage fails { Error } {
+    let step = fitted_stage(g,op,q,mut next,mut work,until,cfl)?
+    for i in 0..next.len() { next[i] = next[i].add(load.velocity[i].scale(step.dt)) }
+    for i in 0..work.phi.len() { work.phi[i] += step.dt*load.phi[i] }
+    step.drive += step.dt*load.drive
+    // The reaction cancels the unprojected source at constrained edges too.
+    for i in g.wall { work.force[i].x += g.edges[i].area }
+    if weight > 0.0 { fitted_collect(g,q,work,step,weight,op.nu,mut sum) }
+    step
+}
+
+test "fitted gradient superposition agrees with adding a body impulse before projection" {
+    let g = fitted_channel(8)?
+    g.slip = true
+    let inlet = bw.math.Vec2.new(0.0,1.0)
+    let op = fitted_transport(g,inlet,1.0e-5,1.0,false,true)?
+    let load = gradient_load(g,op)
+    let q = [slip_profile(e,0.2) for e in g.edges]
+    let next = q.clone()
+    let work = fitted_work(g)
+    let sum = fitted_sum(g)
+    let step = gradient_stage(g,op,load,q,mut next,mut work,0.001,0.5,1.0,mut sum)?
+    let direct = fitted_work(g)
+    let _ = fitted_momentum(g,op,q,mut direct)?
+    for i in 0..q.len() {
+        q[i] = q[i].add(direct.force[i].scale(step.dt/g.edges[i].area))
+        q[i].x += step.dt
+    }
+    let drive = fitted_drive(g,op.projection,1.0,mut q,mut direct.phi)
+    assert (drive-step.drive).abs() < 1e-13
+    for i in 0..q.len() { assert q[i].sub(next[i]).norm() < 1e-13 }
+    for i in 0..work.phi.len() { assert (direct.phi[i]-work.phi[i]).abs() < 1e-13 }
+}
+
+@derive(Copy)
+priv struct GradientError { speed: f64, pressure: f64, upwind: f64 }
+
+test "fitted gradient distinguishes exact cell means from pressure on the wall" {
+    // A geometric control independent of how the solver recovers traction.
+    // The centroid of each boundary triangle is h/3 inside the channel.
+    for n in [8u64,16,32] {
+        let g = fitted_channel(n)?
+        let cells: f64 = 0.0
+        let wall: f64 = 0.0
+        for j in g.wall {
+            let e = g.edges[j]
+            let t = g.cells[e.left]
+            cells -= e.normal.x*(t.p.x+t.q.x+t.opposite.x)/3.0
+            wall -= e.normal.x*e.mid.x
+        }
+        assert (wall+1.0).abs() < 1e-14
+        assert (cells-wall-2.0/(3.0*n.to_f64())).abs() < 1e-14
+    }
+}
+
+priv fn gradient_channel(n: u64) -> GradientError fails { Error } {
+    let s = fitted_case(16)
+    let pitch = s.pitch_mm*0.001
+    let w = s.axial_m_s
+    let rho = s.fluid.density_kg_m3
+    let nu = s.fluid.viscosity_pa_s/(rho*pitch*w)
+    // Warm up for eight blade passages. Measure for another eight.
+    let window = 8.0*w/s.tangential_m_s
+    let g = fitted_channel(n)?
+    g.slip = true
+    let inlet = bw.math.Vec2.new(0.0,1.0)
+    let op = fitted_transport(g,inlet,nu,1.0,false,true)?
+    let load = gradient_load(g,op)
+    let state = fitted_start(g,op,Vec.filled(g.edges.len(),inlet))
+    let sum = fitted_sum(g)
+    let time: f64 = 0.0
+    let steps: u64 = 0
+    let square: f64 = 0.0
+    let loss: f64 = 0.0
+    for sample in [false,true] {
+        let end = if sample { 2.0*window } else { window }
+        let weight = if sample { 1.0/6.0 } else { 0.0 }
+        while time < end {
+            if steps >= 2000 { fail .Unconverged }
+            let dt = gradient_stage(g,op,load,state.q,mut state.a,mut state.work,end-time,0.5,weight,mut sum)?.dt
+            let _ = gradient_stage(g,op,load,state.a,mut state.b,mut state.work,dt,0.0,weight,mut sum)?
+            fitted_mix(state.q,mut state.b,0.25)
+            let _ = gradient_stage(g,op,load,state.b,mut state.a,mut state.work,dt,0.0,4.0*weight,mut sum)?
+            fitted_mix(state.q,mut state.a,2.0/3.0)
+            std.mem.swap(mut state.q,mut state.a)
+            if sample {
+                for i in 0..state.q.len() { square += dt*g.edges[i].area*state.q[i].sub(inlet).norm_sq() }
+                loss += dt*fitted_dissipation(g,op,state.q).1
+                assert (fitted_discharge(g,state.q)-1.0).abs() < 1e-11
+            }
+            time += dt
+            steps += 1
+        }
+    }
+    let gauge = FittedGauge { upstream: 0.0, mean: 0.0, drive: sum.drive, scale: 1.0/window }
+    let wall = fitted_surface(g,sum,gauge,0.5)?
+    let pressure: f64 = 0.0
+    for e in wall { pressure += 0.001*e.length_mm*e.normal_x*e.pressure_pa }
+    let reaction = sum.reaction.scale(1.0/window)
+    assert reaction.sub(bw.math.Vec2.new(-1.0,0.0)).norm() < 1e-10
+    assert (sum.drive/window).abs() < 1e-10
+    GradientError {
+        speed: w*(square/window).sqrt(), pressure: (pressure+1.0).abs()
+        upwind: rho*pitch*w*w*w*loss/window
+    }
+}
+
+test "fitted gradient channel resolves pressure force and velocity under refinement" {
+    let a = gradient_channel(8)?
+    let b = gradient_channel(16)?
+    let c = gradient_channel(32)?
+    // Upper bounds only. Allow smaller errors to reach roundoff on any mesh.
+    assert a.speed < 0.50 && b.speed < 0.25 && c.speed < 0.13
+    assert a.pressure < 0.12 && b.pressure < 0.06 && c.pressure < 0.03
+    assert a.upwind < 5.0 && b.upwind < 2.5 && c.upwind < 1.25
+    for (coarse,fine) in [(a,b),(b,c)] {
+        assert fine.speed <= 0.6*coarse.speed+1e-10
+        assert fine.pressure <= 0.6*coarse.pressure+1e-10
+        assert fine.upwind <= 0.6*coarse.upwind+1e-10
+    }
+}
