@@ -74,19 +74,16 @@ cp -R pkg/math pkg/flow "$d/pkg/"
 awk '{print} /    caps: / {print "    test_caps: [.Stdio]"}' pkg/flow/package.blood > "$d/pkg/flow/package.blood"
 f=pkg/flow/cut
 awk '
-/^priv struct OpenMotion/ { print; print "    curl: CurlPlan"; next }
 /^priv struct OpenWork/ { print; print "    kick: f64 = 0.0, grad: f64 = 0.0, damp: f64 = 0.0"; next }
 /^    if m.smooth / {
     print "    let i = if g.n == 32 { 600u64 } else { 2352 }"
     print "    b.kick = du[i]"
-    print "    b.loss = curl_loss(m.curl,u,m.goal.norm(),dt,mut du)"
-    print "    b.damp = du[i]-b.kick"
-    next
 }
+/^    let pred =/ { print "    b.damp = du[i]-b.kick" }
 /^    let force = cut_impulse/ {
     print "    b.grad = (p.pressure[g.links[i].a]-p.pressure[g.links[i].b])/g.h"
 }
-{ sub("OpenMotion [{] ramp_area:", "OpenMotion { curl: curl_plan(g)?, ramp_area:"); print }
+{ print }
 ' "$f/momentum_tests.blood" > "$d/$f/momentum_tests.blood"
 awk '/^    b.wall =/ {
     print "    b.kick += weight*a.kick"
@@ -110,9 +107,9 @@ test "report corner and inlet" {
         for (n,phase) in [(32u64,0.5f64),(64,0.5),(64,0.0)] {
             let s = station_case(n,phase)
             let goal = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
-            let m = open_motion(open_blade(s)?,goal,s.fluid.viscosity_pa_s/s.fluid.density_kg_m3,true)?
             for counted in [false,true] {
-                if counted { m.curl = counted_curl_plan(m.plan.grid)? }
+                let mode: OpenFilter = if counted { .Counted } else { .Curl }
+                let m = open_motion(open_blade(s)?,goal,s.fluid.viscosity_pa_s/s.fluid.density_kg_m3,true,mode)?
                 for cfl in [0.45f64,0.225] {
                     let u = open_start(m)?
                     let result = try replay(m,cfl,0,mut u)
