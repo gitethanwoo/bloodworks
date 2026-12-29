@@ -1,0 +1,125 @@
+/// Declared fits explain named overlaps. A shared volume gives no proof of fit depth.
+namespace bw
+
+@derive(std.Json)
+struct FitFile { schema: str, step_sha256: str, pairs: Vec<DeclaredFit> }
+
+@derive(std.Json)
+struct DeclaredFit { first: str, second: str, reason: str }
+
+@derive(std.Json)
+struct ObservedFit { first: str, second: str, reason: str, volume_mm3: f64 }
+
+@derive(std.Json)
+struct FitReport {
+    status: str
+    detail: str
+    @std.Json(omit_empty) step_sha256: str = ""
+    depth_verified: bool = false
+    matched: Vec<ObservedFit> = []
+    unexpected: Vec<MeasuredOverlap> = []
+    missing: Vec<DeclaredFit> = []
+    unconfirmed: Vec<DeclaredFit> = []
+}
+
+/// A pair is unordered. Index the exact names, without delimiters or patterns.
+priv fn fit_key(names: Map<str, u64>, a: str, b: str) -> Option<(u64, u64)> {
+    if a == b || a.contains("*") || b.contains("*") || a.contains("?") || b.contains("?") { return .None }
+    let .Some(i) = names.lookup(a) else { return .None }
+    let .Some(j) = names.lookup(b) else { return .None }
+    .Some(if i < j { (i, j) } else { (j, i) })
+}
+
+priv fn read_fits(path: str) -> FitFile needs { std.sys.Fs } fails { CommandError } {
+    let bytes = local_file(path) catch { std.sys.IoError { .. } => fail bad_file("cannot read fit declarations", "use a regular JSON file") }
+    try {
+        let file = std.json.decode_bytes<FitFile>(bytes)?
+        check_keys(std.json.Cursor.new(bytes), "fits")?
+        if file.schema != "bw.step.fits.v1" || file.step_sha256.len() != 64 || !std.enc.is_lower_hex(file.step_sha256) {
+            fail bad_file("invalid fit schema or digest", "use bw.step.fits.v1 with a lowercase SHA-256")
+        }
+        file
+    } catch {
+        std.json.Bad { .. } => fail bad_file("malformed fit declarations", "use bw.step.fits.v1")
+        e => fail e
+    }
+}
+
+/// Compare only if the occurrence names identify the same components without ambiguity.
+priv fn fit_inventory(m: StepMeasurements, names: Map<str, u64>) -> bool {
+    if m.component_count is .Some(n) && n != names.len() { return false }
+    if m.components is .Some(parts) {
+        let seen: Set<str> = Set.new()
+        for p in parts { if !names.contains(p.name) || !seen.insert(p.name.clone()) { return false } }
+        if seen.len() != names.len() { return false }
+    }
+    true
+}
+
+fn compare_fits(path: str, r: StepOracleReport) -> FitReport needs { std.sys.Fs } {
+    let file = read_fits(path) catch {
+        CommandError { message, next, .. } => return FitReport { status: "INVALID", detail: "$message. $next" }
+    }
+    let out = FitReport { status: "STALE", detail: "declarations refer to a different STEP export", step_sha256: file.step_sha256.clone() }
+    if file.step_sha256 != r.reference.step_sha256 { return out }
+    let names: Map<str, u64> = Map.new()
+    for i in 0..r.reference.components.len() { names.insert(r.reference.components[i].name.clone(), i) }
+    let declared: Map<(u64, u64), u64> = Map.new()
+    out.status = "INVALID"
+    for i in 0..file.pairs.len() {
+        let p = file.pairs[i]
+        out.detail = "declaration ${i + 1} needs two distinct, exact STEP component names"
+        let .Some(key) = fit_key(names, p.first, p.second) else { return out }
+        if p.reason.trim().is_empty() { out.detail = "declaration ${i + 1} needs a reason"; return out }
+        if declared.contains(key) { out.detail = "duplicate pair in declaration ${i + 1}"; return out }
+        declared.insert(key, i)
+    }
+    out.status = "INCOMPLETE"
+    out.detail = "no independent interference search for this import"
+    out.unconfirmed = file.pairs.clone()
+    let .Some(m) = r.measurements else { return out }
+    if m.step_sha256 != r.reference.step_sha256 {
+        out.status = "STALE"
+        out.detail = "measurements refer to a different STEP export"
+        return out
+    }
+    if !m.imported { return out }
+    if !fit_inventory(m, names) { out.status = "AMBIGUOUS"; out.detail = "component inventories disagree"; return out }
+    let .Some(search) = m.interference else { return out }
+
+    // Validate the full list before attributing any overlap to a declaration.
+    let observed: Set<(u64, u64)> = Set.new()
+    let keys: Vec<(u64, u64)> = []
+    out.status = "AMBIGUOUS"
+    for i in 0..search.pairs.len() {
+        let pair = search.pairs[i]
+        out.detail = "invalid or repeated observed pair ${i + 1}"
+        let .Some(key) = fit_key(names, pair.first, pair.second) else { return out }
+        if !observed.insert(key) || !(pair.volume_mm3.is_finite() && pair.volume_mm3 > 0.0) { return out }
+        keys.push(key)
+    }
+    for i in 0..keys.len() {
+        let pair = search.pairs[i]
+        let .Some(k) = declared.lookup(keys[i]) else { out.unexpected.push(pair.clone()); continue }
+        let d = file.pairs[k]
+        out.matched.push(ObservedFit { first: d.first.clone(), second: d.second.clone(), reason: d.reason.clone(), volume_mm3: pair.volume_mm3 })
+    }
+    let complete = search.complete && m.components.is_some() && r.reference.notes.is_empty()
+    out.unconfirmed.clear()
+    for key in declared.keys_view() {
+        if observed.contains(key) { continue }
+        let .Some(i) = declared.lookup(key) else { continue }
+        if complete { out.missing.push(file.pairs[i].clone()) } else { out.unconfirmed.push(file.pairs[i].clone()) }
+    }
+    if !complete {
+        out.status = "INCOMPLETE"
+        out.detail = "the search or component inventory is incomplete"
+    } else if !out.missing.is_empty() || !out.unexpected.is_empty() {
+        out.status = "DIFFERENT"
+        out.detail = "the declared and observed interference pairs differ"
+    } else {
+        out.status = "SAME_PAIRS"
+        out.detail = "the named pairs agree. All observed overlaps still fail the interference check"
+    }
+    out
+}

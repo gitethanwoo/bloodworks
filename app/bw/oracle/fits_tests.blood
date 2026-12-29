@@ -1,0 +1,139 @@
+/// Analytic overlaps for A, B and C along X. B penetrates both neighbours by
+/// 1 mm over a 3 by 3 face, while A and C are 2 mm apart.
+namespace bw
+
+priv fn three_boxes() -> (str, StepMeasurements, FitFile) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let a = bw.solid.Solid.block(width: 2.0, depth: 3.0, height: 4.0, at: bw.solid.v3(1.0, 1.5, 0.0))?
+    let b = bw.solid.Solid.block(width: 4.0, depth: 3.0, height: 3.0, at: bw.solid.v3(3.0, 1.5, 0.0))?
+    let c = bw.solid.Solid.block(width: 4.0, depth: 3.0, height: 3.0, at: bw.solid.v3(6.0, 1.5, 0.0))?
+    let text = bw.step.assembly("fits", [
+        bw.step.Item { name: "A", solid: bw.step.trace(a)? }, bw.step.Item { name: "B", solid: bw.step.trace(b)? }, bw.step.Item { name: "C", solid: bw.step.trace(c)? }
+    ])
+    let m = observed(text)
+    let parts = m.components.clone() ?? []
+    let third = parts[0].clone()
+    third.name = "C"
+    parts[0].bounds_mm = .Some([1.0, 0.0, 0.0, 5.0, 3.0, 3.0])
+    parts.push(third)
+    m.components = .Some(parts)
+    m.component_count = .Some(3)
+    m.body_count = .Some(3)
+    m.interference = .Some(MeasuredInterference { complete: true, pairs: [
+        MeasuredOverlap { first: "B", second: "A", volume_mm3: 9.0 }, MeasuredOverlap { first: "C", second: "B", volume_mm3: 9.0 }
+    ] })
+    let fits = FitFile { schema: "bw.step.fits.v1", step_sha256: m.step_sha256.clone(), pairs: [
+        DeclaredFit { first: "A", second: "B", reason: "left press fit" }, DeclaredFit { first: "B", second: "C", reason: "right press fit" }
+    ] }
+    (text, m, fits)
+}
+
+priv fn explained(m: StepMeasurements, declarations: str, exit: u8) -> StepOracleReport
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    std.sys.write_text("observed.json", std.json.encode(m))?
+    std.sys.write_text("fits.json", declarations)?
+    let (code, output) = replay_call(["--step", "a.step", "--replay", "observed.json", "--fits", "fits.json"])?
+    if code != exit { std.test.fail_msg("expected $exit, got $code for $output") }
+    let r = std.json.decode<StepOracleReport>(output)?
+    assert !r.passed && r.fits.is_some()
+    r
+}
+
+test "STEP oracle fits explain reversed pairs without clearing any overlap or verifying depth" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (text, m, fits) = three_boxes()?
+        std.sys.write_text("a.step", text)?
+        let r = explained(m, std.json.encode(fits), 1)?
+        assert r.verdict == "FAILED"
+        assert r.fits is .Some(f) && f.status == "SAME_PAIRS" && !f.depth_verified && f.matched.len() == 2 &&
+            f.matched[0].reason == "left press fit" && f.matched[1].volume_mm3 == 9.0 && f.unexpected.is_empty() && f.missing.is_empty()
+        let (code, output) = replay_call(["--step", "a.step", "--replay", "observed.json"])?
+        assert code == 1 && !output.contains("\"fits\":")
+        let plain = std.json.decode<StepOracleReport>(output)?
+        assert std.json.encode(plain.checks) == std.json.encode(r.checks)
+        assert std.json.encode(plain.measurements) == std.json.encode(r.measurements)
+        assert r.checks.filter({ c => c.check == "interference" && c.status == "FAILED" }).len() == 2
+        fits.pairs[1] = DeclaredFit { first: "A", second: "C", reason: "end fit" }
+        let other = explained(m, std.json.encode(fits), 1)?
+        assert other.fits is .Some(f) && f.status == "DIFFERENT" && f.matched.len() == 1 && f.missing.len() == 1 &&
+            f.missing[0].reason == "end fit" && f.unexpected.len() == 1 && f.unexpected[0].first == "C" && f.unexpected[0].volume_mm3 == 9.0
+    }
+}
+
+test "STEP oracle fits distinguish an incomplete search from a missing required pair" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        std.sys.write_text("a.step", text)?
+        let m = observed(text)
+        let fits = FitFile { schema: "bw.step.fits.v1", step_sha256: m.step_sha256.clone(), pairs: [DeclaredFit { first: "A", second: "B", reason: "press fit" }] }
+        let r = explained(m, std.json.encode(fits), 1)?
+        assert replay_call(["--step", "a.step", "--replay", "observed.json"])?.0 == 0
+        assert r.fits is .Some(f) && f.missing.len() == 1 && f.unconfirmed.is_empty()
+        assert r.checks.any({ c => c.check == "fits" && c.status == "FAILED" })
+        for query in [Option<MeasuredInterference>.None, .Some(MeasuredInterference { complete: false, pairs: [] })] {
+            m.interference = query.clone()
+            let partial = explained(m, std.json.encode(fits), 3)?
+            assert partial.fits is .Some(f) && f.status == "INCOMPLETE" && f.missing.is_empty() && f.unconfirmed.len() == 1 && f.unconfirmed[0].reason == "press fit"
+        }
+        let (other, sample, expected) = three_boxes()?
+        std.sys.write_text("a.step", other)?
+        sample.interference = .Some(MeasuredInterference { complete: false, pairs: [MeasuredOverlap { first: "A", second: "B", volume_mm3: 9.0 }] })
+        let partial = explained(sample, std.json.encode(expected), 1)?
+        assert partial.fits is .Some(f) && f.status == "INCOMPLETE" && f.matched.len() == 1 && f.unconfirmed.len() == 1 && f.missing.is_empty()
+    }
+}
+
+test "STEP oracle fits reject stale declarations and measurements, ambiguous names and duplicate observations" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (text, m, fits) = three_boxes()?
+        std.sys.write_text("a.step", text)?
+        let stale = oracle_digest(std.bytes.of_str("$text\n"))
+        let bad = fits.clone()
+        bad.step_sha256 = stale.clone()
+        let old = explained(m, std.json.encode(bad), 1)?
+        assert old.fits is .Some(f) && f.status == "STALE" && f.matched.is_empty()
+        let previous = m.clone()
+        previous.step_sha256 = stale
+        let result = explained(previous, std.json.encode(fits), 1)?
+        assert result.fits is .Some(f) && f.status == "STALE" && f.matched.is_empty()
+        let collision = m.clone()
+        let parts = m.components.clone() ?? []
+        parts[0].name = "C"
+        collision.components = .Some(parts)
+        let ambiguous = explained(collision, std.json.encode(fits), 1)?
+        assert ambiguous.fits is .Some(f) && f.status == "AMBIGUOUS" && f.matched.is_empty()
+        for wrong in ["B", "alien component", "A"] {
+            let duplicate = m.clone()
+            duplicate.interference = .Some(MeasuredInterference { complete: true, pairs: [
+                MeasuredOverlap { first: "A", second: "B", volume_mm3: 9.0 }, MeasuredOverlap { first: wrong.clone(), second: "A", volume_mm3: 9.0 }
+            ] })
+            let r = explained(duplicate, std.json.encode(fits), 1)?
+            assert r.fits is .Some(f) && f.status == "AMBIGUOUS" && f.matched.is_empty() && f.missing.is_empty()
+        }
+    }
+}
+
+test "STEP oracle fits reject wildcards, self pairs, repeated keys and missing reasons without masking failures" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (text, m, fits) = three_boxes()?
+        std.sys.write_text("a.step", text)?
+        let good = std.json.encode(fits)
+        for invalid in [
+            good.replace("\"A\"", "\"*\""), good.replace("\"A\"", "\"B\""), good.replace("\"A\"", "\"unknown\""), good.replace("\"C\"", "\"A\"")
+            good.replace("left press fit", " "), good.replace("\"reason\":", "\"depth_mm\":0,\"reason\":")
+            good.replace("\"reason\":", "\"rea\\u0073on\":\"other\",\"reason\":"), good.replace("fits.v1", "fits.v0"), "{}"
+        ] {
+            let r = explained(m, invalid, 1)?
+            assert r.fits is .Some(f) && f.status == "INVALID" && f.matched.is_empty()
+            assert r.checks.any({ c => c.check == "interference" && c.status == "FAILED" })
+        }
+        let plain = boxes()?
+        std.sys.write_text("a.step", plain)?
+        let bad = explained(observed(plain), "{}", 4)?
+        assert bad.verdict == "UNREADABLE" && bad.fits is .Some(f) && f.status == "INVALID"
+        for args in ["--step a.step --fits f", "report.json --fits f --live", "--batch check request --fits f", "--step a.step --replay m --fits f --fits g"] {
+            assert replay_call(args.split(" "))?.0 == 2
+        }
+    }
+}
