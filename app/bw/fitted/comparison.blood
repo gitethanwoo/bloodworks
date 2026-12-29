@@ -1,0 +1,225 @@
+/// Read the common quantities from either saved solver report. No solver
+/// is rerun and neither report supplies a physical acceptance threshold.
+namespace bw
+
+@derive(std.Json)
+struct MatchParams {
+    pitches: u64
+    axial: f64
+    tangential: f64
+    grid: Option<u64> = .None
+    probes: Option<u64> = .None
+    panels: Option<u64> = .None
+    wall: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+struct MatchLoad {
+    lift: f64, drag: f64
+    pitch_n_m: f64, axial_n_m: f64
+}
+
+@derive(std.Json)
+struct MatchResult {
+    mean: MatchLoad, early: MatchLoad, late: MatchLoad
+    pitch_mm: f64, chord_mm: f64, reynolds: f64, duration_s: f64
+    field: bw.flow.FittedField
+}
+
+@derive(std.Json)
+struct MatchReport {
+    params: MatchParams
+    result: MatchResult
+}
+
+@derive(Copy, std.Json)
+struct StationDifference {
+    pitch_deficit_n_m: f64, axial_deficit_n_m: f64
+    pitch_rms_m_s: f64, axial_rms_m_s: f64, pressure_rms_pa: f64
+}
+
+@derive(std.Json)
+struct FittedDifference {
+    direction: str = "Second minus first. RMS differences have no sign."
+    start_s: f64, end_s: f64, offset_mm: f64
+    mean: MatchLoad, early: MatchLoad, late: MatchLoad
+    cp_rms: f64, cp_peak_abs: f64, cp_peak_index: u64
+    upstream: StationDifference, wake: StationDifference
+}
+
+priv fn match_number(a: f64, b: f64) -> bool {
+    (a+b).is_finite() && (a-b).abs() <= 1e-11*a.abs().max(b.abs()).max(1e-2)
+}
+
+priv fn mismatch(part: str) -> CommandError {
+    bad_file("incompatible comparison data for $part","use matching bw fitted --json or bw cascade --field --json reports")
+}
+
+priv fn match_load(a: MatchLoad, b: MatchLoad) -> MatchLoad fails { CommandError } {
+    let d = MatchLoad {
+        lift: b.lift-a.lift, drag: b.drag-a.drag
+        pitch_n_m: b.pitch_n_m-a.pitch_n_m, axial_n_m: b.axial_n_m-a.axial_n_m
+    }
+    if !(d.lift+d.drag+d.pitch_n_m+d.axial_n_m).is_finite() { fail mismatch("loads") }
+    d
+}
+
+priv fn station_difference(a: bw.flow.FittedStation, b: bw.flow.FittedStation,
+                           count: u64) -> StationDifference fails { CommandError } {
+    if a.profile.len() != count || b.profile.len() != count || !match_number(a.z_mm,b.z_mm) { fail mismatch("station") }
+    let u: f64 = 0.0
+    let w: f64 = 0.0
+    let p: f64 = 0.0
+    for i in 0..count {
+        let v = a.profile[i]
+        let q = b.profile[i]
+        if !match_number(v.x_mm,q.x_mm) { fail mismatch("velocity locations") }
+        u += (q.pitch_m_s-v.pitch_m_s).pow(2.0)
+        w += (q.axial_m_s-v.axial_m_s).pow(2.0)
+        p += (q.pressure_pa-v.pressure_pa).pow(2.0)
+    }
+    let pitch = b.pitch_deficit_n_m-a.pitch_deficit_n_m
+    let axial = b.axial_deficit_n_m-a.axial_deficit_n_m
+    if !(u+w+p+pitch+axial).is_finite() { fail mismatch("station values") }
+    let n = count.to_f64()
+    StationDifference {
+        pitch_deficit_n_m: pitch, axial_deficit_n_m: axial
+        pitch_rms_m_s: (u/n).sqrt(), axial_rms_m_s: (w/n).sqrt(), pressure_rms_pa: (p/n).sqrt()
+    }
+}
+
+priv fn check_traverse(station: bw.flow.FittedStation, n: u64, pitch: f64,
+                       center: f64, z: f64) -> f64 fails { CommandError } {
+    if station.profile.len() != n || !match_number(station.z_mm,z) { fail mismatch("traverse") }
+    let du: f64 = 0.0
+    let dw: f64 = 0.0
+    let press: f64 = 0.0
+    for j in 0..n {
+        let p = station.profile[j]
+        let x = center+pitch*((j.to_f64()+0.5)/n.to_f64()-0.5)
+        if !match_number(p.x_mm,x) { fail mismatch("traverse coordinate $j") }
+        du += p.pitch_deficit_pa
+        dw += p.axial_deficit_pa
+        press += p.pressure_pa
+    }
+    let dx = 0.001*pitch/n.to_f64()
+    if !match_number(du*dx,station.pitch_deficit_n_m) || !match_number(dw*dx,station.axial_deficit_n_m) {
+        fail mismatch("integrated momentum deficit")
+    }
+    press/n.to_f64()
+}
+
+// Match both reports against the source CAD, even if the same metadata
+// or coordinate mistake occurs in both files.
+priv fn check_geometry(s: bw.flow.BladeSection, pitch: f64, r: MatchResult, n: u64) fails { CommandError } {
+    let f = r.field
+    let last = s.arc_mm.len()-1
+    if f.pressure.len() != last+1 { fail mismatch("pressure count") }
+    let dx = s.arc_mm[last/2]-0.5*(s.arc_mm[0]+s.arc_mm[last])
+    let dz = 0.5*(s.axial_mm[0]+s.axial_mm[last])-s.axial_mm[last/2]
+    if !match_number(r.chord_mm,(dx*dx+dz*dz).sqrt()) { fail mismatch("chord") }
+    let left = -s.arc_mm[0]
+    let right = left
+    let nose = s.axial_mm[0]
+    let tail = nose
+    for i in 0..=last {
+        let x = -s.arc_mm[i]
+        let z = s.axial_mm[i]
+        left = left.min(x)
+        right = right.max(x)
+        nose = nose.min(z)
+        tail = tail.max(z)
+        let a = if i == 0 { 0u64 } else { i-1 }
+        let b = if i == last { last } else { i+1 }
+        let u = s.arc_mm[a]-s.arc_mm[b]
+        let w = s.axial_mm[b]-s.axial_mm[a]
+        let shift = f.offset_mm/(u*u+w*w).sqrt()
+        let p = f.pressure[i]
+        if !match_number(p.x_mm,x) || !match_number(p.z_mm,z) ||
+           !match_number(p.probe_x_mm,x-w*shift) || !match_number(p.probe_z_mm,z+u*shift) {
+            fail mismatch("pressure location $i")
+        }
+    }
+    let center = 0.5*(left+right)
+    let gauge = check_traverse(f.upstream,n,pitch,center,nose-0.25*pitch)?
+    let _ = check_traverse(f.wake,n,pitch,center,tail+0.25*pitch)?
+    if !(gauge.abs() <= 1e-10*f.dynamic_pa) { fail mismatch("upstream pressure gauge") }
+}
+
+priv fn check_match(report: MatchReport) -> u64 fails { CommandError } {
+    let p = report.params
+    let r = report.result
+    let f = r.field
+    let n = if p.grid is .Some(grid) {
+        if p.probes.is_some() || p.panels.is_some() || grid > 512 { fail mismatch("mesh") }
+        let wall = p.wall ?? ""
+        if wall != "sharp" && wall != "contour" && wall != "volume" { fail mismatch("finite blade thickness") }
+        grid
+    } else {
+        let h = p.panels ?? 0
+        if h < 16 || h > 128 || h%16 != 0 || p.wall.is_some() { fail mismatch("mesh") }
+        p.probes ?? 0
+    }
+    if n < 16 || n > 1024 || p.pitches < 2 || p.pitches > 128 || p.pitches%2 != 0 ||
+       f.samples == 0 || !(p.tangential > 0.0 && p.axial > 0.0 && f.dynamic_pa > 0.0) { fail mismatch("sampling") }
+    let base = cascade_case(CascadeParams { axial: p.axial, tangential: p.tangential })
+    let fluid = base.fluid
+    let pitch = base.pitch_mm
+    let speed = (p.axial*p.axial+p.tangential*p.tangential).sqrt()
+    let duration = pitch*0.001*p.pitches.to_f64()/p.tangential
+    if !match_number(r.duration_s,duration) || !match_number(f.start_s,0.5*duration) || !match_number(f.end_s,duration) {
+        fail mismatch("averaging window")
+    }
+    if !match_number(f.inlet_pitch_m_s,p.tangential) || !match_number(f.inlet_axial_m_s,p.axial) ||
+       !match_number(f.density_kg_m3,fluid.density_kg_m3) || !match_number(f.dynamic_pa,0.5*fluid.density_kg_m3*speed*speed) ||
+       !match_number(r.pitch_mm,pitch) || !match_number(f.offset_mm,2.0*pitch/n.to_f64()) ||
+       !match_number(r.reynolds,0.001*r.chord_mm*speed*fluid.density_kg_m3/fluid.viscosity_pa_s) {
+        fail mismatch("operating point")
+    }
+    check_geometry(base.section,pitch,r,n)?
+    n
+}
+
+fn fitted_difference(first: MatchReport, second: MatchReport) -> FittedDifference fails { CommandError } {
+    let n = check_match(first)?
+    let m = check_match(second)?
+    let a = first.result
+    let b = second.result
+    let f = a.field
+    let g = b.field
+    if n != m || !match_number(f.offset_mm,g.offset_mm) || !match_number(f.start_s,g.start_s) ||
+       !match_number(f.end_s,g.end_s) || !match_number(a.chord_mm,b.chord_mm) ||
+       !match_number(f.inlet_pitch_m_s,g.inlet_pitch_m_s) || !match_number(f.inlet_axial_m_s,g.inlet_axial_m_s) {
+        fail mismatch("inlet, section, probes or time window")
+    }
+    let square: f64 = 0.0
+    let peak: f64 = 0.0
+    let index: u64 = 0
+    for i in 0..f.pressure.len() {
+        let q = f.pressure[i]
+        let r = g.pressure[i]
+        if !match_number(q.x_mm,r.x_mm) || !match_number(q.z_mm,r.z_mm) ||
+           !match_number(q.probe_x_mm,r.probe_x_mm) || !match_number(q.probe_z_mm,r.probe_z_mm) ||
+           !match_number(q.cp,q.pressure_pa/f.dynamic_pa) || !match_number(r.cp,r.pressure_pa/g.dynamic_pa) {
+            fail mismatch("pressure probe $i")
+        }
+        let d = (q.cp-r.cp).abs()
+        square += d*d
+        if d > peak {
+            peak = d
+            index = i
+        }
+    }
+    if !square.is_finite() { fail mismatch("pressure values") }
+    FittedDifference {
+        start_s: f.start_s, end_s: f.end_s, offset_mm: f.offset_mm
+        mean: match_load(a.mean,b.mean)?, early: match_load(a.early,b.early)?, late: match_load(a.late,b.late)?
+        cp_rms: (square/f.pressure.len().to_f64()).sqrt(), cp_peak_abs: peak, cp_peak_index: index
+        upstream: station_difference(f.upstream,g.upstream,n)?, wake: station_difference(f.wake,g.wake,n)?
+    }
+}
+
+fn read_match(path: str) -> MatchReport needs { std.sys.Fs } fails { CommandError } {
+    let source = std.sys.Fs.read_text(path) catch { _ => fail bad_file("cannot read $path","choose a saved JSON report") }
+    std.json.decode<MatchReport>(source) catch { _ => fail mismatch(path) }
+}

@@ -1,0 +1,143 @@
+/// Sparse elimination of the pressure Laplacian on the dual graph. Each
+/// interior edge contributes |edge|² / dual area to one pair of triangles.
+namespace bw.flow
+
+@derive(Copy)
+struct FittedLink { cell: u64, value: f64 }
+
+@derive(Copy)
+struct FittedPivot { cell: u64, start: u64, end: u64, inverse: f64 }
+
+struct FittedFactor {
+    pivots: Vec<FittedPivot> = []
+    links: Vec<FittedLink> = []
+    gauge: u64 = 0
+}
+
+priv fn fitted_connect(mut rows: Vec<Map<u64,f64>>, a: u64, b: u64, w: f64) {
+    let value = (rows[a].lookup(b) ?? 0.0)+w
+    rows[a].insert(b,value)
+    rows[b].insert(a,value)
+}
+
+// Eliminate a minimum-degree vertex k by connecting its neighbors with
+// conductances w_ik w_kj / sum(w_k). Positive terms avoid subtracting
+// nearly equal diagonals. Only the final vertex is a pressure gauge.
+fn fitted_factor(g: FittedMesh) -> FittedFactor fails { Error } {
+    let n = g.cells.len()
+    let rows: Vec<Map<u64,f64>> = Vec.filled(n,Map.new())
+    let bins: Vec<Vec<u64>> = Vec.filled(n,[])
+    for e in g.edges {
+        if e.right != std.u64.MAX {
+            fitted_connect(mut rows,e.left,e.right,e.normal.norm_sq()/e.area)
+        }
+    }
+    for i in 0..n { bins[rows[i].len()].push(i) }
+    let factor = FittedFactor {}
+    let d: u64 = 1
+    while factor.pivots.len()+1 < n {
+        while d < n && bins[d].is_empty() { d += 1 }
+        if d == n { fail .InvalidGrid }
+        let k = bins[d].pop() ?? n
+        if k == n || rows[k].len() != d { continue }
+        let at = factor.links.len()
+        let diagonal: f64 = 0.0
+        for i in rows[k].keys_view() {
+            let value = rows[k].lookup(i) ?? 0.0
+            diagonal += value
+            factor.links.push(FittedLink { cell: i, value })
+        }
+        if !(diagonal > 0.0 && diagonal.is_finite()) { fail .Unconverged }
+        rows[k] = Map.new()
+        let end = factor.links.len()
+        for p in at..end {
+            let i = factor.links[p].cell
+            let _ = rows[i].remove(k)
+            factor.links[p].value /= diagonal
+            for q in p+1..end {
+                let link = factor.links[q]
+                fitted_connect(mut rows,i,link.cell,factor.links[p].value*link.value)
+            }
+            let degree = rows[i].len()
+            if degree == 0 { factor.gauge = i }
+            else {
+                bins[degree].push(i)
+                if degree < d { d = degree }
+            }
+        }
+        factor.pivots.push(FittedPivot { cell: k, start: at, end, inverse: 1.0/diagonal })
+    }
+    factor
+}
+
+fn fitted_solve(f: FittedFactor, mut rhs: Vec<f64>) {
+    for p in f.pivots {
+        let b = rhs[p.cell]
+        for j in p.start..p.end {
+            let t = f.links[j]
+            rhs[t.cell] += b*t.value
+        }
+        rhs[p.cell] = b*p.inverse
+    }
+    rhs[f.gauge] = 0.0
+    let i = f.pivots.len()
+    while i > 0 {
+        i -= 1
+        let p = f.pivots[i]
+        let b = rhs[p.cell]
+        for j in p.start..p.end {
+            let t = f.links[j]
+            b += rhs[t.cell]*t.value
+        }
+        rhs[p.cell] = b
+    }
+}
+
+fn fitted_flux(c: FittedCell, q: [bw.math.Vec2]) -> f64 {
+    c.na.dot(q[c.a])+c.nb.dot(q[c.b])+c.nc.dot(q[c.c])
+}
+
+fn fitted_discharge(g: FittedMesh, q: [bw.math.Vec2]) -> f64 {
+    let flow: f64 = 0.0
+    for j in g.cut { flow += q[j].y*g.edges[j].normal.y.abs() }
+    flow/g.pitch
+}
+
+// Orthogonal projection in the edge mass inner product. phi is dt p/rho.
+fn fitted_project(g: FittedMesh, f: FittedFactor, mut q: Vec<bw.math.Vec2>, mut phi: Vec<f64>) {
+    for j in g.wall { q[j] = bw.math.Vec2.zero() }
+    for i in 0..g.cells.len() { phi[i] = -fitted_flux(g.cells[i],q) }
+    fitted_solve(f,mut phi)
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if e.right == std.u64.MAX { continue }
+        q[i] = q[i].add(e.normal.scale((phi[e.left]-phi[e.right])/e.area))
+    }
+}
+
+struct FittedProjection {
+    factor: FittedFactor
+    response: Vec<bw.math.Vec2>
+    potential: Vec<f64>
+    discharge: f64
+}
+
+fn fitted_projection(g: FittedMesh) -> FittedProjection fails { Error } {
+    let factor = fitted_factor(g)?
+    let response = Vec.filled(g.edges.len(),bw.math.Vec2.new(0.0,1.0))
+    let potential = Vec.filled(g.cells.len(),0.0f64)
+    fitted_project(g,factor,mut response,mut potential)
+    let discharge = fitted_discharge(g,response)
+    if !(discharge > 0.0 && discharge.is_finite()) { fail .Unconverged }
+    FittedProjection { factor, response, potential, discharge }
+}
+
+// The uniform axial drive is itself projected. Superposition restores
+// discharge without disturbing wall data or local incompressibility.
+fn fitted_drive(g: FittedMesh, p: FittedProjection, w: f64, mut q: Vec<bw.math.Vec2>, mut phi: Vec<f64>) -> f64 {
+    fitted_project(g,p.factor,mut q,mut phi)
+    let drive = (w-fitted_discharge(g,q))/p.discharge
+    for i in 0..q.len() { q[i] = q[i].add(p.response[i].scale(drive)) }
+    for i in 0..phi.len() { phi[i] += drive*p.potential[i] }
+    drive
+}

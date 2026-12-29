@@ -1,0 +1,176 @@
+/// Conservative dual-cell momentum, linear nonconforming finite-element
+/// diffusion and a separate pressure projection at every Runge-Kutta stage.
+namespace bw.flow
+
+@derive(Copy)
+struct FittedDiffusion {
+    ab: f64, bc: f64, ca: f64
+}
+
+struct FittedTransport {
+    projection: FittedProjection
+    diffusion: Vec<FittedDiffusion>
+    traces: Vec<FittedTrace>
+    fringe: Vec<f64>
+    inlet: bw.math.Vec2
+    upwind: f64
+    nu: f64
+}
+
+struct FittedWork {
+    force: Vec<bw.math.Vec2>
+    rate: Vec<f64>
+    phi: Vec<f64>
+}
+
+fn fitted_work(g: FittedMesh) -> FittedWork {
+    FittedWork {
+        force: Vec.filled(g.edges.len(),bw.math.Vec2.zero())
+        rate: Vec.filled(g.edges.len(),0.0)
+        phi: Vec.filled(g.cells.len(),0.0)
+    }
+}
+
+priv fn fitted_transport(g: FittedMesh, inlet: bw.math.Vec2, nu: f64,
+                    upwind: f64, reset: bool, trace: bool = false) -> FittedTransport fails { Error } {
+    let diffusion: Vec<FittedDiffusion> = []
+    for c in g.cells {
+        // For the Crouzeix-Raviart edge basis i, grad N_i = n_i / area.
+        let scale = -nu/c.area
+        diffusion.push(FittedDiffusion { ab: scale*c.na.dot(c.nb), bc: scale*c.nb.dot(c.nc), ca: scale*c.nc.dot(c.na) })
+    }
+    let fringe: Vec<f64> = []
+    for e in g.edges {
+        let t = 2.0*((e.mid.y-g.start)/g.pitch-1.5)
+        fringe.push(if !reset || t <= 0.0 { 0.0 } else { (1.0-(std.f64.TAU*t).cos())*10.0*inlet.y/g.pitch })
+    }
+    let traces = if trace { fitted_traces(g) } else { [] }
+    FittedTransport { projection: fitted_projection(g)?, diffusion, traces, fringe, inlet, upwind, nu }
+}
+
+priv fn fitted_exchange(a: bw.math.Vec2, b: bw.math.Vec2, mass: f64, nu: f64, upwind: f64) -> bw.math.Vec2 {
+    let mixing = nu+0.5*upwind*mass.abs()
+    a.add(b).scale(0.5*mass).add(a.sub(b).scale(mixing))
+}
+
+// Each triangle gives a third of its area to each of three edge volumes.
+// A mass flux (Fj-Fi)/3 from i to j makes their flux sum minus Fi
+// inside a solenoidal cell. Shared primal faces cancel the remaining Fi.
+priv fn dual_momentum(g: FittedMesh, op: FittedTransport, q: [bw.math.Vec2], mut work: FittedWork) {
+    for j in 0..g.cells.len() {
+        let c = g.cells[j]
+        let k = op.diffusion[j]
+        let a = q[c.a]
+        let b = q[c.b]
+        let d = q[c.c]
+        let fa = c.na.dot(a)
+        let fb = c.nb.dot(b)
+        let fc = c.nc.dot(d)
+        let m = (fb-fa)/3.0
+        let n = (fc-fb)/3.0
+        let r = (fa-fc)/3.0
+        let ab = fitted_exchange(a,b,m,k.ab,op.upwind)
+        let bc = fitted_exchange(b,d,n,k.bc,op.upwind)
+        let ca = fitted_exchange(d,a,r,k.ca,op.upwind)
+        work.force[c.a] = work.force[c.a].add(ca.sub(ab))
+        work.force[c.b] = work.force[c.b].add(ab.sub(bc))
+        work.force[c.c] = work.force[c.c].add(bc.sub(ca))
+        let mab = m.abs()+2.0*k.ab.abs()
+        let mbc = n.abs()+2.0*k.bc.abs()
+        let mca = r.abs()+2.0*k.ca.abs()
+        work.rate[c.a] += mab+mca
+        work.rate[c.b] += mbc+mab
+        work.rate[c.c] += mca+mbc
+    }
+}
+
+fn fitted_momentum(g: FittedMesh, op: FittedTransport, q: [bw.math.Vec2], mut work: FittedWork) -> f64 fails { Error } {
+    for i in 0..q.len() {
+        work.force[i] = bw.math.Vec2.zero()
+        work.rate[i] = 0.0
+    }
+    if op.traces.is_empty() { dual_momentum(g,op,q,mut work) }
+    else { trace_momentum(g,op,q,mut work) }
+    let peak: f64 = 0.0
+    for i in 0..q.len() {
+        let e = g.edges[i]
+        if e.right == std.u64.MAX { continue }
+        let rate = work.rate[i]/e.area+op.fringe[i]
+        if !rate.is_finite() { fail .Unstable }
+        peak = peak.max(rate)
+    }
+    peak
+}
+
+@derive(Copy)
+struct FittedStage {
+    dt: f64
+    cfl: f64
+    drive: f64
+    reset: bw.math.Vec2
+    reset_work: f64 = 0.0
+}
+
+fn fitted_stage(g: FittedMesh, op: FittedTransport, q: [bw.math.Vec2],
+                mut next: Vec<bw.math.Vec2>, mut work: FittedWork,
+                until: f64, cfl: f64) -> FittedStage fails { Error } {
+    let peak = fitted_momentum(g,op,q,mut work)?
+    let dt = if cfl == 0.0 { until } else { until.min(cfl/peak) }
+    if !(dt > 0.0 && dt*peak <= 1.0) { fail .Unstable }
+    let reset = bw.math.Vec2.zero()
+    let reset_work: f64 = 0.0
+    for i in 0..q.len() {
+        let area = g.edges[i].area
+        let u = q[i].add(work.force[i].scale(dt/area))
+        let delta = op.inlet.sub(u).scale(dt*op.fringe[i]/(1.0+dt*op.fringe[i]))
+        next[i] = u.add(delta)
+        reset = reset.add(delta.scale(area))
+        reset_work += area*q[i].dot(delta)
+    }
+    let drive = fitted_drive(g,op.projection,op.inlet.y,mut next,mut work.phi)
+    FittedStage { dt, cfl: peak*dt, drive, reset, reset_work }
+}
+
+// Second and third SSPRK(3,3) convex combinations.
+fn fitted_mix(q: [bw.math.Vec2], mut next: Vec<bw.math.Vec2>, fraction: f64) {
+    for i in 0..q.len() { next[i] = q[i].add(next[i].sub(q[i]).scale(fraction)) }
+}
+
+struct FittedState {
+    q: Vec<bw.math.Vec2>
+    a: Vec<bw.math.Vec2>
+    b: Vec<bw.math.Vec2>
+    work: FittedWork
+    budget: FittedBudget
+    peak: f64 = 0.0
+}
+
+fn fitted_start(g: FittedMesh, op: FittedTransport, move q: Vec<bw.math.Vec2>) -> FittedState {
+    let work = fitted_work(g)
+    let _ = fitted_drive(g,op.projection,op.inlet.y,mut q,mut work.phi)
+    FittedState { a: q.clone(), b: q.clone(), q, work, budget: FittedBudget {} }
+}
+
+fn fitted_advance(g: FittedMesh, op: FittedTransport, mut state: FittedState,
+                  until: f64, cfl: f64, sample: bool, mut sum: FittedSum) -> f64 fails { Error } {
+    let first = fitted_stage(g,op,state.q,mut state.a,mut state.work,until,cfl)?
+    if sample {
+        fitted_collect(g,state.q,state.work,first,1.0/6.0,op.nu,mut sum)
+        fitted_worked(g,op,state.q,state.q,state.a,first,1.0/6.0,0.0,mut state.budget)
+    }
+    let second = fitted_stage(g,op,state.a,mut state.b,mut state.work,first.dt,0.0)?
+    if sample {
+        fitted_collect(g,state.a,state.work,second,1.0/6.0,op.nu,mut sum)
+        fitted_worked(g,op,state.q,state.a,state.b,second,1.0/6.0,1.0/16.0,mut state.budget)
+    }
+    fitted_mix(state.q,mut state.b,0.25)
+    let third = fitted_stage(g,op,state.b,mut state.a,mut state.work,first.dt,0.0)?
+    if sample {
+        fitted_collect(g,state.b,state.work,third,2.0/3.0,op.nu,mut sum)
+        fitted_worked(g,op,state.q,state.b,state.a,third,2.0/3.0,1.0/9.0,mut state.budget)
+    }
+    fitted_mix(state.q,mut state.a,2.0/3.0)
+    std.mem.swap(mut state.q,mut state.a)
+    state.peak = state.peak.max(first.cfl).max(second.cfl).max(third.cfl)
+    first.dt
+}

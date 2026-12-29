@@ -1,0 +1,159 @@
+/// Edge velocities and triangle pressures on a doubly periodic, fitted mesh.
+/// Cartesian Vec2 components are (pitch, axial), in metres throughout.
+namespace bw.flow
+
+@derive(Copy)
+struct FittedVertex {
+    id: u64
+    point: bw.math.Vec2
+}
+
+@derive(Copy)
+struct FittedEdge {
+    left: u64
+    right: u64 = std.u64.MAX
+    // Outward from left, length times unit normal.
+    normal: bw.math.Vec2
+    mid: bw.math.Vec2
+    area: f64
+}
+
+struct FittedCell {
+    a: u64
+    b: u64
+    c: u64
+    na: bw.math.Vec2
+    nb: bw.math.Vec2
+    nc: bw.math.Vec2
+    area: f64
+    // Physical coordinates, including the periodic copies at the seam.
+    p: bw.math.Vec2
+    q: bw.math.Vec2
+    opposite: bw.math.Vec2
+}
+
+struct FittedMesh {
+    cells: Vec<FittedCell> = []
+    edges: Vec<FittedEdge> = []
+    wall: Vec<u64> = []
+    // One periodic cross section with outward normals in +z.
+    cut: Vec<u64> = []
+    pitch: f64
+    start: f64
+    center: f64
+    height: f64
+}
+
+struct FittedBuilder {
+    mesh: FittedMesh
+    open: Map<(u64,u64),u64> = []
+}
+
+priv fn edge_key(i: u64, j: u64) -> (u64,u64) { if i < j { (i,j) } else { (j,i) } }
+
+priv fn fitted_edge(mut b: FittedBuilder, p: FittedVertex, q: FittedVertex,
+                    area: f64) -> (u64,bw.math.Vec2) fails { Error } {
+    let key = edge_key(p.id,q.id)
+    let d = q.point.sub(p.point)
+    let normal = bw.math.Vec2.new(d.y,-d.x)
+    if b.open.lookup(key) is .Some(i) {
+        let e = b.mesh.edges[i]
+        if e.right != std.u64.MAX || e.normal.add(normal).norm() > 1e-12*b.mesh.pitch { fail .InvalidGrid }
+        b.mesh.edges[i].area += area/3.0
+        b.mesh.edges[i].right = b.mesh.cells.len()
+        return (i,normal)
+    }
+    let i = b.mesh.edges.len()
+    let mid = p.point.add(q.point).scale(0.5)
+    b.open.insert(key,i)
+    b.mesh.edges.push(FittedEdge { left: b.mesh.cells.len(), normal, mid, area: area/3.0 })
+    (i,normal)
+}
+
+// Vertex order must be counterclockwise. The area check also rejects slivers.
+fn fitted_triangle(mut b: FittedBuilder, p: FittedVertex, q: FittedVertex, r: FittedVertex) fails { Error } {
+    let area = 0.5*bw.math.orient2d(p.point,q.point,r.point)
+    let scale = p.point.sub(q.point).norm_sq()+q.point.sub(r.point).norm_sq()+r.point.sub(p.point).norm_sq()
+    if !(area > 0.0001*scale && area.is_finite()) { fail .InvalidGrid }
+    let (i,ni) = fitted_edge(mut b,p,q,area)?
+    let (j,nj) = fitted_edge(mut b,q,r,area)?
+    let (k,nk) = fitted_edge(mut b,r,p,area)?
+    b.mesh.cells.push(FittedCell { a: i, b: j, c: k, na: ni, nb: nj, nc: nk, area, p: p.point, q: q.point, opposite: r.point })
+}
+
+fn fitted_finish(mut b: FittedBuilder, wall: [FittedVertex], cut: [FittedVertex]) fails { Error } {
+    let n = wall.len()
+    let area = b.mesh.pitch*b.mesh.height
+    for i in 0..n {
+        let p = wall[i]
+        let q = wall[(i+1)%n]
+        let .Some(j) = b.open.lookup(edge_key(p.id,q.id)) else { fail .InvalidGrid }
+        if b.mesh.edges[j].right != std.u64.MAX { fail .InvalidGrid }
+        b.mesh.wall.push(j)
+        area += 0.5*p.point.sub(wall[0].point).cross(q.point.sub(wall[0].point))
+    }
+    for i in 1..cut.len() {
+        let .Some(j) = b.open.lookup(edge_key(cut[i-1].id,cut[i].id)) else { fail .InvalidGrid }
+        b.mesh.cut.push(j)
+    }
+    let exposed: u64 = 0
+    let total: f64 = 0.0
+    for e in b.mesh.edges {
+        total += e.area
+        if e.right == std.u64.MAX { exposed += 1 }
+    }
+    if exposed != n || !(area > 0.0 && (total-area).abs() < 1e-11*area) { fail .InvalidGrid }
+}
+
+// Join concentric clockwise rings. Keep the shorter diagonal if both are valid.
+fn fitted_strip(mut b: FittedBuilder, inner: [FittedVertex], outer: [FittedVertex]) fails { Error } {
+    let n = inner.len()
+    if outer.len() != n { fail .InvalidGrid }
+    for i in 0..n {
+        let p = inner[i]
+        let q = inner[(i+1)%n]
+        let r = outer[(i+1)%n]
+        let s = outer[i]
+        let first = bw.math.orient2d(p.point,q.point,r.point) > 0.0 && bw.math.orient2d(r.point,s.point,p.point) > 0.0
+        let second = bw.math.orient2d(q.point,r.point,s.point) > 0.0 && bw.math.orient2d(s.point,p.point,q.point) > 0.0
+        if first && (!second || p.point.sub(r.point).norm_sq() <= s.point.sub(q.point).norm_sq()) {
+            fitted_triangle(mut b,p,q,r)?
+            fitted_triangle(mut b,r,s,p)?
+        } else {
+            fitted_triangle(mut b,q,r,s)?
+            fitted_triangle(mut b,s,p,q)?
+        }
+    }
+}
+
+// Bridge two different spacings between the skin layers and the outer mesh.
+fn fitted_bridge(mut b: FittedBuilder, inner: [FittedVertex], outer: [FittedVertex]) fails { Error } {
+    let n = inner.len()
+    let m = outer.len()
+    let first: u64 = 0
+    let best = std.f64.MAX
+    for j in 0..m {
+        let d = inner[0].point.sub(outer[j].point).norm_sq()
+        if d < best {
+            best = d
+            first = j
+        }
+    }
+    let i: u64 = 0
+    let j = first
+    while i < n || j < first+m {
+        let p = inner[i%n]
+        let q = inner[(i+1)%n]
+        let s = outer[j%m]
+        let r = outer[(j+1)%m]
+        let left = i < n && bw.math.orient2d(p.point,q.point,s.point) > 0.0
+        let right = j < first+m && bw.math.orient2d(p.point,r.point,s.point) > 0.0
+        if left && (!right || q.point.sub(s.point).norm_sq() <= p.point.sub(r.point).norm_sq()) {
+            fitted_triangle(mut b,p,q,s)?
+            i += 1
+        } else if right {
+            fitted_triangle(mut b,p,r,s)?
+            j += 1
+        } else { fail .InvalidGrid }
+    }
+}

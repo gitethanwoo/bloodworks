@@ -1,0 +1,125 @@
+/// Independent, experimental body-fitted viscous cascade. Resolve a single
+/// translating section on graded triangles with no fictitious interior.
+namespace bw.flow
+
+@derive(std.Json)
+pub struct FittedResult {
+    pub mean: FittedMean
+    pub early: FittedMean
+    pub late: FittedMean
+    pub energy: FittedEnergy
+    pub field: FittedField
+    pub wall: Vec<FittedWall>
+    pub pitch_mm: f64, pub chord_mm: f64, pub reynolds: f64
+    pub cells: u64, pub edges: u64
+    pub panels: u64, pub base_panels: u64
+    pub upwind: f64
+    pub trace: bool
+    pub steps: u64, pub duration_s: f64, pub axial_transits: f64
+    pub peak_cfl: f64, pub divergence_s: f64, pub axial_m_s: f64
+    /// Largest speed on a fixed wall midpoint at the end of the run.
+    pub wall_speed_m_s: f64
+    /// RMS velocity of the linear trace on the entire wall over the window.
+    pub wall_trace_rms_m_s: f64
+    /// RMS trace normal speed at both quarter points of each wall edge.
+    pub between_rms_m_s: f64
+    pub longest_edge_mm: f64
+    pub min_wall_height_mm: f64, pub max_wall_height_mm: f64
+}
+
+priv fn fitted_validate(s: FittedStudy) -> (f64,f64,f64) fails { Error } {
+    if !valid_fluid(s.fluid) { fail .InvalidFluid }
+    if s.probes < 16 || s.probes > 1024 || s.pitches < 2 || s.pitches > 128 || s.pitches%2 != 0 ||
+       !(s.cfl >= 0.025 && s.cfl <= 0.75 && s.upwind >= 0.0 && s.upwind <= 1.0) { fail .InvalidLimit }
+    let chord = row_chord(s.section)?
+    let u = s.tangential_m_s
+    let w = s.axial_m_s
+    let duration = 0.001*s.pitch_mm*s.pitches.to_f64()/u
+    let dynamic = 0.5*s.fluid.density_kg_m3*(u*u+w*w)
+    let reynolds = chord*(u*u+w*w).sqrt()*s.fluid.density_kg_m3/s.fluid.viscosity_pa_s
+    if !(u > 0.0 && w > 0.0 && duration > 0.0 && dynamic > 0.0 && reynolds > 0.0 &&
+         (duration+dynamic+reynolds).is_finite()) { fail .InvalidDrive }
+    (duration,dynamic,reynolds)
+}
+
+priv fn fitted_window(s: FittedStudy, g: FittedMesh, samples: FittedSamples, sum: FittedSum,
+                     time: f64, dynamic: f64) -> (FittedMean,Vec<FittedWall>,FittedGauge) fails { Error } {
+    let pa = FittedGauge {
+        upstream: samples.upstream, mean: fitted_gauge(samples,s.probes,sum.phi)
+        drive: sum.drive, scale: s.fluid.density_kg_m3/time
+    }
+    let wall = fitted_surface(g,sum,pa,dynamic)?
+    let mean = fitted_mean(s,g,sum,wall,pa.scale,row_chord(s.section)?)?
+    (mean,wall,pa)
+}
+
+/// Advance one periodic pitch with stationary no-slip edge values, molecular
+/// viscosity, fixed axial discharge and a downstream reset. Discard the first
+/// half. Check refinement, drift and the difference between wall traction
+/// and reaction before drawing conclusions from a run.
+pub fn solve_fitted(s: FittedStudy) -> FittedResult fails { Error } {
+    let (duration,dynamic,reynolds) = fitted_validate(s)?
+    let g = fitted_mesh(s)?
+    let samples = fitted_samples(s,g)?
+    let inlet = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let nu = s.fluid.viscosity_pa_s/s.fluid.density_kg_m3
+    let op = fitted_transport(g,inlet,nu,s.upwind,true,s.trace)?
+    let q = Vec.filled(g.edges.len(),inlet)
+    let state = fitted_start(g,op,move q)
+    let sums = [fitted_sum(g),fitted_sum(g)]
+    let time: f64 = 0.0
+    let steps: u64 = 0
+    let initial: f64 = 0.0
+    for window in 0..4u64 {
+        let sample = window >= 2
+        let until = (window+1).to_f64()*0.25*duration
+        let start = fitted_storage(g,state.q)
+        if window == 2 { initial = fitted_kinetic(g,state.q) }
+        while time < until {
+            if steps >= 2_000_000 { fail .Unconverged }
+            let dt = fitted_advance(g,op,mut state,until-time,s.cfl,sample,mut sums[window%2])?
+            if sample { fitted_sample(g,mut samples,state.q,dt,inlet) }
+            if !(time+dt > time) { fail .Unstable }
+            steps += 1
+            time += dt
+        }
+        if sample { sums[window-2].storage = fitted_storage(g,state.q).sub(start) }
+    }
+    let (early,_,_) = fitted_window(s,g,samples,sums[0],duration*0.25,dynamic)?
+    let (late,_,_) = fitted_window(s,g,samples,sums[1],duration*0.25,dynamic)?
+    let sum = fitted_sum(g)
+    for item in sums { fitted_join(mut sum,item) }
+    let (mean,wall,pa) = fitted_window(s,g,samples,sum,duration*0.5,dynamic)?
+    let field = fitted_field(s,samples,sum.phi,pa,duration,dynamic)?
+    let energy = fitted_energy(state.budget,fitted_kinetic(g,state.q)-initial,pa.scale)?
+    let divergence: f64 = 0.0
+    let speed: f64 = 0.0
+    let perimeter: f64 = 0.0
+    let longest: f64 = 0.0
+    let minimum = g.pitch
+    let maximum: f64 = 0.0
+    for e in g.edges { longest = longest.max(e.normal.norm()) }
+    for j in g.wall {
+        speed = speed.max(state.q[j].norm())
+        let e = g.edges[j]
+        let length = e.normal.norm()
+        let height = 2.0*g.cells[e.left].area/length
+        perimeter += length
+        minimum = minimum.min(height)
+        maximum = maximum.max(height)
+    }
+    let trace = (2.0*samples.wall_square/(perimeter*duration)).sqrt()
+    let between = (2.0*samples.normal_square/(perimeter*duration)).sqrt()
+    for c in g.cells { divergence = divergence.max(fitted_flux(c,state.q).abs()/c.area) }
+    let axial = fitted_discharge(g,state.q)
+    if !(speed+divergence+axial+state.peak+trace+between).is_finite() { fail .Unstable }
+    FittedResult {
+        mean, early, late, wall, field, energy
+        pitch_mm: s.pitch_mm, chord_mm: 1000.0*row_chord(s.section)?, reynolds
+        cells: g.cells.len(), edges: g.edges.len(), panels: s.panels, base_panels: g.wall.len()-2*s.panels
+        upwind: s.upwind, trace: s.trace, steps, duration_s: time, axial_transits: time*inlet.y/g.height
+        peak_cfl: state.peak, divergence_s: divergence, axial_m_s: axial, wall_speed_m_s: speed
+        wall_trace_rms_m_s: trace, between_rms_m_s: between, longest_edge_mm: longest*1000.0
+        min_wall_height_mm: minimum*1000.0, max_wall_height_mm: maximum*1000.0
+    }
+}

@@ -1,0 +1,153 @@
+namespace bw.flow
+
+// A periodic unit square without a blade. Exact same triangle, projection
+// and stage routines as the fitted cascade.
+priv fn vortex_node(n: u64, i: u64, j: u64) -> FittedVertex {
+    FittedVertex {
+        id: i%n+n*(j%n)
+        point: bw.math.Vec2.new(i.to_f64()/n.to_f64(),j.to_f64()/n.to_f64())
+    }
+}
+
+priv fn vortex_mesh(n: u64) -> FittedMesh fails { Error } {
+    let b = FittedBuilder { mesh: FittedMesh { pitch: 1.0, start: 0.0, center: 0.5, height: 1.0 } }
+    for j in 0..n {
+        for i in 0..n {
+            let a = vortex_node(n,i,j)
+            let p = vortex_node(n,i+1,j)
+            let q = vortex_node(n,i+1,j+1)
+            let r = vortex_node(n,i,j+1)
+            fitted_triangle(mut b,a,p,q)?
+            fitted_triangle(mut b,q,r,a)?
+        }
+    }
+    fitted_finish(mut b,[],[vortex_node(n,i,0) for i in 0..n+1])?
+    b.mesh
+}
+
+priv fn fitted_vortex(p: bw.math.Vec2, speed: bw.math.Vec2, t: f64, nu: f64) -> bw.math.Vec2 {
+    let k = std.f64.TAU
+    let phase = p.sub(speed.scale(t)).scale(k)
+    let a = (-2.0*k*k*nu*t).exp()
+    speed.add(bw.math.Vec2.new(phase.x.cos()*phase.y.sin(),-phase.x.sin()*phase.y.cos()).scale(a))
+}
+
+// The exact kinematic pressure is minus a quarter of the sum of two
+// translated double-frequency cosines, times the squared decay factor.
+// Integrate analytically over the same physical window as the stages.
+priv fn vortex_pressure(x: f64, u: f64, end: f64, nu: f64) -> f64 {
+    let k = std.f64.TAU
+    let a = 4.0*nu*k*k
+    let b = 2.0*k*u
+    let p = 2.0*k*x
+    let q = p-b*end
+    let integral = a*p.cos()+b*p.sin()-(-a*end).exp()*(a*q.cos()+b*q.sin())
+    -0.25*integral/(end*(a*a+b*b))
+}
+
+priv fn fitted_vortex_error(n: u64, trace: bool = false) -> (f64,f64) fails { Error } {
+    let g = vortex_mesh(n)?
+    let inlet = bw.math.Vec2.new(0.8,0.3)
+    let nu: f64 = 0.02
+    let op = fitted_transport(g,inlet,nu,if trace { 1.0 } else { 0.0 },false,trace)?
+    let q = [fitted_vortex(e.mid,inlet,0.0,nu) for e in g.edges]
+    let state = fitted_start(g,op,move q)
+    let sum = fitted_sum(g)
+    let time: f64 = 0.0
+    let end: f64 = 0.05
+    while time < end {
+        time += fitted_advance(g,op,mut state,end-time,0.5,true,mut sum)?
+    }
+    let error: f64 = 0.0
+    for i in 0..state.q.len() {
+        let e = g.edges[i]
+        error += e.area*state.q[i].sub(fitted_vortex(e.mid,inlet,end,nu)).norm_sq()
+    }
+    let gauge: f64 = 0.0
+    for i in 0..g.cells.len() { gauge += g.cells[i].area*sum.phi[i] }
+    let pressure: f64 = 0.0
+    for i in 0..g.cells.len() {
+        let c = g.cells[i]
+        let center = c.p.add(c.q).add(c.opposite).scale(1.0/3.0)
+        let exact = vortex_pressure(center.x,inlet.x,end,nu)+vortex_pressure(center.y,inlet.y,end,nu)
+        let diff = (sum.phi[i]-gauge)/end-exact
+        pressure += c.area*diff*diff
+    }
+    (error.sqrt(),pressure.sqrt())
+}
+
+test "fitted transient converges to an advecting and diffusing Taylor Green vortex" {
+    let (coarse,p0) = fitted_vortex_error(8)?
+    let (middle,p1) = fitted_vortex_error(16)?
+    let (fine,p2) = fitted_vortex_error(32)?
+    assert fine < 0.02 && 3.0*fine < middle && 1.6*middle < coarse
+    assert p2 < 0.05 && p2 < p1 && p1 < p0
+}
+
+test "fitted traces converge to the translating Taylor Green vortex" {
+    let (coarse,p0) = fitted_vortex_error(8,true)?
+    let (middle,p1) = fitted_vortex_error(16,true)?
+    let (fine,p2) = fitted_vortex_error(32,true)?
+    assert fine < 0.011 && 3.0*fine < middle && 2.0*middle < coarse
+    assert p2 < 0.05 && p2 < p1 && p1 < p0
+}
+
+test "fitted convection conserves momentum and energy while diffusion removes energy" {
+    let g = vortex_mesh(8)?
+    let inlet = bw.math.Vec2.new(0.9,0.2)
+    let op = fitted_transport(g,inlet,0.0,0.0,false)?
+    let q = [bw.math.Vec2.new((17*i%23).to_f64()*0.01,(5*i%19).to_f64()*0.01) for i in 0..g.edges.len()]
+    let work = fitted_work(g)
+    let _ = fitted_drive(g,op.projection,inlet.y,mut q,mut work.phi)
+    let _ = fitted_momentum(g,op,q,mut work)?
+    let sum = bw.math.Vec2.zero()
+    let power: f64 = 0.0
+    for j in 0..q.len() {
+        sum = sum.add(work.force[j])
+        power += work.force[j].dot(q[j])
+    }
+    assert sum.norm() < 1e-13 && power.abs() < 1e-13
+    let nu: f64 = 0.01
+    let viscous = fitted_transport(g,inlet,nu,0.0,false)?
+    let _ = fitted_momentum(g,viscous,q,mut work)?
+    let dissipation: f64 = 0.0
+    for c in g.cells {
+        let u = c.na.scale(q[c.a].x).add(c.nb.scale(q[c.b].x)).add(c.nc.scale(q[c.c].x))
+        let w = c.na.scale(q[c.a].y).add(c.nb.scale(q[c.b].y)).add(c.nc.scale(q[c.c].y))
+        dissipation += nu*(u.norm_sq()+w.norm_sq())/c.area
+    }
+    let loss: f64 = 0.0
+    for j in 0..q.len() { loss -= work.force[j].dot(q[j]) }
+    assert loss > 0.0 && (loss-dissipation).abs() < 1e-13
+}
+
+test "fitted traces lose exactly the upwind velocity jump energy" {
+    let g = vortex_mesh(8)?
+    let inlet = bw.math.Vec2.new(0.9,0.2)
+    let op = fitted_transport(g,inlet,0.0,1.0,false,true)?
+    let q = [bw.math.Vec2.new((17*i%23).to_f64()*0.01,(5*i%19).to_f64()*0.01) for i in 0..g.edges.len()]
+    let work = fitted_work(g)
+    let _ = fitted_drive(g,op.projection,inlet.y,mut q,mut work.phi)
+    let _ = fitted_momentum(g,op,q,mut work)?
+    let sum = bw.math.Vec2.zero()
+    let power: f64 = 0.0
+    for j in 0..q.len() {
+        sum = sum.add(work.force[j])
+        power += work.force[j].dot(q[j])
+    }
+    let loss: f64 = 0.0
+    for e in op.traces {
+        let jump = q[e.l1].sub(q[e.l2]).add(q[e.r1].sub(q[e.r2]))
+        loss += jump.norm_sq()*q[e.edge].dot(g.edges[e.edge].normal).abs()/6.0
+    }
+    assert sum.norm() < 1e-13 && power < 0.0 && (power+loss).abs() < 1e-13
+}
+
+test "fitted traces preserve continuous parallel piecewise affine shear exactly" {
+    let g = vortex_mesh(8)?
+    let op = fitted_transport(g,bw.math.Vec2.zero(),0.0,1.0,false,true)?
+    let q = [bw.math.Vec2.new((e.mid.y-0.5).abs(),0.0) for e in g.edges]
+    let work = fitted_work(g)
+    let _ = fitted_momentum(g,op,q,mut work)?
+    for v in work.force { assert v.norm() < 1e-14 }
+}
