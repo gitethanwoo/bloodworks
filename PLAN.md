@@ -1,80 +1,86 @@
 # Bloodworks roadmap
 
-**Goal** — Give an agent a product brief or reference photos and get back an editable design, the evidence behind its engineering decisions, and the files someone needs to build and inspect it. A failed check should identify the part, the offending feature and the next useful measurement or edit.
+**Goal** — Give an agent a brief or reference photos and get back an editable design, engineering evidence and the files needed to build and inspect it. A failed check should identify the part, the feature and the next useful measurement or edit.
 
-**Current priority** — Finish one freeform workflow from intersecting two surfaces to cutting a usable part. Prove the result in a second CAD kernel. In parallel, settle the blade benchmark and make the manufacturing handoff repeatable.
+**Review · 29 December 2026 UTC** — All 39 [STEP paths](docs/step-validation.md) imported in Open CASCADE. Ten failed further checks and one remains incomplete. The next external comparison is the [seven-file SOLIDWORKS handoff](docs/solidworks-handoff.md). **Hold R3 purchasing and machining.** Its [bearing shoulders](docs/turntable-bearing.md) conflict with the manufacturer’s mounting dimensions. The 3D rotor study also remains on hold pending 2D convergence.
 
 [Current capabilities](#current-capabilities) · [Next milestones](#next-milestones) · [Hardware trials](#hardware-trials) · [How to verify progress](#how-to-verify-progress)
 
 ## Current capabilities
 
-“Available” means the code and regression tests are in this tree. “Experimental” means results require further checks before a design decision. Each row names the boundary of the evidence.
+A checked box below records the scope actually exercised. For example, a CAD import can preserve a threaded assembly's shape while its screw envelopes still overlap. Retain both results.
 
-| Area | Available | Remaining limit |
+| Area | Available | Boundary of the evidence |
 | --- | --- | --- |
-| [Geometry](ARCHITECTURE.md) | Sketch constraints, extrude, revolve, sweep, booleans, shells, variable fillets and chamfers, named faces, mass properties | Four-or-more-edge fillet junctions and setbacks. Some mass reports still use facets. |
-| [Freeform modeling](docs/freeform.md) | Degree 1–11 rational curves and surfaces, knot insertion, elevation, lofts, periodic nets, UV trims, G0/G1/G2 checks and sewing complete rectangular faces | [Surface intersections](docs/intersections.md) are experimental. General trimmed-face sewing and overlapping surfaces remain open. |
-| [File exchange](docs/rhino.md) | STEP parts and assemblies, STL, 3MF, standalone Rhino curves and surfaces. McNeel's library checked 4,326 sample points across 3DM files. | Trimmed 3DM B-reps, instances and document metadata. Higher-degree and rational faces use bounded bicubic fitting on the STEP path. |
-| [Assemblies](pkg/kin) | Mates, gears, threads, full-turn sweeps, backlash, worst-case and statistical tolerance stacks. Checks for wire paths, insertion and tool access. | Motion clearances use facets. Verify poses, interference and mate behavior independently after exchange. |
-| [Structural and thermal analysis](docs/heat.md) | Linear static stress including shear, TET4/TET10 elements, steady conduction, thermal expansion and free vibration. Reference cases run with `bw fea-test`. | Small displacement assumptions. A sharp support can produce mesh-dependent peak stress. No general nonlinear contact solver. |
-| [Fluid mechanics](docs/flow-references.md) | Laminar reference cases, [3D flow and WALE](docs/flow-3d.md), actuator disks, rotating blades and a [2D cascade](docs/cascade.md) | Moving-blade pressure, efficiency and power remain experimental. Noise prediction is unvalidated. |
-| [Manufacturing](pkg/sheet) | Print and three-axis CNC checks, SQLite parts library, stocked fastener lengths, hole and thread callouts, sections, A3 sheets, exploded parts lists and [part pages](app/pages) | General tolerances, datums, geometric tolerances and surface finish need explicit design input. Verify bought parts against supplier data. |
-| [Agent workflow](app/bw) | `catalog`, `inspect`, `pick`, `verify`, `compare`, `draw`, `rhino`, a [live viewer](app/view), and goal-driven [actuator search](app/actuator) | `verify` checks geometry and selected manufacturing rules. It has no load case. `pick` does not report stress. Parameter editing varies by design. |
+| [Geometry](ARCHITECTURE.md) | Sketch constraints, extrude, revolve, sweep, booleans, shells, [fillet junctions and setbacks](docs/blend-junctions.md), named faces and mass properties | Multi-edge junctions require compatible planes and contact radii. Some mass reports use facets. |
+| [Freeform modeling](docs/freeform.md) | Degree 1–11 rational curves and surfaces, periodic nets, continuity, projection, pulling, intersections, cuts and sewing | Crossing and sewing can refuse shallow, folded or ambiguous geometry. Overlap and general self-intersection remain open. |
+| [File exchange](docs/freeform-exchange.md) | STEP parts and assemblies, STL, 3MF and [3DM](docs/rhino.md) geometry including trimmed B-reps | Limited trim and entity types. No general Rhino document, instance or feature-history round trip. |
+| [Assemblies](pkg/kin) | Mates, gears, threads, full-turn sweeps, backlash, tolerance stacks, wiring and tool access | Motion uses facets. Check posed solids and actual fits separately after import. |
+| [Structural and thermal analysis](docs/heat.md) | Linear elastic TET4/TET10 stress, shear, conduction, expansion, free vibration and [loaded STEP queries](docs/load-cases.md) | Small displacement assumptions. Sharp restraints produce mesh-dependent peaks. No general frictional contact. |
+| [Fluid mechanics](docs/flow-references.md) | Laminar cases, [3D flow and WALE](docs/flow-3d.md), actuator disks, moving blades, Cartesian and fitted cascades | Rotor pressure, efficiency and power are experimental. Acoustic comparisons require measurements. |
+| [Manufacturing](docs/print-intent.md) | FDM and CNC checks, SQLite catalog, supplier evidence, callouts, sections, A3 sheets, offline instructions and inspections | Controls and limits require design inputs. Missing specifications, missing readings and adverse results remain distinct. |
+| [Agent workflow](AGENTS.md) | Catalog, inspect, compare, verify, pick, draw, Rhino conversion, [live dimensions](docs/parameters.md) and bounded design searches | Edits require declared parameters. A successful rebuild is a preview until the requested checks run. |
 
 ## Next milestones
 
 ### 1. Intersect, trim and exchange freeform parts
 
-**In progress.** [Analytic cases](pkg/solid/intersect/challenge_tests.blood) cover open cuts, disconnected branches, interior loops, rational surfaces, seam crossings and shallow intersections. A [round-trip test](pkg/step/intersection_tests.blood) uses the same loop to trim both faces and exports a solid from the planar side. Bloodworks reads it back and checks volume. This is internal evidence.
-
-- [ ] Recheck topology under tighter tolerances and changed knot layouts. A shallow three-branch cut must return all branches or an explicit uncertainty. Preserve regressions for tangencies beside valid crossings and tiny edges near mesh corners.
-- [ ] Project a 3D curve onto a surface along a direction and pull one to the nearest point. Test folds, multiple valid hits, holes and a periodic seam. Report ambiguity to the caller.
-- [ ] Split faces along open cuts, classify retained loops and sew independent trimmed faces. Test a through-hole crossing two faces. Require exactly two incident faces per closed edge, no gaps, no self-intersection and the expected volume.
-- [ ] Exchange trimmed B-reps in 3DM. Check face count, loop orientation, units and geometry against McNeel's reader. Reopen the STEP solid independently and compare topology and volume.
-- [ ] Extend corner blends to four or more edges and setbacks. Recheck the difficult STEP fixtures with an external kernel and turn any silent loss into a diagnostic.
+- [x] Challenge [intersection topology](docs/intersections.md) with changed knot layouts, shallow branches, tangencies beside valid crossings and tiny edges. Require all branches or explicit uncertainty on the test cases.
+- [x] [Project and pull curves](docs/projection.md) across folds, holes and periodic seams. Preserve distinct possible paths.
+- [x] [Split and sew](docs/trim-sew.md) independently trimmed faces. Cut an opening through the base and saddle, check closed edge incidence, orientation and **88 mm³** volume, then reopen the result in a second kernel.
+- [x] [Exchange trimmed solids](docs/freeform-exchange.md) through McNeel's 3DM library and Open CASCADE. Preserve rational arcs on supported square faces. The circular intersection produces a three-face solid. Keep the warped trimmed-bounds counterexample.
+- [x] [Blend four or more straight edges](docs/blend-junctions.md) meeting at a common spherical contact and support setbacks. Rerun the [179 difficult STEP exports](docs/step-contacts.md), including the readback failures.
+- [x] Reject a [crossing between mesh vertices](docs/trim-sew.md#crossings-between-mesh-vertices) on supported Bézier patches. Detect [zero wall at a clipped corner](docs/cut-walls.md) under changes of pose.
+- [ ] Extend trimming beyond polygonal boundaries and the supported analytic circles. Add positive and negative controls for overlapping faces, mixed-turn corners and self-intersecting shells. Reduce remaining [STEP seam repairs](docs/step-seams.md) without loosening the geometry tests. Preserve [zero-wall diagnostics](docs/cavity-walls.md) on rotated examples.
 
 ### 2. Make CAD verification repeatable
 
-**Next.** The [live oracle](app/bw/oracle.blood) creates a bracket in SOLIDWORKS. The actuator STEP import used a separate script. Neither proves arbitrary exported assemblies import correctly.
-
-- [ ] Feed the actual exported STEP file to SOLIDWORKS through the bridge. Record import diagnostics, component and body counts, bounding boxes, poses, volumes and interference pairs. Distinguish skipped checks from passes.
-- [ ] Start with five sconce parts, then the full assembly, enclosure, planetary stage and actuator. Require zero faulty faces and relative volume error below 10⁻⁴. Investigate differences at spline gear flanks before changing that target.
-- [ ] Add a load case to `bw verify` and stress queries to `bw pick`. Name supports, loads, material and mesh in the report. Compare the bracket and sconce arm with an independent solver and check convergence away from support singularities.
+- [x] Bind [single and batch replays](docs/step-oracle.md) to STEP bytes. Check diagnostics, counts, bounds, placement, per-component volume and all reported interferences. Record missing measurements. Compare [fit depths](docs/fit-evidence.md) independently and retain every overlap failure.
+- [x] Run an [Open CASCADE campaign](docs/step-validation.md) on the sconce, enclosures, planetary stage, drive, turntable and freeform parts. Require zero faulty faces and relative volume differences below 10⁻⁴. Preserve failed and incomplete cases, including integration disagreements.
+- [x] Share [load cases](docs/load-cases.md) between `bw verify` and `bw pick`. [Compare bracket and arm probes](docs/stress-comparison.md) with independent plane and section calculations. Test the bracket with an independent [3D brick mesh](docs/bracket-reference.md). On the [imported brass arm](docs/arm-load-study.md) the section estimate differs by 4.07% at 90 mm and 30.58% at 100 mm near the bend.
+- [x] Prepare a [blind request for seven STEP files](docs/solidworks-handoff.md). Detect a deliberate swap of the two same-name assembly exports. Leave unmeasured items open.
+- [ ] Collect [SOLIDWORKS measurements](docs/step-oracle.md#collecting-a-solidworks-record-separately) on this revision, starting with five parts and both sconce assemblies. Add bridge automation for the same evidence contract. The separate live bracket test cannot stand in for a file import.
+- [ ] Check local loads and deformation at the actual bearing seats, press fits and screw supports. Resolve the [partial bearing support](docs/actuator-fit.md) under load and compare with an independent 3D stress solve before relying on peaks.
 
 ### 3. Establish when fan predictions are trustworthy
 
-**Experimental.** The [short refinement study](docs/cascade.md) changed lift by 2.71% and drag by 14.36% between the two finest grids. The full-duration 256-cell studies also failed the mesh checks. A plausible lift-to-drag ratio on one grid cannot settle the issue.
-
-- [ ] Obtain a body-fitted viscous reference for the same section, incidence, solidity and operating point. Compare pressure around the blade, wake momentum deficit and integrated forces over matched averaging windows.
-- [ ] Run the [full cascade study](docs/cascade.md#when-to-trust-the-numerics). Require shrinking mesh changes of at most 2% in lift and 5% in drag, at most 1% change at half CFL, and passing placement, drift, mass and energy checks.
-- [ ] Only then port the wall treatment to the [3D rotor](docs/moving-blades.md). Compare pressure, shaft power and all three wake velocities against [FAN-01](docs/fan01.md). Account for the hub, diffuser and measurement stations.
-- [ ] Separately test the desk fan at equal air speed 50 cm away. Measure electrical input and sound under repeatable conditions before choosing a rotor arrangement for quietness.
+- [x] Run the [full 16-passage study](docs/cascade.md#full-duration-refinement) through 512 cells per pitch, including half CFL, phase, marker spacing, drift, momentum and energy diagnostics. Publish [every check](docs/cascade-checks.csv). **The default 512 study fails three checks.**
+- [x] Build an independent [body-fitted viscous comparison](docs/cascade-reference.md), a [slip control](docs/cascade-slip.md) and [pressure and wake probes](docs/cascade-field.md). Quantify the [effect of the finite base](docs/cascade-method.md#the-blunt-trailing-edge) and the [pressure sampling error](docs/cascade-gradient.md). Replay the [four-run fitted study](docs/fitted-study.md) and compare [matched stations](docs/cascade-field.md#matched-16-passage-results). [Improving wall pressure on exact cases](docs/cascade-pressure.md) did not improve driven-case drag.
+- [ ] Converge the Cartesian and fitted references at fixed physical stations and matched windows. At 512 the corrected time-step change in drag is 0.043%. Grid changes remain **9.47% in lift and 104.58% in drag**, using the finer result as denominator. Require shrinking changes of at most 2% and 5%, half-CFL changes ≤1%, and all other checks.
+- [ ] Only then port the wall treatment to the [3D rotor](docs/moving-blades.md). Compare pressure, shaft power and three wake velocities with [FAN-01](docs/fan01.md), accounting for hub, diffuser and stations.
+- [ ] Run the [desk fan trial](docs/fan-bench.md) at equal breeze 50 cm away. Measure USB input and sound under the recorded conditions before choosing a rotor arrangement.
 
 ### 4. Deliver a production print set
 
-- [ ] Carry datums, dimension tolerances, GD&T and surface finish from design intent to drawing, part page and inspection report. Flag missing values. Show purchased versus fabricated parts and the revision of each.
-- [ ] Verify dimensions and ratings against supplier data. Keep the source and revision with each library entry. Reject unavailable combinations of size and length.
-- [ ] Give someone the interactive instructions, drawings and BOM without the design source. Record every orientation, fastener, tool or fit they have to guess. Feed those failures back into checks and instructions.
+- [x] Carry revision, make or buy, datums, size limits, geometric controls and finish through [drawings and inspection](docs/print-intent.md). Check [five R3 metal parts](docs/turntable-inspection.md) and [two removable tools](docs/turntable-tools.md) with separate, initially blank records.
+- [x] Review the [13-step sconce handoff](docs/assembly-instructions.md) and the [turntable kit](docs/turntable.md) without the design source. Correct unpictured purchases, fit callouts, fixture removal and access. The agent reviews did not involve physical assembly.
+- [x] Trace [reviewed supplier options](docs/suppliers.md), reject unsupported length combinations and compare nominal insert drawings. The local catalog includes legacy examples without supplier verification.
+- [ ] Revise the [R3 spindle and housing interfaces](docs/turntable-bearing.md). The supplier and clearance intervals do not intersect. Measure actual ring faces and confirm support and shield clearance before any machining release.
+- [ ] Obtain controlled drawings and ratings for remaining purchases. Resolve [motor shaft and encoder conflicts](docs/actuator-motor.md), confirm continuous torque and test insert coupons. Have an independent builder record every ambiguous step and all as-built measurements.
 
 ### 5. Generalize autonomous redesign
 
-- [ ] Unify parameter discovery and edits across designs. Preserve camera, selection, hidden parts and assembly step during live edits. Add drag-to-edit dimensions and expose the same operations to chat and voice.
-- [ ] Run a blind trial on a new powered product. Have an agent identify power, controls, assembly sequence, material choices and clearances from the brief. Record assumptions, failed calls, corrections, elapsed time and human interventions.
-- [ ] Repeat the actuator optimization workflow on a second product. Require a feasible design with a reproducible verification bundle, or an explanation of the limiting constraint and the nearest feasible alternative. Compare with an independent search before claiming an optimum.
+- [x] Share [dimension discovery and edits](docs/parameters.md) across live designs and local clients. Preserve [camera, isolation, selection and explode state](docs/view-edits.md) through edits. Verify edited [sconce dimensions](docs/sconce-verification.md) with the same keys.
+- [x] Run an independent powered-product design trial on a [170 mm product turntable](docs/turntable.md). Record assumptions, tool failures, follow-up reviews and interventions. Exercise [25 deck positions](docs/turntable-view.md) and placed library parts.
+- [x] Repeat design search on the [enclosure](docs/enclosure-search.md). A 17 mm room target below 130 g selected a 35 mm printed case with 2.5 mm walls. The 40 mm milled target returned a constrained alternative. The independent enumeration covers the declared grid only.
+- [x] Preview the [100-solid actuator](docs/actuator-view.md), reload a checked search result and edit the output planet width and rear wall. A rebuilt preview still needs a fresh engineering run.
+- [x] Share an [offline 3D review](docs/offline-review.md) in a single HTML file with view rotation, isolation and exploded positions. Inspect the embedded model and metadata before distributing it.
+- [x] Preserve alternatives on [small actuator grids](docs/actuator-search.md) after a failed full check. At 11 mm the front housing stress ratio between meshes exceeded 1.150. The 11.5 mm design passed at 1.139, saving 9.02 g over the 12 mm default.
+- [x] Rebuild the [planetary stage](docs/planetary-view.md) across 20 sun tooth count and width combinations. The preview checks placement and static fits. Full motion and load cases require a fresh design run.
+- [ ] Extend parameter discovery beyond the supported examples. Test wider searches against independent enumeration and repeat the handoff on a measured physical build.
 
-**Proposals for later work** — Nonlinear contact and friction, fatigue and wear, sheet-metal unfolding, SubD, aeroacoustics, alternate CAD layouts and Metal acceleration. Prioritize these when a hardware trial exposes a need and a benchmark can show the change helped.
+**Later work** — Nonlinear contact and friction, fatigue and wear, sheet-metal unfolding, SubD, aeroacoustics, alternate CAD layouts and Metal acceleration. Use a hardware failure or a benchmark to prioritize each.
 
 ## Hardware trials
 
-These are recorded results from earlier trials. Rerun the relevant case when inputs or geometry change. A successful file import leaves manufacturing and physical performance to be tested.
-
 | Design | Evidence so far | Next decision |
 | --- | --- | --- |
-| [Sconce](app/sconce) | Photo-derived assembly, wire and access checks, Y-up geometry, STEP export, viewer and drawings | Compare the current revision in SOLIDWORKS. Verify wire bends, tool access and assembly sequence on a physical mock-up. |
-| [Enclosure](app/enclosure) | FDM and CNC variants pass internal checks. Open CASCADE read the solids. Printed lid peak stress varies with mesh at a sharp seat. | Check both versions in SOLIDWORKS and test the screw seat. Verify fit across the ±0.15 mm tolerance stack. |
-| [Planetary stage](app/planetary) | Over a full turn, calculated backlash stays within 0.151–0.189 mm against a 0.08–0.20 mm target. Tooth safety factor ≥7.8 at 2.5 N·m input. | Print a test gear and bearing seat first. About 0.022 mm surface error can bind the worst case. Check the assembled stage through a full turn. |
-| [Actuator](app/actuator) | 99-part design, 64:1, 15 N·m and 200 N radial design loads. SOLIDWORKS opened 40 part files and the assembly. Largest relative volume difference reached 1.5 × 10⁻⁴. | Confirm motor data before building. Estimated torque margin is only 16% and worst-case play is 29.8 arcmin against a 30 arcmin limit. Measure torque, heat, shock, wear and assembly stiffness. |
-| [USB fan](app/fan) | 31 parts and 60 mates from a single photo. Size, motor, back and foot include design assumptions. The bench fan and FAN-01 are different machines. | Verify selected motor, USB-C power path, switching, speed control, balance and mounting. Build and measure flow, power and noise. |
+| [Sconce](app/sconce) | Y-up geometry, mechanical sequence, 23 visible parts, 26 in the full model. The 123 mm reference plate matches all three photo thresholds. The enlarged default misses them. | Resolve the drawing baseline before changing the default. Check wiring, access and assembly on a mock-up. |
+| [Enclosure](app/enclosure) | Printed and milled cases pass internal geometry checks. The lid peak remains mesh-sensitive. | Measure the actual insert and screw seat. Verify the ±0.15 mm tolerance stack and cable squeeze. |
+| [Planetary stage](app/planetary) | Calculated backlash 0.151–0.189 mm over a full turn against a 0.08–0.20 mm target. Tooth safety factor ≥7.8 at 2.5 N·m input. | Print a test gear and bearing seat. About 0.022 mm surface error can bind the worst case. Check a full turn after assembly. |
+| [Actuator](app/actuator) | 99 BOM units, 100 modeled solids including the motor shaft, 64:1, 15 N·m and 200 N radial design loads. Earlier SOLIDWORKS imports differed by up to 1.5 × 10⁻⁴ in relative volume. | Confirm motor data and the 29.8 arcmin worst-case play against 30 arcmin. Measure torque, heat, shock, wear and stiffness. |
+| [USB fan](app/fan) | 31 parts, 60 mates, [lead and motor checks](docs/fan-handoff.md) and a [stand volume audit](docs/fan-stand-volume.md). The desk fan and FAN-01 are different machines. | Choose the motor and controls. Complete the USB-C circuit, guarding and mount. Verify alignment, retention and balance before testing power and noise. |
+| [Turntable](app/turntable) | 42 modeled components with a 12 V drive, alignment sequence and R3 inspection drawings. | **Hold for bearing redesign.** Then measure fits and runout, dry-build and test starting torque, wiring, timing, vibration and temperature. |
 
 ## How to verify progress
 

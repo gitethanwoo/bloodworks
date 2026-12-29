@@ -58,6 +58,22 @@ The set includes [43 fixed historical placements](../app/bw/contact_samples/plac
 - The comparison uses 54 closed formulas and 87 numerical section integrals. For the other 38 cases, `source_brep` compares the external result with the original traced volume. All volumes are in mm³.
 - The CSV retains the original Gauss integration results. For the pinched cylinder and cone these differ from the section integrals by about 0.034% and 0.031%. A separate Gauss–Kronrod check at 10⁻⁹ on the same Under files recovered 91.068308615 and 205.050579044 mm³. Cases 28, 29 and 35 also showed integration sensitivity.
 
+### Rerun with explicit sphere bounds
+
+The [current measurements](step-contact-rerun.csv) use the fixture generator at `a341954`, with manifest SHA-256 `79d375308584f1ba40394bbf5f06cc58114532082d811eb268921e8a08170251`. Fourteen STEP files changed since `74b47b9`. The first six CSV columns reproduce the new manifest in order. The reference volumes and their source classifications are unchanged.
+
+| Open CASCADE 7.9.3.1 | Original | Rerun |
+| --- | ---: | ---: |
+| Imported with expected bodies and shells | 179 | 179 |
+| Faulty faces | 0 | 0 |
+| Files with transfer warnings | 135 | 124 |
+| Added seams / natural bounds / periodic surfaces | 159 / 44 / 12 | 158 / 34 / 11 |
+| Bloodworks exact second measurement unavailable | 23 | 11 |
+
+The latest imports contain 204 bodies, 231 shells and 879 faces. All passed the independent shape validity check. A successful import can still contain a [zero wall between cavities](cavity-walls.md) or a [cut that just reaches the outside](cut-walls.md). The DFM checks now report those defects separately.
+
+The CSV records the primary Gauss volume for every file. In seven cases its relative error reached 10⁻⁴. The three cone bands, three cylinder bands and [`case-29`](step-case29.md) were also integrated with Gauss–Kronrod at requested precision 10⁻⁹. The largest relative difference from the reference fell from 3.42 × 10⁻⁴ to 2.41 × 10⁻⁸ in this subset. Repeating at 10⁻¹² changed each secondary result by less than 10⁻⁸ relative. Blank entries mean the second integration was not needed. Keep the original discrepancies when assessing the reader.
+
 ## Measuring an imported solid a second time
 
 Each STEP face can declare its own sphere. When two patches of the same sphere meet a cone or a torus, their rims lie on the same intersection curve. Treating the two declarations as independent constraints let the tracer insert corners anywhere along that curve. The [contact search](../pkg/step/touching.blood) now requires exact equality of all three center coordinates and the radius to recognize a repeated sphere. It looks for self-crossings on both rims and keeps the separate faces.

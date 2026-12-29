@@ -78,7 +78,7 @@ A new part gets a folder in `app/` and uses `bw.solid`.
 - **[Junctions and setbacks](docs/blend-junctions.md).** Four or more straight edges can share a spherical junction when every incident plane touches the same sphere. Select the complete ring, either all inner or all outer. Setbacks vary the distance along each selected edge. Unsupported mixed turns, conflicting transitions and balls that cannot fit are refused.
 - **Limits:** where a rounding of one size ends at a slant on a curved wall, its facets can stray up to twice the tolerance. The true surfaces are right.
 - **Oracle:** exact volumes for boxes, brackets, ribs, trays and pockets, Pappus for rods, bosses and holes, and separate integrals for crossing rods and changing sizes. Open CASCADE 8 read all 102 sample shapes as valid solids. Of the 60 newest, 23 have an exact volume, and it agreed to 2 parts in 10 million.
-- **Next:** setbacks, and corners of four or more edges.
+- **Next** — Check mixed convex and concave turns at a junction and transitions that lack a common tangent sphere.
 
 ### Mass (`pkg/mass`, `bw.mass`)
 - **Exact mass properties:** `weigh` gives volume, area, centre and inertia of the true faces, not of the facets, each with a `doubt` (an estimate on the safe side, not a proof) and `met`. `placed` and `together` make assemblies of it without measuring again. A face known only by its facets is refused by name; `weigh_facets` is the choice to use them anyway. Of 61 parts, 55 agree with the adaptive sums of Open CASCADE to 1e-6 or better. The other six come down to those sums: closed formulas (equal crossing rods, helical gear) or its other methods side with `weigh`.

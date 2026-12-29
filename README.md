@@ -67,6 +67,8 @@ blood build bw.main -o ./target/bw
 ./target/bw catalog "M4 screw"
 ```
 
+The [STEP comparison](docs/step-validation.md) covers 39 exports, including overlaps and unresolved diagnostics. For measurements in SOLIDWORKS, prepare the [blind seven-file request](docs/solidworks-handoff.md).
+
 ### Freeform modeling
 
 Use [NURBS curves, lofts and surfaces](docs/freeform.md) alongside ordinary solid operations. Run `./target/bw catalog "freeform surface"` for the API. Check seams, sew a closed set of faces, then cut holes or export STEP through the usual tools. Use [degree elevation](docs/degree.md), [periodic nets](docs/periodic.md) and [trimming](docs/trimming.md) for more complex shapes. Inspect a [Rhino file](docs/rhino.md) with `./target/bw rhino FILE.3dm`.
@@ -81,7 +83,7 @@ blood run bw.samples.main --release -- target/parts
 
 ### Loads and stress at a point
 
-Give `verify` and `pick` the same support, load, mesh and material. The [bracket and sconce examples](docs/load-cases.md) show how to use named STEP faces and read incomplete results. Compare [fixed interior probes](docs/stress-comparison.md) as the mesh changes. A sharp constraint can generate a growing local peak.
+Give `verify` and `pick` the same support, load, mesh and material. The [bracket and sconce examples](docs/load-cases.md) show how to use named STEP faces and read incomplete results. Compare [fixed interior probes](docs/stress-comparison.md) as the mesh changes. The independent [3D bracket solution](docs/bracket-reference.md) tests the mesh away from the corner. [Signed arm stresses](docs/arm-load-study.md) show where beam theory becomes inaccurate. A sharp constraint can generate a growing local peak.
 
 ### Heat, thermal stress and vibration
 
@@ -118,7 +120,7 @@ The [moving-blade experiment](docs/moving-blades.md) uses CAD contours and adapt
 
 ### Check a single blade section
 
-The [2D cascade benchmark](docs/cascade.md) isolates the wall and transport on a periodic row of blades. The first study checks an independent inviscid calculation. The second checks the time-dependent flow and exits 1 if the numerical checks fail. A [body-fitted solver](docs/cascade-reference.md) gives a separate viscous comparison. Drag remains grid-sensitive. For the desk fan the [bench protocol](docs/fan-bench.md) compares measured sound and power at matched air speed.
+The [2D cascade benchmark](docs/cascade.md) isolates the wall and transport on a periodic row of blades. The first study checks an independent inviscid calculation. The second checks the time-dependent flow and exits 1 if the numerical checks fail. A [body-fitted solver](docs/cascade-reference.md) gives a separate viscous comparison. Use the [study reader](docs/fitted-study.md) to check saved runs. Drag remains grid-sensitive. Review the desk fan’s [mechanical limits](docs/fan-handoff.md) before the [equal-breeze trial](docs/fan-bench.md).
 
 ```sh
 ./target/bw cascade --panels --study --set grid=512
@@ -127,10 +129,12 @@ The [2D cascade benchmark](docs/cascade.md) isolates the wall and transport on a
 
 ### Example designs
 
-Open the sconce in a browser or produce standalone drawings. Review [editable dimensions](docs/parameters.md), [manufacturing requirements](docs/print-intent.md) and [supplier coverage](docs/suppliers.md) before relying on a print set.
+Open the sconce live, make a [single-file 3D review](docs/offline-review.md) or produce standalone drawings. Review [editable dimensions](docs/parameters.md), [manufacturing requirements](docs/print-intent.md) and [supplier coverage](docs/suppliers.md) before relying on a print set.
 
 ```sh
 blood run view.main --release -- sconce.show
+blood run sconce.show.main --release -- target/sconce.model
+blood run view.review.main --release -- target/sconce.model target/sconce.html
 blood run sconce.show.main --release -- target/sconce-pages --pages
 blood run turntable.main --release -- target/turntable
 ```
@@ -146,12 +150,15 @@ blood build enclosure.main --release -o ./target/enclosure
 
 The [search](docs/enclosure-search.md) records rejected candidates and a verified alternative if the goal cannot be met on its grid. Use [the enclosure viewer](docs/enclosure-view.md) to review the selected height and wall thickness.
 
-Build the actuator, which takes about a minute. `--params` lists what `--set KEY=VALUE` can change, and `--quick` leaves out the slow checks and says so:
+Open the [100-solid actuator](docs/actuator-view.md) to edit the output planet width and rear wall. The [width search](docs/actuator-search.md) shows how a lighter choice can fail the full mesh check. Check [motor compatibility](docs/actuator-motor.md) and [bearing engagement](docs/actuator-fit.md) before ordering parts.
+
+Use `--params` to list dimensions and `--quick` for a partial build. The report lists the skipped checks.
 
 ```sh
+blood run view.main --release -- actuator.show
 blood build actuator.main --release -o ./target/actuator
 ./target/actuator ./output/actuator --set motor=bldc5010 --set housing=al6061_t6
-# or let it find the lightest machine for a task; search.txt tells what was tried and what holds the winner back
+# Read search.txt for the candidates and constraints.
 ./target/actuator ./output/lightest --goal "motor=bldc5010, ratio=12, housing=al6061_t6, torque=3.1"
 ```
 

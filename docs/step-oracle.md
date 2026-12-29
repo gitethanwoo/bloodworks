@@ -29,6 +29,8 @@ The first command exits 0 when it has prepared a request. This says nothing abou
 
 Use stable, ordinary files under one root. IDs are relative, slash-separated STEP paths. Empty, dot or parent segments, backslashes, absolute paths and links below the root are refused. Repeated IDs and stem collisions such as `a.step` and `A.stp` invalidate the whole request. For intentionally repeated bytes at different paths, `same_export_as` points to the first occurrence and `totals.distinct_exports` counts unique requested digests. Each path still needs its own measurement file.
 
+On a filesystem that resolves several spellings to the same file, two aliases cannot stand in for separate inputs or measurement records. The batch requires stable file identities. A kernel, version or declaration reason consisting only of invisible characters is invalid. Mixing reader identities in a batch produces `problem: mixed_kernels_or_versions` and prevents an overall pass even if every individual geometry comparison succeeds.
+
 ### Reading coverage
 
 The `bw.step.coverage.v1` summary includes the request's SHA-256, counts and one row per ID, in order. Archive it with the original measurements. `totals.replayed` counts rows compared by the same checks as `--step`. Each row gives its first blocking problem or comparison verdict.
@@ -165,7 +167,7 @@ The single-file report shows the design, measurement and status in `fits.matched
 
 - `measured` counts usable measurements. `within_limits`, `outside_limits` and `no_limits` divide that count according to the supplied bounds.
 - `unavailable` counts missing measurements. `invalid` counts invalid measurements or mismatched kinds. An invalid or out-of-range value adds a failed `fit_depth` check. A missing depth or missing limits leave the comparison unavailable. With no depth records at all the old output is unchanged.
-- `depth_verified` checks **only the submitted measurements against the supplied limits**. It requires a nonempty set of matched pairs, a complete search and matching inventory, and every matched depth within explicit limits. A mixed batch includes older matches without measurements in `unavailable`. A blocked, stale, ambiguous or incomplete comparison prevents batch verification.
+- `depth_verified` requires a nonempty set of matched pairs, a complete search, matching body counts, placements and geometry, and every matched depth within explicit limits. A record with a failed import or a missing pose keeps its raw depth counts but cannot verify them. Import warnings alone can accompany valid measurements. They still block a clean overall replay. A mixed reader batch or any blocked, stale, ambiguous or incomplete fit comparison prevents batch verification. Older matches without depth measurements count as `unavailable`.
 
 The checker cannot authenticate a method claim. Preserve the original geometry measurements and importer log. The [fit evidence guide](fit-evidence.md) describes the independent measurements and the separate combined cable squeeze check. Individual depth limits do not establish contact pressure, retention or a manufacturing tolerance stack.
 
