@@ -19,7 +19,7 @@ The [source](../app/bw/samples/main.blood) uses millimetres. In the equations be
 
 Each wall has constant x or y, so each cap edge is straight in 3D. The [wall routine](../app/bw/samples/ruled.blood) verifies every cut sample before retaining the four corners. This simplification is specific to this construction. The example writes the ten faces as a 3DM, reads that archive and [sews the faces](trim-sew.md) before STEP export. The xy term integrates to zero over both centred rectangles. The material volume is 2 × (48 − 4) = **88 mm³**.
 
-**Closed cut.** A paraboloid at z = (x² + y²)/4 intersects the plane z = 1 in a circle of radius 2. The code trims the plane with the computed outline, then extrudes it 2 mm. The expected volume is **8π mm³**. The intersection uses a 0.001 mm tolerance and the resulting outline consists of short line segments. Refining a curve affects its volume even when STEP transfers every segment exactly.
+**Closed cut.** A paraboloid at z = (x² + y²)/4 intersects the plane z = 1 in a circle of radius 2. The code [fits a circular outline](circular-outline.md) to the computed loop in the plane. The plane spans 8 mm per parameter unit, so the fitting limit is 0.001/8 in UV. This bound applies to the sampled loop. The original intersection has its own 0.001 mm tolerance. Extruding the trimmed plane 2 mm gives two planes and one cylindrical wall, with an expected volume of **8π mm³**.
 
 ## Use a different part
 
