@@ -3,7 +3,13 @@
 namespace bw.step
 
 @derive(Copy)
-struct BandEnd { corner: u64, point: bw.solid.V3, centre: bw.solid.V3, positive: bool }
+struct BandEnd { corner: u64, centre: bw.solid.V3, normal: bw.solid.V3, radius: f64 }
+
+/// A point on this circle at the angle picked out by its neighbour.
+fn BandEnd.facing(e: BandEnd, direction: bw.solid.V3) -> bw.solid.V3 {
+    let in_plane = direction.sub(e.normal.scale(direction.dot(e.normal)))
+    e.centre.add(in_plane.unit().scale(e.radius))
+}
 
 /// A complete circle whose start marks no junction.
 fn Brep.band_end(b: Brep, u: Use, count: Vec<u64>, origin: bw.solid.V3, axis: bw.solid.V3) -> Option<BandEnd> {
@@ -15,11 +21,11 @@ fn Brep.band_end(b: Brep, u: Use, count: Vec<u64>, origin: bw.solid.V3, axis: bw
     let point = b.corners[e.from]
     let (h, r, _) = about(centre, normal, point)
     if !(h.abs() < SAME && (r - radius).abs() < SAME) { return .None }
-    .Some(BandEnd { corner: e.from, point, centre, positive: u.forward == (normal.dot(axis) > 0.0) })
+    .Some(BandEnd { corner: e.from, centre, normal, radius })
 }
 
 /// The two ends of a straight seam. A puncture, a split rim, a shared corner or a point at the tip requires another cut.
-fn Brep.band(b: Brep, f: Face, count: Vec<u64>, flat: Vec<bool>) -> Option<(BandEnd, BandEnd)> {
+fn Brep.band(b: Brep, f: Face, count: Vec<u64>) -> Option<(BandEnd, BandEnd)> {
     if f.loops.len() != 2 || f.loops[0].len() != 1 || f.loops[1].len() != 1 { return .None }
     let (origin, axis) = match f.surface.kind {
         .Cylinder { origin, axis, .. } => (origin, axis)
@@ -29,17 +35,52 @@ fn Brep.band(b: Brep, f: Face, count: Vec<u64>, flat: Vec<bool>) -> Option<(Band
     let .Some(a) = b.band_end(f.loops[0][0], count, origin, axis) else { return .None }
     let .Some(d) = b.band_end(f.loops[1][0], count, origin, axis) else { return .None }
     let rise = d.centre.sub(a.centre).dot(axis)
-    if rise.abs() <= SAME || a.positive == d.positive || a.positive != ((rise > 0.0) != f.flipped) { return .None }
-    // Only a flat neighbour has no preferred seam of its own. Moving a spline's start off its own seam can
-    // change the trim reconstructed by an importer, even when the 3D circles are unchanged.
-    let (r, t) = (a.point.sub(a.centre), d.point.sub(d.centre))
-    if flat[a.corner] { a.point = a.centre.add(t.unit().scale(r.length())) }
-    else if flat[d.corner] { d.point = d.centre.add(r.unit().scale(t.length())) }
-    else if r.unit().sub(t.unit()).length() * r.length().max(t.length()) > SAME { return .None }
-    for p in [a.point, d.point, a.point.add(d.point).scale(0.5)] {
-        if !(reading(f.surface, p).off.abs() < SAME) { return .None }
-    }
+    let first = f.loops[0][0].forward == (a.normal.dot(axis) > 0.0)
+    let last = f.loops[1][0].forward == (d.normal.dot(axis) > 0.0)
+    if rise.abs() <= SAME || first == last || first != ((rise > 0.0) != f.flipped) { return .None }
     .Some((a, d))
+}
+
+fn Face.generator(f: Face, a: BandEnd, d: BandEnd, p: bw.solid.V3, q: bw.solid.V3) -> bool {
+    let (r, t) = (p.sub(a.centre).unit(), q.sub(d.centre).unit())
+    if !(r.sub(t).length() * a.radius.max(d.radius) <= SAME) { return false }
+    for x in [p, q, p.add(q).scale(0.5)] { if !(reading(f.surface, x).off.abs() < SAME) { return false } }
+    true
+}
+
+/// Through a run of whole bands, carry the fixed end's angle back to the flat end. No other surface loses its
+/// starting point. In particular, moving a spline's start can change the trim reconstructed by an importer.
+fn Brep.align_bands(b: Brep, bands: Vec<Option<(BandEnd, BandEnd)>>, flat: Vec<bool>, mut corners: Vec<bw.solid.V3>) {
+    let links = Vec.filled<Vec<u64>>(corners.len(), [])
+    for k in 0..bands.len() {
+        let .Some((a, d)) = bands[k] else { continue }
+        links[a.corner].push(k)
+        links[d.corner].push(k)
+    }
+    for start in 0..flat.len() {
+        if !flat[start] || links[start].len() != 1 { continue }
+        let run: Vec<(u64, BandEnd, BandEnd)> = []
+        let (here, k) = (start, links[start][0])
+        while bands[k] is .Some((a, d)) {
+            let (near, far) = if here == a.corner { (a, d) } else { (d, a) }
+            run.push((k, near, far))
+            here = far.corner
+            if links[here].len() != 2 { break }
+            k = if links[here][0] == k { links[here][1] } else { links[here][0] }
+        }
+        if run.len() < 2 || flat[here] || links[here].len() != 1 { continue }
+        let changes: Vec<(u64, bw.solid.V3)> = []
+        let next = b.corners[here]
+        for j in 0..run.len() {
+            let (face, near, far) = run[run.len() - 1 - j]
+            let point = near.facing(next.sub(far.centre))
+            if !b.faces[face].generator(near, far, point, next) { break }
+            changes.push((near.corner, point))
+            next = point
+        }
+        // A broken chain keeps all its original markers.
+        if changes.len() == run.len() { for (i, p) in changes { corners[i] = p } }
+    }
 }
 
 /// Only the copy written to the file gets new circle starts and seams. The original edges and corners stay as traced.
@@ -55,11 +96,17 @@ fn Brep.seam_starts(b: Brep) -> (Vec<bw.solid.V3>, Vec<Option<(u64, u64)>>) {
         for ring in f.loops { if ring.len() == 1 { flat[b.start(ring[0])] = true } }
     }
     let corners = b.corners.clone()
+    let bands = [b.band(f, count) for f in b.faces]
+    b.align_bands(bands, flat, mut corners)
     let seams = Vec.filled<Option<(u64, u64)>>(b.faces.len(), .None)
     for k in 0..b.faces.len() {
-        let .Some((a, d)) = b.band(b.faces[k], count, flat) else { continue }
-        corners[a.corner] = a.point
-        corners[d.corner] = d.point
+        let .Some((a, d)) = bands[k] else { continue }
+        let (p, q) = (corners[a.corner], corners[d.corner])
+        if flat[a.corner] { p = a.facing(q.sub(d.centre)) }
+        else if flat[d.corner] { q = d.facing(p.sub(a.centre)) }
+        if !b.faces[k].generator(a, d, p, q) { continue }
+        corners[a.corner] = p
+        corners[d.corner] = q
         seams[k] = .Some((a.corner, d.corner))
     }
     (corners, seams)
