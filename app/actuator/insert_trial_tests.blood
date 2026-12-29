@@ -1,0 +1,303 @@
+/// Test-only comparison of the printed housings with the reviewed insert drawings.
+namespace actuator
+
+/// Build the fasteners with the same names and placements as the assembly, without creating the train.
+fn trial_hardware(p: Params, l: Layout) -> Actuator fails { bw.solid.Error } {
+    let b = Bench { all: [] }
+    p.put_screws(l, mut b)?
+    Actuator { params: p.clone(), layout: l.clone(), pieces: b.all }
+}
+
+/// Enlarge only the six fixing bores on a copy of the actual front housing. The depth and the tool axis stay fixed.
+fn trial_front(l: Layout, front: bw.solid.Solid, i: bw.parts.Insert) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let body = front.clone()
+    for k in 0..FIX_SCREWS {
+        let at = bw.solid.V3.around(l.r.fix, k, FIX_SCREWS, FIX_TURN, l.z.front_end)
+        body = body.cut(i.hole_for(at: at, into: DOWN, below: 10.0 - i.length, name: "trial thread ${k + 1}")?)?
+    }
+    body
+}
+
+/// Distance of the projection of a full triangle from the axis. Translation puts the axis through (0, 0).
+fn trial_projection(a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3) -> f64 {
+    let (ab, bc, ca) = (a.cross(b).z, b.cross(c).z, c.cross(a).z)
+    if (ab.min(bc).min(ca) > 0.0 || ab.max(bc).max(ca) < 0.0) { return 0.0 }
+    let gap = std.f64.INFINITY
+    for (u, v) in [(a,b), (b,c), (c,a)] {
+        let p = point(u.x, u.y, 0.0)
+        let d = point(v.x, v.y, 0.0).sub(p)
+        let t = if d.dot(d) == 0.0 { 0.0 } else { (0.0 - p.dot(d) / d.dot(d)).max(0.0).min(1.0) }
+        gap = gap.min(p.add(d.scale(t)).length())
+    }
+    gap
+}
+
+/// Backing under the entire pocket, not just its centre. Project the circumscribed disk of the faceted bore
+/// into the solid. Taking the first vertex height of each intersecting triangle gives a conservative bound.
+/// The limiting back surfaces in these three cases contain horizontal faces at the reported bound.
+fn trial_backing(body: bw.solid.Solid, face: u64, hole: Wall, axis: bw.solid.V3) -> f64 {
+    let radius = hole.radius
+    for k in 0..body.tris.len() {
+        if body.face[k] != face { continue }
+        let t = body.tris[k]
+        for j in [t.a, t.b, t.c] {
+            let q = body.verts[j].sub(hole.centre)
+            radius = radius.max(q.x.hypot(q.y))
+        }
+    }
+    let floor = hole.span.high
+    let next = std.f64.INFINITY
+    for k in 0..body.tris.len() {
+        let t = body.tris[k]
+        let (a,b,c) = (body.verts[t.a].sub(hole.centre), body.verts[t.b].sub(hole.centre), body.verts[t.c].sub(hole.centre))
+        let (x,y,z) = (a.dot(axis), b.dot(axis), c.dot(axis))
+        if x.max(y).max(z) <= floor + SAME_END || x.min(y).min(z) >= next { continue }
+        if trial_projection(a,b,c) <= radius + SAME_END { next = x.min(y).min(z) }
+    }
+    next - floor
+}
+
+/// The closest opposing face found for this bore. Unresolved triangles do not count as evidence.
+fn trial_wall(body: bw.solid.Solid, walls: bw.solid.Walls, face: u64) -> (f64, str) fails { bw.solid.Error } {
+    if walls.unsettled > 0 { fail refusal("unsettled wall") }
+    let (least, near) = (std.f64.INFINITY, "")
+    for t in walls.thin {
+        if (t.from.face == face || t.to.face == face) && t.thickness < least {
+            let other = if t.from.face == face { t.to.face } else { t.from.face }
+            least = t.thickness
+            near = body.faces[other].name.clone()
+        }
+    }
+    if !least.is_finite() { fail refusal("no wall beside ${body.faces[face].name}") }
+    (least, near)
+}
+
+/// A front fixing takes a machine bolt supplied by the installer. The cap and retainer take modeled M3 screws.
+struct TrialPocket {
+    feature: str, hardware: str, direction: bw.solid.V3, mouth: bw.solid.V3
+    depth: f64, backing: f64, outside: str, wall: f64
+}
+
+fn trial_cylinder(body: bw.solid.Solid, name: str, axis: bw.solid.V3) -> Wall fails { bw.solid.Error } {
+    axial_wall(body, name, axis) ?? fail refusal("missing or interrupted $name")
+}
+
+fn TrialPocket.read(q: TrialPocket, body: bw.solid.Solid, walls: bw.solid.Walls, insert: bw.parts.Insert, brass: bw.solid.Solid)
+    -> bw.solid.Clearance needs { std.test.Asserts, std.tasks.Tasks } fails { bw.solid.Error } {
+    let (axis, name) = (q.direction, "${q.feature} wall")
+    let face = face_of(body, name) ?? fail refusal("missing $name")
+    let bore = trial_cylinder(body, name, axis)?
+    let tube = trial_cylinder(brass, "insert outside", axis)?
+    let held = bore.holds(tube) ?? fail refusal("misaligned insert")
+    let measured = bore.centre.add(axis.scale(bore.span.low))
+    // A lead or a recess would move the start of the cylindrical wall off the named mounting plane.
+    assert measured.sub(q.mouth).length() < SAME_END && (bore.span.length() - q.depth).abs() < SAME_END
+    assert (tube.span.low - bore.span.low).abs() < SAME_END && (held.held - insert.length).abs() < SAME_END
+    assert (held.room - (q.depth - insert.length)).abs() < SAME_END && held.room >= 1.0
+    assert 2.0 * bore.radius == insert.hole && 2.0 * tube.radius == insert.outside
+    let probe = bw.solid.seating([body], measured, axis, 2.0 * bore.radius, q.depth, .None, SAME_END)?
+    let stop = probe.landing ?? fail refusal("open floor")
+    assert probe.seats && (probe.walled - q.depth).abs() < SAME_END
+    assert (stop.depth - q.depth).abs() < SAME_END && body.faces[stop.wall.face].name.ends_with("floor")
+    assert (trial_backing(body, face, bore, axis) - q.backing).abs() < SAME_END
+    let (least, other) = trial_wall(body, walls, face)?
+    assert other == q.outside && least >= q.wall - 0.02 && least <= q.wall + SAME_END
+    let audit = insert.compare_blind(.Some(bw.parts.Insert.BlindHole {
+        bore_mm: 2.0 * bore.radius, depth_mm: bore.span.length(), wall_mm: .Some(least), lead_mm: 0.0
+    }))?
+    assert least >= audit.drawing.dimensions.min_wall_mm && audit.review.is_empty()
+    if insert.thread == .M4 && insert.hole == 5.6 {
+        assert audit.status == "mismatch" && !audit.model_matches && audit.differences.len() == 2
+        assert audit.differences.all({ d => d.actual_mm == 5.6 && d.required_mm == 5.7 })
+    } else { assert audit.status == "nominal_match" && audit.model_matches }
+    let fit = brass.clearance(body)?
+    assert fit.state == .Overlapping
+    fit
+}
+
+fn trial_insert_fit(s: Actuator, name: str) -> MeantFit fails { bw.solid.Error } {
+    for f in s.meant_fits()? { if f.a == name { return f.clone() } }
+    fail refusal("missing design fit for $name")
+}
+
+fn drawing_m4() -> bw.parts.Insert fails { bw.solid.Error } {
+    let i = insert_for(.M4)?
+    let drawing = i.thread.insert_drawing() ?? fail refusal("missing M4 drawing")
+    i.hole = drawing.dimensions.bore_mm
+    i
+}
+
+test "actuator insert trial compares all six front fixings before and after the M4 drawing cut" {
+    provide { std.tasks.PoolTasks } {
+        let p = Params {}
+        let l = p.layout()?
+        let s = trial_hardware(p, l)?
+        let front = p.front_housing(l)?
+        let proposed = drawing_m4()?
+        let trial = trial_front(l, front, proposed)?
+        let rule = trial_insert_fit(s, "insert M4")?
+        assert FIX_SCREWS == 6 && (l.r.fix - 37.95).abs() < SAME_END && (l.z.front_end - 63.1).abs() < SAME_END
+        assert (rule.least - 0.30).abs() < SAME_END && (rule.most - 0.40).abs() < SAME_END
+        for (name, body, insert, wall) in [("fixing", front, insert_for(.M4)?, 2.75f64), ("trial", trial, proposed, 2.70)] {
+            let health = body.inspect()
+            assert health.sound && health.bodies == 1 && health.voids == 0
+            let walls = body.walls(3.0)?
+            for j in 1..7 {
+                let q = TrialPocket {
+                    feature: "$name thread $j", hardware: "insert M4 $j", direction: DOWN
+                    mouth: bw.solid.V3.around(37.95, j - 1, 6, 0.0, 63.1), depth: 10.0
+                    backing: 21.6, outside: "housing outside side", wall
+                }
+                let fit = q.read(body, walls, insert, s.pieces[s.find(q.hardware)?].solid)?
+                if name == "trial" {
+                    // Nominal radial overlap 0.30 falls on the old rule. Even the upper facet bound misses it.
+                    assert (0.5 * (insert.outside - insert.hole) - rule.least).abs() < SAME_END
+                    assert fit.depth > 0.29 && fit.depth_limit < rule.least
+                } else { assert fit.depth >= rule.least && fit.depth_limit <= rule.most }
+            }
+        }
+    }
+}
+
+test "actuator insert trial checks every M3 cap rib and retainer wall, bore and floor" {
+    provide { std.tasks.PoolTasks } {
+        let p = Params {}
+        let l = p.layout()?
+        let s = trial_hardware(p, l)?
+        assert p.cap_screws() == 4 && RETAINER_SCREWS == 4
+        assert (l.seat()? - 26.0075).abs() < SAME_END
+        for (feature, body, reach, z, depth, backing, wall) in [
+            ("cap", p.rear_housing(l)?, 32.4f64, -85.1f64, 8.0f64, 71.1f64, 1.90f64)
+            ("retainer", p.front_housing(l)?, 29.9, 43.45, 7.0, 12.65, 1.8925)
+        ] {
+            let walls = body.walls(3.0)?
+            let rule = trial_insert_fit(s, "insert M3 ($feature)")?
+            for j in 1..5 {
+                let q = TrialPocket {
+                    feature: "$feature thread $j", hardware: "insert M3 ($feature) $j", direction: bw.solid.V3.Z
+                    mouth: bw.solid.V3.around(reach, j - 1, 4, 45.0, z), depth, backing, wall
+                    outside: if feature == "cap" { "rib $j side" } else { "housing rear seat" }
+                }
+                let fit = q.read(body, walls, insert_for(.M3)?, s.pieces[s.find(q.hardware)?].solid)?
+                assert fit.depth >= rule.least && fit.depth_limit <= rule.most
+            }
+        }
+    }
+}
+
+test "actuator insert trial checks the placed M3 screws against the plates and blind pockets" {
+    provide { std.tasks.PoolTasks } {
+        let p = Params {}
+        let l = p.layout()?
+        let s = trial_hardware(p, l)?
+        let up = bw.solid.V3.Z
+        let offer = bw.parts.Metric.M3.cap_supplier(8.0)?
+        let limits = offer.head ?? fail refusal("missing M3 head limits")
+        assert offer.sku == "76012"
+        for (kind, plate, housing, nominal, reserve) in [
+            ("cap", p.encoder_cap(l)?, p.rear_housing(l)?, 4.0f64, 4.0f64)
+            ("retainer", p.retainer(l)?, p.front_housing(l)?, 4.65, 2.35)
+        ] {
+            let spec = s.grips().find({ g => g.screw == "$kind screw" }) ?? fail refusal("missing $kind grip")
+            for j in 1..5 {
+                let screw = s.pieces[s.find("$kind screw $j")?].solid
+                let insert = s.pieces[s.find("insert M3 ($kind) $j")?].solid
+                let shank = trial_cylinder(screw, "screw shank", up)?
+                let through = trial_cylinder(plate, "screw hole $j wall", up)?
+                let brass = trial_cylinder(insert, "insert bore", up)?
+                let pocket = trial_cylinder(housing, "$kind thread $j wall", up)?
+                assert shank.aligned(through) && shank.aligned(brass) && shank.aligned(pocket)
+                assert (shank.span.length() - 8.0).abs() < SAME_END && shank.radius == brass.radius
+                assert (through.radius - shank.radius - 0.20).abs() < SAME_END
+                assert (limits.diameter_min * 0.5 - through.radius - 0.96).abs() < SAME_END
+                let hold = shank.span.shared(brass.span)
+                assert (hold - nominal).abs() < SAME_END && hold >= spec.least * 2.0 * shank.radius
+                assert (pocket.span.high - shank.span.high - reserve).abs() < SAME_END
+                let contact = screw.clearance(plate)?
+                assert contact.state == .Touching && contact.contact_area > 0.0
+                if kind == "cap" {
+                    let rib = axial_wall(plate, "rib $j side", up, true) ?? fail refusal("missing cap rib")
+                    assert rib.aligned(shank) && (rib.radius - 0.5 * limits.diameter_max - 1.06).abs() < SAME_END
+                } else {
+                    let outer = trial_cylinder(plate, "retainer outside", up)?
+                    let inner = trial_cylinder(plate, "retainer bore", up)?
+                    let reach = shank.centre.sub(outer.centre).length()
+                    assert (outer.radius - reach - 0.5 * limits.diameter_max - 1.06).abs() < SAME_END
+                    assert (reach - inner.radius - 0.5 * limits.diameter_max - 2.56).abs() < SAME_END
+                }
+            }
+        }
+    }
+}
+
+/// A sensitivity case at the first fixing. The actuator supplies neither this 4 mm stack nor these bolts.
+test "actuator insert trial distinguishes reach, bottoming and intrusion on a hypothetical machine mount" {
+    provide { std.tasks.PoolTasks } {
+        let p = Params {}
+        let l = p.layout()?
+        let s = trial_hardware(p, l)?
+        let body = trial_front(l, p.front_housing(l)?, drawing_m4()?)?
+        let pocket = trial_cylinder(body, "trial thread 1 wall", DOWN)?
+        let brass = trial_cylinder(s.pieces[s.find("insert M4 1")?].solid, "insert bore", DOWN)?
+        let seat = pocket.centre.add(DOWN.scale(pocket.span.low - 4.0))
+        let flange = p.output_flange(l)?
+        let m = bw.parts.Metric.M4
+        let limits = m.cap_supplier(12.0)?.head ?? fail refusal("missing M4 head limits")
+        let head = bw.solid.Solid.cylinder(radius: 0.5 * limits.diameter_max, height: limits.height_max, at: seat, facets: .Over)?
+        assert (head.clearance(flange)?.gap - 1.04).abs() < 0.02
+        for (length, sku, held, reserve, state) in [
+            (12.0f64, "76064", 8.0f64, 2.0f64, bw.solid.Contact.Apart)
+            (14.0, "76066", 8.1, 0.0, .Touching)
+            (15.0, "76068", 8.1, -1.0, .Overlapping)
+        ] {
+            assert m.cap_supplier(length)?.sku == sku
+            let screw = m.cap_screw(length: length, at: seat, into: DOWN, name: "screw")?
+            let shank = trial_cylinder(screw, "screw shank", DOWN)?
+            assert shank.aligned(brass) && shank.radius == brass.radius && shank.aligned(pocket)
+            assert (shank.span.shared(brass.span) - held).abs() < SAME_END
+            assert (pocket.span.high - shank.span.high - reserve).abs() < SAME_END
+            assert screw.clearance(body)?.state == state
+        }
+    }
+}
+
+test "actuator insert trial catches a local wall lost at a beveled cap opening" {
+    provide { std.tasks.PoolTasks } {
+        let p = Params {}
+        let l = p.layout()?
+        let rear = p.rear_housing(l)?
+        let i = insert_for(.M3)?
+        let mouth = p.cap_place(l.r.cap_screws, 0, l.z.rear_end)
+        for lead in [0.2f64, 0.4] {
+            let tool = bw.solid.Solid.cone(base_radius: 2.1 + lead, top_radius: 1.9, height: lead + 0.2, at: mouth.add(DOWN.scale(0.1)), facets: .Over, name: "trial bevel")?
+            let body = rear.cut(tool)?
+            let face = face_of(body, "trial bevel side") ?? fail refusal("missing bevel")
+            let (wall, near) = trial_wall(body, body.walls(3.0)?, face)?
+            assert near == "rib 1 side" && (wall - (1.9 - lead)).abs() <= 0.02
+            let audit = i.compare_blind(.Some(bw.parts.Insert.BlindHole {
+                bore_mm: i.hole, depth_mm: 8.0, wall_mm: .Some(wall), lead_mm: lead
+            }))?
+            assert !audit.review.is_empty()
+            if lead == 0.2 {
+                assert audit.status == "needs_review" && audit.differences.is_empty()
+            } else {
+                assert audit.status == "mismatch" && audit.differences.len() == 1
+                assert audit.differences[0].field == "remaining wall W"
+            }
+        }
+    }
+}
+
+test "actuator insert trial detects a hidden off-axis cut beneath an intact cap floor" {
+    provide { std.tasks.PoolTasks } {
+        let p = Params {}
+        let l = p.layout()?
+        let at = p.cap_place(l.r.cap_screws, 0, l.z.rear_end)
+        let relief = bw.solid.Solid.cylinder(radius: 0.25, height: 90.0, at: at.add(point(1.5, 0.0, 8.6)))?
+        let body = p.rear_housing(l)?.cut(relief)?
+        let face = face_of(body, "cap thread 1 wall") ?? fail refusal("missing cap wall")
+        let bore = trial_cylinder(body, "cap thread 1 wall", bw.solid.V3.Z)?
+        assert (bore.span.length() - 8.0).abs() < SAME_END
+        assert (trial_backing(body, face, bore, bw.solid.V3.Z) - 0.6).abs() < SAME_END
+    }
+}
