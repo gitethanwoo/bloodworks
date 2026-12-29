@@ -1,0 +1,206 @@
+/// Independent work samples for the wall and curl experiment. Use only
+/// with the operators and the stationary wall in docs/coupled-flow.md.
+namespace bw.flow
+
+@derive(Copy)
+priv struct CutPower {
+    links: u64 = 0, groups: u64 = 0
+    damp: f64 = 0.0, signed: f64 = 0.0, split: f64 = 0.0
+    strain: f64 = 0.0, penalty: f64 = 0.0, boundary: f64 = 0.0
+}
+
+priv struct CutRegions {
+    edge: Vec<u64>
+    cell: Vec<u64>
+    bins: Vec<CutPower>
+}
+
+// Tag opening midpoints and grouped centroids independently. Wrap only
+// the two outer seams, exactly as for the original open loss audit.
+priv fn cut_regions(s: CascadeStudy, m: OpenMotion) -> CutRegions fails { Error } {
+    let g = m.plan.grid
+    let n = g.n
+    let pitch = g.h*n.to_f64()
+    let pad = row_chord(s.section)?/16.0
+    let fringe = g.origin.y+1.5*pitch
+    let xx = [-0.001*p for p in s.section.arc_mm]
+    let zz = [0.001*p for p in s.section.axial_mm]
+    let tail = zz[0]
+    for p in zz { tail = tail.max(p) }
+    let tag = [0u64,1,2,2,2,3,4,5]
+    let cell: Vec<u64> = []
+    for v in m.groups.grid.pieces {
+        let p = v.centroid
+        cell.push(tag[local_region(xx,zz,tail,fringe,pad,p.x,p.y)])
+    }
+    let edge: Vec<u64> = []
+    let bins = Vec.filled(6,CutPower {})
+    for e in g.links {
+        let p = e.centre
+        let id = g.pieces[e.a].cell
+        if e.axial && id/n+1 == 2*n { p.y -= 2.0*pitch }
+        if !e.axial && id%n+1 == n { p.x -= pitch }
+        edge.push(tag[local_region(xx,zz,tail,fringe,pad,p.x,p.y)])
+    }
+    for k in edge { bins[k].links += 1 }
+    for k in cell { bins[k].groups += 1 }
+    CutRegions { edge, cell, bins }
+}
+
+// The two K applications can give signed work of either sign in one
+// region. For the positive square, also assign half to each neighbour.
+// Both ways count an internal opening exactly once.
+priv fn cut_filter_work(mut obs: CutRegions, m: OpenMotion, u: [f64], t: f64) fails { Error } {
+    let g = m.plan.grid
+    if !m.smooth || u.len() != g.links.len() || !(t > 0.0) { fail .InvalidDrive }
+    if m.curl is .Some(c) {
+        let h = curl_difference(c,u)
+        let y = curl_difference(c,h)
+        let q = t*(4.0/3.0)*m.goal.norm()
+        for k in 0..g.links.len() {
+            let e = g.links[k]
+            let j = obs.edge[k]
+            let power = q*e.length*h[k]*h[k]
+            let speed = if e.axial { m.goal.y } else { m.goal.x }
+            obs.bins[j].damp += power
+            obs.bins[j].signed += q*e.length*y[k]*(u[k]-speed)
+            obs.bins[obs.cell[m.groups.group[e.a]]].split += 0.5*power
+            obs.bins[obs.cell[m.groups.group[e.b]]].split += 0.5*power
+        }
+    } else { fail .InvalidGrid }
+}
+
+// Reconstruct gradients as boundary integrals at grouped centroids.
+// Separate strain work, residual work on every side and the subset of
+// residual work on stationary wall segments. There is no work on a
+// prescribed moving boundary here.
+priv fn cut_shear_work(mut obs: CutRegions, m: OpenMotion, u: [f64], t: f64) fails { Error } {
+    if m.shear is .Some(op) {
+        let p = op.plan
+        let speed = [u[k] for k in m.groups.links]
+        let a = op.means(speed,piece_mean(m.groups.grid,speed)?)?
+        let wall = Vec.filled(p.walls,bw.math.Vec2.zero())
+        let y = shear_traces(p,a,wall)
+        let gx = Vec.filled(a.len(),bw.math.Vec2.zero())
+        let gz = Vec.filled(a.len(),bw.math.Vec2.zero())
+        for s in p.sides {
+            let i = s.i
+            let w = y[s.face].sub(a[i])
+            gx[i] = gx[i].add(s.normal.scale(w.x))
+            gz[i] = gz[i].add(s.normal.scale(w.y))
+        }
+        let dt = t*m.nu
+        for i in 0..a.len() {
+            gx[i] = gx[i].scale(1.0/p.area[i])
+            gz[i] = gz[i].scale(1.0/p.area[i])
+            let s = gx[i].y+gz[i].x
+            let d = 2.0*(gx[i].x*gx[i].x+gz[i].y*gz[i].y)+s*s
+            obs.bins[obs.cell[i]].strain += dt*p.area[i]*d
+        }
+        for s in p.sides {
+            let v = y[s.face].sub(a[s.i])
+            let rx = v.x-gx[s.i].dot(s.arm)
+            let rz = v.y-gz[s.i].dot(s.arm)
+            let r = 2.0*dt*s.width*(rx*rx+rz*rz)
+            let k = obs.cell[s.i]
+            obs.bins[k].penalty += r
+            if s.face >= p.links { obs.bins[k].boundary += r }
+        }
+    } else { fail .InvalidGrid }
+}
+
+priv fn cut_power_sample(mut obs: CutRegions, m: OpenMotion, u: [f64], t: f64) fails { Error } {
+    if m.shear is .None { fail .InvalidGrid }
+    cut_filter_work(mut obs,m,u,t)?
+    cut_shear_work(mut obs,m,u,t)?
+}
+
+priv fn cut_power_sum(obs: CutRegions) -> CutPower {
+    let total = CutPower {}
+    for a in obs.bins {
+        assert a.boundary >= 0.0 && a.boundary <= a.penalty
+        total.damp += a.damp
+        total.signed += a.signed
+        total.split += a.split
+        total.strain += a.strain
+        total.penalty += a.penalty
+        total.boundary += a.boundary
+        total.links += a.links
+        total.groups += a.groups
+    }
+    total
+}
+
+test "cut power resolves both signed and positive work at each stage" {
+    for phase in [0.0f64,0.5] {
+        let s = station_case(16,phase)
+        let goal = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+        let nu = s.fluid.viscosity_pa_s/s.fluid.density_kg_m3
+        let m = open_motion(open_blade(s)?,goal,nu,true,.Counted,.Wall)?
+        let u = open_start(m)?
+        let dt = 0.07*m.plan.grid.h/goal.norm()
+        let obs = cut_regions(s,m)?
+        // Use the three actual stage states. Stage one alone has almost
+        // zero circulation and would miss a sign error in the filter.
+        let q = u.clone()
+        for j in 0..3 {
+            let a = open_stage(m,q,u,dt)?
+            let w = if j == 2 { 2.0/3.0 } else { 1.0/6.0 }
+            cut_power_sample(mut obs,m,q,w*dt)?
+            q = if j == 0 { a.velocity } else { mix_open(u,a.velocity,if j == 1 { 0.25 } else { 2.0/3.0 }) }
+        }
+        let p = cut_power_sum(obs)
+        let control = step_open(m,u,dt)?
+        let b = control.work
+        assert p.groups == m.groups.grid.pieces.len() && p.links == u.len()
+        assert p.boundary > 0.0 && p.boundary < p.penalty && p.strain > 0.0
+        assert b.loss > 1e-15
+        assert (p.damp-b.loss).abs() < 1e-11*b.loss
+        assert (p.split-b.loss).abs() < 1e-11*b.loss
+        assert (p.signed-b.loss).abs() < 1e-10*b.loss
+        assert (p.strain+p.penalty-b.visc).abs() < 1e-11*b.visc
+        for i in 0..q.len() { assert q[i] == control.velocity[i] }
+    }
+}
+
+test "cut power refuses an incompatible operator before counting work" {
+    let s = station_case(16,0.0)
+    let g = open_blade(s)?
+    let goal = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let m = open_motion(g,goal,0.0,true,.Normal,.Wall)?
+    let u = open_start(m)?
+    let obs = cut_regions(s,m)?
+    assert (try cut_power_sample(mut obs,m,u,1.0)) is .Err(.InvalidGrid)
+    let b = open_motion(g,goal,0.0,true,.Counted,.Graph)?
+    assert (try cut_power_sample(mut obs,b,u,1.0)) is .Err(.InvalidGrid)
+    let p = cut_power_sum(obs)
+    assert p.damp == 0.0 && p.strain == 0.0 && p.penalty == 0.0
+}
+// On a full periodic grid choose x speed [1,0,-1,0] or [1,-1] across
+// the rows. The first has centred derivative [0,-1,0,1] in grid units.
+// The second has no centred derivative despite nonzero side residuals.
+// Include a uniform oblique translation to challenge the signed work.
+test "cut power splits the two shear waves by a closed formula" {
+    let n = 16u64
+    let dt = 0.03125f64
+    let nu = 0.0625f64
+    let goal = bw.math.Vec2.new(3.0,4.0)
+    for pitch in [0.25f64,0.5] {
+        let g = open_domain(n,pitch)
+        let m = open_motion(g,goal,nu,false,.Counted,.Wall)?
+        for high in [true,false] {
+            let wave = if high { [1.0f64,-1.0,1.0,-1.0] } else { [1.0f64,0.0,-1.0,0.0] }
+            let u = [if e.axial { goal.y } else { goal.x+wave[(e.a/n)%4] } for e in g.links]
+            let a = cut_regions(station_case(n,0.0),m)?
+            cut_power_sample(mut a,m,u,dt)?
+            let p = cut_power_sum(a)
+            let norm = (n*n).to_f64()*(if high { 2.0 } else { 1.0 })
+            let k = if high { 0.5f64 } else { 0.25f64 }
+            let damp = dt*g.h*norm*(20.0/3.0)*k*k
+            let strain = if high { 0.0f64 } else { dt*nu*norm }
+            let penalty = dt*nu*norm*(if high { 4.0 } else { 1.0 })
+            assert (p.damp-damp).abs()+(p.signed-damp).abs()+(p.split-damp).abs() < 1e-12
+            assert p.boundary == 0.0 && (p.strain-strain).abs()+(p.penalty-penalty).abs() < 1e-12
+        }
+    }
+}
