@@ -93,6 +93,27 @@ The simulation discards the first half of the run. The 16-passage runs average 0
 
 The [vortex](../pkg/flow/reference/stages_tests.blood) and [channel](../pkg/flow/reference/channel_tests.blood) use 8, 16 and 32 subdivisions per side, two triangles per square, full trace upwinding and no fringe. The vortex test also compares the time-averaged pressure to an analytic integral of the translating, decaying pressure field. The channel velocity 6x(1 − x) gives unit mean speed, a pressure-gradient magnitude of 12ρν and wall shear of magnitude 6ρν. Tests also recover a prescribed pressure, integrate uniform pressure-gradient and shear loads, preserve parallel piecewise-linear shear, and check the exact jump loss. These tests verify the numerical operators at known conditions.
 
+### Checks on the graded blade mesh
+
+The [graded-mesh tests](../pkg/flow/reference/graded_tests.blood) keep the blade, its finite base and the two periodic seams. The first test places a stationary Euler vortex in an annulus surrounding the blade. Fluid near the blade and both seams is at rest. For coordinates (x, z) measured from the vortex center in pitches, the velocity is f(s)(−z, x), with s = x² + z². Integrating d(p/ρ)/ds = f²/2 gives the exact pressure. The test measures velocity after 0.002639 s and pressure over the entire interval.
+
+The second test isolates the pressure projection. At unit density, p = sin(k·r) Pa balances the body acceleration k cos(k·r), where k = (2π, −π)/pitch. Integrating the sine analytically over each wall edge gives the exact force for that polygon. The acceleration residual is RMS divided by peak imposed acceleration. Wall pressure errors use an area-mean gauge and length weighting. Force errors are relative to the exact vector magnitude.
+
+| Error | H16 | H32 | H64 |
+| --- | ---: | ---: | ---: |
+| Vortex RMS velocity (m/s) | 0.01969 | 0.01601 | 0.00802 |
+| Vortex RMS kinematic pressure (m²/s²) | 0.03055 | 0.02479 | 0.01982 |
+| Acceleration residual, midpoint load | 0.4792 | 0.4800 | 0.4810 |
+| Wall pressure RMS, midpoint load (Pa) | 0.29017 | 0.29586 | 0.29658 |
+| Force, midpoint load | 56.16% | 55.60% | 57.18% |
+| Acceleration residual, reconstructed load | 2.67e−4 | 1.94e−5 | 1.42e−6 |
+| Wall pressure RMS, reconstructed load (Pa) | 0.02224 | 0.01122 | 0.00560 |
+| Force, reconstructed load | 4.06% | 2.10% | 0.92% |
+
+**A small divergence alone can hide large errors.** The projection acts along each edge normal. The tangential part of a sampled physical pressure gradient can survive the projection. Following [Apel et al.](https://arxiv.org/abs/2002.12127), the second load integrates the acceleration against Raviart–Thomas reconstructions of the test functions. This isolates the error due to sampling the gradient at midpoints.
+
+The reconstructed load is a control in the hydrostatic test only. The cascade uses a uniform drive to maintain through-flow on a periodic domain. That drive has nonzero circulation around the axial period. The hydrostatic gradient has zero circulation. The test provides no guarantee of the nonlinear pressure accuracy in the driven run.
+
 ## Matched 16-passage runs
 
 The following runs use the design-speed inlet and 256 probes per station. The fitted cases use `transport=trace`, `upwind=1` and initial-stage CFL 0.5 except where shown. The Cartesian comparison uses `wall=contour`, `transport=upwind`, `cf=0` and CFL 0.35. The algorithms define their step rates differently.

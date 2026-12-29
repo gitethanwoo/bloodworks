@@ -1,0 +1,135 @@
+namespace bw.flow
+
+// A stationary, compact Euler vortex around the whole blade. Both the
+// wall and outer seams are in quiescent fluid. With r measured from the
+// center in pitches and s = r², q = f(s)(-z,x) gives dp/ds = rho f²/2.
+priv fn annular_vortex(g: FittedMesh, p: bw.math.Vec2) -> (bw.math.Vec2,f64) {
+    let r = p.sub(bw.math.Vec2.new(g.center,g.start+0.875*g.pitch)).scale(1.0/g.pitch)
+    let inner: f64 = 0.27*0.27
+    let width = 0.47*0.47-inner
+    let t = ((r.norm_sq()-inner)/width).min(1.0).max(0.0)
+    let x = t*(1.0-t)
+    let u = bw.math.Vec2.new(-r.y,r.x).scale(40.0*x*x)
+    // Integrate 800 * width * t^4 (1-t)^4.
+    let a = 1.0/5.0+t*(-4.0/6.0+t*(6.0/7.0+t*(-4.0/8.0+t/9.0)))
+    (u,800.0*width*t*t*t*t*t*a)
+}
+
+priv fn annular_vortex_error(h: u64) -> (f64,f64) fails { Error } {
+    let g = fitted_mesh(fitted_case(h))?
+    let op = fitted_transport(g,bw.math.Vec2.zero(),0.0,1.0,false,true)?
+    let exact = [annular_vortex(g,e.mid).0 for e in g.edges]
+    for i in g.wall { assert exact[i].norm_sq() == 0.0 }
+    let state = fitted_start(g,op,exact.clone())
+    let sum = fitted_sum(g)
+    let end = 0.02*g.pitch
+    let time: f64 = 0.0
+    while time < end {
+        time += fitted_advance(g,op,mut state,end-time,0.5,true,mut sum)?
+    }
+    let area: f64 = 0.0
+    let gauge: f64 = 0.0
+    let pressure: f64 = 0.0
+    for i in 0..g.cells.len() {
+        let c = g.cells[i]
+        let x = c.p.add(c.q).add(c.opposite).scale(1.0/3.0)
+        let diff = sum.phi[i]/end-annular_vortex(g,x).1
+        gauge += c.area*diff
+        pressure += c.area*diff*diff
+        area += c.area
+    }
+    let error: f64 = 0.0
+    for i in 0..g.edges.len() {
+        error += g.edges[i].area*state.q[i].sub(exact[i]).norm_sq()
+    }
+    ((error/area).sqrt(),(pressure/area-gauge*gauge/(area*area)).sqrt())
+}
+
+test "fitted blade mesh resolves a stationary vortex and its radial pressure field" {
+    let (a,d) = annular_vortex_error(16)?
+    let (b,e) = annular_vortex_error(32)?
+    let (c,f) = annular_vortex_error(64)?
+    assert c < 0.009 && 1.9*c < b && 1.2*b < a
+    assert f < 0.020 && 1.2*f < e && 1.2*e < d
+}
+
+// Test the body force with RT0 velocity reconstructions. Opposite
+// vertex r gives local basis (x-r)/(2 area) for a unit edge flux.
+// The three midpoint quadrature weights are area/3 each.
+priv fn hydrostatic_rt(g: FittedMesh, f: [bw.math.Vec2]) -> Vec<bw.math.Vec2> {
+    let load = Vec.filled(g.edges.len(),bw.math.Vec2.zero())
+    for c in g.cells {
+        let a = c.p.add(c.q).scale(0.5)
+        let b = c.q.add(c.opposite).scale(0.5)
+        let d = c.opposite.add(c.p).scale(0.5)
+        for i in [c.a,c.b,c.c] {
+            let r = if i == c.a { c.opposite } else if i == c.b { c.p } else { c.q }
+            let n = if i == c.a { c.na } else if i == c.b { c.nb } else { c.nc }
+            let v = a.sub(r).dot(f[c.a])+b.sub(r).dot(f[c.b])+d.sub(r).dot(f[c.c])
+            load[i] = load[i].add(n.scale(v/(6.0*g.edges[i].area)))
+        }
+    }
+    load
+}
+
+// At unit density a body acceleration grad sin(k.r) balances the pressure
+// gradient exactly. Supply that analytic acceleration at edge midpoints,
+// independent of the pressure matrix, and recover both pressure and load.
+priv fn fitted_hydrostatic(h: u64, rt: bool = true) -> (f64,f64,f64) fails { Error } {
+    let s = fitted_case(h)
+    let g = fitted_mesh(s)?
+    let origin = bw.math.Vec2.new(g.center,g.start+0.875*g.pitch)
+    let k = bw.math.Vec2.new(2.0,-1.0).scale(std.f64.PI/g.pitch)
+    let q = [k.scale(k.dot(e.mid.sub(origin)).cos()) for e in g.edges]
+    if rt { q = hydrostatic_rt(g,q) }
+    let sum = fitted_sum(g)
+    fitted_project(g,fitted_factor(g)?,mut q,mut sum.phi)
+    let area: f64 = 0.0
+    let gauge: f64 = 0.0
+    for i in 0..g.cells.len() {
+        let t = g.cells[i]
+        let p = t.p.add(t.q).add(t.opposite).scale(1.0/3.0)
+        gauge += t.area*(sum.phi[i]-k.dot(p.sub(origin)).sin())
+        area += t.area
+    }
+    let acceleration: f64 = 0.0
+    for i in 0..q.len() { acceleration += g.edges[i].area*q[i].norm_sq() }
+    let pa = FittedGauge { upstream: g.start, mean: gauge/area, drive: 0.0, scale: 1.0 }
+    let wall = fitted_surface(g,sum,pa,1.0)?
+    let m = fitted_mean(s,g,sum,wall,1.0,row_chord(s.section)?)?
+    let load = bw.math.Vec2.new(m.pitch_n_m,m.axial_n_m)
+    let exact = bw.math.Vec2.zero()
+    let perimeter: f64 = 0.0
+    let pressure: f64 = 0.0
+    for i in 0..g.wall.len() {
+        let e = g.edges[g.wall[i]]
+        let n = e.normal
+        let p = k.dot(e.mid.sub(origin)).sin()
+        let diff = wall[i].pressure_pa-p
+        pressure += n.norm()*diff*diff
+        perimeter += n.norm()
+        // Integrate sine on a straight edge analytically, including the base.
+        let a = 0.5*(k.y*n.x-k.x*n.y)
+        let factor = if a == 0.0 { 1.0 } else { a.sin()/a }
+        exact = exact.sub(n.scale(factor*p))
+    }
+    ((acceleration/area).sqrt()/k.norm(),(pressure/perimeter).sqrt(),load.sub(exact).norm()/exact.norm())
+}
+
+test "fitted blade mesh resolves hydrostatic pressure and integrated wall force" {
+    let (a,d,g) = fitted_hydrostatic(16)?
+    let (b,e,h) = fitted_hydrostatic(32)?
+    let (c,f,i) = fitted_hydrostatic(64)?
+    assert c < 2e-6 && 10.0*c < b && 10.0*b < a
+    assert f < 0.006 && 1.9*f < e && 1.9*e < d
+    assert i < 0.01 && 1.9*i < h && 1.9*h < g
+    // A discrete pressure difference acts in the normal direction
+    // alone. A sampled gradient with a tangential component can leave
+    // a spurious acceleration after projection. Keep that comparison.
+    let (u0,p0,f0) = fitted_hydrostatic(16,false)?
+    let (u1,p1,f1) = fitted_hydrostatic(32,false)?
+    let (u2,p2,f2) = fitted_hydrostatic(64,false)?
+    assert a < u0 && b < u1 && c < u2
+    assert d < p0 && e < p1 && f < p2
+    assert g < f0 && h < f1 && i < f2
+}
