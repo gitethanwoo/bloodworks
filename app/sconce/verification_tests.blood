@@ -1,0 +1,114 @@
+/// The original plate outline is smaller than the current default. Check the added range
+/// independently of the reference dimensions before offering it as an edit.
+namespace sconce
+
+test "sconce verification keeps sound five-hole plates from the original size to the enlarged range" {
+    provide { std.tasks.PoolTasks } {
+        for width in [121.0f64, 122.0, 123.0, 124.0, 125.0] {
+            let bracket = bracket(Params { plate_width: width })?
+            for step in 100..131 {
+                if step > 109 && step != 130 { continue }
+                let p = sconce.show.params_of(bw.show.Request { edits: ["plate_width=$width", "plate_grown=${step.to_f64() / 100.0}"] })?
+                let plate = plate(p)?
+                let h = plate.inspect()
+                assert h.sound && h.bodies == 1 && h.voids == 0 && h.holes == .Some(5)
+                assert (h.hi.x - h.lo.x - width * p.plate_grown).abs() < 1e-9
+                assert (h.hi.z - h.lo.z - width * p.plate_grown).abs() < 1e-9
+                assert gap(plate, bracket)? >= 0.8
+                let report = Report {}
+                report.check_requested_plate(p, plate)
+                assert report.all_passed() && report.findings.len() == 2
+                let .Some(t) = plate.walls(THIN_LIMIT)?.thinnest else {
+                    std.test.fail_msg("missing plate thickness")
+                    return
+                }
+                // At 121 mm even the default factor leaves too little wall around the pocket.
+                if (t.thickness >= 4.07 - FACET_SLACK) != (width >= 122.0) { std.test.fail_msg("$width × ${p.plate_grown} gives ${t.thickness} mm") }
+                let b = bw.step.trace(oriented(plate, true)?)?
+                if step == 100 || step == 109 {
+                    let back = bw.step.read(b.step("plate"))?
+                    assert back.parts.len() == 1 && back.parts[0].solid.inspect().sound
+                }
+            }
+        }
+    }
+}
+
+fn verification_job(args: Vec<str>) -> Job fails { bw.solid.Error } {
+    let .Some(job) = read_job(args) else { fail bw.solid.Error.BadInput { message: "expected a valid verification command" } }
+    job
+}
+
+test "sconce verification lists the viewer dimensions and rejects the same unsupported edits before writing" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture, std.sys.MemFs } {
+        let job = verification_job(["--set", "plate_grown=1", "--params", "--set", "lamp_radius=18"])?
+        assert run(job)? == 0
+        let sizes = sconce.show.sizes_of(Params { plate_grown: 1.0, lamp_radius: 18.0 })
+        let wanted = bw.show.Parameters { design: "sconce.show", sizes }
+        assert std.sys.Stdio.Capture.stdout_text()? == "${std.json.encode(wanted)}\n"
+        for bad in ["lamp_length=73", "plate_width=124.5", "plate_grown=0.99", "plate_grown=1.005", "plate_grown=1.51", "plate_wall=2", "glass_wall=nan", "glass_wall=3.15", "glass_lip=inf", "unknown", "glass_wall=3=2"] {
+            let trial = verification_job(["out", "--set", bad.clone()])?
+            let refused: Option<u8> = try run(trial)
+            assert refused.is_none()
+            assert (try sconce.show.params_of(bw.show.Request { edits: [bad.clone()] })).is_err()
+        }
+        let repeated = verification_job(["out", "--set", "glass_wall=3", "--set", "glass_wall=3.1"])?
+        let rejected: Option<u8> = try run(repeated)
+        assert rejected.is_none() && !std.sys.Fs.exists("out")?
+        assert read_job(["out", "--params"]).is_none() && read_job(["--params", "--photos", "dir"]).is_none()
+        assert read_job(["out", "--set"]).is_none() && read_job(["out", "--step"]).is_none()
+    }
+}
+
+test "sconce verification exports the same 23 visible solids after all six edits" {
+    let edits: Vec<str> = ["plate_width=125", "plate_grown=1.05", "lamp_radius=18", "lamp_length=78", "glass_wall=3.2", "glass_lip=4.8"]
+    let words: Vec<str> = ["out", "--drawings", "lines", "--photos", "photos", "--pictures", "8"]
+    for word in edits {
+        words.push("--set")
+        words.push(word.clone())
+    }
+    let job = verification_job(words)?
+    assert job.wish.file == "out" && job.photos == .Some("photos") && job.drawings == "lines" && job.pictures == .Some(8)
+    let p = sconce.show.params_of(job.wish)?
+    let text = inputs(p, p.snapshot())
+    for word in edits { assert text.contains("--set $word") }
+    assert text.contains("131.250 mm") && text.contains("Fixed baseline")
+    let checked = p.build_local()?
+    let viewer = sconce.show.params_of(bw.show.Request { edits })?.build()?
+    let shown: u64 = 0
+    for part in PARTS {
+        if part.is_in_wall() {
+            assert part == .Flex || part == .BoxScrewA || part == .BoxScrewB
+            continue
+        }
+        let (a, b) = (oriented(checked.solid(part), true)?, viewer.solid(part))
+        assert a.face == b.face && a.verts.len() == b.verts.len() && a.tris.len() == b.tris.len()
+        for i in 0..a.verts.len() { assert a.verts[i].sub(b.verts[i]).length() == 0.0 }
+        for i in 0..a.tris.len() {
+            let (x, y) = (a.tris[i], b.tris[i])
+            assert x.a == y.a && x.b == y.b && x.c == y.c
+        }
+        shown += 1
+    }
+    assert shown == 23 && PARTS.len() == 26
+}
+
+test "sconce verification preserves hard baseline failures and catches wrong material removal on an edited plate" {
+    provide { std.tasks.PoolTasks } {
+        let p = Params { plate_grown: 1.0 }
+        let s = p.build_local()?
+        let fixed = Report {}
+        fixed.check_solids(s, true)
+        assert fixed.exit_code() == 1 && fixed.failures() == 3
+        assert fixed.caught("fixed baseline / plate: box") && fixed.caught("fixed baseline / plate: volume") && fixed.caught("fixed baseline / all assembled")
+        let job = verification_job(["out"])?
+        let standard = sconce.show.params_of(job.wish)?
+        assert standard.plate_grown == 1.3 && standard.plate_width == 123.0
+        let wrong = Report {}
+        wrong.check_requested_plate(p, plate(standard)?)
+        assert wrong.failures() == 2
+        let spoiled = Report {}
+        spoiled.check_requested_plate(p, plate(Params { plate_wall: 4.0, ..p.clone() })?)
+        assert spoiled.failures() == 1 && spoiled.caught("requested plate / volume")
+    }
+}
