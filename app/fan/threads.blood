@@ -1,0 +1,142 @@
+/// Positive shank overlap with each designated receiver, in the solved assembly.
+/// The solids represent screw threads by smooth cylinders. They give no retention rating.
+namespace fan
+
+struct Joint {
+    name: str
+    metric: bw.parts.Metric
+    plate: str
+    hole: str
+    receiver: str
+    thread: str = "insert bore"
+    pocket: Option<(str, str)> = .None
+}
+
+fn fan_joints() -> Vec<Joint> {
+    let out: Vec<Joint> = []
+    for k in 1..4 {
+        out.push(Joint { name: "hub screw $k", metric: .M2, plate: "rotor", hole: "hub hole $k wall", receiver: "motor bell", thread: "bell thread $k" })
+        out.push(Joint { name: "motor screw $k", metric: .M3, plate: "stator", hole: "motor hole $k wall", receiver: "motor foot", thread: "motor foot thread $k" })
+        out.push(Joint { name: "ring screw $k", metric: .M2, plate: "stator", hole: "ring hole $k wall", receiver: "ring insert $k", pocket: .Some(("drum", "post hole $k")) })
+        out.push(Joint { name: "lid screw $k", metric: .M3, plate: "lid", hole: "lid screw hole $k wall", receiver: "lid insert $k", pocket: .Some(("stand", "lid hole $k")) })
+    }
+    for k in 1..3 {
+        out.push(Joint { name: "stud $k", metric: .M3, plate: "stand", hole: "ear hole $k wall", receiver: "stud insert $k", pocket: .Some(("drum", "stud hole $k")) })
+    }
+    out
+}
+
+@derive(Copy)
+struct ThreadAxis { from: bw.solid.V3, into: bw.solid.V3 }
+
+@derive(Copy)
+struct Span { low: f64, high: f64 }
+
+/// A stale surface with no triangles is not a receiver.
+fn thread_face(s: bw.solid.Solid, name: str) -> u64 fails { bw.solid.Error } {
+    let found = [i for i in 0..s.faces.len() if s.faces[i].name == name && s.face.contains(i)]
+    if found.len() != 1 { fail bw.solid.Error.BadInput { message: "expected one $name, found ${found.len()}" } }
+    found[0]
+}
+
+/// Project only the trimmed face. The full part can extend far beyond a thread or its seat.
+fn ThreadAxis.span(a: ThreadAxis, s: bw.solid.Solid, face: u64) -> Span {
+    let (low, high) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for i in 0..s.tris.len() {
+        if s.face[i] != face { continue }
+        let t = s.tris[i]
+        for k in [t.a, t.b, t.c] {
+            let x = s.verts[k].sub(a.from).dot(a.into)
+            low = low.min(x)
+            high = high.max(x)
+        }
+    }
+    Span { low, high }
+}
+
+/// The tip points into the receiver, even on a radial stud whose shank was drawn the other way.
+fn ThreadAxis.of(s: bw.solid.Solid, label: str) -> ThreadAxis fails { bw.solid.Error } {
+    let tip = thread_face(s, "$label tip")?
+    let shank = thread_face(s, "$label shank")?
+    let .Plane { normal, .. } = s.faces[tip].kind else { fail bw.solid.Error.BadInput { message: "no flat tip" } }
+    let .Cylinder { origin, .. } = s.faces[shank].kind else { fail bw.solid.Error.BadInput { message: "no round shank" } }
+    let a = ThreadAxis { from: origin, into: normal.unit() }
+    if (a.span(s, tip).low - a.span(s, shank).high).abs() > 1e-6 {
+        fail bw.solid.Error.BadInput { message: "tip does not end the shank" }
+    }
+    a
+}
+
+fn ThreadAxis.round(a: ThreadAxis, s: bw.solid.Solid, name: str) -> (Span, f64) fails { bw.solid.Error } {
+    let i = thread_face(s, name)?
+    let .Cylinder { origin, axis, radius } = s.faces[i].kind else { fail bw.solid.Error.BadInput { message: "$name is not round" } }
+    if axis.cross(a.into).length() > 1e-6 || origin.sub(a.from).cross(a.into).length() > 1e-6 {
+        fail bw.solid.Error.BadInput { message: "$name is off the shank axis" }
+    }
+    (a.span(s, i), radius)
+}
+
+struct Engagement { grip: f64, overlap: f64, length: f64, projection: f64, relief: f64 }
+
+fn Joint.measure(j: Joint, f: Fan, solids: Vec<bw.solid.Solid>) -> Engagement fails { bw.solid.Error } {
+    let index = f.find(j.name)?
+    let label = if f.pieces[index].kind == .Stud { "stud" } else { "screw" }
+    let a = ThreadAxis.of(solids[index], label)?
+    let (shank, radius) = a.round(solids[index], "$label shank")?
+    let (wall, hole) = a.round(solids[f.find(j.plate)?], j.hole)?
+    let (bore, inside) = a.round(solids[f.find(j.receiver)?], j.thread)?
+    if (2.0 * radius - j.metric.sizes().diameter).abs() > 1e-6 || hole <= radius || inside < radius - 1e-6 || (j.pocket.is_some() && (inside - radius).abs() > 1e-6) {
+        fail bw.solid.Error.BadInput { message: "mismatched shank, clearance or receiver diameter" }
+    }
+    // The modeled motor split is not a screw pocket. Inserts do have space below the bore.
+    let limit = bore.high
+    if j.pocket is .Some((part, name)) {
+        let host = f.find(part)?
+        let (pocket, _) = a.round(solids[host], "$name wall")?
+        let floor = thread_face(solids[host], "$name floor")?
+        let depth = a.span(solids[host], floor)
+        if !(solids[host].faces[floor].kind is .Plane { .. }) || depth.high - depth.low > 1e-6 || (depth.low - pocket.high).abs() > 1e-6 {
+            fail bw.solid.Error.BadInput { message: "expected a flat floor at the end of $name" }
+        }
+        if nearest(depth.low - bore.high, 1e-9) < 0.0 {
+            fail bw.solid.Error.BadInput { message: "$name floor intersects the insert" }
+        }
+        limit = depth.low
+    }
+    // Same precision as the solved translations. A tip at the entrance has zero engagement.
+    Engagement {
+        grip: nearest(wall.high.min(bore.low).min(shank.high) - wall.low.max(shank.low), 1e-9)
+        overlap: nearest(shank.high.min(bore.high) - shank.low.max(bore.low), 1e-9)
+        length: bore.high - bore.low
+        projection: nearest(shank.high - bore.high, 1e-9)
+        relief: nearest(limit - bore.high, 1e-9)
+    }
+}
+
+/// A small positive overlap or an overrun must not print as contact.
+fn thread_mm(value: f64, limit: f64 = 0.0) -> str {
+    let shown = nearest(value, 0.001)
+    if (value - shown).abs() < 0.5e-9 || (shown != 0.0 && shown != nearest(limit, 0.001)) { return bw.report.fixed(value, 3) }
+    let text = ""
+    text.push_f64_trimmed(value, 9)
+    text
+}
+
+fn check_threads(mut r: bw.report.Report, f: Fan, solids: Vec<bw.solid.Solid>) {
+    for j in fan_joints() {
+        let title = "${j.name} in ${j.receiver}, geometric thread engagement"
+        let m = j.measure(f, solids) catch {
+            bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => {
+                r.asked("fits", title, false, message, "matching placed features")
+                continue
+            }
+            bw.solid.Error.Empty => { r.asked("fits", title, false, "empty", "matching placed features"); continue }
+        }
+        let reading = "${thread_mm(m.overlap)} of ${thread_mm(m.length)} mm"
+        r.asked("fits", title, m.overlap > 0.0, reading, "positive (negative is short)")
+        r.asked("fits", "${j.name}, shank through ${j.plate} before receiver", m.grip > 0.0, "${thread_mm(m.grip)} mm", "positive")
+        let stop = if j.pocket.is_some() { "pocket floor" } else { "motor face" }
+        r.asked("fits", "${j.name}, tip projection beyond ${j.receiver}", m.projection <= m.relief, "${thread_mm(m.projection, m.relief)} mm", "at most ${thread_mm(m.relief, m.projection)} mm to $stop")
+    }
+    r.notes.push("Thread engagement uses smooth shanks and bores. Negative projection leaves the tip inside the receiver or short of it. Confirm usable thread depth, required engagement and retention with the motor and hardware suppliers before building.")
+}
