@@ -11,6 +11,7 @@ struct BatchCoverage {
     passed: bool = false
     @std.Json(omit_empty) problem: str = ""
     totals: BatchTotals
+    @std.Json(omit_empty) expected_reader: Option<ExpectedReader> = .None
     @std.Json(omit_empty) fits: Option<FitTotals> = .None
     files: Vec<FileCoverage> = []
 }
@@ -37,6 +38,7 @@ struct FileCoverage {
     @std.Json(omit_empty) same_export_as: str = ""
     @std.Json(omit_empty) kernel: str = ""
     @std.Json(omit_empty) version: str = ""
+    @std.Json(omit_empty) reader_match: str = ""
     @std.Json(omit_empty) imported: Option<bool> = .None
     @std.Json(omit_empty) reference_component_count: Option<u64> = .None
     @std.Json(omit_empty) reference_body_count: Option<u64> = .None
@@ -61,6 +63,32 @@ priv fn increment(mut counts: Map<str, u64>, key: str) {
 priv fn kernel_label(s: str) -> str {
     if s.contains("/") || s.contains("\\") { return "withheld" }
     s.clone()
+}
+
+/// Reader labels are claims in the supplied records. Check them separately
+/// from the measured geometry, before withholding path-like labels.
+@derive(std.Json)
+struct ExpectedReader {
+    kernel: str
+    @std.Json(omit_empty) version: str = ""
+    matched: u64 = 0
+    mismatched: u64 = 0
+    unchecked: u64 = 0
+}
+
+priv fn ExpectedReader.check(mut expected: ExpectedReader, inputs: Option<StepOracleReport>) -> str {
+    if expected.kernel.is_empty() { return "" }
+    if inputs is .Some(replay) && replay.measurements is .Some(m) {
+        let kernel = expected.kernel == m.kernel
+        let version = expected.version.is_empty() || expected.version == m.version
+        if kernel && version { expected.matched += 1; return "MATCHED" }
+        expected.mismatched += 1
+        if kernel { return "VERSION_MISMATCH" }
+        if version { return "KERNEL_MISMATCH" }
+        return "KERNEL_AND_VERSION_MISMATCH"
+    }
+    expected.unchecked += 1
+    "UNCHECKED"
 }
 
 priv fn FileCoverage.observe(mut row: FileCoverage, m: StepMeasurements) {
@@ -146,7 +174,7 @@ fn BatchCoverage.exit(r: BatchCoverage) -> u8 {
     if r.totals.passed == r.totals.requested && r.totals.requested > 0 { 0 } else { NOT_ALL_CHECKED }
 }
 
-fn coverage(request: StepRequest, root: str, suffix: str, digest: str, with_fits: bool) -> BatchCoverage needs { std.sys.Fs, std.tasks.Tasks } {
+fn coverage(request: StepRequest, root: str, suffix: str, digest: str, with_fits: bool, move expected: ExpectedReader) -> BatchCoverage needs { std.sys.Fs, std.tasks.Tasks } {
     let report = BatchCoverage { request_sha256: digest.clone(), suffix: suffix.clone(), totals: BatchTotals { requested: request.files.len() } }
     let totals = FitTotals {}
     let seen: Map<str, str> = Map.new()
@@ -158,6 +186,7 @@ fn coverage(request: StepRequest, root: str, suffix: str, digest: str, with_fits
         if seen.lookup(item.step_sha256) is .Some(other) { row.same_export_as = other.clone() }
         else { seen.insert(item.step_sha256.clone(), item.id.clone()) }
         let inputs = row.inputs(item, mut source)
+        row.reader_match = expected.check(inputs)
         let comparison: Option<FitReport> = .None
         if with_fits {
             let (summary, result) = batch_fits(mut source, item, inputs, row.interference_pairs ?? 0)
@@ -177,10 +206,16 @@ fn coverage(request: StepRequest, root: str, suffix: str, digest: str, with_fits
         report.files.push(row)
     }
     report.totals.distinct_exports = seen.len()
+    if !expected.kernel.is_empty() {
+        if expected.mismatched > 0 { report.problem = "unexpected_kernel_or_version" }
+        expected.kernel = kernel_label(expected.kernel)
+        expected.version = kernel_label(expected.version)
+        report.expected_reader = .Some(expected)
+    }
     if readers.len() > 1 { report.problem = "mixed_kernels_or_versions" }
     if with_fits {
         totals.depth_results(report.files)
-        if readers.len() > 1 { totals.depth_verified = false }
+        if !report.problem.is_empty() { totals.depth_verified = false }
         report.fits = .Some(totals)
     }
     let exit = report.exit()
