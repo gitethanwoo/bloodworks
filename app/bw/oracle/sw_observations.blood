@@ -1,0 +1,132 @@
+/// Convert a separately collected SOLIDWORKS API record without querying a CAD program.
+/// Only the fingerprint comes from the STEP bytes. All observations come from the collector.
+namespace bw
+
+@derive(std.Json)
+struct SwObservations {
+    schema: str
+    units: str
+    kernel: str
+    version: str
+    step_sha256: str
+    imported: bool
+    errors: Option<Vec<str>> = .None
+    warnings: Option<Vec<str>> = .None
+    faulty_faces: Option<u64> = .None
+    component_count: Option<u64> = .None
+    body_count: Option<u64> = .None
+    components: Option<Vec<SwOccurrence>> = .None
+    interference: Option<SwInterference> = .None
+}
+
+@derive(std.Json)
+struct SwOccurrence {
+    name: str
+    bodies: Option<u64> = .None
+    volume_m3: Option<f64> = .None
+    root_extrema_m: Option<Map<str, Vec<f64>>> = .None
+    step_to_root: Option<Vec<f64>> = .None
+}
+
+@derive(std.Json)
+struct SwInterference { complete: bool, pairs: Vec<SwOverlap> }
+
+@derive(std.Json)
+struct SwOverlap { first: str, second: str, volume_m3: f64 }
+
+fn bad_observation(message: str) -> CommandError {
+    bad_file(message.clone(), "check the original API observations against docs/solidworks-observations.md")
+}
+
+/// In particular, a converted mm field beside its SI counterpart must never be ignored.
+priv fn sw_fields(node: std.json.Cursor, kind: str) fails { std.json.Bad, CommandError } {
+    let fields: Vec<str> = match kind {
+        "components" => ["name", "bodies", "volume_m3", "root_extrema_m", "step_to_root"]
+        "root_extrema_m" => sw_directions()
+        "interference" => ["complete", "pairs"]
+        "pairs" => ["first", "second", "volume_m3"]
+        _ => ["schema", "units", "kernel", "version", "step_sha256", "imported", "errors", "warnings", "faulty_faces", "component_count", "body_count", "components", "interference"]
+    }
+    let seen: Set<str> = Set.new()
+    let cursor = node
+    while cursor.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if !fields.contains(key) || !seen.insert(key.clone()) { fail bad_observation("unknown or duplicate field in $kind") }
+        if field.value.kind()? is .Null { continue }
+        if key == "interference" || key == "root_extrema_m" { sw_fields(field.value, key)? }
+        if key == "components" || key == "pairs" {
+            let rows = field.value
+            while rows.next_elem()? is .Some(one) { sw_fields(one, key)? }
+        }
+    }
+}
+
+fn sw_record(step: [u8], raw: [u8]) -> StepMeasurements fails { CommandError } {
+    let input = try {
+        let data = std.json.decode_bytes<SwObservations>(raw)?
+        sw_fields(std.json.Cursor.new(raw), "observations")?
+        data
+    } catch {
+        std.json.Bad { .. } => fail bad_observation("invalid observation JSON")
+        e => fail e
+    }
+    if input.schema != "bw.solidworks.si.v1" || input.units != "SI" {
+        fail bad_observation("expected bw.solidworks.si.v1 in SI units")
+    }
+    if (input.kernel != "SOLIDWORKS" && input.kernel != "synthetic") || !evidence_text(input.version) {
+        fail bad_observation("give the explicit SOLIDWORKS or synthetic label and version")
+    }
+    if input.step_sha256.len() != 64 || !std.enc.is_lower_hex(input.step_sha256) {
+        fail bad_observation("expected the lowercase SHA-256 of the original STEP bytes")
+    }
+    let text = std.bytes.trim_ascii(step)
+    if !std.bytes.starts_with(text, "ISO-10303-21;") || !std.bytes.ends_with(text, "END-ISO-10303-21;") {
+        fail bad_observation("missing STEP header or trailer")
+    }
+    if input.step_sha256 != oracle_digest(step) {
+        fail CommandError { exit: FOUND_FAULTS, message: "the observations belong to different STEP bytes", next: "select the exact file supplied to the reader" }
+    }
+    let result = StepMeasurements {
+        schema: MEASUREMENT_SCHEMA, kernel: input.kernel.clone(), version: input.version.clone()
+        step_sha256: input.step_sha256.clone(), imported: input.imported
+        errors: input.errors.clone(), warnings: input.warnings.clone(), faulty_faces: input.faulty_faces
+        component_count: input.component_count, body_count: input.body_count
+    }
+    let names: Set<str> = Set.new()
+    if input.components is .Some(items) {
+        let parts: Vec<MeasuredComponent> = []
+        for item in items {
+            if !evidence_text(item.name) || !names.insert(item.name.clone()) { fail bad_observation("missing or duplicate occurrence label") }
+            parts.push(item.measurement()?)
+        }
+        result.components = .Some(parts)
+    }
+    if input.interference is .Some(query) {
+        result.interference = .Some(query.measurement(names, input.components.is_some())?)
+    }
+    result
+}
+
+priv fn sw_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CommandError } {
+    local_file(path) catch { std.sys.IoError { .. } => fail bad_file("cannot read $path", "select an ordinary file without a link") }
+}
+
+fn sw_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 2 || args.any({ a => a.starts_with("--") }) {
+        std.sys.Stdio.eprintln("usage: sw-observations FILE.step OBSERVATIONS.json\nWrites one measurement record to stdout. See docs/solidworks-observations.md.")
+        return if args.len() == 1 && args[0] == "--help" { 0 } else { CALLED_WRONG }
+    }
+    let record = try {
+        let step = sw_read(args[0])?
+        let raw = sw_read(args[1])?
+        sw_record(step, raw)?
+    } catch {
+        CommandError { message, next, exit } => {
+            std.sys.Stdio.eprintln("sw-observations: $message\nnext: $next")
+            return exit
+        }
+    }
+    let encoded = std.json.encode(record)
+    std.sys.Stdio.write_out("$encoded\n") catch { std.sys.IoError { .. } => return BAD_FILE }
+    0
+}
