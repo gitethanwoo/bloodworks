@@ -7,16 +7,17 @@ A 170 mm platter carries a replaceable 166 mm matte white surface on a 12 V dire
 Use a fresh output directory. The command below creates the complete illustrated bundle in one run. The built program embeds its instructions and can run without the source tree.
 
 ```sh
-blood run turntable.main --release -- target/revised
-./target/bw verify target/revised/turntable.step --all
-./target/bw verify target/revised/setting-sleeve.step
+blood run turntable.main --release -- target/reconciled
+./target/bw verify target/reconciled/turntable.step --all
+./target/bw verify target/reconciled/setting-sleeve.step
+./target/bw verify target/reconciled/setting-mandrel.step
 blood test --release -k turntable
 ```
 
 | Export | Use |
 | --- | --- |
 | `fabrication.md` and `setup.txt` | Start with the shop sheet. Follow the mounting, wiring, start-up and first article checks. |
-| `turntable.step`, `parts/`, `setting-sleeve.step` | Named, coloured 42-body assembly, 11 custom part designs in assembly coordinates and a removable motor centring tool. Make two wire guides. |
+| `turntable.step`, `parts/`, `setting-sleeve.step`, `setting-mandrel.step` | Named, coloured 42-body assembly, 11 custom part designs in assembly coordinates and two removable alignment tools. Make two wire guides. |
 | `bom.csv` | Assembly rows, shop filenames and additional supplies. The motor includes its shaft. Wire bundles and terminations show the space to reserve. |
 | `drive.png` and `wiring.png` | Detail of the bearing stack and an oriented underside view with the cover off. |
 | `turntable.png`, `section.png` and `exploded.png` | Exterior, cutaway and component identification. |
@@ -32,12 +33,12 @@ Append `--no-pictures` to omit the five views. A failed design check stops the S
 
 ## Limits of the checks
 
-Bloodworks checks 861 static pairs, eight load-path seats, setting sleeve and spindle insertion, cover removal and 245 moving pairs through 360°. Each bearing is a single CAD solid. Shoulder contact represents the upper rotating inner race. CAD gives 13.30° total drive play at nominal dimensions. Use one direction and wait through take-up. The [motor drawing](https://files.omc-stepperonline.com/17HS08-1004S_Full_Datasheet.pdf) and [controller drawing](https://www.pololu.com/file/0J1713/tic-36v4-usb-multi-interface-high-power-stepper-motor-controller-dimensions.pdf) inform simplified component envelopes.
+Bloodworks checks 861 static pairs, eight load-path seats, insertion of both alignment tools and the spindle, cover removal and 245 moving pairs through 360°. Each bearing is a single CAD solid. Shoulder contact represents the upper rotating inner race. CAD gives 13.30° total drive play at nominal dimensions. Use one direction and wait through take-up. The [motor drawing](https://files.omc-stepperonline.com/17HS08-1004S_Full_Datasheet.pdf) and [controller drawing](https://www.pololu.com/file/0J1713/tic-36v4-usb-multi-interface-high-power-stepper-motor-controller-dimensions.pdf) inform simplified component envelopes.
 
 For an additional three-axis access screen on four metal parts, use the command below. A 6 mm cutter check leaves the specialist operations open. Plan separately for small drilling, countersinking, thread milling, grinding, precision fits and wire-cutting the D socket.
 
 ```sh
-./target/bw verify target/revised/turntable.step --process cnc \
+./target/bw verify target/reconciled/turntable.step --process cnc \
   --make Housing --make Cover --make Platter --make 'Outer spacer' \
   --setup +z --setup -z --setup -y --tolerance 0.002
 ```
@@ -57,3 +58,11 @@ The catalogue had no motor or turntable entry. The bought components use manufac
 ## Revision record
 
 A separate review of the initial export identified the alignment, wire routing and machining issues above. No additional human measurements or hardware were available. The follow-up through two matching illustrated exports took about 16 minutes and 60 tool calls, counting shell runs, result collection and image review. The trial files remained separate. Two new test definitions initially used an unsupported argument label and string addition. Positional arguments and interpolation fixed both. All 14 focused tests passed, including deliberate interference, late insertion of the setting tool, direct wiring through the motor, reduced wire reserve and encroaching bearing shields. The revised export passed 116 checks and the assembly and sleeve passed STEP verification. Shop acceptance remains conditional on the stated tolerances and bench tests.
+
+## R3 bearing inspection
+
+A second review found that R2 had counted 0.10 mm of the outer chamfer as flat bearing face. R3 checks both annular lands at each end of both bearings after STEP readback. Each outer face must cover radii 9.40–10.20 mm and each inner face 6.30–7.10 mm. With the specified fits the minimum calculated outer supports are 0.6250 mm on the housing and 0.5675 mm on the spacer. Check the purchased parts against these selection limits before cutting metal. The assembly STEP remains identical to R2.
+
+The temporary mandrel now has its own STEP drawing and an explicit Ø11.980 ±0.005 mm fit. Select for 0.010–0.025 mm diametral clearance in both measured bores. Verify free insertion and withdrawal before applying retainer. The motor shaft is recessed under the setting sleeve. Withdraw the sleeve, index the shaft by hand and refit at each quarter turn. Measure runout with the sleeve removed.
+
+This correction took about three minutes and 20 tool calls through the illustrated export. No new human measurements were supplied. A reserved word initially prevented the new check from compiling. Renaming the local variable resolved it. All 16 focused tests passed, including rejection of a 10.30 mm outer face requirement, excess bearing chamfer and the 12.030 mm mandrel allowed by the former general tolerance. R3 produced 130 passing findings. R2 remains separate for comparison.
