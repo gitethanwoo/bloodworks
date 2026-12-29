@@ -1,0 +1,109 @@
+namespace turntable
+
+fn check_review(start: u64, end: u64) fails { bw.solid.Error } {
+    for i in start..end {
+        let angle = turntable.show.imported(std.bytes.of_str(saved_deck(15.0 * i.to_f64())))?
+        let t = posed_table(angle)?
+        verify_pose(t, angle)?
+        let parts = review_parts(angle)?
+        for p in t.pieces {
+            let .Some(n) = parts.find_index({ q => q.name == p.name }) else { assert false; return }
+            let q = parts[n]
+            assert q.turn_deg == (if INDEXED.any({ name => name == p.name }) { .Some(angle) } else { .None })
+            assert q.solid.verts.len() == p.solid.verts.len() && q.solid.face == p.solid.face
+            for j in 0..q.solid.verts.len() { assert q.solid.verts[j].sub(p.solid.verts[j]).length() == 0.0 }
+        }
+    }
+}
+
+test "turntable preview import checks seven rotating and 35 fixed parts from 0 to 180 degrees" {
+    check_review(0, 13)?
+}
+
+test "turntable preview import checks seven rotating and 35 fixed parts from 195 to 360 degrees" {
+    check_review(13, 25)?
+}
+
+test "turntable preview import catches a reversed angle a moved stator and a pose substitution" {
+    let t = posed_table(90.0)?
+    assert (try verify_pose(t, 270.0)).is_err()
+    let wrong = t.clone()
+    wrong.pieces[0].solid = wrong.pieces[0].solid.moved(axis(0.001))?
+    assert (try verify_pose(wrong, 90.0)).is_err()
+    let dropped = t.clone()
+    dropped.pieces = [p.clone() for p in t.pieces if p.name != "Motor shaft"]
+    assert (try verify_pose(dropped, 90.0)).is_err()
+    provide { std.sys.MemFs } {
+        let forged = DeckPose { angle: 90.0, declared: true, source: .Some(std.bytes.of_str(saved_deck(0.0))) }
+        let accepted: Option<()> = try forged.begin(t, "mismatch")
+        assert accepted.is_none() && !std.sys.Fs.exists("mismatch")?
+    }
+}
+
+test "turntable preview import indexes the setting sleeve from the reviewed position" {
+    provide { std.tasks.PoolTasks } {
+        let report = bw.report.Report {}
+        posed_table(345.0)?.check_setting(mut report, 345.0)?
+        let text = report.text(["alignment"])
+        for degree in [345.0f64, 75.0, 165.0, 255.0] { assert text.contains("indexing shaft to $degree degrees") }
+        assert !text.contains("indexing shaft to 0.0 degrees")
+    }
+}
+
+fn compare_pose(angle: f64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, std.Malformed, bw.solid.Error } {
+    let raw = std.json.format_pretty(saved_deck(angle))?
+    std.sys.write_text("current.json", raw)?
+    assert turntable_command(["checked", "--from-preview", "current.json", "--no-pictures"]) == 0
+    assert turntable_command(["direct", "--set", "angle=$angle", "--no-pictures"]) == 0
+    assert std.sys.Fs.read_text("checked/preview.json")? == raw
+    assert !std.sys.Fs.exists("direct/preview.json")?
+    for file in [
+        "report.json", "report.txt", "parameters.json", "release.json", "HOLD.md", "turntable.step", "fabrication.md", "setup.txt", "bom.csv"
+        "parts/spindle.step", "parts/platter.step", "parts/skin.step", "parts/housing.step", "parts/cover.step", "setting-mandrel.step", "setting-sleeve.step"
+    ] { assert std.sys.Fs.read("checked/$file")? == std.sys.Fs.read("direct/$file")? }
+    let review = review_parts(angle)?
+    for (name, file) in [("Spindle", "spindle"), ("Platter", "platter"), ("Photo surface", "skin"), ("Housing", "housing"), ("Cover", "cover")] {
+        let shown = bw.show.step_of("Product turntable", review, .Some(name.clone()))?
+        assert std.sys.Fs.read("checked/parts/$file.step")? == std.bytes.of_str(shown)
+    }
+    let engineering = std.json.decode<bw.report.Report>(std.sys.Fs.read_text("checked/report.json")?)?
+    assert engineering.all_passed(CHECKS)
+    let release = std.json.decode<ReleaseHold>(std.sys.Fs.read_text("checked/release.json")?)?
+    assert release.status == "HOLD" && !release.purchase_allowed && !release.machining_allowed
+    assert std.sys.Fs.read_text("checked/HOLD.md")?.contains("No library placements")
+    let original = std.sys.Fs.read("checked/turntable.step")?
+    assert turntable_command(["checked", "--set", "angle=15", "--no-pictures"]) != 0
+    assert turntable_command(["checked", "--no-pictures"]) != 0
+    assert std.sys.Fs.read("checked/turntable.step")? == original
+}
+
+test "turntable preview import uses only the reviewed drawing bodies with the recorded pose" {
+    provide { std.sys.MemFs } {
+        let raw = saved_deck(90.0)
+        let pose = DeckPose { angle: 90.0, declared: true, source: .Some(std.bytes.of_str(raw)) }
+        let parts = review_parts(90.0)?
+        pose.prints("prints", parts)?
+        assert std.sys.Fs.read_text("prints/preview.json")? == raw
+        assert std.sys.Fs.read_text("prints/parameters.json")? == pose.parameters()
+        assert std.sys.Fs.read_text("prints/HOLD.md")?.contains(HOLD)
+        let repeated: Option<()> = try pose.prints("prints", parts)
+        assert repeated.is_none()
+        let wrong = parts.clone()
+        wrong[1].solid = parts[1].solid.moved(axis(0.001))?
+        let moved: Option<()> = try pose.prints("moved", wrong)
+        assert moved.is_none() && !std.sys.Fs.exists("moved")?
+        let substituted: Option<()> = try pose.prints("home", review_parts(0.0)?)
+        assert substituted.is_none() && !std.sys.Fs.exists("home")?
+        parts.push(parts[0].clone())
+        let extra: Option<()> = try pose.prints("added", parts)
+        assert extra.is_none() && !std.sys.Fs.exists("added")?
+    }
+}
+
+test "turntable preview import and direct home pose write identical checked engineering results" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } { compare_pose(0.0)? }
+}
+
+test "turntable preview import and direct quarter turn write identical checked engineering results" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } { compare_pose(90.0)? }
+}
