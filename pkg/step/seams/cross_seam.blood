@@ -1,0 +1,293 @@
+// Straight generators on cylinders meeting other cylinders. A crossing can leave a hole in the wall
+// or describe an entire end of the smaller bore. A spline's control points and start never move.
+namespace bw.step
+
+@derive(Copy)
+struct CrossSeam { first: u64, second: u64, at: u64 = 0 }
+
+fn Sheet.cross_bounds(mut s: Sheet, b: Brep, f: Face, cut: CrossSeam, corners: Vec<bw.solid.V3>, points: Vec<u64>, ends: Vec<u64>, mut edges: Vec<u64>) -> Vec<Vec<Use>> {
+    let full = f.loops[cut.first][0]
+    let rim = f.loops[cut.second]
+    let (i, j) = (b.start(full), b.start(rim[cut.at]))
+    let curve = s.curve(.Line, corners[i], corners[j], points[i])
+    let edge = edges.len()
+    let label = if f.loops.len() == 2 { "mouth seam" } else { "bore seam" }
+    edges.push(s.add("EDGE_CURVE('$label',#${ends[i]},#${ends[j]},#$curve,.T.)"))
+    let ring: Vec<Use> = [full, Use { edge, forward: true }]
+    for t in 0..rim.len() { ring.push(rim[(cut.at + t) % rim.len()]) }
+    ring.push(Use { edge, forward: false })
+    let out = [ring]
+    for k in 0..f.loops.len() {
+        if k != cut.first && k != cut.second { out.push(f.loops[k].clone()) }
+    }
+    out
+}
+
+@derive(Copy)
+struct Bore { origin: bw.solid.V3, axis: bw.solid.V3, radius: f64 }
+
+// Both actual endpoints of a new line must lie on this cylinder. A remote hole has no such
+// endpoint. Its entire control hull is checked separately, including the old spline start.
+fn Bore.generator(c: Bore, p: bw.solid.V3, q: bw.solid.V3) -> bool {
+    if !(q.sub(p).cross(c.axis).length() < SAME && q.sub(p).dot(c.axis).abs() > FIT) { return false }
+    for x in [p, q, p.add(q).scale(0.5)] {
+        if !((x.sub(c.origin).cross(c.axis).length() - c.radius).abs() < SAME) { return false }
+    }
+    true
+}
+
+fn Edge.planar_marker(e: Edge, other: Face) -> bool {
+    let .Plane { normal, offset } = other.surface.kind else { return false }
+    let (centre, axis, size) = match e.curve {
+        .Circle { centre, axis, radius } => (centre, axis, radius)
+        .Ellipse { centre, axis, long, .. } => (centre, axis, long.length())
+        _ => return false
+    }
+    (centre.dot(normal) - offset).abs() + normal.cross(axis).length() * size < SAME
+}
+
+fn Edge.on_section(e: Edge, p: bw.solid.V3) -> bool {
+    match e.curve {
+        .Circle { centre, radius, .. } => (p.sub(centre).length() - radius).abs() < SAME
+        .Ellipse { .. } => e.curve.at(p, e.sweep(p, p).0).sub(p).length() < SAME
+        _ => false
+    }
+}
+
+// A transverse section of this cylinder. Even an oblique ellipse must project onto the same circle.
+@derive(Copy)
+struct Section { centre: bw.solid.V3, normal: bw.solid.V3, span: f64 }
+
+fn Bore.section(c: Bore, b: Brep, e: Edge) -> Option<Section> {
+    let (centre, normal, span) = match e.curve {
+        .Circle { centre, axis, radius } => {
+            if !((radius - c.radius).abs() < SAME && axis.cross(c.axis).length() * radius < SAME) { return .None }
+            (centre, axis, 0.0f64)
+        }
+        .Ellipse { centre, axis, long, short } => {
+            let across = axis.cross(long).unit().scale(short)
+            if !(axis.dot(long).abs() < SAME && axis.dot(c.axis).abs() > SAME && across.dot(c.axis).abs() < SAME) { return .None }
+            if !((short - c.radius).abs() < SAME && (long.cross(c.axis).length() - c.radius).abs() < SAME) { return .None }
+            (centre, axis, long.dot(c.axis).abs() + across.dot(c.axis).abs())
+        }
+        _ => return .None
+    }
+    if !(centre.sub(c.origin).cross(c.axis).length() < SAME) { return .None }
+    for k in [e.from, e.to] {
+        let d = b.corners[k].sub(centre)
+        if !(e.on_section(b.corners[k]) && d.dot(normal).abs() < SAME && (d.cross(c.axis).length() - c.radius).abs() < SAME) { return .None }
+    }
+    .Some(Section { centre, normal, span })
+}
+
+// Walk one net turn in the opposite sense to the full circle. A slotted end can double back,
+// so also check every arc against the proposed line to its nearest corner.
+fn Bore.rim(c: Bore, b: Brep, rim: Vec<Use>, base: BandEnd, up: bw.solid.V3, flipped: bool) -> Option<(u64, f64)> {
+    let (at, near, floor, turn) = (0u64, std.f64.INFINITY, std.f64.INFINITY, 0.0f64)
+    let seen: Set<u64> = Set.new()
+    for k in 0..rim.len() {
+        let u = rim[k]
+        let e = b.edges[u.edge]
+        let corner = b.start(u)
+        let next = b.start(rim[(k + 1) % rim.len()])
+        if !seen.insert(corner) || corner == base.corner || next != (if u.forward { e.to } else { e.from }) { return .None }
+        let .Some(part) = c.section(b, e) else { return .None }
+        floor = floor.min(part.centre.sub(base.centre).dot(up) - part.span)
+        let h = b.corners[corner].sub(base.centre).dot(up)
+        if h < near { near = h; at = k }
+        let sweep = e.sweep(b.corners[e.from], b.corners[e.to]).1
+        turn += if (u.forward == (part.normal.dot(up) > 0.0)) == flipped { sweep } else { -sweep }
+    }
+    if !(floor > FIT && (turn - std.f64.TAU).abs() * c.radius < SAME) { return .None }
+    if rim.len() > 1 {
+        let tip = b.start(rim[at])
+        let (_, _, ray) = about(c.origin, up, b.corners[tip])
+        for u in rim {
+            let e = b.edges[u.edge]
+            let .Some(part) = c.section(b, e) else { return .None }
+            let sweep = e.sweep(b.corners[e.from], b.corners[e.to]).1
+            if !(sweep * c.radius > FIT && (std.f64.TAU - sweep) * c.radius > FIT) { return .None }
+            // A section projects to the circle with its parameter angle preserved. Each incident
+            // arc therefore meets this ray exactly once. Other arcs must lie above it or miss it.
+            if e.from == tip || e.to == tip || part.centre.sub(base.centre).dot(up) - part.span > near + FIT { continue }
+            let axis = if part.normal.dot(up) > 0.0 { up } else { up.scale(-1.0) }
+            let (_, _, start) = about(c.origin, axis, b.corners[e.from])
+            let angle = turned(start, ray, axis, false)
+            if !((angle - sweep) * c.radius > FIT && (std.f64.TAU - angle) * c.radius > FIT) { return .None }
+        }
+    }
+    .Some((at, floor))
+}
+
+// At a smooth double knot the written B-spline recovers the shared Bezier endpoint from the
+// adjacent handles. Use that endpoint for the derivative test as well.
+fn cross_joint(net: Vec<bw.solid.V3>, at: Vec<f64>, j: u64) -> bw.solid.V3 {
+    let t = (at[j] - at[j - 1]) / (at[j + 1] - at[j - 1])
+    net[3 * j - 1].scale(1.0 - t).add(net[3 * j + 1].scale(t))
+}
+
+// Only complete spline intersections with a second, crossing cylinder qualify.
+fn Bore.crossing(c: Bore, b: Brep, e: Edge, other: Face) -> Option<bw.solid.V3> {
+    let .Cylinder { axis, .. } = other.surface.kind else { return .None }
+    let .Spline { net, at } = e.curve else { return .None }
+    if e.from != e.to || at.len() < 2 || net.len() != 3 * (at.len() - 1) + 1 || !(axis.cross(c.axis).length() > SAME) { return .None }
+    for p in [net[0], net[net.len() - 1]] {
+        if !(p.sub(b.corners[e.from]).length() < SAME) { return .None }
+    }
+    for j in 1..at.len() {
+        if !(at[j] > at[j - 1]) { return .None }
+        if j + 1 == at.len() { break }
+        if !(cross_joint(net, at, j).sub(net[3 * j]).length() < SAME) { return .None }
+    }
+    .Some(axis)
+}
+
+// Every control point must lie in the band, on one side of the bore axis, and behind the tangent
+// plane through the proposed generator. The control hull then keeps the whole opening off the cut.
+fn Bore.clear(c: Bore, b: Brep, holes: Vec<(u64, bw.solid.V3)>, base: BandEnd, up: bw.solid.V3, height: f64, start: bw.solid.V3, end: bw.solid.V3) -> bool {
+    if !c.generator(start, end) { return false }
+    let (_, _, way) = about(c.origin, up, start)
+    let limit = start.sub(base.centre).dot(way).min(end.sub(base.centre).dot(way))
+    for (id, axis) in holes {
+        let .Spline { net, .. } = b.edges[id].curve else { return false }
+        let transverse = axis.sub(up.scale(up.dot(axis))).unit()
+        let side = if net[0].sub(base.centre).dot(transverse) > 0.0 { transverse } else { transverse.scale(-1.0) }
+        for p in net {
+            let d = p.sub(base.centre)
+            let h = d.dot(up)
+            if !(h > FIT && h < height - FIT && d.dot(side) > FIT && d.dot(way) < limit - FIT) { return false }
+        }
+    }
+    true
+}
+
+fn Bore.punctured(c: Bore, b: Brep, f: Face, count: Vec<u64>, flat: Vec<bool>, holes: Vec<(u64, bw.solid.V3)>, rims: Vec<u64>, mut corners: Vec<bw.solid.V3>) -> Option<CrossSeam> {
+    if rims.len() != 2 || holes.is_empty() { return .None }
+    let (first, second) = if f.loops[rims[0]].len() == 1 { (rims[0], rims[1]) } else { (rims[1], rims[0]) }
+    if f.loops[first].len() != 1 { return .None }
+    let full = f.loops[first][0]
+    let .Some(base) = b.band_end(full, count, c.origin, c.axis) else { return .None }
+    if !((base.radius - c.radius).abs() < SAME) { return .None }
+    let positive = full.forward == (base.normal.dot(c.axis) > 0.0)
+    let up = if positive != f.flipped { c.axis } else { c.axis.scale(-1.0) }
+    let rim = f.loops[second]
+    let .Some((at, height)) = c.rim(b, rim, base, up, f.flipped) else { return .None }
+    let (i, j) = (base.corner, b.start(rim[at]))
+    let (p, q) = (corners[i], corners[j])
+    if rim.len() > 1 {
+        if !flat[i] { return .None }
+        p = base.facing(q.sub(base.centre))
+    } else {
+        let .Some(end) = b.band_end(rim[0], count, c.origin, c.axis) else { return .None }
+        // Prefer the existing starts. If a crossing blocks them, two free circles can instead
+        // use the common perpendicular of the two cylinder axes, subject to the same proof.
+        if flat[i] { p = base.facing(q.sub(end.centre)) }
+        else if flat[j] { q = end.facing(p.sub(base.centre)) }
+        if flat[i] && flat[j] && !c.clear(b, holes, base, up, height, p, q) {
+            let way = c.axis.cross(holes[0].1).unit()
+            p = base.facing(way)
+            q = end.facing(way)
+        }
+    }
+    if !c.clear(b, holes, base, up, height, p, q) { return .None }
+    corners[i] = p
+    corners[j] = q
+    .Some(CrossSeam { first, second, at })
+}
+
+// A spline end must turn exactly once, monotonically. On each cubic piece the radius vector
+// and derivative are convex combinations of the four controls and three differences. Testing
+// all their pairings proves the sign of the angular derivative throughout, between knots too.
+fn Bore.spline_limit(c: Bore, b: Brep, u: Use, up: bw.solid.V3, flipped: bool) -> Option<f64> {
+    let .Spline { at, net: controls } = b.edges[u.edge].curve else { return .None }
+    let net = controls.clone()
+    for j in 1..at.len() - 1 { net[3 * j] = cross_joint(controls, at, j) }
+    let axis = if u.forward != flipped { up } else { up.scale(-1.0) }
+    let (turn, limit) = (0.0f64, -std.f64.INFINITY)
+    for k in 0..at.len() - 1 {
+        let i = k * 3
+        let (_, _, a) = about(c.origin, axis, net[i])
+        let (_, _, z) = about(c.origin, axis, net[i + 3])
+        for j in i..i + 4 {
+            let r = net[j].sub(c.origin)
+            limit = limit.max(r.dot(up))
+            if !(r.dot(a) > FIT) { return .None }
+            for m in i..i + 3 {
+                let d = net[m + 1].sub(net[m])
+                if !(r.cross(d).dot(axis) > SAME * d.length()) { return .None }
+            }
+        }
+        turn += a.cross(z).dot(axis).atan2(a.dot(z))
+    }
+    if !((turn - std.f64.TAU).abs() * c.radius < SAME) { return .None }
+    .Some(limit)
+}
+
+fn Bore.mouth(c: Bore, b: Brep, f: Face, flat: Vec<bool>, mut corners: Vec<bw.solid.V3>) -> Option<CrossSeam> {
+    if f.loops[0].len() != 1 || f.loops[1].len() != 1 { return .None }
+    let second = if b.edges[f.loops[1][0].edge].curve is .Spline { .. } { 1u64 } else { 0u64 }
+    let first = 1 - second
+    let (a, z) = (f.loops[first][0], f.loops[second][0])
+    let (i, j) = (b.start(a), b.start(z))
+    let (p, q) = (corners[i], corners[j])
+    let up = if q.sub(p).dot(c.axis) > 0.0 { c.axis } else { c.axis.scale(-1.0) }
+    let .Some(near) = c.spline_limit(b, z, up.scale(-1.0), f.flipped) else { return .None }
+    if b.edges[a.edge].curve is .Spline { .. } {
+        let .Some(far) = c.spline_limit(b, a, up, f.flipped) else { return .None }
+        if !(far + near < -FIT) { return .None }
+    } else {
+        if !flat[i] { return .None }
+        let .Some(part) = c.section(b, b.edges[a.edge]) else { return .None }
+        let rise = up.dot(part.normal)
+        if (a.forward == (rise > 0.0)) == f.flipped || !(part.centre.sub(c.origin).dot(up) + part.span + near < -FIT) { return .None }
+        // Only the free marker on the complete planar section moves, to the line through q.
+        p = q.add(up.scale(part.centre.sub(q).dot(part.normal) / rise))
+        if !(b.edges[a.edge].on_section(p) && p.sub(part.centre).dot(part.normal).abs() < SAME) { return .None }
+    }
+    if !c.generator(p, q) { return .None }
+    corners[i] = p
+    .Some(CrossSeam { first, second })
+}
+
+// Only complete, isolated starts can move. Every non-rim boundary must be a closed intersection
+// with another cylinder, and each must survive on the same face.
+fn Brep.cross_seams(b: Brep, mut corners: Vec<bw.solid.V3>) -> Vec<Option<CrossSeam>> {
+    let cuts = Vec.filled<Option<CrossSeam>>(b.faces.len(), .None)
+    let candidates = [k for k in 0..b.faces.len() if b.faces[k].surface.kind is .Cylinder { .. } &&
+        b.faces[k].loops.len() >= 2 && (for ring in b.faces[k].loops {
+            if ring.len() == 1 && b.edges[ring[0].edge].curve is .Spline { .. } { break true }
+        } else { false })]
+    if candidates.is_empty() { return cuts }
+    let beside = b.faces_beside()
+    let count = Vec.filled<u64>(b.corners.len(), 0)
+    for e in b.edges { count[e.from] += 1; count[e.to] += 1 }
+    let flat = Vec.filled<bool>(b.corners.len(), false)
+    for k in candidates {
+        let f = b.faces[k]
+        let .Cylinder { origin, axis, radius } = f.surface.kind else { continue }
+        let c = Bore { origin, axis, radius }
+        let holes: Vec<(u64, bw.solid.V3)> = []
+        let rims: Vec<u64> = []
+        for n in 0..f.loops.len() {
+            let ring = f.loops[n]
+            if ring.is_empty() { break }
+            if ring.len() > 1 { rims.push(n); continue }
+            let id = ring[0].edge
+            let e = b.edges[id]
+            let pair = beside[id]
+            if pair.len() != 2 || pair[0] == pair[1] || e.from != e.to || count[e.from] != 2 { break }
+            let other = b.faces[if pair[0] == k { pair[1] } else { pair[0] }]
+            if e.curve is .Spline { .. } {
+                let .Some(direction) = c.crossing(b, e, other) else { break }
+                holes.push((id, direction))
+            } else {
+                flat[e.from] = e.planar_marker(other)
+                rims.push(n)
+            }
+        }
+        if holes.len() + rims.len() != f.loops.len() || holes.is_empty() { continue }
+        if f.loops.len() == 2 { cuts[k] = c.mouth(b, f, flat, mut corners) }
+        else { cuts[k] = c.punctured(b, f, count, flat, holes, rims, mut corners) }
+    }
+    cuts
+}
