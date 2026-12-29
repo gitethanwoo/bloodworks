@@ -1,0 +1,72 @@
+// Build once per fixed geometry and solve policy. Each projection borrows
+// the plan and owns its scratch, so failed or rejected stages leave no state.
+namespace bw.flow
+
+struct OpenPlan {
+    grid: OpenGrid
+    system: OpenSystem
+    tolerance: f64
+    limit: u64
+    response: Vec<f64> // pressure divided by h before final gauging
+    mobility: f64
+    iterations: u64 // one-time unit-drive solve
+}
+
+priv fn open_plan(g: OpenGrid, tolerance: f64 = 1e-11, limit: u64 = 8192) -> OpenPlan fails { Error } {
+    if !(tolerance > 0.0 && tolerance < 1.0) || limit == 0 { fail .InvalidLimit }
+    let system = project_system(g)?
+    let (response,mobility,iterations) = project_response(g,system,tolerance,limit)?
+    OpenPlan { grid: g.clone(), system, tolerance, limit, response, mobility, iterations }
+}
+
+// An exact comparison against the compiled pressure rows and links.
+// Check the ordering as well as the counts before indexing the grid.
+priv fn plan_layout(system: OpenSystem, g: OpenGrid) -> bool {
+    if system.n != g.n || system.h != g.h ||
+       system.rows.len() != g.pieces.len() || system.links.len() != g.links.len() { return false }
+    for i in 0..g.pieces.len() {
+        let p = g.pieces[i]
+        let row = system.rows[i]
+        if p.cell != row.cell || p.area != row.area { return false }
+    }
+    for i in 0..g.links.len() {
+        let e = g.links[i]
+        let link = system.links[i]
+        if !(e.length > 0.0) || e.a != link.a || e.b != link.b ||
+           (if e.axial { -e.length } else { e.length }) != link.width { return false }
+    }
+    true
+}
+
+// A raw speed slice has no coordinates. When coupling to another grid
+// owner compare all geometry once, including the wall and probe positions.
+fn OpenPlan.matches(plan: OpenPlan, g: OpenGrid) -> bool {
+    if !plan_layout(plan.system,g) || !plan_layout(plan.system,plan.grid) ||
+       g.wall.len() != plan.grid.wall.len() || !plan_same(g.origin,plan.grid.origin) { return false }
+    for i in 0..g.pieces.len() {
+        if !plan_same(g.pieces[i].centroid,plan.grid.pieces[i].centroid) { return false }
+    }
+    for i in 0..g.links.len() {
+        if !plan_same(g.links[i].centre,plan.grid.links[i].centre) { return false }
+    }
+    for i in 0..g.wall.len() {
+        let a = g.wall[i]
+        let b = plan.grid.wall[i]
+        if a.piece != b.piece || !plan_same(a.start,b.start) || !plan_same(a.end,b.end) { return false }
+    }
+    true
+}
+
+priv fn plan_same(a: bw.math.Vec2, b: bw.math.Vec2) -> bool { a.x == b.x && a.y == b.y }
+
+fn OpenPlan.project(plan: OpenPlan, input: [f64], bulk: Option<f64> = .None) -> OpenProjection fails { Error } {
+    if !(plan.tolerance > 0.0 && plan.tolerance < 1.0) || plan.limit == 0 || plan.iterations > plan.limit { fail .InvalidLimit }
+    if !plan_layout(plan.system,plan.grid) { fail .InvalidGrid }
+    if plan.system.winding && (plan.response.len() != plan.grid.pieces.len() ||
+       !(plan.mobility > 0.0 && plan.mobility.is_finite())) { fail .InvalidDrive }
+    let state = project_start(plan.grid,plan.system,input,bulk,plan.tolerance,plan.limit)?
+    // Enforce the standalone cap whenever the response is needed. Count
+    // only work done now, even when the cached solve cost was nonzero.
+    if state.gap != 0.0 && plan.iterations > plan.limit-state.iterations { fail .Unconverged }
+    project_finish(plan.grid,plan.system,input,move state,plan.response,plan.mobility)?
+}

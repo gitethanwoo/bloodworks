@@ -6,7 +6,7 @@ priv struct OpenProjection {
     pressure: Vec<f64> // periodic pressure times dt/rho, m^2/s
     drive: f64 // uniform axial increment before pressure correction, m/s
     bulk: f64 // axial discharge per nominal pitch, m/s
-    iterations: u64 // total across both solves
+    iterations: u64 // CG steps actually taken in this call
     components: u64
     residual: f64 // worst local flux / open perimeter / reference speed
     divergence: f64 // worst local flux / actual fragment area, 1/s
@@ -52,12 +52,18 @@ priv fn project_balance(g: OpenGrid, system: OpenSystem, q: [f64], speed: f64) -
     (residual,divergence)
 }
 
-// Minimize sum h*length*(velocity-input)^2. The second right-hand side
-// projects the Riesz representative of axial discharge onto the same
-// divergence-free subspace. A raw constant shift would violate cut walls.
-priv fn open_project(g: OpenGrid, input: [f64], bulk: Option<f64> = .None,
-                     tolerance: f64 = 1e-11, limit: u64 = 8192) -> OpenProjection fails { Error } {
-    if !(tolerance > 0.0 && tolerance < 1.0) || limit == 0 { fail .InvalidLimit }
+priv struct ProjectInput {
+    fixed: bool
+    target: f64
+    speed: f64
+    tolerance: f64
+    pressure: Vec<f64>
+    gap: f64
+    iterations: u64
+}
+
+priv fn project_start(g: OpenGrid, system: OpenSystem, input: [f64], bulk: Option<f64>,
+                      tolerance: f64, limit: u64) -> ProjectInput fails { Error } {
     let (fixed,target) = match bulk { .None => (false,0.0f64), .Some(value) => (true,value) }
     if input.len() != g.links.len() || !target.is_finite() { fail .InvalidDrive }
     let speed = target.abs()
@@ -65,24 +71,37 @@ priv fn open_project(g: OpenGrid, input: [f64], bulk: Option<f64> = .None,
         if !u.is_finite() { fail .InvalidDrive }
         speed = speed.max(u.abs())
     }
-    let system = project_system(g)?
     if target != 0.0 && !system.winding { fail .InvalidDrive }
     let iterations = 0u64
     let pressure = project_solve(g,system,input,0.05*tolerance*speed,limit,mut iterations)?
-    let drive: f64 = 0.0
     let gap = if fixed && system.winding { target-project_bulk(g,input,pressure) } else { 0.0 }
-    if gap != 0.0 {
-        let unit: Vec<f64> = []
-        for e in g.links { unit.push(if e.axial { 1.0 } else { 0.0 }) }
-        let response = project_solve(g,system,unit,0.05*tolerance,limit,mut iterations)?
-        let mobility = project_bulk(g,unit,response)
-        if !(mobility > 0.0 && mobility.is_finite()) { fail .Unconverged }
-        drive = gap/mobility
+    ProjectInput { fixed, target, speed, tolerance, pressure, gap, iterations }
+}
+
+// Project the Riesz representative of axial discharge onto the same
+// divergence-free subspace. A raw constant shift would violate cut walls.
+priv fn project_response(g: OpenGrid, system: OpenSystem, tolerance: f64, limit: u64)
+    -> (Vec<f64>,f64,u64) fails { Error } {
+    if !system.winding { return ([],0.0,0) }
+    let unit: Vec<f64> = [if e.axial { 1.0f64 } else { 0.0 } for e in g.links]
+    let iterations = 0u64
+    let response = project_solve(g,system,unit,0.05*tolerance,limit,mut iterations)?
+    let mobility = project_bulk(g,unit,response)
+    if !(mobility > 0.0 && mobility.is_finite()) { fail .Unconverged }
+    (response,mobility,iterations)
+}
+
+priv fn project_finish(g: OpenGrid, system: OpenSystem, input: [f64], move state: ProjectInput,
+                       response: [f64], mobility: f64) -> OpenProjection fails { Error } {
+    let pressure = state.pressure
+    let drive: f64 = 0.0
+    if state.gap != 0.0 {
+        drive = state.gap/mobility
         for i in 0..pressure.len() { pressure[i] += drive*response[i] }
     }
     project_gauge(g,system,mut pressure)
     for p in pressure { if !p.is_finite() { fail .Unstable } }
-    let velocity: Vec<f64> = []
+    let velocity: Vec<f64> = Vec.with_capacity(g.links.len())
     for i in 0..g.links.len() {
         let e = g.links[i]
         let change = if e.axial { drive } else { 0.0 }
@@ -90,7 +109,20 @@ priv fn open_project(g: OpenGrid, input: [f64], bulk: Option<f64> = .None,
     }
     let actual = project_bulk(g,velocity,[])
     if !actual.is_finite() || !drive.is_finite() { fail .Unstable }
-    let (residual,divergence) = project_balance(g,system,velocity,speed)?
-    if residual > tolerance || (fixed && (actual-target).abs() > speed*tolerance) { fail .Unconverged }
-    OpenProjection { velocity, pressure, drive, bulk: actual, iterations, components: system.components, residual, divergence }
+    let (residual,divergence) = project_balance(g,system,velocity,state.speed)?
+    if residual > state.tolerance || (state.fixed && (actual-state.target).abs() > state.speed*state.tolerance) { fail .Unconverged }
+    OpenProjection { velocity, pressure, drive, bulk: actual, iterations: state.iterations, components: system.components, residual, divergence }
+}
+
+// Minimize sum h*length*(velocity-input)^2. Standalone solves pay for
+// the drive response only when the requested bulk needs it.
+priv fn open_project(g: OpenGrid, input: [f64], bulk: Option<f64> = .None,
+                     tolerance: f64 = 1e-11, limit: u64 = 8192) -> OpenProjection fails { Error } {
+    if !(tolerance > 0.0 && tolerance < 1.0) || limit == 0 { fail .InvalidLimit }
+    let system = project_system(g)?
+    let state = project_start(g,system,input,bulk,tolerance,limit)?
+    if state.gap == 0.0 { return project_finish(g,system,input,move state,[],0.0)? }
+    let (response,mobility,cost) = project_response(g,system,tolerance,limit-state.iterations)?
+    state.iterations += cost
+    project_finish(g,system,input,move state,response,mobility)?
 }
