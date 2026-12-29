@@ -179,6 +179,20 @@ The reported ΔQ fraction uses the inlet discharge as denominator. Sampling the 
 
 The Cartesian station pressure term exceeds the H64 result by 6.900 N/m. A 2.493 N/m smaller axial convective contribution offsets part of that difference. The net axial wall-force difference is 4.497 N/m.
 
+### An independent integration between the stations
+
+The fitted report's [`control`](../pkg/flow/reference/control.blood) object checks the same interval using [triangle intersections](../pkg/flow/reference/control_geometry.blood). Each stage integrates the normal flux of the Raviart–Thomas advector over each station. This advector is constant within a triangle and its normal flux is continuous across edges. Multiplying it by the linear transported velocity gives a momentum flux that the midpoint of each intersection integrates exactly. A half-open rule selects the downstream triangle on a mesh-aligned cut.
+
+- `upstream_m2_s` and `wake_m2_s` report time-mean discharge. `peak_discharge_error` is the largest absolute fractional error at either station over all sampled stages.
+- `momentum` is the downstream minus upstream convective flux. `viscous` uses the same difference for the Newtonian traction μ(∂u/∂z + ∂w/∂x, 2∂w/∂z). The gradients are the broken linear-element gradients. `storage` is the endpoint momentum change divided by the interval duration. Clipping each triangle to the fluid region between the stations excludes the blade.
+- `pressure_axial_n_m` integrates the cell pressures and restores the mean gradient G. This adds G × pitch × station separation on the planes and G × blade area to the wall force. Both contributions are reported separately. Their difference is G × fluid area, accounting for the uniform drive in the periodic formulation.
+
+```text
+remainder = wall force − storage − momentum − (0, pressure) + viscous
+```
+
+This measures how well the continuum control-volume relation holds for the discrete fields. Even with machine-precision discharge, a nonconforming velocity trace can leave a momentum remainder. The trace transport uses this mass advector. For dual transport it provides a separate reconstruction of the flow. The sampled `first_flux` and `second_flux` remain available for a like-for-like comparison with Cartesian reports.
+
 ### Mesh, window and time-step sensitivity
 
 The longest edge is measured over the full mesh. Heights are the minimum and maximum altitudes of triangles adjacent to the wall. The second step count gives the number of accepted samples in the averaging window. The last column lists the RMS vector speed on the linear wall trace and its RMS normal component at the quarter points.

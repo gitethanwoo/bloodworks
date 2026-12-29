@@ -1,0 +1,99 @@
+/// Independent control volume around the section, between the same two
+/// traverses as FittedField. All terms use the wall-force time window.
+namespace bw.flow
+
+/// Plane differences are wake minus upstream. The station pressure and
+/// wall load both include the mean pressure gradient. Viscous stress is
+/// positive for the downstream minus upstream traction on a +z plane.
+@derive(Copy, std.Json)
+pub struct FittedControl {
+    pub upstream_m2_s: f64
+    pub wake_m2_s: f64
+    pub peak_discharge_error: f64
+    pub fluid_area_mm2: f64
+    pub blade_area_mm2: f64
+    pub momentum_pitch_n_m: f64
+    pub momentum_axial_n_m: f64
+    pub pressure_axial_n_m: f64
+    pub plane_gradient_n_m: f64
+    pub blade_gradient_n_m: f64
+    pub viscous_pitch_n_m: f64
+    pub viscous_axial_n_m: f64
+    pub storage_pitch_n_m: f64
+    pub storage_axial_n_m: f64
+    /// Wall force minus storage, advective flux and pressure rise, plus
+    /// viscous traction. Includes nonconformity and discretization errors.
+    pub remainder_pitch_n_m: f64
+    pub remainder_axial_n_m: f64
+}
+
+// Use the constant RT0 advector specified by the two outward fluxes on
+// edges a and b. Its third flux follows from local continuity. Along a
+// triangle cut this makes w_RT * q_CR linear, integrated by its midpoint.
+fn fitted_cross(g: FittedMesh, q: [bw.math.Vec2], dt: f64, mut cut: FittedPlane) {
+    let flux: f64 = 0.0
+    let momentum = bw.math.Vec2.zero()
+    let strain = bw.math.Vec2.zero()
+    for e in cut.pieces {
+        let t = g.cells[e.cell]
+        let a = q[t.a]
+        let b = q[t.b]
+        let c = q[t.c]
+        let w = (t.na.x*t.nb.dot(b)-t.nb.x*t.na.dot(a))/(2.0*t.area)
+        let speed = a.scale(e.a).add(b.scale(e.b)).add(c.scale(e.c))
+        flux += e.width*w
+        momentum = momentum.add(speed.scale(e.width*w))
+        // (du/dz + dw/dx, 2 dw/dz), constant within this triangle.
+        let dz = a.scale(t.na.y).add(b.scale(t.nb.y)).add(c.scale(t.nc.y))
+        let wx = a.y*t.na.x+b.y*t.nb.x+c.y*t.nc.x
+        strain = strain.add(bw.math.Vec2.new(dz.x+wx,2.0*dz.y).scale(e.width/t.area))
+    }
+    cut.volume += dt*flux
+    cut.peak = cut.peak.max((flux/cut.target-1.0).abs())
+    cut.momentum = cut.momentum.add(momentum.scale(dt))
+    cut.strain = cut.strain.add(strain.scale(dt))
+}
+
+fn fitted_cross_join(mut a: FittedPlane, b: FittedPlane) {
+    a.volume += b.volume
+    a.peak = a.peak.max(b.peak)
+    a.momentum = a.momentum.add(b.momentum)
+    a.strain = a.strain.add(b.strain)
+}
+
+priv fn crossing_pressure(cut: FittedPlane, phi: [f64], pa: FittedGauge) -> f64 {
+    let p: f64 = 0.0
+    for e in cut.pieces { p += e.width*pa.pressure(phi[e.cell],cut.z) }
+    p
+}
+
+fn fitted_control(s: FittedStudy, g: FittedMesh, sum: FittedSum, pa: FittedGauge,
+                  mean: FittedMean, area: f64, change: bw.math.Vec2) -> FittedControl fails { Error } {
+    let a = sum.planes[0]
+    let b = sum.planes[1]
+    let whole = g.pitch*(b.z-a.z)
+    let blade = whole-area
+    let fluid: f64 = 0.0
+    for c in g.cells { fluid += c.area }
+    if !(area > 0.0 && blade > 0.0 && (blade+fluid-g.pitch*g.height).abs() < 1e-10*whole) { fail .InvalidGrid }
+    let gradient = -pa.scale*pa.drive
+    let inverse = pa.scale/s.fluid.density_kg_m3
+    let pressure = crossing_pressure(b,sum.phi,pa)-crossing_pressure(a,sum.phi,pa)
+    let convective = b.momentum.sub(a.momentum).scale(pa.scale)
+    let stress = b.strain.sub(a.strain).scale(inverse*s.fluid.viscosity_pa_s)
+    let storage = change.scale(pa.scale)
+    let wall = bw.math.Vec2.new(mean.pitch_n_m,mean.axial_n_m)
+    let gap = wall.sub(storage).sub(convective).add(stress)
+    gap.y -= pressure
+    let error = a.peak.max(b.peak)
+    if !(gap.norm()+error+inverse*(a.volume+b.volume)+gradient).is_finite() { fail .Unstable }
+    FittedControl {
+        upstream_m2_s: a.volume*inverse, wake_m2_s: b.volume*inverse
+        peak_discharge_error: error, fluid_area_mm2: 1e6*area, blade_area_mm2: 1e6*blade
+        momentum_pitch_n_m: convective.x, momentum_axial_n_m: convective.y
+        pressure_axial_n_m: pressure, plane_gradient_n_m: whole*gradient, blade_gradient_n_m: blade*gradient
+        viscous_pitch_n_m: stress.x, viscous_axial_n_m: stress.y
+        storage_pitch_n_m: storage.x, storage_axial_n_m: storage.y
+        remainder_pitch_n_m: gap.x, remainder_axial_n_m: gap.y
+    }
+}
