@@ -118,11 +118,41 @@ forces on the same sides.
 
 For a pin length `ℓ=28` the ideal profile's maximum is
 `Ft / (g ℓ (a/2 − sin(2a)/4)) = 2.306 MPa`. The separate projected
-groove check in `calculation.blood` remains an average estimate of
-`Ft / (2.5 × 29.3) = 1.75 MPa` using the nominal ring depth. Neither
-estimate establishes acceptable contact stress at the lip.
+groove check in [calculation.blood](../app/actuator/calculation.blood)
+uses the same stock length, giving an average `Ft / (2.5 × 28) = 1.832 MPa`.
+Using the full available groove depth of 29.3 mm previously gave 1.75 MPa.
+Neither estimate bounds contact stress at the lip.
+
+## Engagement of the pins and fixings
+
+In the 6 / 11 mm drive, the ring pins occupy Z 2.2–26.2 mm. The solid,
+pressure study and projected pressure calculation all use 24 mm of stock.
+For 128.205 N per pin, this changes the projected average from 1.95 to
+2.14 MPa and the nominal factor from 26.67 to 24.34. With ten times that
+pin force in isolation, counting unused length gave 2.67 and would pass
+a 2.50 limit. The actual pin gives 2.43 and fails. This is a diagnostic
+overload on one joint. A wider planet helps only if a longer stock pin
+fits, so the advice no longer assigns a continuous width correction.
+
+The housing support and fixing calculations use the same engaged length.
+Each of the six printed holes is 10 mm deep. Its M4 insert occupies the
+first 8.1 mm from the front face, leaving 1.9 mm free. For a tapped
+aluminum housing the assumed engagement is 1.5 diameters, or 6 mm.
+The restrained portion remains rigid in this idealization. Actual
+load sharing and the compliance of the fastener, insert and surrounding
+material need separate evidence.
+
+The [regressions](../app/actuator/equilibrium_tests.blood) exercise both
+materials, stock changes, the overload and the absence of reaction below
+the insert. The whole-field peak, coordinates and factor are reported
+alongside the filtered stress assessment. A peak below the target factor
+requires a local review even if every internal check passes.
 
 ## Numerical comparison
+
+The following housing results at `799284a` use rigid support on the whole
+10 mm hole. They isolate the change in how the load is applied. The current
+solver restricts that support to the engaged length above.
 
 These are filtered von Mises peaks in MPa, using the original exclusions
 at the pin roots, fixed faces, fixing threads and grooves.
@@ -158,7 +188,7 @@ below 3 × 10⁻⁹ N and 0.023 N mm. No design or mesh acceptance limit changed
 
 Regular tests sum the actual support reactions about the world origin on
 coarser grids. They include the previous front seat loading as an adverse
-case. To repeat the four production solves separately, run
+case. To run the current four production solves separately, run
 
 ```sh
 BW_ACTUATOR_STUDY=1 BLOOD_NO_VERDICT_CACHE=1 BLOOD_THREADS=2 \

@@ -22,7 +22,7 @@ fn check_band(loaded: (bw.solid.V3, f64, f64), want: bw.solid.V3, start: f64, en
 test "actuator equilibrium pressure bands stop at supported material and carry the right loads" {
     let s = load_case(Params {})?
     let c = s.params.loads(s.layout)?
-    let (a, h) = (s.output_study(c), s.housing_study(c))
+    let (a, h) = (s.output_study(c), s.housing_study(c)?)
     let (front, rear) = (200.0f64 * 25.0 / 11.0, 200.0f64 * 14.0 / 11.0)
     check_band(band(a, "carrier front seat")?, bw.solid.V3.X.scale(0.0 - front), 54.6, 60.6)
     check_band(band(a, "carrier rear seat")?, bw.solid.V3.X.scale(rear), 43.4, 49.8)
@@ -36,7 +36,7 @@ test "actuator equilibrium pressure bands stop at supported material and carry t
     // Pitch radius 39, groove radius 2.55, bore 39.1. On the opposite half of the groove there is no pressure.
     check_band(band(h, "pin groove 1 side")?, bw.solid.v3(82.303252482, -128.205128205, 0.0), 2.2, 30.2)
     let m = load_case(Params { housing: .Al6061 })?
-    let other = m.housing_study(m.params.loads(m.layout)?)
+    let other = m.housing_study(m.params.loads(m.layout)?)?
     check_band(band(other, "pin groove 1 side")?, bw.solid.v3(79.527785617, -128.205128205, 0.0), 2.2, 30.2)
 }
 
@@ -46,6 +46,9 @@ fn check_supports(s: Actuator, b: BodyStress, housing: bool) needs { std.test.As
     let (force, moment) = (bw.solid.ORIGIN, bw.solid.ORIGIN)
     for i in 0..b.stress.nodes.len() {
         let f = b.stress.reactions[i]
+        if housing && f.length() > 1e-8 {
+            assert b.stress.nodes[i].z >= s.layout.z.front_end - 8.1 - 1e-8
+        }
         force = force.add(f)
         moment = moment.add(b.stress.nodes[i].cross(f))
     }
@@ -63,7 +66,7 @@ fn check_supports(s: Actuator, b: BodyStress, housing: bool) needs { std.test.As
 
 fn loaded_body(s: Actuator, housing: bool, h: f64) -> BodyStress needs { std.tasks.Tasks } fails { bw.solid.Error, StrengthError } {
     let c = s.params.loads(s.layout)?
-    if housing { solved("front housing", s.housing_body()?, s.housing_study(c), h, { v => !near_hold(s, v) })? }
+    if housing { solved("front housing", s.housing_body()?, s.housing_study(c)?, h, { v => !near_hold(s, v) })? }
     else { solved("output", s.output_body()?, s.output_study(c), h, { v => v.z < s.layout.z.flange_top - 1.0 && !in_pin(s, v) })? }
 }
 
@@ -114,7 +117,7 @@ fn check_lines(p: Params) needs { std.test.Asserts } fails { bw.solid.Error } {
     let (reach, low) = (19.2f64, 19.2f64)
     let extra = 0.45 * t / (3.0 * reach)
     for housing in [false, true] {
-        let study = if housing { s.housing_study(c) } else { s.output_study(c) }
+        let study = if housing { s.housing_study(c)? } else { s.output_study(c) }
         let (force, moment) = (bw.solid.ORIGIN, bw.solid.ORIGIN)
         for load in study.loads {
             let .Bearing { total, within: .Some(.Box { centre, .. }), .. } = load else { fail refusal("a load lost its supported strip") }
@@ -142,5 +145,55 @@ test "actuator equilibrium transfer on production grids" {
                 }
             }
         }
+    }
+}
+test "actuator equilibrium fixes only the insert or tapped engagement" {
+    for (p, grip) in [(Params {}, 8.1f64), (Params { first_width: 6.0, second_width: 11.0 }, 8.1),
+                      (Params { housing: .Al6061 }, 6.0)] {
+        let s = load_case(p)?
+        let h = s.housing_study(p.loads(s.layout)?)?
+        assert h.supports.len() == 6
+        for i in 0..h.supports.len() {
+            let .Fixed { face, within: .Some(.Box { centre, size, .. }) } = h.supports[i] else { fail refusal("missing restraint band") }
+            assert face == "fixing thread ${i+1} wall"
+            assert (size.z - grip).abs() < 1e-10
+            assert size.x >= 2.0 * s.layout.r.front && size.y >= 2.0 * s.layout.r.front
+            assert (centre.z + 0.5 * grip - s.layout.z.front_end).abs() < 1e-10
+            assert (s.layout.z.front_end - 10.0) < centre.z - 0.5 * size.z
+        }
+    }
+}
+
+test "actuator equilibrium projects groove pressure on the fitted stock pin" {
+    // 15 Nm at radius 39 shared by three 5 mm pins. Only half the diameter projects on the housing.
+    for (first, second, stock) in [(6.0f64,11.0f64,24.0f64), (6.0,12.5,24.0), (6.0,13.0,28.0), (8.0,12.0,28.0)] {
+        let p = Params { first_width: first, second_width: second }
+        let s = load_case(p)?
+        let c = p.loads(s.layout)?
+        let h = s.housing_study(c)?
+        let (_, lo, hi) = band(h, "pin groove 1 side")?
+        assert (hi - lo - stock).abs() < 1e-10
+        let r = Report {}
+        r.check_joints(p, s.layout, c)
+        let pressure = 15000.0 / (3.0 * 39.0 * 2.5 * stock)
+        let matches = r.findings.filter({ f => f.what.starts_with("groove of a ring pin") })
+        assert matches.len() == 1 && matches[0].passed
+        assert matches[0].measured == bw.report.fixed(52.0 / pressure, 2)
+    }
+}
+
+test "actuator equilibrium unused groove cannot rescue a failing pin" {
+    let p = Params { first_width: 6.0, second_width: 11.0 }
+    let s = load_case(p)?
+    let c = p.loads(s.layout)?
+    // A local overload control. At the same force the old 26.3 mm length would clear 2.5.
+    c.ring_pin *= 10.0
+    assert 52.0 * 2.5 * 26.3 / c.ring_pin > SAFETY
+    let r = Report {}
+    r.check_joints(p, s.layout, c)
+    let bad = r.findings.filter({ f => f.what.starts_with("groove of a ring pin") })
+    assert bad.len() == 1 && !bad[0].passed && bad[0].measured == "2.43"
+    for key in ["first_width", "second_width"] {
+        assert bad[0].advice.any({ a => a.key == key && a.way == "more" && a.to.is_none() })
     }
 }
