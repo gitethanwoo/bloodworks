@@ -17,6 +17,10 @@ For an ordinary ring torus, take the cross-section nearest the center of the cut
 
 The [tracer](../pkg/step/check/ring_band.blood) checks this case for a ball center offset from the axis by less than the major radius. It runs the contact search even if a single smooth-looking edge fits the facets. The two rims must share one vertex at the calculated point and wind in opposite directions. This test allows several edges per rim. A second tangency at the far section is outside the argument.
 
+The facets can form a single closed walk that passes the pinch twice. Its arbitrary start may also look like a contact. If both true passes are found on different sides of the same walk, the tracer keeps a separately settled start in place when moving it to the pinch would exceed the allowed distance. A start shared with another edge is ineligible.
+
+An independent [oblique cut](../pkg/step/contact_tube_tests.blood) uses a ring of major radius 5 and tube radius 2, and a ball of radius 3.25 centered at (4, 0, ±0.75) mm. The calculated pinch is (6.6, 0, ∓1.2) mm. At height z, subtract the ball section’s overlap with the inner disk of the ring from its overlap with the outer disk. Integrating with z = 2 sin θ and 16,384 and 32,768 Simpson intervals gave 72.0890314446 mm³. Both the source and the imported solid agreed at that precision in three faceting modes, before and after rigid motion.
+
 In the original `torus-tube-over-spin-0.step`, a single spline missed the contact by about 0.00593 mm on both passes. The corrected export has three faces, three edges and two vertices. The extra vertex starts a rim away from the pinch. This was the only changed STEP file in a comparison with the 179 original files using the same writer.
 
 For the corrected file with SHA-256 `88fee2506d7bf1f807fe9b83818ee6d403ba9fc4f2558f8fa657e80059d0f5f4`, Open CASCADE read one solid, one shell and three faces with zero faulty faces. It added a missing seam edge on face `#736`. It measured 66.44207301953013 mm³ against the section integral of 66.4420730604699 mm³.
