@@ -1,0 +1,141 @@
+/// A turned spindle boss nests in the platter. Its end carries the axial load. The old seat is relieved.
+/// These are sensitivity dimensions for the 6001 trial only, with the old journal and the same three screws.
+namespace turntable
+
+const BOSS_RADIUS: f64 = 22.5
+const BOSS_HEIGHT: f64 = 2.75
+const BOSS_RELIEF: f64 = 0.20
+const BOSS_STEP_TOL: f64 = 0.025
+const BOSS_DROP: f64 = 0.050
+
+struct RaisedRegister {
+    stack: PocketStack
+    depth: f64
+    gap: f64
+}
+
+/// Dimension the new axial faces directly. Neither recess depth nor old flange thickness is an independent cut.
+fn raised_register(s: TrialStack, height: f64, a: f64, b: f64, c: f64, d: f64, seat_tol: f64 = METAL_TOL) -> RaisedRegister {
+    let neck = s.neck - BOSS_DROP
+    let thrust_to_top = wide_stack().neck - BOSS_DROP + FLANGE - DECK_RECESS + height + seat_tol * a
+    let grip = FLANGE + height + BOSS_STEP_TOL * b
+    let depth = height + BOSS_STEP_TOL * c
+    let gap = height + BOSS_RELIEF + METAL_TOL * d - depth
+    let stack = PocketStack {
+        s: TrialStack { neck, ..s }, section: ALT_SECTION
+        flange: grip - depth, recess: neck + grip - thrust_to_top
+    }
+    RaisedRegister { stack, depth, gap }
+}
+
+fn register_trial(height: f64 = BOSS_HEIGHT) -> RaisedRegister { raised_register(wide_stack(), height, 0.0, 0.0, 0.0, 0.0) }
+
+fn RaisedRegister.spindle(p: RaisedRegister, blank: bw.solid.Solid) -> bw.solid.Solid fails { bw.solid.Error } {
+    let (deck, top) = (p.stack.deck(), p.stack.deck() + p.depth)
+    let cut = bw.solid.Solid.cylinder(radius: 33.0, height: 2.0, at: axis(deck - p.gap), name: "relieved flange")?
+    let boss = bw.solid.Sketch.start(0.0, deck - 0.5).line(BOSS_RADIUS, deck - 0.5)
+        .line(BOSS_RADIUS, top - 0.2, name: "locator").line(BOSS_RADIUS - 0.2, top, name: "break")
+        .line(0.0, top, name: "seat").revolve(name: "raised boss", tolerance: 0.001)?
+    let bore = drive(SOCKET_RADIUS, 2.0 + FLAT_GAP, deck - 1.0, deck - 2.0, top + 1.0)?
+    blank.cut(cut)?.join(boss)?.cut(bore)?
+}
+
+fn RaisedRegister.product(p: RaisedRegister) -> Table fails { bw.solid.Error } {
+    let t = p.stack.product()?
+    let relief = bw.solid.Solid.cylinder(radius: BOSS_RADIUS + REGISTER_ROOM, height: 1.0 + p.depth, at: axis(p.stack.deck() - 1.0), name: "deep pocket", tolerance: 0.001, facets: .Over)?
+    for part in mut t.pieces {
+        if part.name == "Spindle" { part.solid = p.spindle(part.solid)? }
+        if part.name == "Platter" { part.solid = part.solid.cut(relief)? }
+    }
+    t
+}
+
+test "6001 margin fits the raised boss with a single seat and the existing screws" {
+    provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let p = register_trial()
+        let t = p.product()?
+        let r = bw.report.Report {}
+        t.check_fit(mut r)?
+        t.check_wiring(mut r)?
+        assert r.all_passed(["fit", "wiring"])
+        let g = t.group()?
+        let pair = g.only(["Spindle", "Platter"])?
+        let contact = pair.parts[0].clearance(pair.parts[1])?
+        let rotor = t.rotor(t.items()?)?
+        std.sys.Stdio.eprintln("seat=${contact.contact_area} rotor=${rotor.mass_g} centre=${rotor.centre.x},${rotor.centre.y}")
+        assert contact.state == .Touching && contact.contact_area > 1500.0
+        for k in 0..3 {
+            let screw = g.only(["Flange screw ${k+1}"])?
+            let path = screw.parts[0].insertion(UP, pair.parts)?
+            assert path.starts_clear && path.seats
+        }
+        let stack = g.only(["Housing", "Stepper", "Motor shaft", "Lower bearing", "Outer spacer", "Upper bearing"])?
+        for name in ["Spindle", "Platter", "Photo surface", "Flange screw 1", "Flange screw 2", "Flange screw 3"] {
+            let item = g.only([name.clone()])?
+            let fit = item.parts[0].insertion(UP.scale(-1.0), stack.parts)?
+            assert fit.starts_clear && fit.seats
+        }
+    }
+}
+
+test "6001 margin sweeps the 42 bodies with the taller socket and locates both D stops" {
+    provide { std.tasks.PoolTasks } {
+        let t = register_trial().product()?
+        let a = bw.kin.Assembly.new()
+        for p in t.pieces { a.part(p.name, p.solid, fixed: p.name == "Housing") }
+        a.fasten([p.name.clone() for p in t.pieces if !p.turns()])
+        a.fasten([p.name.clone() for p in t.pieces if p.turns()])
+        a.concentric("Housing: pocket seat bore", "Spindle: pocket spindle journal")
+        a.coincident("Upper bearing: envelope top", "Spindle: pocket spindle thrust", facing: .Against, looks: .Metal)
+        a.angle("Stepper: motor -x side", "Motor shaft: flat -x side", 0.0, about: "Spindle: pocket spindle journal", name: "turn")
+        a.may_touch("Upper bearing", "Spindle", why: "raised thrust face on the upper ring")
+        let sweep = a.sweep(t.group()?, "turn", 0.0, 360.0, accuracy: 0.002)?
+        assert sweep.clear.len() + sweep.pairs.len() + sweep.touching.len() == 245
+        assert sweep.loose.is_empty() && sweep.skipped.is_empty() && sweep.pairs.all({ pair => pair.floor > 0.0 })
+        assert sweep.touching.len() == 1 && sweep.touching[0].held
+        let play = t.play()?
+        assert play.total().is_some() && play.forward.settled && play.back.settled
+        let held = release_hold()
+        assert held.status == "HOLD" && !held.purchase_allowed && !held.machining_allowed
+    }
+}
+
+test "6001 margin tips the new exterior solids at both extremes and refuses the old platter" {
+    provide { std.tasks.PoolTasks } {
+        let angle = tilt_slope().atan() * 180.0 / std.f64.PI
+        for side in [-1.0f64, 1.0] {
+            let s = alternate_corner(if side < 0.0 { 0 } else { 127 })
+            let p = raised_register(s, BOSS_HEIGHT, side, side, 0.0 - side, side)
+            p.stack.rim = SHORT_RIM - side * METAL_TOL
+            let t = p.product()?
+            let r = bw.report.Report {}
+            t.check_fit(mut r)?
+            assert r.passed("fit")
+            let g = t.group()?
+            let body = g.only(["Housing"])?
+            let hub = g.only(["Spindle"])?
+            let before = platter()?.moved(axis(p.stack.deck() - DECK))?
+            assert before.clearance(hub.parts[0])?.state == .Overlapping
+            let shaft = g.only(["Motor shaft"])?
+            let offset = shaft.parts[0].moved(bw.solid.v3(0.108 + 0.015, 0.0, 0.0))?
+            assert (offset.clearance(hub.parts[0])?.gap - 0.037).abs() < 0.001
+            let datum = axis(s.face())
+            for sign in [-1.0f64, 1.0] {
+                if side > 0.0 {
+                    let surface = g.only(["Photo surface"])?
+                    let edge = surface.parts[0].moved(bw.solid.v3(0.0, sign * 0.60, 0.15))?
+                    let tipped = edge.rotated(degrees: sign * angle, axis: bw.solid.V3.X, about: datum)?
+                    assert tipped.mesh().bounds().1.z + ALT_SHIFT + 0.145 < 63.0
+                } else {
+                    for name in ["Spindle", "Platter", "Flange screw 1", "Flange screw 2", "Flange screw 3"] {
+                        let part = g.only([name.clone()])?
+                        let tip = part.parts[0].rotated(degrees: sign * angle, axis: bw.solid.V3.X, about: datum)?
+                        let moved = tip.moved(bw.solid.v3(0.0, sign * 0.108, -ALT_SHIFT))?
+                        let gap = moved.clearance(body.parts[0])?.gap
+                        assert gap > (if name == "Spindle" { 0.054 } else { 0.132 })
+                    }
+                }
+            }
+        }
+    }
+}
