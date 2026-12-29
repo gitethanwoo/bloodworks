@@ -1,0 +1,119 @@
+/// Challenge the ideal concentric mates without changing the model or its report.
+namespace fan
+
+@derive(Copy)
+priv struct LocationBand { centre: bw.solid.V3, radius: f64, z: Span }
+
+/// The cylinder's true centre projected onto the head's back plane, plus its trimmed axial range.
+priv fn location_band(frame: ThreadAxis, part: bw.solid.Solid, name: str) -> LocationBand fails { bw.solid.Error } {
+    let i = thread_face(part, name)?
+    let .Cylinder { origin, axis, radius } = part.faces[i].kind else { fail bw.solid.Error.BadInput { message: "$name must be cylindrical" } }
+    if frame.into.cross(axis).length() > 1e-9 { fail bw.solid.Error.BadInput { message: "$name is tilted" } }
+    let d = origin.sub(frame.from)
+    LocationBand { centre: d.sub(frame.into.scale(d.dot(frame.into))), radius, z: frame.span(part, i) }
+}
+
+priv fn LocationBand.gap(hole: LocationBand, pin: LocationBand) -> f64 {
+    hole.radius - pin.radius - hole.centre.sub(pin.centre).length()
+}
+
+priv fn LocationBand.shared(a: LocationBand, b: LocationBand) -> f64 { a.z.high.min(b.z.high) - a.z.low.max(b.z.low) }
+
+/// In head coordinates, radius minus slope times Z is convex and invariant under rotation around the shaft.
+/// An upper bound on every rotor triangle follows from its vertices. For each drum triangle, use a transverse
+/// unit direction in place of radius for a linear lower bound. Its plane normal has length sqrt(1 + slope²).
+/// The independent axial bound also counts the back, bars, posts and lip.
+priv fn duct_floor(rotor: bw.solid.Solid, drum: bw.solid.Solid, slope: f64) -> f64 {
+    let (lo, hi) = rotor.mesh().bounds()
+    let outside = std.f64.NEG_INFINITY
+    for v in rotor.verts { outside = outside.max((v.x * v.x + v.y * v.y).sqrt() - slope * v.z) }
+    let floor = std.f64.INFINITY
+    for t in drum.tris {
+        let (a, b, c) = (drum.verts[t.a], drum.verts[t.b], drum.verts[t.c])
+        let axial = (lo.z - a.z.max(b.z).max(c.z)).max(a.z.min(b.z).min(c.z) - hi.z)
+        let n = a.add(b).add(c).outward().sub(bw.solid.V3.Z.scale(slope))
+        let inner = a.dot(n).min(b.dot(n)).min(c.dot(n))
+        floor = floor.min(axial.max((inner - outside) / (1.0 + slope * slope).sqrt()))
+    }
+    floor
+}
+
+test "fan location allows an eccentric rotor with three seated screws and clearance through a turn" {
+    provide { std.tasks.PoolTasks, bw.reuse.Memory.Empty, bw.reuse.Shelf.Empty } {
+        let p = Params {}
+        let f = p.build()?
+        let poses = f.poses()?
+        let solids = f.put(poses)?
+        let (wheel, drive, shell) = (f.find("rotor")?, f.find("motor bell")?, f.find("drum")?)
+        let head = poses[drive]
+        let frame = ThreadAxis { from: head.point(bw.solid.ORIGIN), into: head.direction(bw.solid.V3.Z) }
+        assert frame.into.sub(p.front()).length() < 1e-9
+        let free = f.pieces[wheel].solid
+        // Keep the shaft, bell and screws fixed. Clock and shift the rotor before fastening.
+        let offset = bw.kin.Pose.turned(degrees: 0.3).then(bw.kin.Pose.moved(bw.solid.V3.X.scale(0.1)))
+        let local = offset.place(free)?
+        solids[wheel] = head.place(local)?
+        let bell = solids[drive]
+        let rotor = solids[wheel]
+        let moves: u64 = 0
+        for m in f.moves() {
+            if m.parts.len() != 1 || !(m.parts[0] == "rotor" || m.parts[0].starts_with("hub screw ")) { continue }
+            if f.stopped(m, solids)? is .Some(why) { std.test.fail_msg(why) }
+            moves += 1
+        }
+        assert moves == 4
+        let shaft = location_band(frame, bell, "shaft side")?
+        let bore = location_band(frame, rotor, "shaft hole side")?
+        let cup = location_band(frame, rotor, "hub inside")?
+        let motor = location_band(frame, bell, "bell outside")?
+        assert shaft.centre.length() < 1e-9 && (bore.centre.length() - 0.1).abs() < 1e-9
+        assert (shaft.radius - 1.5).abs() < 1e-9 && (bore.radius - 1.65).abs() < 1e-9
+        assert (bore.gap(shaft) - 0.05).abs() < 1e-9 && (bore.shared(shaft) - 2.6).abs() < 1e-9
+        assert frame.span(bell, thread_face(bell, "flat -x side")?).low > bore.z.high
+        assert (cup.gap(motor) - 1.6).abs() < 1e-9 && (cup.shared(motor) - 17.5).abs() < 1e-9
+        let support = frame.span(bell, thread_face(bell, "bell top")?)
+        let underside = frame.span(rotor, thread_face(rotor, "hub seat")?)
+        assert (support.high - 93.0).abs() < 1e-9 && (support.high - underside.low).abs() < 1e-9
+        let seat = rotor.clearance(bell, 1e-6)?
+        assert seat.state == .Touching && seat.contact_area > 0.0
+        let expected = [0.081807432f64, 0.092546218, 0.160061998]
+        for k in 1..4 {
+            let screw = solids[f.find("hub screw $k")?]
+            let shank = location_band(frame, screw, "screw shank")?
+            let cap = location_band(frame, screw, "screw head")?
+            let through = location_band(frame, rotor, "hub hole $k wall")?
+            let sink = location_band(frame, rotor, "head seat $k side")?
+            let receiver = location_band(frame, bell, "bell thread $k")?
+            let delta = through.centre.sub(shank.centre).length()
+            assert (delta - expected[k - 1]).abs() < 1e-9
+            assert (shank.radius - 1.0).abs() < 1e-9 && (cap.radius - 1.9).abs() < 1e-9
+            assert (through.gap(shank) - (0.2 - delta)).abs() < 1e-9 && through.gap(shank) > 0.0
+            assert (sink.gap(cap) - (0.3 - delta)).abs() < 1e-9 && sink.gap(cap) > 0.0
+            assert (through.shared(shank) - 1.6).abs() < 1e-9 && (sink.shared(cap) - 1.0).abs() < 1e-9
+            assert receiver.centre.sub(shank.centre).length() < 1e-9 && (receiver.shared(shank) - 3.4).abs() < 1e-9
+            assert cap.radius > through.radius + delta && (sink.z.low - cap.z.low).abs() < 1e-9
+            let seated = rotor.clearance(screw, 1e-6)?
+            assert seated.state == .Touching && seated.contact_area > 0.0
+            assert screw.clearance(bell, 1e-6)?.state == .Apart
+        }
+        let c = weighed("rotor", free)?.centre
+        let bare = (c.x * c.x + c.y * c.y).sqrt()
+        let mounted = offset.then(head).point(c).sub(frame.from).cross(frame.into).length()
+        assert bare < 0.010 && (mounted - 0.1).abs() <= bare + 1e-9 && mounted > 0.090
+        assert bw.report.fixed(mounted, 3) == "0.100"
+        let drum = head.inverse().place(solids[shell])?
+        let floor = duct_floor(local, drum, (p.mouth_radius - p.back_radius) / p.length)
+        let gap = rotor.clearance(solids[shell])?.gap
+        // Numerical regression for this one configuration, not a manufacturing limit.
+        if !(2.339 < floor && floor <= gap && gap < 2.348) { std.test.fail_msg("full turn floor $floor, one pose $gap") }
+        // Two obstructions with no other changes. The first hits the shaft. The second hits a shank.
+        let too_far = head.place(free.moved(bw.solid.V3.X.scale(0.18))?)?
+        assert location_band(frame, too_far, "shaft hole side")?.gap(shaft) < 0.0
+        assert too_far.clearance(bell, 1e-6)?.state == .Overlapping
+        let twisted = head.place(free.rotated(degrees: 1.25)?)?
+        let first = solids[f.find("hub screw 1")?]
+        assert location_band(frame, twisted, "hub hole 1 wall")?.gap(location_band(frame, first, "screw shank")?) < 0.0
+        assert location_band(frame, twisted, "head seat 1 side")?.gap(location_band(frame, first, "screw head")?) > 0.0
+        assert twisted.clearance(first, 1e-6)?.state == .Overlapping
+    }
+}
