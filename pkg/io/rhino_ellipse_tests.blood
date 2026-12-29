@@ -1,0 +1,127 @@
+namespace bw.io
+
+priv fn ellipse_plate3(label: str) -> bw.solid.GraphEllipse fails { bw.solid.Error } {
+    let k = bw.solid.Knots.uniform(2,3)?
+    let s = bw.solid.Nurbs { u: k.clone(),v: k,net: [] }
+    for i in 0..3 { for j in 0..3 {
+        let z = 0.5*(i*j).to_f64() + (if i == 2 { 2.0 } else { 0.0 }) + (if j == 2 { 3.0 } else { 0.0 })
+        let p = bw.solid.v3((8*i+4*j).to_f64(),(8*j).to_f64(),z)
+        if label == "mirror" { p.x = -p.x }
+        if label == "tilt" { p = bw.solid.v3(14.0+0.75*p.x+p.z,1.25*p.y-32.0,7.0-p.x+0.75*p.z) }
+        if label == "square" { p.x = (8*i).to_f64() }
+        s.net.push(p)
+    } }
+    let by = if label == "tilt" { bw.solid.v3(6.0,0.0,4.5) }
+        else { bw.solid.v3(0.0,0.0,if label == "back" { -6.0 } else { 6.0 }) }
+    let h = bw.solid.Spline.circle_uv((0.0,0.0),1.0)?
+    for q in mut h.points { q = bw.solid.v3(0.5+0.15625*q.x-0.1875*q.y,0.5+0.1875*q.x+0.125*q.y,0.0) }
+    if label == "axes" { h = bw.solid.Spline.ellipse_uv((0.5,0.5),(0.25,0.125))? }
+    if label == "uvround" { h = bw.solid.Spline.circle_uv((0.5,0.5),0.1875)? }
+    s.trim_graph_ellipse(h,by)?
+}
+
+test "3DM graph ellipse keeps each rational quadrant, opposite incidence and both cap orientations" {
+    for label in ["phase","axes","mirror","tilt","back","square","uvround"] {
+        let t = ellipse_plate3(label)?
+        let item = RhinoItem.from_graph_ellipse(t)?
+        let data = encode_3dm([item])?
+        let file = read_3dm(data)?
+        assert encode_3dm(file.items)? == data && file.items[0].graph_bore()?.is_none()
+        let .Some(recovered) = file.items[0].graph_ellipse()? else { assert false; return }
+        let scale = if label == "tilt" { 1.25f64 } else { 1.0 }
+        let det = if label == "axes" { 8.0f64 } else if label == "uvround" { 9.0 } else { 14.0 }
+        let area = scale*scale*(256.0-std.f64.PI*det)
+        assert (recovered.projected_area()-area).abs() < 1e-11
+        assert recovered.translation().sub(t.translation()).length() == 0.0
+        let h = recovered.opening()
+        assert h.knots.values == t.opening().knots.values && h.weights == t.opening().weights
+        for i in 0..9 { assert h.points[i].sub(t.opening().points[i]).length() == 0.0 }
+        let .Brep { faces } = file.items[0] else { assert false; return }
+        assert faces.len() == 10 && faces[1].reversed == (label == "mirror" || label == "back")
+        assert faces[0].reversed != faces[1].reversed
+        let shell = rhino_shell(faces)?
+        assert shell.edges.len() == 24 && shell.vertices.len() == 16 && shell.loops.len() == 12
+        for e in shell.edges {
+            assert e.trims.len() == 2
+            let a = shell.trims[e.trims[0]]
+            let b = shell.trims[e.trims[1]]
+            let (x,y) = (shell.loops[a.ring].face,shell.loops[b.ring].face)
+            assert x != y && (a.back != faces[x].reversed) != (b.back != faces[y].reversed)
+        }
+        for i in 6..10 {
+            let wall = faces[i].surface
+            assert wall.u.degree == 8 && wall.v.degree == 1 && wall.weights.len() == 18
+            for j in 0..11 {
+                let a = j.to_f64()/10.0
+                let uv = h.at(((i-6).to_f64()+a)*0.25)?
+                let p = t.at(uv.x,uv.y)?.get()?.p
+                for v in [0.0f64,0.625,1.0] {
+                    assert wall.at(a,v)?.p.sub(p.add(t.translation().scale(v))).length() < 1e-11
+                }
+            }
+        }
+    }
+}
+
+test "3DM graph ellipse sews and reopens a ten-face STEP shell without cylinders" {
+    provide { std.tasks.PoolTasks } {
+        for label in ["phase","tilt","back"] {
+            let item = RhinoItem.from_graph_ellipse(ellipse_plate3(label)?)?
+            let file = read_3dm(encode_3dm([item])?)?
+            let solid = file.items[0].sew(0.005)?
+            let b = bw.step.trace(solid)?
+            assert b.faces.len() == 10 && b.edges.len() == 24 && b.corners.len() == 16
+            let step = b.step(label)
+            assert audit_step_text(step,10,24).ok && !step.contains("=CYLINDRICAL_SURFACE(")
+            let loaded = bw.step.read(step,0.005) catch {
+                bw.step.ReadError { message,.. } => { std.test.fail_msg("$label $message"); return }
+            }
+            assert loaded.parts.len() == 1 && loaded.notes.is_empty()
+            let h = loaded.parts[0].solid.inspect()
+            assert h.sound && h.holes == .Some(1) && h.bodies == 1 && h.touches == 0
+            let scale = if label == "tilt" { 1.25f64 } else { 1.0 }
+            let expected = 6.0*scale*scale*scale*(256.0-14.0*std.f64.PI)
+            assert (h.volume-expected).abs() < 0.002*expected
+            let replay = bw.step.trace(loaded.parts[0].solid)?
+            assert replay.faces.len() == 10 && replay.edges.len() == 24 && replay.corners.len() == 16
+        }
+    }
+}
+
+test "3DM graph ellipse rejects altered interior and cap loops without changing circular recovery" {
+    let round = RhinoItem.from_bore(graph_plate3(bw.solid.V3.Z.scale(6.0))?)?
+    assert round.graph_bore()?.is_some() && round.graph_ellipse()?.is_none()
+    let .Brep { faces } = RhinoItem.from_graph_ellipse(ellipse_plate3("phase")?)? else { assert false; return }
+    for i in 0..5 {
+        let bad = faces.clone()
+        if i == 0 { bad[7].surface.net[8].x += 1e-12 }
+        if i == 1 { bad[8].surface.weights[6] *= 1.000000000001 }
+        if i == 2 { bad[1].bore_hole = .None }
+        if i == 3 { bad[1].bore_hole = .Some(ellipse_plate3("axes")?.opening()) }
+        if i == 4 { bad[9].reversed = !bad[9].reversed }
+        assert (try encode_3dm([.Brep { faces: bad }])).is_err()
+    }
+}
+
+test "3DM graph ellipse allows degree ten and refuses the degree twelve wall before export" {
+    let h = bw.solid.Spline.ellipse_uv((0.5,0.5),(0.25,0.125))?
+    for n in [2u64,3] {
+        let s = bw.solid.Nurbs { u: bw.solid.Knots.uniform(3,4)?, v: bw.solid.Knots.uniform(n,n+1)?, net: [] }
+        for i in 0..4 { for j in 0..=n {
+            let z = 0.25*(i*j).to_f64() + (if i == 3 && j == n { 1.0 } else { 0.0 })
+            s.net.push(bw.solid.v3((6*i+4*j).to_f64(),(8*j).to_f64(),z))
+        } }
+        let d = bw.solid.V3.Z.scale(6.0)
+        if n == 3 {
+            let .Err(bw.solid.Error.BadInput { message }) = try s.trim_graph_ellipse(h,d) else { assert false; return }
+            assert message.contains("degree 12")
+            continue
+        }
+        let t = s.trim_graph_ellipse(h,d)?
+        assert t.wall(1)?.u.degree == 10
+        let file = read_3dm(encode_3dm([RhinoItem.from_graph_ellipse(t)?])?)?
+        let .Some(back) = file.items[0].graph_ellipse()? else { assert false; return }
+        assert (back.projected_area()-(288.0-9.0*std.f64.PI)).abs() < 1e-11
+        let _ = back.solid(0.01)?
+    }
+}
