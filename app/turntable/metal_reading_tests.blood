@@ -1,0 +1,128 @@
+/// In-memory observations for the terminal tests only. The exported template contains no measurements.
+namespace turntable
+
+fn synthetic_metal_rows() -> Vec<InspectionRow> {
+    let rows = Worksheet.Metal.template()
+    for r in mut rows {
+        let a = production_limits(r.part)
+        r.specimen = "Test A"
+        r.evidence = "Synthetic fixture <only>"
+        for d in a.dimensions { if r.feature == d.feature { r.observed_mm = .Some(d.nominal_mm) } }
+        for c in a.controls {
+            if r.characteristic == .Some(c.kind) && r.feature == c.feature { r.observed_mm = .Some(c.tolerance_mm) }
+        }
+    }
+    rows
+}
+
+test "metal readings template names only the five designated R3 parts and distinguishes controls on one seat" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert turntable_command(["--metal-template", "blank.json"]) == 0
+        let text = std.sys.Fs.read_text("blank.json")?
+        let rows = std.json.decode<Vec<InspectionRow>>(text)?
+        assert rows.len() == 26 && [1u64 for r in rows if r.characteristic.is_some()].len() == 4
+        for (part, count) in [("Housing", 7u64), ("Outer spacer", 4), ("Spindle", 8), ("Platter", 5), ("Cover", 2)] {
+            assert [1u64 for r in rows if r.part == part].len() == count
+        }
+        for r in rows { assert r.revision == "R3" && r.observed_mm.is_none() && r.evidence == "" && r.specimen == "" }
+        assert rows[5].feature == "body outer race seat" && rows[6].feature == rows[5].feature
+        assert rows[5].characteristic == .Some(.Flatness) && rows[6].characteristic == .Some(.Perpendicularity)
+        assert turntable_command(["--inspect-metal", "blank.json", "empty"]) == 2
+        assert !std.sys.Fs.exists("empty")?
+        assert turntable_command(["--metal-template", "blank.json"]) == 2
+        assert std.sys.Fs.read_text("blank.json")? == text
+    }
+}
+
+test "metal readings accept the dimensional and geometric limits while preserving every source and open decision" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rows = synthetic_metal_rows()
+        rows[0].observed_mm = .Some(21.025)
+        let source = std.json.format_pretty(std.json.encode(rows))?
+        std.sys.write_text("check.json", source)?
+        assert turntable_command(["--inspect-metal", "check.json", "packet"]) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("26 readings, 0 unmeasured checks, 0 outside limits") && text.contains("No approval recorded")
+        assert text.contains("Purchased components") && text.contains("Open design inputs")
+        let dir = "packet/metal-parts"
+        let saved = std.sys.Fs.read_text("$dir/inspection.json")?
+        let report = std.json.decode<pages.InspectionReport>(saved)?
+        assert report.parts.len() == 5 && report.outside.is_empty() && report.drawing_faults.is_empty()
+        assert std.sys.Fs.read_text("$dir/readings.json")? == source
+        assert std.sys.Fs.read_text("$dir/inspection.html")?.contains("Synthetic fixture &lt;only&gt;")
+        assert std.sys.Fs.read_text("$dir/index.html")?.contains("metal-parts.pdf")
+        assert std.sys.Fs.read("$dir/metal-parts.pdf")?[0] == '%'
+        for p in report.parts {
+            assert p.quantity == 1 && p.requirements.supply == .Make && p.missing.contains("Part number")
+            assert std.json.encode(p.requirements) == std.json.encode(production_limits(p.name))
+            assert p.facts.size != "" && p.facts.material != "" && p.facts.stock == "Made to order"
+            assert p.specimens.len() == 1 && p.specimens[0].unmeasured.is_empty()
+            assert p.observations.len() == p.requirements.dimensions.len() + p.requirements.controls.len()
+            for o in p.observations {
+                assert o.within_limits
+                if o.reading.characteristic.is_some() { assert o.least_mm == 0.0 && o.most_mm == o.reading.observed_mm }
+            }
+            let slug = bw.sheet.slug(p.name)
+            let svg = std.sys.Fs.read_text("$dir/parts/$slug/$slug.svg")?
+            assert svg.contains("Not approved") && std.sys.Fs.read_text("packet/$slug.step")?.contains("ISO-10303-21")
+            if p.name == "Housing" { assert svg.contains("DATUM A, D1") && svg.contains("G1, G2") }
+        }
+        assert turntable_command(["--inspect-metal", "check.json", "packet"]) == 2
+        assert turntable_command(["packet", "--no-pictures"]) != 0
+        assert std.sys.Fs.read_text("$dir/inspection.json")? == saved && std.sys.Fs.read_text("check.json")? == source
+    }
+}
+
+test "metal readings leave one missing seat check open when flatness is measured at zero" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let all = synthetic_metal_rows()
+        all[5].observed_mm = .Some(0.0)
+        let rows: Vec<InspectionRow> = [r.clone() for r in all if r.characteristic != .Some(.Perpendicularity)]
+        std.sys.write_text("partial.json", std.json.encode(rows))?
+        assert turntable_command(["--inspect-metal", "partial.json", "partial"]) == 1
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("25 readings, 1 unmeasured check, 0 outside limits") && text.contains("Perpendicularity")
+        let report = std.json.decode<pages.InspectionReport>(std.sys.Fs.read_text("partial/metal-parts/inspection.json")?)?
+        assert report.parts[0].unmeasured == ["GD&T G2"] && report.parts[0].observations[5].within_limits
+    }
+}
+
+test "metal readings report a missing geometric check by specimen and an adverse control by characteristic" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rows = synthetic_metal_rows()
+        rows[6].specimen = "Test B"
+        rows[6].observed_mm = .Some(0.0101)
+        rows[0].observed_mm = .Some(21.026)
+        std.sys.write_text("trial.json", std.json.encode(rows))?
+        assert turntable_command(["--inspect-metal", "trial.json", "trial"]) == 1
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("7 unmeasured checks, 2 outside limits") && text.contains("Test A · GD&T G2")
+        let r = std.json.decode<pages.InspectionReport>(std.sys.Fs.read_text("trial/metal-parts/inspection.json")?)?
+        assert r.parts[0].specimens[0].unmeasured == ["GD&T G2"]
+        assert r.parts[0].observations[5].within_limits && !r.parts[0].observations[6].within_limits
+        assert r.outside[0].contains("Bearing bore") && r.outside[0].contains("21.026 mm outside 21.015 to 21.025")
+        assert r.outside[1].contains("GD&T G2") && r.outside[1].contains("Perpendicularity") && r.outside[1].contains("Test B")
+        assert !r.outside[1].contains("Flatness")
+    }
+}
+
+test "metal readings reject a blanket pass, purchases, missing evidence and impossible or duplicate controls" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rows = synthetic_metal_rows()
+        let seat = std.json.encode(rows[6])
+        let extra = seat.replace("\"R3\"", "\"R3\",\"approved\":true")
+        for record in [
+            "{\"approved\":true}", "[$extra]", "[$seat,$seat]"
+            "[${seat.replace("R3", "R2")}]", "[${seat.replace("Housing", "61801-2Z")}]"
+            "[${seat.replace("Perpendicularity", "Parallelism")}]", "[${seat.replace("body outer race seat", "body missing")}]"
+            "[${seat.replace("\"characteristic\":\"Perpendicularity\",", "")}]", "[${seat.replace("Synthetic fixture <only>", "")}]"
+            "[${std.json.encode(synthetic_tool_rows()[0])}]"
+        ] {
+            std.sys.write_text("in.json", record)?
+            assert turntable_command(["--inspect-metal", "in.json", "refused"]) == 2
+            assert !std.sys.Fs.exists("refused")?
+        }
+        std.sys.write_text("metal.json", "[$seat]")?
+        assert turntable_command(["--inspect-tools", "metal.json", "refused"]) == 2
+    }
+}

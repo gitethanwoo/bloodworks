@@ -25,8 +25,39 @@ Use the numbered leaders on each part drawing to find the corresponding rows in 
 
 Review the bearing fits, usable thread depths, D flat matched to the measured shaft and assembly tests in `target/shop/fabrication.md`. Use the [alignment tool sheets](turntable-tools.md) for the removable sleeve and mandrel. The five metal drawings carry the [R3 shop requirements](../app/turntable/shop.blood) that can be checked against named faces. The fit and runout notes remain manual checks. Other made parts keep their existing revision, and the viewer assigns no supplier revisions.
 
+## Enter readings from the terminal
+
+Build the command and create a blank JSON form in a new file.
+
+```sh
+blood build turntable.main --release -o target/turntable
+./target/turntable --metal-template target/metal.json
+```
+
+Open `target/metal.json` in a text editor. Each row identifies the part, revision and feature from the drawing. A geometric row also names the `characteristic`. Keep those identifiers unchanged. On the housing, the same `body outer race seat` face has separate `Flatness` and `Perpendicularity` rows.
+
+- Set `specimen` to the unit or lot identifier and `evidence` to the inspection record or instrument log reference. Use single-line text without surrounding spaces.
+- Set `observed_mm` to a number in millimetres. For D rows enter the measured size. For G rows enter the measured nonnegative deviation using the sheet’s datum setup where specified. Record the actual setup and method in the referenced evidence.
+- Leave all three fields blank for an unmeasured row, keeping `observed_mm` as `null`, or omit the row. Supply at least one reading. Copy rows for additional specimens.
+
+Write each report to a new directory in an existing parent.
+
+```sh
+./target/turntable --inspect-metal target/metal.json target/metal-run-01
+```
+
+Open `target/metal-run-01/metal-parts/index.html` offline. The packet contains five A3 drawings in `metal-parts.pdf`, individual part pages, the submitted file preserved as `readings.json` and the results in `inspection.html` and `inspection.json`. Keep the parent directory with the packet for its STEP links. Item numbers are local to the five-part packet. Part names and D and G labels match the viewer drawings.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Every named specimen has all the listed checks within the inclusive limits, and all five parts have readings. |
+| 1 | The report lists unmeasured checks or out-of-limit readings. Look at `specimens[].unmeasured` for gaps on each specimen. |
+| 2 | The command failed. Check the diagnostic for stale revisions, unknown parts, wrong characteristics, missing evidence, duplicate readings, file errors or an existing destination. |
+
+This command covers the five machined parts only. Purchased components and supplier evidence need separate review. A complete record leaves the manual checks and approval open. See the [separate tooling workflow](turntable-tools.md) for the two temporary alignment tools.
+
 ## What the record proves
 
 The [drawing inputs](../app/turntable/show/production.blood) identify one cylinder for each diameter and two parallel planes for each distance. The sheet generator checks each nominal against the true faces while rendering. The angle changes the drive pose without changing the limits.
 
-`inspection.json` starts with 22 unmeasured sizes and four unmeasured geometric controls on the five metal parts. The [inspection workflow](print-intent.md) separates missing specifications, drawing faults and observations outside limits. Measurements require traceable evidence. The tests check that a synthetic bearing bore of 21.025 passes and 21.026 fails. Neither observation is included in the production export.
+The viewer’s `inspection.json` starts with 22 unmeasured sizes and four unmeasured geometric controls on the five metal parts. The [inspection workflow](print-intent.md) separates missing specifications, drawing faults and observations outside limits. It compares the reported measurements with the design limits. It cannot verify a physical setup or calculate a deviation from raw probe points. Run `blood test --release -k "metal readings"` for the terminal checks, including the synthetic bearing bore at 21.025 and 21.026 mm. The standard export contains no test readings.
