@@ -1,0 +1,160 @@
+/// A hypothetical 5 mm mounting plate and direct M4 cap screw.
+namespace actuator
+
+fn flex_joint(wide: bool, transfer: ShearTransfer, initial: f64 = 200.0, depth: f64 = 4.05) -> FlexJoint {
+    let thread = bw.parts.Metric.M4.sizes()
+    let k = bw.fea.Material.petg_cf().youngs_modulus_mpa / depth
+    let face = if wide { FixingPad { hole: 3.15, x: 3.8, y: 9.0, k } } else { FixingPad { hole: 3.15, x: 3.95, k } }
+    let g = 5.0f64
+    let head = FixingPad { hole: 0.5 * thread.loose, x: 0.5 * thread.cap.width, k: bw.fea.Material.al_6061_t6().youngs_modulus_mpa / g }
+    FlexJoint { face, head, g, e: 4.05, area: M4_SECTION, initial, transfer }
+}
+
+fn face_wrench() -> FlexLoad {
+    // 6808 / six housing screws / 6 and 11 mm. Force from the rigid band,
+    // moment already referred to the face. Each was rounded to 0.001.
+    FlexLoad { v: point(-235.707, 43.364, 0.0), p: -46.313, d: point(1093.623, -361.683, 0.0), twist: -10.081 }
+}
+
+/// Check all components using geometry and r × F, separately from the six
+/// stationarity equations. Recover one statically admissible shear distribution
+/// on each active pad, including the local torque about the screw.
+fn FlexResult.balance(r: FlexResult, j: FlexJoint, load: FlexLoad) -> (f64, f64, f64) needs { std.test.Asserts } {
+    let f = load.v.sub(r.shear)
+    let h = r.shear
+    let a = r.face.first.scale(1.0 / r.face.force)
+    let b = r.head.first.scale(1.0 / r.head.force)
+    let first = f.sub(on_axis(r.face.force))
+    let last = h.add(on_axis(r.head.force))
+    let force = first.add(last)
+    let m = a.cross(first).add(b.add(on_axis(j.g)).cross(last))
+    assert force.sub(load.v.add(on_axis(load.p))).length() < 1e-7 && (r.pull - r.head.force).abs() < 1e-7
+    assert r.face.closed <= j.face.area() + 0.0001 && r.head.closed <= j.head.area() + 0.0001
+    // A pressure-weighted rigid spin about each centre of pressure adds
+    // torque without adding force. No shear at a frictionless surface.
+    let jf = if j.transfer == .Screw { 0.0 } else { r.face.polar - a.dot(r.face.first) }
+    let jh = if j.transfer == .Face { 0.0 } else { r.head.polar - b.dot(r.head.first) }
+    assert jf >= 0.0 && jh >= 0.0 && jf + jh > 0.0
+    let spin = (load.twist - m.z) / (jf + jh)
+    let moment = m.add(on_axis(spin * (jf + jh)))
+    assert moment.sub(point(-load.d.y, load.d.x, load.twist)).length() < 1e-7
+    let lower = (f.length() / r.face.force).max(h.length() / r.head.force)
+    let reach = (j.face.x * j.face.x + j.face.y * j.face.y).sqrt()
+    let uf = f.length() / r.face.force + (if jf > 0.0 { spin.abs() * (reach + a.length()) } else { 0.0 })
+    let uh = h.length() / r.head.force + (if jh > 0.0 { spin.abs() * (j.head.x + b.length()) } else { 0.0 })
+    (lower, uf.max(uh), b.cross(h).z + spin * jh)
+}
+
+fn FlexResult.tensile(r: FlexResult, j: FlexJoint) -> f64 {
+    let worst = r.head_bend.length().max(r.thread_bend.length())
+    let section = j.inertia() / (j.area / PI).sqrt()
+    r.pull / j.area + worst / section
+}
+
+fn FlexResult.print(r: FlexResult, j: FlexJoint, load: FlexLoad, label: str) needs { std.test.Asserts, std.sys.Stdio } {
+    let (lower, upper, twist) = r.balance(j, load)
+    let stress = r.tensile(j)
+    let b = r.face_bend.length()
+    let fraction = r.face.closed / j.face.area()
+    std.sys.Stdio.eprintln("$label T=${r.pull} Vs=${r.shear.length()} p=${r.face.peak} closed=$fraction head-p=${r.head.peak} bend=$b thread=${r.thread_bend.length()} head=${r.head_bend.length()} tensile=$stress mu=$lower..$upper twist=$twist")
+}
+
+test "fixing flex mounting footprint fits both printed faces at fixing one" {
+    for p in [Params { first_width: 6.0, second_width: 11.0 }, Params { output_bearing: "6807", housing_screws: 4, second_width: 8.0 }] {
+        let l = p.layout()?
+        let (diameter, grip) = l.fixing_contact()?
+        let j = flex_joint(true, .Elastic)
+        assert FIX_TURN == 0.0 && FIX_SCREWS == 6 && l.process.printed()
+        assert (l.r.fix - 37.95).abs() < 1e-9 && (l.r.front - 43.5).abs() < 1e-9 && (l.r.flange - 33.3).abs() < 1e-9
+        assert (grip - 2.0 * j.e).abs() < 1e-9 && diameter == j.face.hole * 2.0
+        assert j.head.hole == 2.4 && j.head.x == 3.5 && l.r.flange < 34.0 && 43.0 < l.r.front
+        assert 14.0 - j.g > grip && 14.0 - j.g < 10.0
+        for pad in [j.face, flex_joint(false, .Elastic).face, j.head] {
+            assert l.r.fix - pad.x >= 34.0 - 1e-10
+            assert point(l.r.fix + pad.x, pad.y, 0.0).length() <= 43.0
+        }
+        for k in 0..p.housing_screws {
+            let at = bw.solid.V3.around(l.r.screws, k, p.housing_screws, p.lobe_turn(), 0.0)
+            let gap = at.sub(point(l.r.fix, 0.0, 0.0)).length() - point(j.face.x, j.face.y, 0.0).length()
+            assert gap > (bw.parts.Metric.M4.sizes().nut.across_flats + 0.3) / 3.0f64.sqrt()
+        }
+    }
+}
+
+test "fixing flex closed annuli match force compatibility and exact rotational stiffness" {
+    let load = FlexLoad { v: point(9.0, 1.0, 0.0), p: 35.0, d: point(13.0, -20.0, 0.0), twist: -2.0 }
+    let j = flex_joint(false, .Screw)
+    let r = j.solve(load)?
+    let (f, h) = (j.face, j.head)
+    let t = load.p / (1.0 + f.k * f.area() / (h.k * h.area()) + f.k * f.area() / j.axial())
+    assert (r.pull - j.initial - t).abs() < 1e-9
+    let kf = f.k * PI * (f.x.pow(4.0) - f.hole.pow(4.0)) / 4.0
+    let kh = h.k * PI * (h.x.pow(4.0) - h.hole.pow(4.0)) / 4.0
+    let x = load.d.sub(load.v.scale(0.5 * (j.g - j.e)))
+    let y = load.v.scale(0.5 * j.span())
+    let elastic = x.scale(1.0 / kf).add(y.scale(1.0 / kh)).scale(1.0 / (1.0 / kf + 1.0 / kh + 1.0 / j.bend()))
+    assert r.face.first.sub(x.sub(elastic)).length() < 1e-9 && r.head.first.sub(y.sub(elastic)).length() < 1e-9
+    assert (r.face.closed - f.area()).abs() < 1e-9 && (r.head.closed - h.area()).abs() < 1e-9
+    let (lo, hi, _) = r.balance(j, load)
+    assert hi > lo && lo > 0.0
+}
+
+test "fixing flex compares a narrow ring and a wider patch with alternative shear paths" {
+    let load = face_wrench()
+    for wide in [false, true] {
+        for kind in [ShearTransfer.Screw, .Face, .Stick, .Elastic] {
+            let j = flex_joint(wide, kind)
+            let r = j.solve(load)?
+            r.verify_motion(j, load)
+            assert r.face.closed > 0.0 && r.face.closed < j.face.area()
+            if kind == .Screw {
+                assert r.face_bend.length() < 100.0 && r.head_bend.length() > 1100.0
+                assert r.tensile(j) > SCREW_YIELD / SAFETY
+            }
+            if kind == .Elastic && wide {
+                let (lo, hi, _) = r.balance(j, load)
+                assert lo > 0.62 && hi < 0.75 && r.tensile(j) < 135.0
+            }
+            let name = match kind { .Screw => "screw", .Face => "face", .Stick => "stick", .Elastic => "elastic" }
+            provide { std.sys.SystemStdio } { r.print(j, load, "wide=$wide $name") }
+        }
+    }
+}
+
+test "fixing flex varies clamp force face depth and unresolved force azimuth" {
+    let c = collar_of(Params {}.layout()?, 1.0)?
+    let f = face_wrench()
+    for (preload, depth) in [(50.0f64, 4.05f64), (375.0, 4.05), (200.0, 2.025), (200.0, 8.1)] {
+        let j = flex_joint(true, .Elastic, preload, depth)
+        j.grip = c.grip_flex(false)
+        let r = j.solve(f)?
+        r.verify_motion(j, f)
+        provide { std.sys.SystemStdio } { r.print(j, f, "preload=$preload depth=$depth") }
+    }
+    // 6807 / four housing screws / 8 and 8 mm. Its report gives transverse
+    // magnitude only. Azimuth here is a trial direction at the same magnitude.
+    for path in [ShearTransfer.Screw, .Elastic] {
+        let j = flex_joint(true, path)
+        j.grip = c.grip_flex(false)
+        let (least, most, cold, hot, low, high) = (1e9f64, 0.0f64, 1e9f64, 0.0f64, 1e9f64, 0.0f64)
+        for i in 0u64..36 {
+            let load = FlexLoad {
+                v: bw.solid.V3.around(231.59, i, 36, 0.0, 0.0), p: -60.21, d: point(1036.554, -345.077, 0.0), twist: -12.528
+            }
+            let r = j.solve(load)?
+            let (mu, _, _) = r.balance(j, load)
+            r.verify_motion(j, load)
+            least = least.min(r.tensile(j))
+            most = most.max(r.tensile(j))
+            cold = cold.min(r.face.peak)
+            hot = hot.max(r.face.peak)
+            low = low.min(mu)
+            high = high.max(mu)
+        }
+        let screw = path == .Screw
+        if screw { assert least > SCREW_YIELD / SAFETY } else { assert most < SCREW_YIELD / SAFETY }
+        provide { std.sys.SystemStdio } {
+            std.sys.Stdio.eprintln("6807 screw=$screw tensile=$least..$most p=$cold..$hot necessary mu=$low..$high")
+        }
+    }
+}
