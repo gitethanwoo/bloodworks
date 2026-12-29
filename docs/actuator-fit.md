@@ -17,6 +17,8 @@ The flange must press on the two inner rings through their spacer. [The hub end]
 | Rear | 43.1–50.1 | 7 of 7 | 6.4 of 6.4 | 6.410 |
 | Front | 54.1–61.1 | 6.5 of 7 | 6.2 of 6.4 | 6.205 |
 
+The [frictionless contact study](seat-contact.md) tests the two strips together on a shared hub. Its 3D replay checks closure under the assumed fit alone. Edge pressure and lateral support remain unresolved.
+
 The hub ends at Z 60.6. The front ring has 0.5 uncovered, including 0.2 of straight bore. The nominal radial interference reaches 0.005 along each engaged 45° bevel. Only the rear bevel of the front bearing engages. The report checks positive press contact, the clamping reserve and coincident faces from the carrier stop to the flange. **No minimum support length under load is specified.** Confirm support, shoulder dimensions, actual bearing tolerances and allowable preload with the supplier before relying on the load calculation. The static bearing rating alone cannot establish them.
 
 ## What the native measurements cover

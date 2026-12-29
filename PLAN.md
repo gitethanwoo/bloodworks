@@ -58,6 +58,7 @@ A checked box below records the scope actually exercised. For example, a CAD imp
 - [x] Carry revision, make or buy, datums, size limits, geometric controls and finish through [drawings and inspection](docs/print-intent.md). Check [five R3 metal parts](docs/turntable-inspection.md) and [two removable tools](docs/turntable-tools.md) with separate, initially blank records.
 - [x] Review the [13-step sconce handoff](docs/assembly-instructions.md) and the [turntable kit](docs/turntable.md) without the design source. Correct unpictured purchases, fit callouts, fixture removal and access. The agent reviews did not involve physical assembly.
 - [x] Trace [reviewed supplier options](docs/suppliers.md), reject unsupported length combinations and compare nominal insert drawings. The local catalog includes legacy examples without supplier verification.
+- [x] Use the [bearing survey](docs/bearing-survey.md) to screen two oriented rings against mounting limits. Reject blank evidence and require independent release approval even for a feasible interval.
 - [ ] Revise the [R3 spindle and housing interfaces](docs/turntable-bearing.md). The supplier and clearance intervals do not intersect. Measure actual ring faces and confirm support and shield clearance before any machining release.
 - [ ] Obtain controlled drawings and ratings for remaining purchases. Resolve [motor shaft and encoder conflicts](docs/actuator-motor.md), confirm continuous torque and test insert coupons. Have an independent builder record every ambiguous step and all as-built measurements.
 
@@ -70,7 +71,8 @@ A checked box below records the scope actually exercised. For example, a CAD imp
 - [x] Share an [offline 3D review](docs/offline-review.md) in a single HTML file with view rotation, isolation and exploded positions. Inspect the embedded model and metadata before distributing it.
 - [x] Preserve alternatives on [small actuator grids](docs/actuator-search.md) after a failed full check. At 11 mm the front housing stress ratio between meshes exceeded 1.150. The 11.5 mm design passed at 1.139, saving 9.02 g over the 12 mm default.
 - [x] Rebuild the [planetary stage](docs/planetary-view.md) across 20 sun tooth count and width combinations. The preview checks placement and static fits. Full motion and load cases require a fresh design run.
-- [ ] Extend parameter discovery beyond the supported examples. Test wider searches against independent enumeration and repeat the handoff on a measured physical build.
+- [x] Reproduce a missed design over [five widths](docs/actuator-enumeration.md) and compare the corrected search with independent builds. Up to eight points now retain every formula survivor for a quick build.
+- [ ] Extend parameter discovery beyond the supported examples. Test larger heuristic searches against independent enumeration and repeat the handoff on a measured physical build.
 
 **Later work** — Nonlinear contact and friction, fatigue and wear, sheet-metal unfolding, SubD, aeroacoustics, alternate CAD layouts and Metal acceleration. Use a hardware failure or a benchmark to prioritize each.
 

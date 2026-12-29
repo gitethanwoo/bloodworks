@@ -43,6 +43,10 @@ After resolving the shoulders, follow the [dry and cured checks](../app/turntabl
 
 Replay the size and load calculations with `blood test --release -k 'SKF trial'`.
 
+## Test measured ring limits
+
+The [bearing survey](bearing-survey.md) intersects the flat annuli and common fit ranges of two actual or controlled rings. Its blank template supplies no measurements. Even a feasible result keeps R3 on hold.
+
 ## Which bearing to investigate next
 
 **Keep R3 on hold.** First check a controlled ring and cage section for the [open SKF 61801](https://www.skf.com/uk/products/rolling-bearings/ball-bearings/deep-groove-ball-bearings/productid-61801). It keeps the 12 × 21 × 5 envelope and 915 N static rating, but still requires da ≥14 and Da ≤19. Its approximate 14.8 and 18.3 shoulder diameters cannot certify the flats above. [SKF table 15](https://cdn.skfmediahub.skf.com/api/public/0901d196802809de/pdf_preview_medium/0901d196802809de_pdf_preview_medium.pdf#page=55) permits radial chamfers of 0.30–0.60. Even a round Ø21 ring with a 0.30 chamfer only just reaches R10.20. Verify ≥0.50 support on both ends and ≥0.10 clearance to moving parts. SKF lists no lubricant. Qualify lubrication, retention, contamination control and drag.
