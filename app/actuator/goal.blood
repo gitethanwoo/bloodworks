@@ -164,6 +164,14 @@ pub struct Search {
     /// Every position was considered by formula. A passing candidate still needs quick and full checks.
     pub all_by_formula: bool = false
     pub cut_short: u64 = 0
+    /// Extra formula work following the advice of failed build checks.
+    @std.Json(omit_empty)
+    pub repair_trials: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub repairs_cut_short: Option<u64> = .None
+    /// Neighbours from the initial formula trials queued when a failure yielded no new repair.
+    @std.Json(omit_empty)
+    pub alternatives_queued: Option<u64> = .None
     pub built: u64 = 0
     /// Retained candidates still waiting for a quick build when the search stopped.
     @std.Json(omit_empty)
@@ -181,9 +189,8 @@ pub struct Search {
 
 struct Built { judged: Judged, report: Report, mass: f64 }
 
-/// The designs that follow from what the checks of a built one ask for: the lightest above it with every step that was asked. None when no
-/// parameter helps.
-fn Space.mended(s: Space, d: Judged, failed: Vec<Finding>) -> Vec<Judged> {
+/// The moves suggested by the checks of a built design, if every failure has a way forward.
+fn Space.repairs(s: Space, d: Judged, failed: Vec<Finding>) -> Vec<Vec<u64>> {
     let (moved, branch) = (d.at.clone(), Vec.new<(u64, u64)>())
     for f in failed {
         let ways = s.steps(d.at, f)
@@ -196,12 +203,33 @@ fn Space.mended(s: Space, d: Judged, failed: Vec<Finding>) -> Vec<Judged> {
         at[i] = k
         starts.push(at)
     } }
-    let out: Vec<Judged> = []
-    for at in starts {
+    starts
+}
+
+/// Try the suggested repairs first. Only initial nominees can carry an alternative, so the
+/// fallback never chains. Both kinds of candidate share the ordinary queue and build limit.
+fn Search.retry(mut out: Search, s: Space, d: Judged, failed: Vec<Finding>, mut seen: Vec<Params>, mut pool: Vec<Judged>) {
+    if out.all_by_formula { return }
+    let before = pool.len()
+    for at in s.repairs(d, failed) {
         let root = Root { params: Params { ..d.params.clone() }, floor: at.clone(), mass: 0.0, fault: "" }
-        if s.climb(.Calculated, root, std.f64.INFINITY).best is .Some(x) { out.push(Judged { ..x.clone() }) }
+        let repair = s.climb(.Calculated, root, std.f64.INFINITY)
+        out.repair_trials = .Some((out.repair_trials ?? 0) + repair.tried)
+        if repair.cut_short { out.repairs_cut_short = .Some((out.repairs_cut_short ?? 0) + 1) }
+        if repair.best is .Some(x) && !seen.any({ p => p.same(x.params) }) {
+            seen.push(Params { ..x.params.clone() })
+            pool.push(Judged { ..x.clone() })
+        }
     }
-    out
+    if pool.len() != before { return }
+    let .Some(a) = d.alternative else { return }
+    let at = d.at.clone()
+    at[a.axis] += 1
+    let params = s.design(d.params, at)
+    if seen.any({ p => p.same(params) }) { return }
+    seen.push(Params { ..params.clone() })
+    pool.push(Judged { params, at, mass: a.mass, fault: "", failed: [] })
+    out.alternatives_queued = .Some((out.alternatives_queued ?? 0) + 1)
 }
 
 fn Params.same(p: Params, q: Params) -> bool { KEYS.all({ k => p.text_of(k.name) == q.text_of(k.name) }) }
@@ -249,7 +277,10 @@ fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, s
             for i in 0..now.len() {
                 out.built += 1
                 match looks[i].0 {
-                    .None => { out.dropped_when_built.push(now[i].params.as_design(now[i].mass, "cannot be built: ${looks[i].1}", [])) }
+                    .None => {
+                        out.dropped_when_built.push(now[i].params.as_design(now[i].mass, "cannot be built: ${looks[i].1}", []))
+                        out.retry(s, now[i], [], mut seen, mut pool)
+                    }
                     .Some((report, mass)) => {
                         let failed = [Finding { ..f.clone() } for f in report.findings if !f.passed]
                         std.sys.Stdio.eprintln("built ${out.built}: ${bw.report.fixed(mass, 1)} g, ${failed.len()} failed")
@@ -258,11 +289,7 @@ fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, s
                             continue
                         }
                         out.dropped_when_built.push(now[i].params.as_design(mass, "quick checks", failed))
-                        if out.all_by_formula { continue }
-                        for d in s.mended(now[i], failed) { if !seen.any({ p => p.same(d.params) }) {
-                            seen.push(Params { ..d.params.clone() })
-                            pool.push(Judged { ..d.clone() })
-                        } }
+                        out.retry(s, now[i], failed, mut seen, mut pool)
                     }
                 }
             }
@@ -278,11 +305,7 @@ fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, s
         else {
             let failed = [Finding { ..f.clone() } for f in report.findings if !f.passed]
             out.dropped_when_built.push(first.judged.params.as_design(first.mass, "all checks", failed))
-            if out.all_by_formula { continue }
-            for d in s.mended(first.judged, failed) { if !seen.any({ p => p.same(d.params) }) {
-                seen.push(Params { ..d.params.clone() })
-                pool.push(Judged { ..d.clone() })
-            } }
+            out.retry(s, first.judged, failed, mut seen, mut pool)
         }
     }
     if !pool.is_empty() { out.not_built = .Some(pool.len()) }
@@ -298,8 +321,9 @@ fn Job.find(job: Job, goal: Goal) -> Search needs { std.sys.Fs, std.sys.Stdio, s
     for g in good { if out.all_by_formula || out.designs.len() < SHOWN { out.designs.push(g.judged.params.as_design(g.mass, "quick checks", [])) } }
     for d in pool { if out.designs.len() < SHOWN { out.designs.push(d.params.as_design(d.mass, "calculation, mass by formula", [])) } }
     std.sys.Stdio.eprintln("what holds the best one back")
-    out.holds = s.holds_of(best.judged)
-    out.loosened = s.loosened(best.judged, out.holds)?
+    let (holds, limits) = s.holds_of(best.judged, out.dropped_when_built)
+    out.holds = holds
+    out.loosened = s.loosened(best.judged, limits)?
     std.sys.Stdio.eprintln("against every design of a smaller grid")
     out.comparison = .Some(s.compared(best.judged))
     out
@@ -320,9 +344,9 @@ fn Space.all_but(s: Space, closest: Option<Judged>) -> Option<Judged> needs { st
     .None
 }
 
-/// Every parameter of a design taken one step down.
-fn Space.holds_of(s: Space, d: Judged) -> Vec<Hold> {
-    let out: Vec<Hold> = []
+/// Every parameter taken one step down, and the actual formula limits that could save mass.
+fn Space.holds_of(s: Space, d: Judged, rejected: Vec<Design>) -> (Vec<Hold>, Vec<str>) {
+    let (out, limits): (Vec<Hold>, Vec<str>) = ([], [])
     for i in 0..s.axes.len() {
         let a = s.axes[i]
         if d.at[i] == 0 {
@@ -333,11 +357,21 @@ fn Space.holds_of(s: Space, d: Judged) -> Vec<Hold> {
         at[i] = at[i] - 1
         let less = s.judge(d.params, at, d.mass)
         let why: Vec<str> = if !less.fault.is_empty() { [refused_for(less.fault)] } else { [f.about() for f in less.failed] }
-        // What a built design asked for is not in the calculation.
-        let stopped: Vec<str> = if why.is_empty() { [if d.mass - less.mass < WORTH { "nothing by formula, and it saves nothing" } else { "a check of the built design" }] } else { why }
-        out.push(Hold { parameter: a.key.clone(), from: a.values[d.at[i]], to: a.values[at[i]], saves: rounded(if less.fault.is_empty() { d.mass - less.mass } else { 0.0 }), stopped_by: stopped })
+        let saves = rounded(if less.fault.is_empty() { d.mass - less.mass } else { 0.0 })
+        if why.is_empty() {
+            // A rejected neighbour can differ by less than WORTH. Match the actual
+            // settings before attributing that difference to a build failure.
+            let previous = rejected.find_index({ b => b.parameters.len() == KEYS.len() && b.parameters.all({ n => less.params.text_of(n.name) == n.text }) })
+            if previous is .Some(k) {
+                let level = rejected[k].level
+                why.push(if level.starts_with("cannot") { level.clone() } else { "this setting was rejected during $level" })
+            } else { why.push("the calculation passes and no build rejection was recorded") }
+        } else if saves > 0.0 && less.fault.is_empty() {
+            for w in why { if !limits.contains(w) { limits.push(w.clone()) } }
+        }
+        out.push(Hold { parameter: a.key.clone(), from: a.values[d.at[i]], to: a.values[at[i]], saves, stopped_by: why })
     }
-    out
+    (out, limits)
 }
 
 /// The same place to look, for a task that is changed in one point.
@@ -372,10 +406,8 @@ fn Space.lightest(s: Space) -> Option<f64> needs { std.tasks.Tasks } fails { bw.
 }
 
 /// What the lightest design would weigh by formula if one limit were not there, or the task were easier in one point.
-fn Space.loosened(s: Space, d: Judged, holds: Vec<Hold>) -> Vec<Other> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+fn Space.loosened(s: Space, d: Judged, limits: Vec<str>) -> Vec<Other> needs { std.tasks.Tasks } fails { bw.solid.Error } {
     let out: Vec<Other> = [Other { change: "nothing", mass: s.lightest()? }]
-    let limits: Vec<str> = []
-    for h in holds { if h.saves > 0.0 { for w in h.stopped_by { if !w.starts_with("cannot") && !w.starts_with("the range") && !w.starts_with("a check") && !limits.contains(w) { limits.push(w.clone()) } } } }
     for w in limits { out.push(Other { change: "without the limit on \"$w\"", mass: Space { ignoring: [w.clone()], ..s.clone() }.lightest()? }) }
     let p = d.params
     out.push(Other { change: "torque ${bw.report.fixed(0.8 * p.torque, 2)} N m", mass: s.with("torque", bw.report.fixed(0.8 * p.torque, 3))?.lightest()? })
@@ -510,6 +542,12 @@ pub fn Search.text(s: Search) -> str {
         for n in s.nearest { out.push("  ${n.change}; ${if n.mass.is_some() { "about " } else { "" }}${grams(n.mass)}\n") }
     }
     out.push("\nWhat was tried: ${s.roots} choices of motor, housing, module, teeth, bearing and screws; ${s.by_formula} designs by formula; ${s.built} built with the quick checks; ${s.fully_checked} with every check.\n")
+    if s.repair_trials is .Some(count) { out.push("Suggested repairs required $count additional formula ${if count == 1 { "trial" } else { "trials" }}.\n") }
+    if s.repairs_cut_short is .Some(count) { out.push("The $MOST_STEPS step limit stopped $count repair ${if count == 1 { "attempt" } else { "attempts" }}.\n") }
+    if s.alternatives_queued is .Some(count) {
+        out.push("After failures without a new repair, $count ${if count == 1 { "alternative" } else { "alternatives" }} from the initial formula trials entered the same build queue. At most one per root can enter this way.\n")
+        if !s.met { out.push("The search did not establish complete coverage. Other axes or changes of more than one step may still yield a passing design.\n") }
+    }
     if s.not_built is .Some(count) {
         let why = if s.built >= MOST_BUILT { "The build limit was reached." } else { "A design passed." }
         out.push("$why $count retained candidates reached calculation only. Their feasibility is unknown.\n")
