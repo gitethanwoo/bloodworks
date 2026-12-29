@@ -1,0 +1,156 @@
+/// Opt-in finite support sensitivity of the 6/11 housing. No inputs to the design report.
+namespace actuator
+
+/// Minimum spring work (twice strain energy) for specified force and moment on one cylindrical band.
+/// The minimizing displacement is rigid. Integrating the six rigid modes gives a diagonal matrix
+/// about the middle of the band. Any self-equilibrated deformation adds nonnegative work.
+fn Collar.least_work(c: Collar, f: bw.solid.V3, m: bw.solid.V3) -> f64 {
+    let length = c.h - c.start
+    let area = 2.0 * PI * c.a * length
+    let across = 0.5 * (c.press + c.shear)
+    let tilt = c.shear * c.a * c.a / 2.0 + across * length * length / 12.0
+    let shift = (f.x * f.x + f.y * f.y) / across + f.z * f.z / c.shear
+    let spin = (m.x * m.x + m.y * m.y) / tilt + m.z * m.z / (c.shear * c.a * c.a)
+    (shift + spin) / area
+}
+
+test "insert compliance work bound distinguishes distortion from rigid motion" {
+    let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+    let c = collar_of(s.layout, 1.0)?
+    let half = 0.5 * (c.h - c.start)
+    let step = 2.0 * PI * c.a * half / 12.0
+    // Twelve azimuths and two-point Gauss in Z integrate every product below.
+    let base = 0.0f64
+    for amplitude in [0.0f64, 0.001] {
+        let (force, moment, work) = (bw.solid.ORIGIN, bw.solid.ORIGIN, 0.0f64)
+        for k in 0u64..12 {
+            let n = bw.solid.V3.around(1.0, k, 12, 0.0, 0.0)
+            for sign in [-1.0f64, 1.0] {
+                let p = n.scale(c.a).add(on_axis(sign * half / 3.0f64.sqrt()))
+                let rotate = point(-0.0003, 0.0002, 0.0001).cross(p)
+                let extra = on_axis(amplitude * 2.0 * n.x * n.y)
+                let u = point(0.002, -0.0004, 0.0007).add(rotate).add(extra)
+                let f = u.scale(c.shear).add(n.scale((c.press - c.shear) * n.dot(u))).scale(step)
+                force = force.add(f)
+                moment = moment.add(p.cross(f))
+                work += u.dot(f)
+            }
+        }
+        let least = c.least_work(force, moment)
+        if amplitude == 0.0 { base = work }
+        assert (least - base).abs() < 1e-10
+        let extra = PI * c.a * (c.h - c.start) * c.shear * amplitude * amplitude
+        assert (work - least - extra).abs() < 1e-10
+    }
+}
+
+fn compliant_study(s: Actuator, c: Collar) -> bw.fea.StressStudy fails { bw.solid.Error } {
+    if c.ramp != 0.0 { fail refusal("the tapered support is an analytical control only") }
+    let trial = s.housing_study(s.params.loads(s.layout)?)?
+    if trial.supports.len() != FIX_SCREWS { fail refusal("need all housing fixing supports") }
+    for i in 0..trial.supports.len() {
+        let .Fixed { face, within: .Some(band) } = trial.supports[i] else { fail refusal("expected a bounded fixing wall") }
+        let .Box { centre, size, .. } = band else { fail refusal("expected an axial fixing band") }
+        if (size.z - c.h + c.start).abs() > 1e-10 || (centre.z + 0.5 * size.z - s.layout.z.front_end).abs() > 1e-10 {
+            fail refusal("support band differs from the insert")
+        }
+        trial.supports[i] = .Soft { face: face.clone(), within: .Some(band.clone()), press: c.press, shear: c.shear }
+    }
+    trial
+}
+
+fn check_fixing_reactions(l: Layout, c: Collar, r: bw.fea.StressResult, rigid: bool) needs { std.test.Asserts, std.sys.Stdio } {
+    let datum = on_axis(l.z.flange_top)
+    let (force, moment) = (bw.solid.ORIGIN, bw.solid.ORIGIN)
+    let (least, work, across, axial) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let (from_pull, local, face_moment) = (0.0f64, 0.0f64, 0.0f64)
+    assert r.grips.len() == 6
+    for i in 0..r.grips.len() {
+        let g = r.grips[i]
+        let p = fixing_floor(l, i).add(on_axis(0.5 * (c.h + c.start)))
+        let arm = g.at.sub(p)
+        let m = g.torque.add(arm.cross(g.force))
+        assert g.face == "fixing thread ${i + 1} wall"
+        assert arm.length() < 0.002 && (g.area_mm2 / (2.0 * PI * c.a * (c.h - c.start)) - 1.0).abs() < 0.001
+        force = force.add(g.force)
+        moment = moment.add(p.sub(datum).cross(g.force)).add(m)
+        from_pull += p.x * g.force.z
+        local += m.y
+        let at_face = m.sub(on_axis(l.z.front_end - p.z).cross(g.force))
+        face_moment += at_face.y
+        if !rigid { least += c.least_work(g.force, m) }
+        across = across.max(point(g.force.x, g.force.y, 0.0).length())
+        axial = axial.max(g.force.z.abs())
+        std.sys.Stdio.eprintln("fixing ${i + 1} area=${g.area_mm2} centre=${g.at.text()} force=${g.force.text()} moment=${m.text()} at_face=${at_face.text()}")
+    }
+    for i in 0..r.nodes.len() { work -= r.reactions[i].dot(r.moved[i]) }
+    let bend = 200.0 * (l.z.flange_top - l.z.front_end + 0.5 * (c.h - c.start))
+    std.sys.Stdio.eprintln("net force=${force.text()} moment=${moment.text()} across=$across axial=$axial from_pull=$from_pull local=$local need=$bend")
+    if rigid { assert work.abs() < 1e-10 }
+    else {
+        std.sys.Stdio.eprintln("spring work=$work least=$least energy=${0.5 * work} residual=${r.residual}")
+        assert least > 0.0 && work.is_finite() && work >= least
+    }
+    assert force.sub(point(-200.0, 0.0, 0.0)).length() < 1e-6
+    assert moment.sub(on_axis(15000.0)).length() < 1.0
+    assert (from_pull - local - bend).abs() < 1.0
+    assert (from_pull - face_moment - 200.0 * (l.z.flange_top - l.z.front_end)).abs() < 1.0
+    assert r.reaction.sub(force).length() < 1e-7 && reaction_moment(r, datum).sub(moment).length() < 1e-6
+}
+
+fn inspect_fixing(l: Layout, c: Collar, mesh: bw.tet.TetMesh, r: bw.fea.StressResult) needs { std.sys.Stdio }
+        fails { bw.solid.Error, bw.fea.StressError } {
+    let edge = fixing_floor(l, 0).add(on_axis(c.start))
+    let radial = bw.solid.V3.around(1.0, 0, 1, 235.0, 0.0)
+    let tangent = bw.solid.V3.Z.cross(radial)
+    for (dr, dz) in [(0.05f64, -1.0f64), (0.05, -0.5), (0.05, -0.125), (0.05, 0.0), (0.05, 0.125), (0.05, 0.5), (0.05, 1.0), (0.005, 0.0), (0.25, 0.0), (0.5, 0.0), (1.0, 0.0)] {
+        let pt = edge.add(radial.scale(c.a + dr)).add(on_axis(dz))
+        let q = collar_site(r, mesh, pt)?
+        let (ut, un) = (q.moved.dot(tangent), q.moved.dot(radial))
+        let zt = q.stress.across(tangent).z
+        std.sys.Stdio.eprintln("joint dr=$dr dz=$dz vm=${q.stress.von_mises()} zt=$zt ut=$ut un=$un uz=${q.moved.z}")
+    }
+    for (name, pt) in housing_probes(l)? {
+        if name == "shallow-0.125" || name == "lip-0.5" || name == "wall-0.975" || name == "outer" {
+            let q = collar_site(r, mesh, pt)?
+            std.sys.Stdio.eprintln("$name vm=${q.stress.von_mises()}")
+        }
+    }
+}
+
+test "insert compliance actuator housing on distributed springs" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        let c = collar_of(s.layout, 1.0)?
+        assert (c.press - 5200.0 / 0.35).abs() < 1e-7 && (c.shear - 5200.0 / (2.76 * 0.35)).abs() < 1e-7
+        assert (try compliant_study(s, Collar { start: 0.0, ..c })).is_err()
+        let ramp = Collar { ramp: 0.35, ..c }
+        assert (try ramp.support()).is_err() && (try compliant_study(s, ramp)).is_err()
+        let trial = compliant_study(s, c)?
+        assert trial.supports.len() == 6 && trial.loads.len() == 5
+        if std.sys.Env.var("BW_FIXING_STUDY") is .Some(name) {
+            let grid = match name {
+                "coarse" | "low-coarse" => bw.tet.TetMesh.Options { size: SHELL_COARSE, finest: .Some(0.3 * SHELL_COARSE) }
+                "fine" | "low-fine" | "rigid-fine" => bw.tet.TetMesh.Options { size: SHELL_FINER, finest: .Some(0.3 * SHELL_FINER) }
+                "curves" => bw.tet.TetMesh.Options { size: 3.0, turn: 6.5, finest: .Some(0.30) }
+                _ => fail refusal("BW_FIXING_STUDY expects coarse, fine, curves, low-coarse, low-fine or rigid-fine")
+            }
+            let rigid = name == "rigid-fine"
+            let layer = if name.starts_with("low-") { collar_of(s.layout, 0.1)? } else { c }
+            let mesh = bw.tet.TetMesh.fill(s.housing_body()?, grid)?
+            let setup = if rigid { s.housing_study(s.params.loads(s.layout)?)? } else { compliant_study(s, layer)? }
+            let r = bw.fea.solve_stress_parallel(mesh, setup)?
+            let why = if r.suspect is .Some(x) { "$x" } else { "none" }
+            let stiffness = if rigid { "rigid" } else { "press=${layer.press} shear=${layer.shear}" }
+            std.sys.Stdio.eprintln("trial=$name tets=${mesh.tets.len()} $stiffness deflection=${r.most_moved.value} warning=$why")
+            check_fixing_reactions(s.layout, layer, r, rigid)
+            let a = housing_peaks(s, r.nodes, r.von_mises, true)?
+            assert a.away[0].value == r.most_stressed.value && a.away[0].count == r.nodes.len()
+            for (zone, q) in [("raw", a.away[0]), ("retained", a.retained), ("pin", a.loaded), ("fixing", a.fixing), ("d025", a.away[2]), ("d050", a.away[3]), ("d100", a.away[4])] {
+                assert q.count > 0
+                std.sys.Stdio.eprintln("zone=$zone vm=${q.value} over=${q.over} at=${r.nodes[q.index].text()}")
+            }
+            inspect_fixing(s.layout, layer, mesh, r)?
+        }
+    }
+}

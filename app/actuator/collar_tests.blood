@@ -1,0 +1,167 @@
+/// A cylindrical insert seat under twist. Independent separated solution in docs/actuator-compliance.md.
+namespace actuator
+
+@derive(Copy)
+struct Collar {
+    a: f64
+    b: f64
+    h: f64
+    start: f64
+    g: f64
+    press: f64
+    shear: f64
+    ramp: f64 = 0.0
+}
+
+/// Nominal overlap sets a length scale only. No stiffness is known for this joint.
+fn collar_of(l: Layout, scale: f64) -> Collar fails { bw.solid.Error } {
+    let m = l.process.material()
+    let insert = insert_for(.M4)?
+    let g = m.youngs_modulus_mpa / (2.0 * (1.0 + m.poisson_ratio))
+    let k = scale / melted(.M4)?
+    if !(k > 0.0 && k.is_finite() && l.process.printed()) { fail refusal("the collar needs a positive stiffness and a printed seat") }
+    Collar {
+        a: 0.5 * insert.hole, b: l.r.front - l.r.fix, h: FIX_DEPTH, start: FIX_DEPTH - insert.length
+        g, press: k * m.youngs_modulus_mpa, shear: k * g
+    }
+}
+
+/// A torque chosen to give a mean bore shear of 1 MPa over just the supported band.
+fn Collar.torque(c: Collar) -> f64 { 2.0 * PI * c.a * c.a * (c.h - c.start) }
+
+/// Integral of one cosine on the active part of the bore, weighted by the fraction of stiffness.
+fn Collar.active(c: Collar, n: u64) -> f64 {
+    if n == 0 { return c.h - c.start - 0.5 * c.ramp }
+    let wave = PI * n.to_f64() / c.h
+    if c.ramp > 0.0 { return ((wave * (c.start + c.ramp)).cos() - (wave * c.start).cos()) / (c.ramp * wave * wave) }
+    -(wave * c.start).sin() / wave
+}
+
+/// w = -f'/f for an axial cosine of wave number q. March inward from the free outer radius.
+/// The logarithmic derivative stays finite even when a direct solution would overflow.
+fn inward_rate(q: f64, r: f64, w: f64) -> f64 { q * q + 3.0 * w / r - w * w }
+
+/// Return w at the inner end of the interval, and log(f(inner)/f(outer)).
+fn collar_inward(q: f64, outer: f64, inner: f64, initial: f64, density: f64) -> (f64, f64) {
+    if inner == outer { return (initial, 0.0) }
+    let n = (density * (outer - inner) * q.max(1.0)).ceil().to_u64()
+    let step = (outer - inner) / n.to_f64()
+    let (w, change) = (initial, 0.0f64)
+    for i in 0..n {
+        let r = outer - i.to_f64() * step
+        let a = inward_rate(q, r, w)
+        let u = w + 0.5 * step * a
+        let b = inward_rate(q, r - 0.5 * step, u)
+        let v = w + 0.5 * step * b
+        let d = inward_rate(q, r - 0.5 * step, v)
+        let t = w + step * d
+        let e = inward_rate(q, r - step, t)
+        change += step * (w + 2.0 * (u + v) + t) / 6.0
+        w += step * (a + 2.0 * (b + d) + e) / 6.0
+    }
+    (w, change)
+}
+
+/// Solve for angle on the bore. The diagonal comes from the radial ODE, the dense part
+/// from integrating the product of two cosines exactly from the end of the relief.
+fn Collar.angles(c: Collar, n: u64, density: f64 = 12.0) -> Vec<f64> fails { bw.math.LinearError } {
+    if n == 0 || !(c.shear > 0.0 && c.start >= 0.0 && c.start < c.h && c.ramp >= 0.0 && c.start + c.ramp <= c.h) { fail .DimensionMismatch }
+    let integral = [c.active(i) for i in 0..2 * n]
+    let matrix = Vec.filled(n * n, 0.0f64)
+    let force = Vec.filled(n, 0.0f64)
+    force[0] = c.torque() / (2.0 * PI * c.a * c.a * c.a)
+    for i in 0..n {
+        for j in 0..n {
+            let gap = if i > j { i - j } else { j - i }
+            matrix[i * n + j] = 0.5 * c.shear * (integral[i + j] + integral[gap])
+        }
+        if i > 0 {
+            let (w, _) = collar_inward(PI * i.to_f64() / c.h, c.b, c.a, 0.0, density)
+            matrix[i * n + i] += 0.5 * c.h * c.g * w
+        }
+    }
+    bw.math.solve_dense(n, matrix.view_of(), force.view_of())?
+}
+
+@derive(Copy)
+struct TwistSample { movement: f64, radial: f64, axial: f64 }
+
+/// Tangential displacement and the r-theta and z-theta shear stresses, mm and MPa.
+fn Collar.sample(c: Collar, angles: Vec<f64>, r: f64, z: f64, density: f64 = 12.0) -> TwistSample {
+    let beta = c.torque() / (2.0 * PI * c.g * c.h)
+    let phi = angles[0] + 0.5 * beta * (1.0 / (c.a * c.a) - 1.0 / (r * r))
+    let (dr, dz) = (beta / (r * r * r), 0.0f64)
+    for i in 1..angles.len() {
+        let q = PI * i.to_f64() / c.h
+        let (w, _) = collar_inward(q, c.b, r, 0.0, density)
+        let (_, growth) = collar_inward(q, r, c.a, w, density)
+        let mode = angles[i] * (-growth).exp()
+        phi += mode * (q * z).cos()
+        dr -= w * mode * (q * z).cos()
+        dz -= q * mode * (q * z).sin()
+    }
+    TwistSample { movement: r * phi, radial: c.g * r * dr, axial: c.g * r * dz }
+}
+
+test "insert collar exact uniform twist and partial support edge" {
+    provide { std.sys.SystemStdio } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        let c = collar_of(s.layout, 1.0)?
+        assert (c.a - 2.8).abs() < 1e-12 && (c.b - 5.55).abs() < 1e-12 && (c.start - 1.9).abs() < 1e-12
+        assert (try collar_of(s.layout, 0.0)).is_err()
+        let full = Collar { start: 0.0, ..c }
+        let uniform = full.angles(40)?
+        let r = 4.0f64
+        let q = full.sample(uniform, r, 3.5)
+        let exact = r / (c.a * c.shear) + (r - c.a * c.a / r) / (2.0 * c.g)
+        assert (q.movement - exact).abs() < 1e-15
+        assert (q.radial - c.a * c.a / (r * r)).abs() < 1e-12 && q.axial.abs() < 1e-12
+        assert (try Collar { start: c.h, ..c }.angles(20)).is_err()
+        let (last, away) = (0.0f64, 0.0f64)
+        for n in [128u64, 256, 512, 1024] {
+            let series = c.angles(n)?
+            let total = 0.0f64
+            for i in 0..n { total += series[i] * c.active(i) }
+            assert (2.0 * PI * c.a * c.a * c.a * c.shear * total - c.torque()).abs() < 1e-8
+            let edge = c.sample(series, c.a, c.start)
+            let fixed = c.sample(series, c.a + 0.05, c.start)
+            let jump = edge.movement * c.shear
+            let growth = (last - edge.axial) / (jump * 2.0f64.ln() / PI)
+            std.sys.Stdio.eprintln("N=$n jump=$jump axial=${edge.axial} inside=${fixed.axial}")
+            if last < 0.0 { std.sys.Stdio.eprintln("doubling increment over logarithmic prediction $growth") }
+            assert jump > 1.0 && edge.axial < last
+            if n >= 512 {
+                assert (growth - 1.0).abs() < 0.10
+                assert (fixed.axial - away).abs() < 0.01
+            }
+            if n == 256 {
+                let fine = c.sample(c.angles(n, 24.0)?, c.a + 0.05, c.start, 24.0)
+                assert (fixed.axial - fine.axial).abs() < 1e-6
+            }
+            last = edge.axial
+            away = fixed.axial
+        }
+    }
+}
+
+test "insert collar continuous onset removes the traction jump at the same edge" {
+    provide { std.sys.SystemStdio } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        let c = Collar { ramp: melted(.M4)?, ..collar_of(s.layout, 1.0)? }
+        assert (try Collar { ramp: 9.0, ..c }.angles(40)).is_err()
+        let last = 0.0f64
+        for n in [128u64, 256, 512] {
+            let angles = c.angles(n)?
+            let edge = c.sample(angles, c.a, c.start)
+            let torque = 0.0f64
+            for i in 0..n { torque += c.active(i) * angles[i] }
+            assert (2.0 * PI * c.a * c.a * c.a * c.shear * torque - c.torque()).abs() < 1e-8
+            std.sys.Stdio.eprintln("ramp N=$n rt=${edge.radial} axial=${edge.axial}")
+            if n == 512 {
+                assert edge.axial < -1.0 && (edge.axial - last).abs() < 0.001
+                assert edge.radial.abs() < 0.02
+            }
+            last = edge.axial
+        }
+    }
+}

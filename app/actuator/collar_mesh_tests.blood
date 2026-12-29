@@ -1,0 +1,104 @@
+/// TET10 comparisons on the local through collar. The bore has the housing seat radius and active length.
+namespace actuator
+
+fn Collar.mesh(c: Collar, size: f64, turn: f64) -> bw.tet.TetMesh fails { bw.solid.Error, bw.tet.TetMesh.Error } {
+    let tube = bw.solid.Solid.cylinder(radius: c.b, height: c.h, name: "sleeve")?
+    let core = bw.solid.Solid.cylinder(radius: c.a, height: c.h, name: "bore")?
+    bw.tet.TetMesh.fill(tube.cut(core)?, size: size, turn: turn)?
+}
+
+fn Collar.support(c: Collar) -> bw.fea.Support fails { bw.solid.Error } {
+    if c.ramp != 0.0 { fail refusal("the tapered support is an analytical control only") }
+    let size = point(2.0 * c.b, 2.0 * c.b, c.h - c.start)
+    let centre = on_axis(0.5 * (c.h + c.start))
+    .Soft { face: "bore side", press: c.press, shear: c.shear, within: .Some(.Box { centre, size }) }
+}
+
+fn collar_site(r: bw.fea.StressResult, mesh: bw.tet.TetMesh, pt: bw.solid.V3) -> bw.fea.StressAt fails { bw.solid.Error, bw.fea.StressError } {
+    let .Some(q) = r.at(mesh, pt)? else { fail refusal("collar sample outside the mesh at ${pt.text()}") }
+    q
+}
+
+test "insert collar normal stiffness against pressure in plane strain" {
+    provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        let m = s.layout.process.material()
+        let c = Collar { start: 0.0, ..collar_of(s.layout, 1.0)? }
+        let mesh = c.mesh(0.9, 14.0)?
+        let study = bw.fea.StressStudy {
+            material: m.clone()
+            supports: [c.support()?, .Along { face: "sleeve top", direction: bw.solid.V3.Z }, .Along { face: "sleeve base", direction: bw.solid.V3.Z }]
+            loads: [.Pressure { face: "sleeve side", mpa: 1.0 }]
+        }
+        let result = bw.fea.solve_stress_parallel(mesh, study)?
+        // Lamé stresses A +/- B/r². sigma_rr(a) = press * u(a) and sigma_rr(b) = -1 MPa.
+        let nu = m.poisson_ratio
+        let t = c.a * c.press * (1.0 + nu) / m.youngs_modulus_mpa
+        let ratio = c.a * c.a * (1.0 - t * (1.0 - 2.0 * nu)) / (1.0 + t)
+        let a = -1.0 / (1.0 - ratio / (c.b * c.b))
+        let b = ratio * a
+        for x in [3.3f64, 4.0, 5.0] {
+            let q = collar_site(result, mesh, point(x, 0.0, 5.0))?
+            let u = (1.0 + nu) / m.youngs_modulus_mpa * ((1.0 - 2.0 * nu) * a * x + b / x)
+            let exact = point(a - b / (x * x), a + b / (x * x), 2.0 * nu * a)
+            let sigma = point(q.stress.xx, q.stress.yy, q.stress.zz)
+            let error = sigma.sub(exact)
+            let largest = error.x.abs().max(error.y.abs()).max(error.z.abs())
+            std.sys.Stdio.eprintln("pressure x=$x u=$u got=${q.moved.x} stress=${exact.text()} got=${sigma.text()} max_error=$largest")
+            assert q.moved.sub(point(u, 0.0, 0.0)).length() < 0.01 * u.abs()
+            assert error.length() < 0.02 && largest < 0.005
+        }
+        assert result.reaction.length() < 1e-6 && reaction_moment(result, bw.solid.ORIGIN).length() < 1e-5
+    }
+}
+
+/// At azimuth 235 degrees, as in the 6/11 housing probes.
+fn collar_twist(l: Layout, h: f64, turn: f64) needs { std.test.Asserts, std.tasks.Tasks, std.sys.Stdio }
+        fails { bw.solid.Error, bw.tet.TetMesh.Error, bw.fea.StressError, bw.math.LinearError } {
+    let c = collar_of(l, 1.0)?
+    let mesh = c.mesh(h, turn)?
+    let torque = on_axis(c.torque())
+    let study = bw.fea.StressStudy {
+        material: l.process.material(), supports: [c.support()?], loads: [.Torque { face: "sleeve side", total: torque }]
+    }
+    let result = bw.fea.solve_stress_parallel(mesh, study)?
+    let grip = result.grips[0].clone()
+    let area = 2.0 * PI * c.a * (c.h - c.start)
+    let peak = result.most_stressed
+    let why = if result.suspect is .Some(x) { "$x" } else { "none" }
+    std.sys.Stdio.eprintln("collar h=$h turn=$turn tets=${mesh.tets.len()} area=${grip.area_mm2} centre=${grip.at.text()} torque=${grip.torque.text()} peak=${peak.value} where=${peak.place.text()} warning=$why")
+    assert (grip.area_mm2 / area - 1.0).abs() < 0.001
+    assert grip.at.sub(on_axis(0.5 * (c.h + c.start))).length() < 0.002
+    assert result.reaction.length() < 1e-6 && grip.force.length() < 1e-6
+    assert reaction_moment(result, bw.solid.ORIGIN).add(torque).length() < 1e-5
+    assert grip.torque.add(torque).length() < 1e-5
+    let radial = bw.solid.V3.around(1.0, 0, 1, 235.0, 0.0)
+    let tangent = bw.solid.V3.Z.cross(radial)
+    let modes = c.angles(512)?
+    for (dr, dz) in [(0.05f64, -1.0f64), (0.05, -0.5), (0.05, -0.125), (0.05, 0.0), (0.05, 0.125), (0.05, 0.5), (0.05, 1.0), (0.5, 0.0), (1.0, 0.0), (0.5, 5.0)] {
+        let (r, z) = (c.a + dr, c.start + dz)
+        let ref = c.sample(modes, r, z)
+        let q = collar_site(result, mesh, radial.scale(r).add(on_axis(z)))?
+        let t = q.stress.across(tangent)
+        let (u, rt, zt) = (q.moved.dot(tangent), t.dot(radial), t.z)
+        std.sys.Stdio.eprintln("probe dr=$dr dz=$dz ut=$u exact=${ref.movement} rt=$rt exact=${ref.radial} zt=$zt exact=${ref.axial}")
+        if dr >= 1.0 || dz >= 5.0 {
+            assert (u / ref.movement - 1.0).abs() < 0.01
+            assert (rt - ref.radial).abs() < 0.05 && (zt - ref.axial).abs() < 0.05
+        }
+    }
+}
+
+test "insert collar clipped spring band against separated torsion" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        if std.sys.Env.var("BW_COLLAR_STUDY") is .Some(name) {
+            match name {
+                "fine" => collar_twist(s.layout, 0.55, 9.0)?
+                "close" => collar_twist(s.layout, 0.35, 6.0)?
+                "extra" => collar_twist(s.layout, 0.24, 4.5)?
+                _ => fail refusal("BW_COLLAR_STUDY expects fine, close or extra")
+            }
+        } else { collar_twist(s.layout, 0.9, 14.0)? }
+    }
+}
