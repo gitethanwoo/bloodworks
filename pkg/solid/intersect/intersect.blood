@@ -18,7 +18,7 @@ priv const NO_NODE: u64 = 0xffffffffffffffff
 @derive(Copy, Eq, Hash)
 priv struct Cell3 { x: i64, y: i64, z: i64 }
 priv struct Link { seed: Crossing, chain: u64, first: u64 = NO_NODE, second: u64 = NO_NODE }
-priv struct Network { cells: Map<Cell3,u64>, nodes: Vec<Link>, widths: [f64;4] }
+priv struct Network { cells: Map<Cell3,u64>, nodes: Vec<Link>, widths: [f64;4], ends: Map<u64,Crossing> = Map.new() }
 
 priv fn cell_at(p: V3) -> Cell3 {
     Cell3 { x: (p.x/JOIN_MM).floor().to_i64(), y: (p.y/JOIN_MM).floor().to_i64(), z: (p.z/JOIN_MM).floor().to_i64() }
@@ -66,7 +66,20 @@ priv fn network_of(lines: Vec<CutLine>, a: Nurbs, b: Nurbs) -> Network fails { E
     for line in lines {
         let i = g.vertex(line.a)?
         let j = g.vertex(line.b)?
-        if i == j { continue }
+        if i == j {
+            // Keep every domain constraint at a welded end, even when the
+            // line runs along a border. The spatial hash still uses the seed.
+            for q in [line.a,line.b] {
+                let prior = edge_locks(g.ends.lookup(i) ?? g.nodes[i].seed,a,b)
+                let next = edge_locks(q,a,b)
+                if (prior & next) == next { continue }
+                if (prior & next) != prior {
+                    fail Error.Stuck { message: "intersection: distinct boundary hits below joining resolution near ${q.p.text()}" }
+                }
+                g.ends.insert(i,q)
+            }
+            continue
+        }
         g.connect(i,j)?
         g.connect(j,i)?
     }
@@ -78,8 +91,13 @@ priv fn at_limit(k: Knots, t: f64) -> bool {
     (t-k.low()).abs() <= e || (t-k.high()).abs() <= e
 }
 
-priv fn at_edge(x: Crossing, a: Nurbs, b: Nurbs) -> bool {
-    at_limit(a.u,x.u) || at_limit(a.v,x.v) || at_limit(b.u,x.s) || at_limit(b.v,x.t)
+priv fn edge_locks(x: Crossing, a: Nurbs, b: Nurbs) -> u64 {
+    let mask = 0u64
+    if at_limit(a.u,x.u) { mask += 1 }
+    if at_limit(a.v,x.v) { mask += 2 }
+    if at_limit(b.u,x.s) { mask += 4 }
+    if at_limit(b.v,x.t) { mask += 8 }
+    mask
 }
 
 priv fn Network.strands(g: Network, a: Nurbs, b: Nurbs) -> Vec<IntersectionCurve> fails { Error } {
@@ -93,10 +111,14 @@ priv fn Network.strands(g: Network, a: Nurbs, b: Nurbs) -> Vec<IntersectionCurve
         let i = start
         while i != NO_NODE && !seen[i] {
             let node = g.nodes[i]
-            if node.first == NO_NODE || (node.second == NO_NODE && !at_edge(node.seed,a,b)) {
+            if node.first == NO_NODE {
+                fail Error.Stuck { message: "intersection: isolated segment below joining resolution near ${node.seed.p.text()}" }
+            }
+            let sample = if node.second == NO_NODE { g.ends.lookup(i) ?? node.seed } else { node.seed }
+            if node.second == NO_NODE && edge_locks(sample,a,b) == 0 {
                 fail Error.Stuck { message: "intersection ends inside a face at ${node.seed.p.text()}, split the surfaces or refine" }
             }
-            points.push(node.seed)
+            points.push(sample)
             seen[i] = true
             let next = if prev == node.first { node.second } else { node.first }
             prev = i
@@ -111,28 +133,46 @@ priv fn Network.strands(g: Network, a: Nurbs, b: Nurbs) -> Vec<IntersectionCurve
     paths
 }
 
-/// A crossing close to a mesh corner can introduce an arbitrarily short edge in one
-/// of the two UV sketches. Remove only redundant samples well within the geometry
-/// budget. The replacement chord still goes through the full two-surface refinement.
-priv fn redundant(a: Crossing, b: Crossing, tolerance: f64) -> bool {
-    let d = a.p.sub(b.p).length()
-    if d <= JOIN_MM { return true }
-    d <= 0.25*tolerance && ((a.u-b.u).hypot(a.v-b.v) < 1.01e-4 || (a.s-b.s).hypot(a.t-b.t) < 1.01e-4)
+/// A mesh corner can introduce an arbitrarily short edge in one UV outline.
+priv fn short_sample(a: Crossing, b: Crossing) -> bool {
+    a.p.sub(b.p).length() <= JOIN_MM || (a.u-b.u).hypot(a.v-b.v) < 1.01e-4 || (a.s-b.s).hypot(a.t-b.t) < 1.01e-4
+}
+
+/// A short UV edge can still be longer in space than the tolerance. Remove the middle
+/// sample only if its projection lies between the neighbours and both new UV traces
+/// reach it within budget. The new chord still gets the full refinement tests below.
+priv fn redundant(a: Nurbs, b: Nurbs, left: Crossing, mid: Crossing, right: Crossing, tolerance: f64) -> bool fails { Error } {
+    let chord = right.p.sub(left.p)
+    let budget = 0.25*tolerance
+    if chord.length() <= JOIN_MM { return false }
+    let offset = mid.p.sub(left.p)
+    if offset.length() <= JOIN_MM || right.p.sub(mid.p).length() <= JOIN_MM { return true }
+    let f = offset.dot(chord)/chord.dot(chord)
+    if !(f >= 0.0 && f <= 1.0) { return false }
+    let q = sample_contact(left,right,f)
+    if mid.p.sub(q.p).length() > budget { return false }
+    let x = contact_frame(a,q.u,q.v)?
+    let y = contact_frame(b,q.s,q.t)?
+    x.p.sub(mid.p).length() <= budget && y.p.sub(mid.p).length() <= budget
 }
 
 priv fn corrected(path: IntersectionCurve, a: Nurbs, b: Nurbs, tolerance: f64) -> IntersectionCurve fails { Error } {
-    let samples = [refine_crossing(a,b,path.points[0],tolerance)?].to_vec()
-    for i in 1..path.points.len() {
-        let last = i+1 == path.points.len()
-        let right = if path.closed && last { samples[0] } else { refine_crossing(a,b,path.points[i],tolerance)? }
-        if !last && redundant(samples[samples.len()-1],right,tolerance) { continue }
-        if last {
-            while samples.len() > 1 && redundant(samples[samples.len()-1],right,tolerance) {
-                let _ = samples.try_pop()
-            }
-        }
-        samples.push(right)
+    let start = refine_crossing(a,b,path.points[0],tolerance)?
+    let samples: Vec<Crossing> = [start]
+    // Keep both endpoints. Look ahead one point so we can check the replacement chord.
+    let mid = refine_crossing(a,b,path.points[1],tolerance)?
+    for i in 2..path.points.len() {
+        let right = if path.closed && i+1 == path.points.len() { start } else { refine_crossing(a,b,path.points[i],tolerance)? }
+        let left = samples[samples.len()-1]
+        if !short_sample(left,mid) || !redundant(a,b,left,mid,right,tolerance)? { samples.push(mid) }
+        mid = right
     }
+    while samples.len() > 1 {
+        let n = samples.len()
+        if !short_sample(samples[n-1],mid) || !redundant(a,b,samples[n-2],samples[n-1],mid,tolerance)? { break }
+        let _ = samples.try_pop()
+    }
+    samples.push(mid)
     if (path.closed && samples.len() < 4) || (samples.len() == 2 && samples[0].p.sub(samples[1].p).length() <= JOIN_MM) {
         fail Error.Stuck { message: "intersection collapsed during refinement, reduce tolerance" }
     }

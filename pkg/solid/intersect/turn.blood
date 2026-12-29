@@ -1,0 +1,130 @@
+// Enclose the tangent directions on an entire search cell, including the parts of
+// the original rational surface that a cubic fit and the vertex normals cannot see.
+namespace bw.solid
+
+/// Extract the homogeneous Bezier net by blossoming in each direction. The grid
+/// includes every knot, so neither interval straddles a change of polynomial.
+priv fn cell_controls(s: Nurbs, g: FindGrid, i: u64, j: u64) -> Vec<Weighted> fails { Error } {
+    let (u,v) = (s.u.span(g.us[i]),s.v.span(g.vs[j]))
+    let (nu,nv) = (s.u.degree+1,s.v.degree+1)
+    let base = (u-s.u.degree)*s.v.count()+v-s.v.degree
+    let origin = s.net[base]
+    let temp = Vec.filled<Weighted>(nu*nv,Weighted {})
+    let us = Vec.filled<f64>(s.u.degree,g.us[i])
+    for a in 0..nu {
+        if a > 0 { us[s.u.degree-a] = g.us[i+1] }
+        let coefficients = s.u.basis(g.us[i],u,us)
+        for b in 0..nv {
+            let q = Weighted {}
+            for k in 0..nu {
+                let n = base+k*s.v.count()+b
+                let w = coefficients[k].value*s.weight(n)
+                q.xyz = q.xyz.add(s.net[n].sub(origin).scale(w))
+                q.w += w
+            }
+            temp[a*nv+b] = q
+        }
+    }
+    let net = Vec.filled<Weighted>(nu*nv,Weighted {})
+    let vs = Vec.filled<f64>(s.v.degree,g.vs[j])
+    let scale = 0.0f64
+    for b in 0..nv {
+        if b > 0 { vs[s.v.degree-b] = g.vs[j+1] }
+        let coefficients = s.v.basis(g.vs[j],v,vs)
+        for a in 0..nu {
+            let q = Weighted {}
+            for k in 0..nv {
+                let f = coefficients[k].value
+                let r = temp[a*nv+k]
+                q.xyz = q.xyz.add(r.xyz.scale(f))
+                q.w += r.w*f
+            }
+            q.xyz = q.xyz.scale(1.0/q.w)
+            if !(q.w > 0.0 && q.w.is_finite() && q.xyz.length().is_finite()) {
+                fail Error.Stuck { message: "intersection: unreliable weights on a search cell" }
+            }
+            scale = scale.max(q.w)
+            net[a*nv+b] = q
+        }
+    }
+    for q in mut net { q.w /= scale }
+    net
+}
+
+priv struct Slopes { across: f64 = 0.0, normal: f64 = 0.0, edge: f64 = 0.0, regular: bool = true }
+
+/// In the triangle's orthonormal frame every positive combination of rays has
+/// the same bounds on the ratios of its other components to its forward one.
+priv fn Slopes.include(mut s: Slopes, ray: V3, along: V3, across: V3, normal: V3) {
+    let f = ray.dot(along)
+    if !(f > 0.0 && ray.length().is_finite()) { s.regular = false; return }
+    s.across = s.across.max(ray.dot(across).abs()/f)
+    s.normal = s.normal.max(ray.dot(normal).abs()/f)
+}
+
+/// A positive-weight rational curve has tangents in the cone of successive control
+/// differences. Indeed, W X' - X W' pairs i < j with a positive coefficient times
+/// Pj - Pi. For a tensor product these controls are themselves rational curves in
+/// the other variable. Clear both positive denominators and collect like Bernstein
+/// powers j+k. The common positive binomial divisor does not change a direction.
+priv fn cell_slopes(net: Vec<Weighted>, count: u64, row: u64, along: V3, across: V3, t: ChkTri, edge: V3, u: bool, rational: bool) -> Slopes {
+    let step = if u { row } else { 1u64 }
+    let stride = if u { 1u64 } else { count }
+    let side = if u == (t.id%2 == 0) { 0u64 } else { row-1 }
+    let slopes = Slopes {}
+    let coefficients = if rational { binomials(row-1) } else { [] }
+    for i in 0..count-1 {
+        let base = step*i
+        let start = base+side*stride
+        let tangent = net[start+step].xyz.sub(net[start].xyz)
+        let forward = tangent.dot(edge)
+        if forward > 0.0 { slopes.edge = slopes.edge.max(tangent.cross(edge).length()/forward) }
+        else { slopes.edge = 1.0 }
+        if !rational {
+            for j in 0..row {
+                let n = base+j*stride
+                slopes.include(net[n+step].xyz.sub(net[n].xyz),along,across,t.n)
+            }
+        } else {
+            for power in 0..2*row-1 {
+                let direction = ORIGIN
+                for j in (if power < row { 0u64 } else { power+1-row })..std.num.min(row,power+1) {
+                    let k = power-j
+                    let a = net[base+j*stride]
+                    let b = net[base+step+k*stride]
+                    let w = a.w*b.w*coefficients[j]*coefficients[k]
+                    direction = direction.add(b.xyz.sub(a.xyz).scale(w))
+                }
+                slopes.include(direction,along,across,t.n)
+            }
+        }
+    }
+    slopes
+}
+
+@derive(Copy)
+priv struct CellTurn { normal: f64 = 0.0, u: f64 = 0.0, v: f64 = 0.0 }
+
+priv fn cell_turn(s: Nurbs, g: FindGrid, t: ChkTri, mut cache: Map<u64,CellTurn>) -> CellTurn fails { Error } {
+    if g.error == 0.0 { return CellTurn {} }
+    if cache.lookup(t.id) is .Some(q) { return q }
+    let row = g.vs.len()-1
+    let net = cell_controls(s,g,t.id/2/row,t.id/2%row)?
+    let x = (if t.id%2 == 0 { t.b.sub(t.a) } else { t.b.sub(t.c) }).unit()
+    let y = t.n.cross(x)
+    let edge = (if t.id%2 == 0 { t.c.sub(t.b) } else { t.c.sub(t.a) }).unit()
+    let (nu,nv) = (s.u.degree+1,s.v.degree+1)
+    let u = cell_slopes(net,nu,nv,x,y,t,x,true,!s.weights.is_empty())
+    let v = cell_slopes(net,nv,nu,y,x,t,edge,false,!s.weights.is_empty())
+    // Up to positive factors, du = (1,a,b), dv = (c,1,d). Their cross product
+    // is (ad-b,bc-d,1-ac). Bound tan(angle) and thus the unit normal change.
+    let axial = 1.0-u.across*v.across
+    let turn = 1.0f64
+    if u.regular && v.regular && axial > 0.0 {
+        let radial = (u.across*v.normal+u.normal).hypot(v.across*u.normal+v.normal)
+        turn = radial/axial
+    }
+    let result = CellTurn { normal: turn, u: u.edge, v: v.edge }
+    cache.insert(t.id,result)
+    result
+}
