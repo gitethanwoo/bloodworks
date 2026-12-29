@@ -34,8 +34,13 @@ function checkPage(which) {
   q('#search').dispatchEvent(new Event('input'));
   q('.eye').click(); names[1].click(); q('#isolate').click();
   check(all('.part:not(.muted)').length === 1 && !parts[1].classList.contains('muted'), 'isolate');
+  names[0].click();
+  check(all('.part:not(.muted)').length === 1 && !parts[0].classList.contains('muted'), 'inspect hidden part in isolation');
+  names[1].click();
   q('#isolate').click();
   check(all('.muted').length === 1 && parts[0].classList.contains('muted'), 'restore hidden');
+  q('#isolate').click(); names[0].click(); q('#isolate').click();
+  check(parts[0].classList.contains('muted') && !q('.current') && q('#isolate').disabled, 'exit while a hidden part is selected');
   q('#all').click();
   check(!q('.muted'), 'show all');
   q('#explode').click();
