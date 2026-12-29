@@ -1,0 +1,101 @@
+namespace bw.flow
+
+// A discrete streamfunction gives zero divergence exactly. The outflow
+// across the v volume at the top corner is 7/8 west plus 1/4 north.
+// Pairing only v[i] and w[i] sees a peak of 1 and misses this volume.
+test "cascade time step bounds the actual dual flux at a turning corner" {
+    let g = row_grid(16,1.0,0.0,0.0)
+    let psi = Vec.filled(g.size,0.0f64)
+    for k in 1..5u64 {
+        for j in 1..5u64 { psi[k*g.n+j] = 0.25*std.num.min(j,k).to_f64() }
+    }
+    psi[5*g.n+5] = -0.5
+    let q = row_field(g)
+    let old: f64 = 0.0
+    for i in 0..g.size {
+        q.v[i] = psi[i]-psi[g.around[i].zm]
+        q.w[i] = psi[g.around[i].tm]-psi[i]
+        old = old.max(q.v[i].abs()+q.w[i].abs())
+    }
+    assert old == 1.0 && row_divergence(g,q) == 0.0
+    let i = 5*g.n+4
+    let a = g.around[i]
+    let out = 0.5*(q.w[i]+q.w[a.tp]-q.v[i]-q.v[a.tm])
+    assert out == 1.125 && row_rate(g,q,0.0)?*g.h >= out
+    for j in 0..g.size { q.v[j] = -2.0; q.w[j] = 3.0 }
+    assert row_rate(g,q,0.125)?*g.h == 5.0+0.5/g.h
+}
+
+priv fn stage_plate(g: RowGrid) -> RowWall fails { Error } {
+    let x: Vec<f64> = [-0.25,0.0,0.25,0.0,-0.25]
+    let z: Vec<f64> = [0.0,0.0,0.0,0.0,0.0]
+    row_wall(g,x,z,.Sheet,1.25)?
+}
+
+// Hit a horizontal plate broadside. The projected velocity around the
+// edges forces a shorter step than the uniform inflow predicts.
+test "cascade retries the predictor before counting its impulse and projects the start" {
+    let g = row_grid(32,1.0,0.0,0.0)
+    let wall = stage_plate(g)?
+    let s = test_foil(0.1)
+    s.axial_m_s = 1.0
+    s.tangential_m_s = 0.1
+    let fringe = row_fringe(g,s.axial_m_s)
+    let q = RowField { v: Vec.filled(g.size,0.1), w: Vec.filled(g.size,1.0) }
+    let phi = Vec.filled(g.size,0.0f64)
+    let next = row_field(g)
+    let (delta,dt,cfl) = row_predict(g,s,q,1.0,0.0,fringe,mut wall,mut next,mut phi)?
+    assert dt*row_rate(g,q,0.0)? < 0.9*s.cfl
+    assert (cfl-dt*row_rate(g,next,0.0)?).abs() < 1e-14 && cfl <= s.cfl
+    let expected = row_stage(g,s,q,dt,0.0,fringe,mut wall,mut next,mut phi)
+    assert expected.z < 0.0 && (delta.z-expected.z).abs() < 1e-12
+    let start = row_initial(g,s,mut wall,mut phi)
+    assert row_divergence(g,start) < 1e-10
+    for p in wall.points {
+        assert row_normal(p,q).abs() > 0.99
+        assert row_normal(p,start).abs() < 1e-12
+    }
+}
+
+test "cascade tangential stress uses the input even when provisional flow reverses" {
+    let g = row_grid(32,1.0,0.0,0.0)
+    let wall = stage_plate(g)?
+    let phi = Vec.filled(g.size,0.0f64)
+    let q = RowField { v: Vec.filled(g.size,2.0), w: Vec.filled(g.size,0.0) }
+    let next = RowField { v: Vec.filled(g.size,-3.0), w: Vec.filled(g.size,0.0) }
+    let (x,z,work) = constrain_row(g,q,mut wall,mut next,mut phi,0.0,0.01,0.001)
+    let exact = -0.5*0.01*4.0*0.001*0.5/(g.h*g.h)
+    assert (x-exact).abs() < 1e-13 && z.abs() < 1e-12
+    assert (work+2.0*exact).abs() < 1e-13
+}
+
+// Integrate just the relaxation operator over one e-folding at the
+// centre of the fringe. A split implicit correction loses an order.
+priv fn decay_error(steps: u64) -> f64 {
+    let g = row_grid(16,1.0,0.0,0.0)
+    let s = test_foil(0.1)
+    let f = row_fringe(g,s.axial_m_s)
+    let dt = 1.0/(steps.to_f64()*f.peak)
+    let q = RowField { v: Vec.filled(g.size,s.tangential_m_s), w: Vec.filled(g.size,s.axial_m_s+1.0) }
+    for step in 0..steps {
+        let a = q.clone()
+        let _ = row_reset(g,s,q,dt,f,mut a)
+        let b = a.clone()
+        let _ = row_reset(g,s,a,dt,f,mut b)
+        for i in 0..g.size { q.w[i] = 0.5*(q.w[i]+b.w[i]) }
+    }
+    (q.w[27*g.n]-s.axial_m_s-(-1.0f64).exp()).abs()
+}
+
+test "cascade reset respects staggered face locations and converges at second order" {
+    let g = row_grid(16,1.0,0.0,0.0)
+    let f = row_fringe(g,1.0)
+    assert f.v[23] == 0.0 && f.w[23] == 0.0
+    assert f.w[27] == 20.0 && f.w[31] == 0.0
+    assert f.v[27] < 20.0 && (f.v[27]-f.v[28]).abs() < 1e-13
+    assert f.v[31] > 0.0 && (f.v[31]-f.v[24]).abs() < 1e-13
+    let a = decay_error(4)
+    let b = decay_error(8)
+    let c = decay_error(16)
+    assert b < 0.25*a && c < 0.25*b && c < 0.0003
+}
