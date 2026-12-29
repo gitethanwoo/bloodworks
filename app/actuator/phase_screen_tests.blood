@@ -1,0 +1,102 @@
+/// The shared sun has to fit every planet at once. Keep that diagnostic distinct from the checks on pairs.
+namespace actuator
+
+test "sun phase can be disjoint even when every scalar mesh limit passes" {
+    let p = Params {}
+    let l = p.layout()?
+    let r = Report {}
+    r.check_worst_play(p, l)
+    assert r.findings.len() == 5 && r.check_passed("calculation")
+    assert r.findings[4].measured == "29.8"
+    let s = l.second.phase_screen()
+    assert s.status == "disjoint" && s.sun_windows.len() == 2
+    assert s.tooth_extra_mm == TOOTH_ERROR && s.sun_offset_mm < PLACE_ERROR && s.pin_offset_mm < PLACE_ERROR
+    let (a, b) = (s.sun_windows[0], s.sun_windows[1])
+    assert a.low_mm < a.high_mm && b.low_mm < b.high_mm
+    assert a.low_mm > -0.5 * s.pitch_mm && b.high_mm < 0.5 * s.pitch_mm
+    // The independent cubic flank witness gives -0.019643678 pitch mm at this placement.
+    let overlap = a.high_mm.min(b.high_mm) - a.low_mm.max(b.low_mm)
+    assert (overlap + 0.019643678).abs() < 3e-8 && s.overlap_mm == .Some(overlap)
+}
+
+test "sun phase overlap after easing errors is inconclusive" {
+    let g = Params {}.layout()?.second
+    let d = PLACE_ERROR - PHASE_INSET
+    let nominal = g.phase_at(0.0, 0.0, 0.0)
+    assert nominal.sun_windows.len() == 2 && nominal.sun_windows.all({ w => w.low_mm < 0.0 && w.high_mm > 0.0 })
+    for (s, at_least) in [
+        (g.phase_at(TOOTH_ERROR, 0.0, d), 0.011f64)
+        (g.phase_at(TOOTH_ERROR, d, 0.005), 0.019)
+        (g.phase_at(0.0, d, d), 0.040)
+        (Params { second_backlash: 0.10 }.layout()?.second.phase_screen(), 0.040)
+    ] {
+        assert s.status == "unresolved" && (s.overlap_mm ?? 0.0) > at_least
+        assert s.text().contains("does not establish a common fit")
+    }
+}
+
+test "sun phase needs the supported indexing, valid spur teeth and interior samples" {
+    let g = Params {}.layout()?.second
+    assert g.phase_at(TOOTH_ERROR, 2.0 * PLACE_ERROR, 0.0).status == "unsupported"
+    assert g.phase_at(2.0 * TOOTH_ERROR, 0.0, 0.0).status == "unsupported"
+    let odd = Params { ratio: 32.0 }.layout()?.second
+    assert odd.planet.teeth % 2 == 1
+    let slant = bw.parts.Gear { helix: 10.0, ..g.sun.clone() }
+    let broken = bw.parts.Gear { teeth: 3, ..g.sun.clone() }
+    for trial in [
+        odd, GearSet { sun: slant, ..g.clone() }, GearSet { sun: broken, ..g.clone() }
+        GearSet { reach: 1.0, ..g.clone() }
+    ] {
+        let s = trial.phase_screen()
+        assert s.status == "unsupported" && s.sun_windows.is_empty() && s.overlap_mm.is_none()
+        assert s.text().contains("unsupported") && !s.detail.is_empty()
+    }
+}
+
+test "sun phase never bridges touching exclusions or unwraps an unproved half pitch" {
+    let blocked = PhaseRange { low_mm: 1.0, high_mm: 1.0 }
+    blocked.extend(PhaseRange { low_mm: 0.3, high_mm: 1.0 })
+    blocked.extend(PhaseRange { low_mm: 1.0, high_mm: 1.5 })
+    assert blocked.remaining(2.0).is_none()
+    blocked.extend(PhaseRange { low_mm: 0.2, high_mm: 1.75 })
+    blocked.extend(PhaseRange { low_mm: 1.75, high_mm: 2.1 })
+    let .Some(open) = blocked.remaining(2.0) else { assert(false); return }
+    assert open.low_mm == -0.25 && open.high_mm == 0.2
+    blocked.extend(PhaseRange { low_mm: 1.5, high_mm: 2.25 })
+    assert blocked.remaining(2.0).is_none()
+}
+
+test "sun phase warning reaches the calculation CLI and JSON independently of the exit status" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert run(read_job(["good", "--calculation"])?)? == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text == std.sys.Fs.read_text("good/report.txt")?
+        assert text.contains("No common sun phase") && text.contains("full assembly reversal") && text.contains("no build approval")
+        let r = std.json.decode_bytes<Report>(std.sys.Fs.read("good/report.json")?)?
+        let .Some(s) = r.phase_screen else { assert(false); return }
+        assert r.passed && !r.complete && s.status == "disjoint" && text.contains(s.text())
+        assert s.pairwise_lost_motion_arcmin.is_some() && text.contains("29.8 arcmin")
+        let before = Report {}
+        let p = Params {}
+        before.check_calculation(p, p.layout()?)?
+        assert std.json.encode(before.findings) == std.json.encode(r.findings)
+        assert run(read_job(["bad", "--calculation", "--set", "torque=60"])?)? == 1
+        let bad = std.json.decode_bytes<Report>(std.sys.Fs.read("bad/report.json")?)?
+        assert !bad.passed && bad.failures() > 0 && bad.phase_screen is .Some(screen) && screen.status == "disjoint"
+    }
+}
+
+test "sun phase survives goal serialization while legacy records keep their exact shape" {
+    let old = Search { goal: "lightest", ratio_between: [60.8, 67.2] }
+    assert !std.json.encode(old).contains("phase_screen") && !std.json.encode(Report {}).contains("phase_screen")
+    assert old.text().contains("No sun phase diagnostic") && old.text().contains(PLAY_SCOPE)
+    let p = Params {}
+    let s = p.layout()?.second.phase_screen()
+    let selected = Search {
+        met: true, designs: [p.as_design(1800.0, "all checks", [])]
+        roots: 1, by_formula: 1, built: 1, fully_checked: 1, phase_screen: .Some(s.clone()), ..old.clone()
+    }
+    let back = std.json.decode<Search>(std.json.encode(selected))?
+    assert back.met && back.text().contains(s.text()) && back.text().contains("selected design")
+    assert std.json.encode(back) == std.json.encode(selected)
+}

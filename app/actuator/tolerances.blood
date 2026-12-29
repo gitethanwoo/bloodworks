@@ -87,9 +87,12 @@ pub fn Report.check_worst_play(mut r: Report, p: Params, l: Layout) {
     r.check_lost_motion(check, s, 0.5 * (most[0] + most[1]), 0.5 * (most[2] + most[3]))
 }
 
-/// How far the output turns by hand at worst, against what is asked for.
+/// Worst pairwise estimate at the output, against what is asked for.
 fn Report.check_lost_motion(mut r: Report, check: str, s: Actuator, first: f64, second: f64) {
     let (p, wide) = (Params { ..s.params.clone() }, s.lost_motion(first, second))
+    if r.phase_screen is .Some(screen) {
+        r.phase_screen = .Some(SunPhase { pairwise_lost_motion_arcmin: .Some(wide), ..screen.clone() })
+    }
     // What is too much, as play of one stage alone.
     let over = wide - p.lost_motion
     let (one, two) = (over / s.lost_motion(1.0, 0.0), over / s.lost_motion(0.0, 1.0))
@@ -112,7 +115,7 @@ pub fn Report.check_tolerances(mut r: Report, s: Actuator) fails { bw.kin.Error,
     let drawn = s.lost_motion(s.params.first_backlash, s.params.second_backlash)
     let wide = s.lost_motion(0.5 * (most[0] + most[1]), 0.5 * (most[2] + most[3]))
     r.check_lost_motion(check, s, 0.5 * (most[0] + most[1]), 0.5 * (most[2] + most[3]))
-    r.notes.push("tolerances: the output can be turned ${bw.report.fixed(drawn, 0)} minutes of arc by hand as drawn, and ${bw.report.fixed(wide, 0)} in the worst case.")
+    r.notes.push("The individual meshes predict ${bw.report.fixed(drawn, 1)} minutes of arc of output lost motion as drawn and ${bw.report.fixed(wide, 1)} at their worst limits.")
     r.at_least(check, "ring in the front housing: room to centre itself", 0.5 * l.process.slide - 0.5 * error, 0.0, 3, [p.lever("housing", .Another)])
     r.check_seats(p, l)?
 }
@@ -135,3 +138,168 @@ fn Report.check_seats(mut r: Report, p: Params, l: Layout) fails { bw.solid.Erro
 
 /// Least inner-ring projection with two narrow bearings, a short spacer and the longest hub.
 fn hub_reserve(stand: f64) -> f64 { stand - (2.0 * WIDTH_LESS + SPACER_ERROR) - PLACE_ERROR }
+
+/// A fixed-placement diagnostic, separate from the pairwise checks that decide the search.
+const PLAY_SCOPE: str = "Mesh play and estimated output lost motion come from individual gear pairs. They cannot certify simultaneous fit of all planets or full assembly reversal. This advisory does not change the verdict. Passing the checks gives no build approval."
+
+/// Stay this far from the tips and fillets in radius, and from the flanks in pitch mm.
+const PHASE_INSET: f64 = 0.0001
+
+/// Phase = rotation in radians times reference pitch radius, modulo one circular pitch.
+@derive(Copy, std.Json)
+pub struct PhaseRange { pub low_mm: f64, pub high_mm: f64 }
+
+@derive(std.Json)
+pub struct SunPhase {
+    pub status: str = "unsupported"
+    pub detail: str
+    pub scope: str = PLAY_SCOPE
+    pub placement: str = "Rigid second stage. Carrier and centred ring at zero degrees, bushes centred on pins. Sun offset toward 60 degrees. Tangential pin offsets are negative at 0 degrees and positive at 120 degrees."
+    /// Only present when either the calculation or tolerance stack produced a scalar estimate.
+    pub pairwise_lost_motion_arcmin: Option<f64> = .None
+    pub tooth_extra_mm: f64
+    pub sun_offset_mm: f64
+    pub pin_offset_mm: f64
+    pub pitch_mm: f64
+    /// Necessary intervals at pins 1 and 2, relative to a sun tooth on +X, in pitch mm.
+    pub sun_windows: Vec<PhaseRange> = []
+    /// Signed intersection length. Only a negative value rules out a common phase at this placement.
+    pub overlap_mm: Option<f64> = .None
+}
+
+/// Use the same spur profiles as the solids, with uniformly thicker teeth (including those of the ring).
+struct PhaseTooth { gear: bw.parts.Gear, pitch: f64 }
+
+fn phase_tooth(g: bw.parts.Gear, extra: f64) -> Option<PhaseTooth> {
+    let gear = bw.parts.Gear { backlash: g.backlash - extra, ..g.clone() }
+    let diameter: Option<f64> = try gear.pitch_diameter()
+    .Some(PhaseTooth { pitch: 0.5 * diameter?, gear })
+}
+
+fn PhaseTooth.inside(t: PhaseTooth, r: f64) -> Option<f64> {
+    // An unusable profile and an off-flank radius both leave this point unproved.
+    let half: Option<Option<f64>> = try t.gear.involute_half_tooth(r, PHASE_INSET)
+    let width = (half?)? - PHASE_INSET
+    if width > 0.0 { .Some(width) } else { .None }
+}
+
+/// A point strictly inside one wheel excludes an open interval of turns of its neighbour.
+/// Shift the phase origin by half a pitch for a planet, whose gap faces +X.
+fn PhaseTooth.forbidden(t: PhaseTooth, relative: bw.solid.V3, shift: f64, period: f64) -> Option<PhaseRange> {
+    let h = t.inside(relative.length())?
+    let a = (t.pitch * relative.y.atan2(relative.x) - shift).rem_euclid(period)
+    .Some(PhaseRange { low_mm: a - h, high_mm: a + h })
+}
+
+/// Retain only one connected forbidden interval around half a pitch. Ignoring other exclusions
+/// enlarges the possible range. Never bridge two open intervals that only touch.
+fn PhaseRange.extend(mut b: PhaseRange, arc: PhaseRange) {
+    if arc.low_mm < b.high_mm && arc.high_mm > b.low_mm {
+        b.low_mm = b.low_mm.min(arc.low_mm)
+        b.high_mm = b.high_mm.max(arc.high_mm)
+    }
+}
+
+/// The complement around zero fits in one unwrapped interval only if we really excluded half a pitch.
+fn PhaseRange.remaining(b: PhaseRange, period: f64) -> Option<PhaseRange> {
+    let half = 0.5 * period
+    if !(b.low_mm < half && half < b.high_mm && b.high_mm - b.low_mm < period) { return .None }
+    .Some(PhaseRange { low_mm: b.high_mm - period, high_mm: b.low_mm })
+}
+
+fn phase_point(radius: f64, radians: f64) -> bw.solid.V3 {
+    bw.solid.v3(radius * radians.cos(), radius * radians.sin(), 0.0)
+}
+
+/// Three interior ring points restrict the planet. Four points inside that planet for EVERY
+/// remaining phase restrict the sun. More samples could tighten these necessary bounds.
+fn sun_window(ring: PhaseTooth, planet: PhaseTooth, sun: PhaseTooth, pin: bw.solid.V3, centre: bw.solid.V3, axis: f64) -> Option<PhaseRange> {
+    let (period, sample) = (PI * ring.gear.module, 0.25 * ring.gear.module)
+    let half = 0.5 * period
+    let seed = PhaseRange { low_mm: half, high_mm: half }
+    let blocked = seed
+    let _ = ring.inside(ring.pitch)?
+    blocked.extend(planet.forbidden(phase_point(ring.pitch, axis).sub(pin), half, period)?)
+    let r = ring.pitch - sample
+    let w = ring.inside(r)?
+    for sign in [-1.0f64, 1.0] {
+        let q = phase_point(r, axis + sign * w / ring.pitch)
+        blocked.extend(planet.forbidden(q.sub(pin), half, period)?)
+    }
+    let open = blocked.remaining(period)?
+    let mid = 0.5 * (open.high_mm + open.low_mm)
+    let spread = 0.5 * (open.high_mm - open.low_mm)
+    let excluded = seed
+    for back in [0.0f64, sample] {
+        let radius = planet.pitch - back
+        // At the pitch radius use the tooth centres. Farther in, approach the two flanks facing the gap.
+        let room = planet.inside(radius)? - spread
+        if !(room > 0.0) { return .None }
+        let offset = if back == 0.0 { half } else { half - room }
+        for sign in [-1.0f64, 1.0] {
+            let theta = axis + PI + (mid + sign * offset) / planet.pitch
+            let q = pin.add(phase_point(radius, theta))
+            excluded.extend(sun.forbidden(q.sub(centre), 0.0, period)?)
+        }
+    }
+    excluded.remaining(period)
+}
+
+/// These two planet axes must line up with ring and sun tooth centres. An even planet
+/// then presents a gap in both directions. Other indexing needs a different phase origin.
+fn GearSet.phase_at(g: GearSet, extra: f64, shift: f64, side: f64) -> SunPhase {
+    let out = SunPhase {
+        tooth_extra_mm: extra, sun_offset_mm: shift, pin_offset_mm: side, pitch_mm: PI * g.ring.module
+        detail: "The placement or tooth thickness is outside the assumed limits."
+    }
+    if !(extra >= 0.0 && extra <= TOOTH_ERROR && shift >= 0.0 && shift <= PLACE_ERROR && side >= 0.0 && side <= PLACE_ERROR) { return out }
+    out.detail = "This screen needs matching spur gears with sun and ring counts divisible by three and the planet count divisible by six."
+    if PLANETS != 3 || g.ring.teeth % 3 != 0 || g.sun.teeth % 3 != 0 || g.planet.teeth % 6 != 0 ||
+        g.ring.ring.is_none() || g.sun.ring.is_some() || g.planet.ring.is_some() ||
+        g.ring.module != g.planet.module || g.sun.module != g.planet.module ||
+        g.ring.helix != 0.0 || g.planet.helix != 0.0 || g.sun.helix != 0.0 { return out }
+    out.detail = "The thicker tooth profiles could not be evaluated."
+    let .Some(ring) = phase_tooth(g.ring, extra) else { return out }
+    let .Some(planet) = phase_tooth(g.planet, extra) else { return out }
+    let .Some(sun) = phase_tooth(g.sun, extra) else { return out }
+    out.detail = "The interior involute samples could not bound both sun phases."
+    let centre = phase_point(shift, PI / 3.0)
+    let windows: Vec<PhaseRange> = []
+    for k in 0u64..2 {
+        let axis = k.to_f64() * 2.0 * PI / 3.0
+        let tangent = phase_point(if k == 0 { -side } else { side }, axis + 0.5 * PI)
+        let pin = phase_point(g.reach, axis).add(tangent)
+        let .Some(window) = sun_window(ring, planet, sun, pin, centre, axis) else { return out }
+        windows.push(window)
+    }
+    let overlap = windows[0].high_mm.min(windows[1].high_mm) - windows[0].low_mm.max(windows[1].low_mm)
+    out.overlap_mm = .Some(overlap)
+    out.sun_windows = windows
+    if overlap < 0.0 {
+        out.status = "disjoint"
+        out.detail = "No common sun phase at this fixed placement on ideal involutes. Other placements, ring float and bush motion may change the result."
+    } else {
+        out.status = "unresolved"
+        out.detail = "The necessary windows overlap or touch. This does not establish a common fit."
+    }
+    out
+}
+
+fn GearSet.phase_screen(g: GearSet) -> SunPhase {
+    let offset = PLACE_ERROR - PHASE_INSET
+    g.phase_at(TOOTH_ERROR, offset, offset)
+}
+
+fn SunPhase.text(s: SunPhase) -> str {
+    let out = "Advisory on second-stage sun phase (${s.status}). ${s.detail}\n"
+    if s.overlap_mm is .Some(overlap) {
+        out.push("${s.placement}\n")
+        out.push("Extra tooth thickness ${s.tooth_extra_mm} mm, sun offset ${s.sun_offset_mm} mm, pin offsets ${s.pin_offset_mm} mm each.\n")
+        let places: Option<u8> = if overlap.abs() < 1e-6 { .None } else { .Some(6) }
+        let limits = ["[${reading_text(w.low_mm, places)}, ${reading_text(w.high_mm, places)}]" for w in s.sun_windows]
+        out.push("Necessary sun windows in pitch mm (pins 1 and 2) ${std.text.join(limits, " and ")}, signed overlap ${reading_text(overlap, places)} mm.\n")
+    }
+    if s.pairwise_lost_motion_arcmin is .Some(estimate) { out.push("The pairwise estimate at the output is ${bw.report.fixed(estimate, 1)} arcmin. ") }
+    out.push("${s.scope}\n")
+    out
+}
