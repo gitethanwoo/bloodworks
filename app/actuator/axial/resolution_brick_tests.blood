@@ -1,0 +1,127 @@
+/// Cyclic reduction of a 3D solid made of straight-sided trilinear bricks.
+/// Take the sector bisector as local X. At radius r and sector coordinate
+/// t in [0,1], x = r cos(h), y = r sin(h) (2t−1) where h is the half angle.
+/// Interpolate Cartesian displacements before computing Cartesian strains.
+namespace actuator
+
+@derive(Copy)
+struct BrickPhase { c: f64, s: f64, cosine: f64, sine: f64, sectors: u64, mode: u64 }
+
+fn brick_phase(sectors: u64, m: u64) -> BrickPhase {
+    let h = PI / sectors.to_f64()
+    let a = m.to_f64() * h
+    BrickPhase { c: h.cos(), s: h.sin(), cosine: a.cos(), sine: a.sin(), sectors, mode: m }
+}
+
+/// Nodal components at the two sector ends in local Cartesian coordinates.
+/// Each component multiplies cos(mφ) or sin(mφ) at sector centre angle φ.
+/// Different modes are orthogonal when the sectors are summed.
+fn BrickPhase.amplitudes(p: BrickPhase, odd: bool) -> [[[f64; 3]; 3]; 2] {
+    let out: [[[f64; 3]; 3]; 2] = [[[0.0; 3]; 3]; 2]
+    for k in 0u64..2 {
+        let sign = if k == 0 { -1.0f64 } else { 1.0 }
+        let u = if odd { -sign * p.sine } else { p.cosine }
+        let v = if p.mode == 0 || 2 * p.mode == p.sectors { 0.0f64 } else if odd { p.cosine } else { sign * p.sine }
+        out[k][0] = [p.c * u, sign * p.s * u, 0.0]
+        out[k][1] = [-sign * p.s * v, p.c * v, 0.0]
+        out[k][2] = [0.0, 0.0, u]
+    }
+    out
+}
+
+fn BrickPhase.cell(p: BrickPhase, start: f64, dr: f64, dz: f64, material: bw.fea.Material) -> Vec<f64> {
+    let nu = material.poisson_ratio
+    let mu = material.youngs_modulus_mpa / (2.0 * (1.0 + nu))
+    let lambda = 2.0 * mu * nu / (1.0 - 2.0 * nu)
+    let k = Vec.filled<f64>(144, 0.0)
+    let g = 0.5 / 3.0f64.sqrt()
+    let points = [0.5 - g, 0.5 + g]
+    let nyquist = 2 * p.mode == p.sectors
+    for odd in [false, true] {
+        if (odd && p.mode == 0) || (!odd && nyquist) { continue }
+        let amp = p.amplitudes(odd)
+        let count = p.sectors.to_f64() * (if p.mode == 0 || nyquist { 1.0 } else { 0.5 })
+        for a in points { for b in points { for t in points {
+            let r = start + dr * a
+            let weight = count * 2.0 * r * p.c * p.s * dr * dz / 8.0
+            let strain: [[f64; 6]; 12] = [[0.0; 6]; 12]
+            for i in 0u64..4 {
+                let (x, dx) = if i % 2 == 0 { (1.0 - a, -1.0 / dr) } else { (a, 1.0 / dr) }
+                let (z, dz0) = if i < 2 { (1.0 - b, -1.0 / dz) } else { (b, 1.0 / dz) }
+                for j in 0u64..2 {
+                    let (y, dy) = if j == 0 { (1.0 - t, -1.0f64) } else { (t, 1.0f64) }
+                    // Apply the inverse Jacobian of the chordal brick.
+                    let gx = z * (dx * y - x * dy * (t - 0.5) / r) / p.c
+                    let gy = x * z * dy / (2.0 * r * p.s)
+                    let gz = x * y * dz0
+                    for d in 0u64..3 {
+                        let v = amp[j][d]
+                        let row = 3 * i + d
+                        strain[row][0] += gx * v[0]
+                        strain[row][1] += gy * v[1]
+                        strain[row][2] += gz * v[2]
+                        strain[row][3] += gx * v[1] + gy * v[0]
+                        strain[row][4] += gx * v[2] + gz * v[0]
+                        strain[row][5] += gy * v[2] + gz * v[1]
+                    }
+                }
+            }
+            for i in 0u64..12 { for j in i..12 {
+                let (u, v) = (strain[i], strain[j])
+                let volumetric = (u[0] + u[1] + u[2]) * (v[0] + v[1] + v[2])
+                let normal = u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+                let shear = u[3] * v[3] + u[4] * v[4] + u[5] * v[5]
+                k[12 * i + j] += weight * (lambda * volumetric + mu * (2.0 * normal + shear))
+            } }
+        } } }
+    }
+    k
+}
+
+test "seat resolution Cartesian brick gives the exact work of affine fields" {
+    let s = seat_control()?
+    let metal = steel()
+    let nu = metal.poisson_ratio
+    let (a, b, h) = (s.radius, s.rim, s.width)
+    for sectors in [24u64, 48u64] {
+        let volume = h * (b * b - a * a) * sectors.to_f64() * (2.0 * PI / sectors.to_f64()).sin() / 2.0
+        for m in [0u64, 1u64, 2u64] {
+            let k = brick_phase(sectors, m).cell(a, b - a, h, metal)
+            let u = [0.0f64; 12]
+            for j in 0u64..4 {
+                let r = if j % 2 == 0 { a } else { b }
+                let z = if j < 2 { 0.0f64 } else { h }
+                // Uniform dilatation, rigid translation plus tilt, and
+                // the traceless Cartesian field (x,−y,0), respectively.
+                let v = if m == 0 { [r, 0.0f64, z] } else if m == 1 { [1.0 + z, -1.0 - z, -r] } else { [r, -r, 0.0f64] }
+                for d in 0u64..3 { u[3 * j + d] = v[d] }
+            }
+            let work = 0.0f64
+            for i in 0u64..12 { for j in i..12 {
+                work += u[i] * k[12 * i + j] * u[j] * (if i == j { 1.0 } else { 2.0 })
+            } }
+            let expected = if m == 0 { 3.0 / (1.0 - 2.0 * nu) } else if m == 1 { 0.0f64 } else { 2.0 / (1.0 + nu) }
+            assert (work / (volume * metal.youngs_modulus_mpa) - expected).abs() < 1e-10
+        }
+    }
+}
+
+test "seat resolution alternating mode reproduces shear work" {
+    let s = seat_control()?
+    let metal = steel()
+    let mu = metal.youngs_modulus_mpa / (2.0 * (1.0 + metal.poisson_ratio))
+    for sectors in [24u64, 384u64] {
+        let p = brick_phase(sectors, sectors / 2)
+        let k = p.cell(s.radius, s.rim - s.radius, s.width, metal)
+        let work = 0.0f64
+        for i in 0u64..4 { for j in i..4 {
+            work += k[12 * (3 * i + 2) + 3 * j + 2] * (if i == j { 1.0 } else { 2.0 })
+        } }
+        // Alternating axial nodal motion of ±1 gives u_z = ±(1−2t).
+        // The integral of |grad u_z|² over a sector contains ∫ dr/r,
+        // approximated by two Gauss points in the element.
+        let exact = 2.0 * mu * sectors.to_f64() * p.c * p.s * s.width * (s.rim / s.radius).ln()
+            * (1.0 / (3.0 * p.c * p.c) + 1.0 / (p.s * p.s))
+        assert (work / exact - 1.0).abs() < 1e-6
+    }
+}

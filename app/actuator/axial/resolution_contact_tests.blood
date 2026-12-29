@@ -1,0 +1,226 @@
+/// Contact on the opposed vertical lines of the periodic brick mesh.
+/// A nodal force includes both nodes reflected across the XZ plane.
+/// Preserve the separate tangential motion to bound between-ray error.
+namespace actuator
+
+struct FaceResponse { force: Vec<f64>, slip: Vec<f64> }
+
+fn BrickSystem.trace(b: BrickSystem, move answer: BrickAnswer) -> FaceResponse {
+    let slip = [answer.u[row + 1] - answer.u[row - 2] for row in b.joints]
+    FaceResponse { force: answer.q, slip }
+}
+
+struct JournalResponse {
+    count: u64, rays: u64, transform: Vec<f64>, unit_fit: FaceResponse
+    spread: Vec<FaceResponse>, line: Vec<FaceResponse>, stations: Vec<u64>, response: Vec<FaceResponse>
+}
+
+fn JournalGrid.influence(g: JournalGrid, s: SeatControl, load: SideLoad) -> JournalResponse
+    needs { std.test.Asserts }
+    fails { bw.math.LinearError }
+{
+    let rays = g.sectors / 2 + 1
+    let count = g.contact.len()
+    let stations: Vec<u64> = []
+    // Save responses for the front edges only. The final check still
+    // includes every node and refuses any tension outside this window.
+    for i in g.width..count {
+        let z = g.z[g.contact[i]]
+        if (z - g.z[g.front]).min(g.z[g.end] - z) <= s.width - s.loaded { stations.push(i) }
+    }
+    let transform = Vec.filled<f64>(rays * rays, 0.0)
+    let spread: Vec<FaceResponse> = []
+    let line: Vec<FaceResponse> = []
+    let response: Vec<FaceResponse> = []
+    let unit_fit = FaceResponse { force: [], slip: [] }
+    let zero = Vec.filled<f64>(count, 0.0)
+    for m in 0..rays {
+        for j in 0..rays {
+            let copies = if j == 0 || j == rays - 1 { 1.0f64 } else { 2.0 }
+            let norm = if m == 0 || m == rays - 1 { 1.0f64 } else { 2.0 }
+            let angle = (2 * j * m).to_f64() * PI / g.sectors.to_f64()
+            transform[m * rays + j] = copies * norm * angle.cos() / g.sectors.to_f64()
+        }
+        let b = g.assemble(m)?
+        if m == 0 { unit_fit = b.trace(b.solve([], Vec.filled(count, 1.0))) }
+        for concentrated in [false, true] {
+            let force = g.outside(load, m, concentrated)
+            let result = if m == 1 { b.bending(g, force) } else { b.solve(force, zero) }
+            if concentrated { line.push(b.trace(result)) } else { spread.push(b.trace(result)) }
+        }
+        for i in stations {
+            let off = zero.clone()
+            off[i] = 1.0
+            response.push(b.trace(b.solve([], off)))
+        }
+    }
+    JournalResponse { count, rays, transform, unit_fit, spread, line, stations, response }
+}
+
+fn JournalResponse.closed(a: JournalResponse, line: bool, fit: f64, factor: f64) -> FaceResponse {
+    let state = FaceResponse { force: [], slip: [] }
+    for m in 0..a.rays {
+        for i in 0..a.count {
+            let q = if line { a.line[m].force[i] } else { a.spread[m].force[i] }
+            let v = if line { a.line[m].slip[i] } else { a.spread[m].slip[i] }
+            state.force.push(factor * q + (if m == 0 { fit * a.unit_fit.force[i] } else { 0.0 }))
+            state.slip.push(factor * v)
+        }
+    }
+    state
+}
+
+fn JournalResponse.nodal(a: JournalResponse, q: Vec<f64>) -> Vec<f64> {
+    let out = Vec.filled<f64>(a.count * a.rays, 0.0)
+    for i in 0..a.count { for j in 0..a.rays {
+        let sum = 0.0f64
+        for m in 0..a.rays { sum += q[m * a.count + i] * a.transform[m * a.rays + j] }
+        out[i * a.rays + j] = sum
+    } }
+    out
+}
+
+fn JournalResponse.column(a: JournalResponse, i: u64) -> u64 fails { bw.math.LinearError } {
+    for k in 0..a.stations.len() { if a.stations[k] == i / a.rays { return k } }
+    fail .DimensionMismatch
+}
+
+fn JournalResponse.openings(a: JournalResponse, points: Vec<u64>, trial: Vec<f64>) -> Vec<f64>
+    needs { std.test.Asserts }
+    fails { bw.math.LinearError }
+{
+    let n = points.len()
+    let k = Vec.filled<f64>(n * n, 0.0)
+    for j in 0..n {
+        let col = a.column(points[j])?
+        for i in 0..n {
+            let value = 0.0f64
+            for m in 0..a.rays {
+                let off = m * a.rays
+                let derivative = a.response[m * a.stations.len() + col].force[points[i] / a.rays]
+                value += a.transform[off + points[i] % a.rays] * derivative * a.transform[off + points[j] % a.rays]
+            }
+            k[i * n + j] = value
+            if i < j { assert (value - k[j * n + i]).abs() < 1e-6 }
+        }
+    }
+    let rhs = [-trial[i] for i in points]
+    bw.math.solve_dense(n, k.view_of(), rhs.view_of())?
+}
+
+/// Solve for positive openings. Reclose any that would penetrate. Add
+/// newly unloaded points and recompute the tractions on both bearings.
+struct JournalFit { force: Vec<f64>, gap: Vec<f64>, slip: Vec<f64> }
+
+fn JournalResponse.contact(a: JournalResponse, line: bool, fit: f64, factor: f64) -> JournalFit
+    needs { std.test.Asserts }
+    fails { bw.math.LinearError }
+{
+    if !fit.is_finite() || !factor.is_finite() || fit <= 0.0 || factor <= 0.0 { fail .DimensionMismatch }
+    let closed = a.closed(line, fit, factor)
+    let trial = a.nodal(closed.force)
+    let released = [q < 0.0 for q in trial]
+    for _ in 0..32 {
+        let points = [i for i in 0..trial.len() if released[i]]
+        if points.len() > 2048 { fail .DimensionMismatch }
+        let gap = Vec.filled<f64>(trial.len(), 0.0)
+        let field = closed.clone()
+        if !points.is_empty() {
+            let d = a.openings(points, trial)?
+            let redo = false
+            for i in 0..d.len() {
+                if !d[i].is_finite() { fail .NonConvergent }
+                if d[i] < 0.0 { released[points[i]] = false; redo = true }
+            }
+            if redo { continue }
+            for j in 0..points.len() {
+                let at = points[j]
+                let col = a.column(at)?
+                gap[at] = d[j]
+                for m in 0..a.rays {
+                    let increment = d[j] * a.transform[m * a.rays + at % a.rays]
+                    let k = m * a.stations.len() + col
+                    for i in 0..a.count {
+                        field.force[m * a.count + i] += increment * a.response[k].force[i]
+                        field.slip[m * a.count + i] += increment * a.response[k].slip[i]
+                    }
+                }
+            }
+        }
+        let q = a.nodal(field.force)
+        let more = false
+        for i in 0..q.len() {
+            if !q[i].is_finite() { fail .NonConvergent }
+            if released[i] {
+                if q[i].abs() > 1e-10 { fail .NonConvergent }
+                q[i] = 0.0
+            } else if q[i] < 0.0 { released[i] = true; more = true }
+        }
+        if !more { return JournalFit { force: q, gap, slip: field.slip } }
+    }
+    fail .NonConvergent
+}
+
+/// Reconstruct all displacement jumps independently from the reflected
+/// samples. A fresh solve with those prescribed jumps must recover the
+/// cosine moments of the nonnegative forces on each individual station.
+fn JournalGrid.check_jumps(g: JournalGrid, fit: JournalFit, load: SideLoad, interference: f64)
+    needs { std.test.Asserts }
+    fails { bw.math.LinearError }
+{
+    let half = g.sectors / 2
+    for m in 0..=half {
+        let jump = Vec.filled<f64>(g.contact.len(), 0.0)
+        let q = Vec.filled<f64>(g.contact.len(), 0.0)
+        for i in 0..g.contact.len() {
+            let norm = 0.0f64
+            for j in 0..g.sectors {
+                let at = i * (half + 1) + std.num.min(j, g.sectors - j)
+                let cosine = (PI * (j * m).to_f64() / half.to_f64()).cos()
+                let copies = if j == 0 || j == half { 1.0f64 } else { 2.0 }
+                jump[i] += cosine * fit.gap[at]
+                q[i] += cosine * fit.force[at] / copies
+                norm += cosine * cosine
+            }
+            jump[i] /= norm
+            if m == 0 { jump[i] += interference }
+        }
+        let b = g.assemble(m)?
+        let result = b.solve(g.outside(load, m, true), jump)
+        for i in 0..g.contact.len() {
+            let at = g.bore(g.contact[i])
+            assert (result.u[at] - result.u[at - 3] - jump[i]).abs() < 1e-12
+            assert (result.q[i] - q[i]).abs() < 1e-7
+        }
+    }
+}
+
+test "seat resolution replay of released contact and a scaled positive control" {
+    let s = seat_control()?
+    let odd: Option<JournalGrid> = try s.journal(8, 49, 8)
+    let excess: Option<JournalGrid> = try s.journal(8, 48, 33)
+    assert odd is .None && excess is .None
+    let load = side_load()?
+    let (weak, _) = bw.parts.zone_fit(2.0 * s.radius, "k6", false)?
+    let g = s.journal(8, 48, 8)?
+    let model = g.influence(s, load)?
+    assert (try model.contact(true, weak, 0.0)) is .Err(.DimensionMismatch)
+    let first = model.contact(true, weak, 1.0)?
+    g.check_jumps(first, load, weak)?
+    // A numerical scaling check only. Scale load together with interference
+    // so the linear contact equations predict the very same active set.
+    let factor = s.interference / weak
+    let second = model.contact(true, s.interference, factor)?
+    let opened = 0u64
+    for i in 0..first.force.len() {
+        assert (second.gap[i] - factor * first.gap[i]).abs() < 1e-12
+        assert (second.force[i] - factor * first.force[i]).abs() < 1e-8
+        assert (first.gap[i] > 0.0) == (second.gap[i] > 0.0)
+        if first.gap[i] > 0.0 { opened += 1 }
+    }
+    assert opened > 0
+    // Deliberately omit all available openings. Refuse the infeasible
+    // result instead of applying the negative pressure of a closed trial.
+    let incomplete = JournalResponse { stations: [], ..model }
+    assert (try incomplete.contact(true, weak, 1.0)) is .Err(.DimensionMismatch)
+}
