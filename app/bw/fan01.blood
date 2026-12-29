@@ -4,10 +4,11 @@ namespace bw
 fn fan_spec() -> CommandSpec {
     CommandSpec {
         name: "fan01"
-        usage: "bw fan01 [--cascade] [--wake | --moving] [--params] [--set KEY=VALUE]... [--json] [--field]"
+        usage: "bw fan01 [--cascade] [--wake | --moving | --slices] [--params] [--set KEY=VALUE]... [--json] [--field]"
         about: "Compare blade elements with the FAN-01 curve. Add --wake for a 3D actuator wake or use --moving alone for a transient immersed blade with an adaptive tip mesh. Both approximate the rig."
         flags: [
             Flag { name: "--moving", help: "run a moving CAD blade at the design point. See --moving --params for grid and time controls" }
+            Flag { name: "--slices", help: "solve viscous flow around the blade at six radii and add the slices into pressure, thrust and shaft power" }
             Flag { name: "--wake", help: "run the 3D design-point case and compare velocities with LDA" }
             Flag { name: "--params", help: "list inputs as JSON without solving" }
             Flag { name: "--cascade", help: "include blade interference and thickness blockage in all calculations" }
@@ -15,7 +16,7 @@ fn fan_spec() -> CommandSpec {
             Flag { name: "--field", help: "include mean velocities as JSON (angle averaged for --moving, otherwise 3D with mask and periodic pressure)" }
             JSON_FLAG
         ]
-        examples: ["bw fan01", "bw fan01 --wake --set grid=32 --json", "bw fan01 --wake --set cw=0"]
+        examples: ["bw fan01", "bw fan01 --wake --set grid=32 --json", "bw fan01 --wake --set cw=0", "bw fan01 --slices"]
         exits: "0 comparison ran (no accuracy guarantee), 2 invalid request, 3 simulation failed"
     }
 }
@@ -233,11 +234,110 @@ fn fan_wake(p: FanParams, field: bool) -> WakeReport fails { CommandError } {
     }
 }
 
-fn fan_command(words: Vec<str>) -> u8 needs { std.sys.Stdio } fails { CommandError, std.sys.IoError } {
+@derive(Copy, std.Json)
+struct SlicedPoint {
+    flow_m3_s: f64
+    measured_pa: f64
+    predicted_pa: f64
+    measured_w: f64
+    predicted_w: f64
+    thrust_n: f64
+    stalled_span: f64
+}
+
+/// Swirl at one probe: measured, from the whole fan, and from the slices at the measured axial speed.
+@derive(Copy, std.Json)
+struct SlicedProbe {
+    radius_mm: f64
+    measured_axial_m_s: f64
+    predicted_axial_m_s: f64
+    measured_swirl_m_s: f64
+    predicted_swirl_m_s: f64
+    /// None where the measured air is slower than any slice.
+    slice_swirl_m_s: Option<f64>
+}
+
+@derive(std.Json)
+struct SlicedReport {
+    source: str = "https://doi.org/10.5281/zenodo.8418341"
+    model: str = "Viscous blade rows at six radii sharing one airflow. No tip leakage, hub friction or diffuser. Turbulent from the nose."
+    rpm: f64 = 1486.0
+    settled: u64
+    asked: u64
+    curve: Vec<SlicedPoint>
+    probes: Vec<SlicedProbe>
+}
+
+fn benchmark_slices(rows: Vec<u64>, move speeds_m_s: Vec<f64>) -> bw.flow.SliceStudy {
+    let all = fan_sections()
+    bw.flow.SliceStudy { fluid: bw.flow.air(), blades: 9, rpm: 1486.0, sections: [all[i].clone() for i in rows], speeds_m_s }
+}
+
+/// Flows under 1 m³/s are left out: the rig is stalled there and so are the slices.
+fn fan_slices() -> SlicedReport needs { std.tasks.Tasks } fails { CommandError } {
+    let study = benchmark_slices([1, 4, 7, 11, 15, 19], [7.0, 9.0, 10.0, 11.0, 12.0, 13.5, 15.0])
+    let slices = bw.flow.solve_slices(study) catch { e => fail flow_failure(e) }
+    let settled = slices.len()
+    let fan = bw.flow.SlicedFan { fluid: bw.flow.air(), rpm: 1486.0, hub_mm: 124.0, tip_mm: 247.5, casing_mm: 250.0, slices }
+    let curve: Vec<SlicedPoint> = []
+    for (q, pa, w) in fan_measurements() {
+        if q < 1.0 { continue }
+        let r = fan.at(q) catch { e => fail flow_failure(e) }
+        curve.push(SlicedPoint { flow_m3_s: q, measured_pa: pa, predicted_pa: r.static_pa, measured_w: w, predicted_w: r.power_w, thrust_n: r.thrust_n, stalled_span: r.stalled })
+    }
+    let near = fan.at(1.4) catch { e => fail flow_failure(e) }
+    let probes: Vec<SlicedProbe> = []
+    for (relative, axial, swirl, _) in wake_measurements() {
+        let radius = 250.0*relative
+        let k: u64 = 0
+        for i in 0..near.radius_mm.len() { if (near.radius_mm[i]-radius).abs() < (near.radius_mm[k]-radius).abs() { k = i } }
+        let slice: Option<f64> = match (try fan.swirl(radius, axial)) {
+            .Ok(v) => .Some(v)
+            .Err(.InvalidLimit) => .None
+            .Err(e) => fail flow_failure(e)
+        }
+        probes.push(SlicedProbe {
+            radius_mm: radius, measured_axial_m_s: axial, predicted_axial_m_s: near.outlet_m_s[k]
+            measured_swirl_m_s: swirl, predicted_swirl_m_s: near.swirl_m_s[k], slice_swirl_m_s: slice
+        })
+    }
+    SlicedReport { settled, asked: study.sections.len()*study.speeds_m_s.len(), curve, probes }
+}
+
+fn slices_command(json: bool) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
+    let r = fan_slices()?
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
+        return 0
+    }
+    let out = "FAN-01 from blade slices, 1486 rpm (model vs measurement). ${r.settled} of ${r.asked} slices came to rest.\n"
+    for p in r.curve {
+        let share = (100.0*p.stalled_span).round().to_u64()
+        out.push("${bw.report.trimmed(p.flow_m3_s)} m³/s: ${bw.report.trimmed(p.predicted_pa)} vs ${bw.report.trimmed(p.measured_pa)} Pa, ${bw.report.trimmed(p.predicted_w)} vs ${bw.report.trimmed(p.measured_w)} W, thrust ${bw.report.trimmed(p.thrust_n)} N, $share% of the span stalled\n")
+    }
+    let (sum, count): (f64, u64) = (0.0, 0)
+    for p in r.probes {
+        // Outside 0.89 of the casing radius the tip gap holds the air back.
+        if p.radius_mm > 222.0 { continue }
+        if p.slice_swirl_m_s is .Some(v) { sum += (v-p.measured_swirl_m_s)*(v-p.measured_swirl_m_s); count += 1 }
+    }
+    out.push("Given the measured axial speed, slices match measured swirl within ${bw.report.trimmed((sum/count.to_f64()).sqrt())} m/s RMS at $count probes inside the tip region\n")
+    out.push("${r.model}\n")
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn fan_command(words: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
     let c = fan_spec()
     let args = c.read(words)?
     let _ = args.operands_of(c, 0)?
     if args.has("--moving") { return moving_command(args)? }
+    if args.has("--slices") {
+        for other in ["--cascade", "--wake", "--params", "--set", "--field"] {
+            if args.has(other) { fail called_wrong("--slices takes no $other", "use it alone or with --json") }
+        }
+        return slices_command(args.has("--json"))?
+    }
     let field = args.has("--field")
     let wake = field || args.has("--wake")
     let p = fan_parameters(args.all("--set"))?

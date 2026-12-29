@@ -44,6 +44,40 @@ Read `design` for the fast strip calculation nearest 1.4 m³/s, `curve` for the 
 
 The eight-sweep rows use limited transport, four passages and WALE. At 64³, the strip-to-disk profile mismatch is 0.30%. One of the 24 strips lies beyond the section polar's angle range. Pressure is 30.0% high, power 13.5% high and efficiency 7.74 percentage points high. These errors are much larger than the remaining profile mismatch.
 
+## The fan from viscous slices
+
+```sh
+./target/bw fan01 --slices
+```
+
+This solves [viscous flow with a turbulence model](fv-cascade.md) around the blade at six radii and seven axial speeds, 42 flows in about 14 s, and [adds them up](../pkg/flow/fv/slices.blood). Pressure behind the blades must rise outward to turn the swirling air, and that sets how the airflow divides between hub and tip. Nothing is taken from the rig. There is no section table, no interference curve and no fitted number.
+
+| Flow (m³/s) | Rise, measured (Pa) | Slices | Shaft, measured (W) | Slices | Thrust, slices (N) | Span stalled |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.090 | 137.1 | 178.4 | 299.2 | 318.2 | 31.5 | 48% |
+| 1.186 | 137.9 | 166.6 | 314.3 | 333.0 | 30.9 | 48% |
+| 1.306 | 133.7 | 151.6 | 328.0 | 348.2 | 30.1 | 23% |
+| 1.403 | 126.5 | 142.1 | 333.3 | 359.6 | 29.6 | 15% |
+| 1.494 | 115.8 | 140.4 | 331.4 | 376.1 | 29.9 | 3% |
+| 1.593 | 103.2 | 124.1 | 326.1 | 377.3 | 28.7 | 0% |
+| 1.700 | 85.9 | 99.9 | 313.5 | 368.3 | 26.5 | 0% |
+| 1.804 | 63.9 | 74.3 | 292.9 | 353.6 | 24.2 | 0% |
+| 1.907 | 42.8 | 46.9 | 272.9 | 333.3 | 21.7 | 0% |
+| 1.995 | 24.7 | 22.9 | 255.0 | 312.6 | 19.6 | 0% |
+| 2.079 | 6.8 | -1.5 | 235.3 | 288.8 | 17.4 | 0% |
+
+Over these 11 flows the pressure RMSE is 20.3 Pa, against 36.5 Pa for the blade elements with interference. Shaft power is no better: 45.7 W against 46.2 W. The rig did not measure thrust.
+
+**The slices are good and the sum is not.** Give each slice the axial speed measured at its radius, and it predicts the measured swirl within 0.45 m/s RMS and 0.23 m/s on average, at 18 probes from 133 to 218 mm. The whole fan, left to find its own axial speeds, is 1.59 m/s out at the same probes. So the error is mostly in how the air divides along the blade.
+
+- **The tip gap is missing.** Air leaking over the 2.5 mm gap slows the outer tenth of the annulus, to about a third of the mean speed at the casing, and pushes the rest inward. The slices know nothing of it. They send 10.9 m/s through the tip where the rig has 3.6.
+- **The hub stalls too early.** The air pushed inward keeps the measured hub at 10.1 m/s. Without it, the hub slices stall at 1.5 m³/s and below, and at 1.4 the model has still air behind the root. Pressures at those flows partly agree because two errors oppose. Changing which slices are solved moves them by up to 7 Pa. From 1.59 m³/s up it moves them by 0.2 Pa.
+- **Power is 16 to 23% high** from 1.59 m³/s up. The [measured blade rows](fv-cascade.md#against-measured-blades) show the same lean toward too much turning, largest where the blades are lightly loaded. How much of it is the tip gap is not known.
+
+The swirl comparison uses speeds measured 38 mm behind the blades, not at them. The rows assume that air keeps its radius and its axial speed through the blade.
+
+Do not size a motor from this yet. A 3D blade with its tip gap is the next step.
+
 ## Sensitivity of the wake at 1.4 m³/s
 
 The following runs use the cascade option, rotating load, four sweeps, four passages, WALE, limited transport and one time substep unless the row specifies a change. The last column is the axial velocity disagreement between the strip model and the 3D disk, normalized by bulk speed.
