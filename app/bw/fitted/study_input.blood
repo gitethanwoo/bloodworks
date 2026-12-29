@@ -1,0 +1,181 @@
+/// Additional data needed to screen a saved fitted run. Decode both
+/// views of a single snapshot, without supplying solver defaults for
+/// missing settings. Early reports predate the optional station balance.
+namespace bw
+
+@derive(std.Json)
+priv struct SavedSettings { cfl: f64, upwind: f64, transport: str }
+
+@derive(std.Json)
+priv struct SavedMeasures {
+    mean: bw.flow.FittedMean, early: bw.flow.FittedMean, late: bw.flow.FittedMean
+    energy: bw.flow.FittedEnergy
+    wall: Vec<bw.flow.FittedWall>
+    panels: u64, base_panels: u64, cells: u64, edges: u64
+    trace: bool, upwind: f64
+    longest_edge_mm: f64, min_wall_height_mm: f64, max_wall_height_mm: f64
+    steps: u64, axial_transits: f64, peak_cfl: f64
+    divergence_s: f64, axial_m_s: f64
+    wall_speed_m_s: f64, wall_trace_rms_m_s: f64, between_rms_m_s: f64
+    @std.Json(omit_empty) control: Option<bw.flow.FittedControl> = .None
+}
+
+@derive(std.Json)
+priv struct SavedFitted { params: SavedSettings, result: SavedMeasures }
+
+priv struct StudyRun {
+    common: MatchReport
+    settings: SavedSettings
+    data: SavedMeasures
+}
+
+priv fn study_input(issue: str) -> CommandError {
+    bad_file("invalid fitted study data for $issue","use four matching bw fitted --json runs in coarse, middle, fine and half-CFL order")
+}
+
+// Each layer between successive rings contributes one triangle per
+// vertex of each ring. Two periodic seams leave only the wall unpaired.
+priv fn check_fitted_mesh(r: SavedMeasures, h: u64, field: bw.flow.FittedField) fails { CommandError } {
+    if h < 16 || h > 128 || h%16 != 0 || h != r.panels { fail study_input("panels per skin") }
+    let inner = 2*h+h/8
+    let outer = 3*h
+    let cells = 2*inner*(h/2+h/8)+inner+outer+2*outer*(h/4)
+    if r.base_panels != h/8 || r.wall.len() != inner || r.cells != cells || r.edges != (3*cells+inner)/2 || field.pressure.len() != 65 ||
+       !(r.min_wall_height_mm > 0.0 && r.min_wall_height_mm <= r.max_wall_height_mm &&
+         r.max_wall_height_mm <= r.longest_edge_mm && r.longest_edge_mm.is_finite()) {
+        fail study_input("fitted mesh")
+    }
+    // For this clockwise wall the directed edge is length × (nz, −nx).
+    // Check closure and the two trailing corners and nose against the CAD.
+    for i in 0..inner {
+        let e = r.wall[i]
+        let prev = r.wall[(i+inner-1)%inner]
+        let x = e.x_mm-0.5*e.length_mm*e.normal_z
+        let z = e.z_mm+0.5*e.length_mm*e.normal_x
+        if !match_number(x,prev.x_mm+0.5*prev.length_mm*prev.normal_z) ||
+           !match_number(z,prev.z_mm-0.5*prev.length_mm*prev.normal_x) { fail study_input("wall edge $i") }
+        if i%h == 0 {
+            let cad = field.pressure[32*(i/h)]
+            if !match_number(x,cad.x_mm) || !match_number(z,cad.z_mm) { fail study_input("wall anchor $i") }
+        }
+    }
+}
+
+// Verify the saved traction independently of the printed coefficients.
+// The slip control replaces tangential shear by a normal viscous term.
+priv fn check_fitted_traction(r: SavedMeasures, dynamic: f64, slip: bool) fails { CommandError } {
+    let px: f64 = 0.0
+    let pz: f64 = 0.0
+    let vx: f64 = 0.0
+    let vz: f64 = 0.0
+    for e in r.wall {
+        if !(e.length_mm > 0.0 && (e.x_mm+e.z_mm).is_finite()) || !match_number(e.cp,e.pressure_pa/dynamic) ||
+           !match_number(e.normal_x*e.normal_x+e.normal_z*e.normal_z,1.0) ||
+           e.normal_viscous_pa.is_some() != slip || (slip && e.shear_pa != 0.0) {
+            fail study_input("wall traction")
+        }
+        let x = e.normal_x*(0.001*e.length_mm)
+        let z = e.normal_z*(0.001*e.length_mm)
+        px += x*e.pressure_pa
+        pz += z*e.pressure_pa
+        vx += z*e.shear_pa+x*(e.normal_viscous_pa ?? 0.0)
+        vz += -x*e.shear_pa+z*(e.normal_viscous_pa ?? 0.0)
+    }
+    let m = r.mean
+    if !match_number(px,m.pressure_pitch_n_m) || !match_number(pz,m.pressure_axial_n_m) ||
+       !match_number(vx,m.viscous_pitch_n_m) || !match_number(vz,m.viscous_axial_n_m) {
+        fail study_input("integrated wall load")
+    }
+    for f in [m.clone(),r.early.clone(),r.late.clone()] {
+        if !match_number(f.pitch_n_m,f.pressure_pitch_n_m+f.viscous_pitch_n_m) ||
+           !match_number(f.axial_n_m,f.pressure_axial_n_m+f.viscous_axial_n_m) ||
+           !(f.momentum_residual_n_m >= 0.0 && (f.momentum_residual_n_m+f.reaction_pitch_n_m+f.reaction_axial_n_m).is_finite()) {
+            fail study_input("force components")
+        }
+    }
+}
+
+// Check the recorded balance identity, without thresholding its physical
+// remainder. An older solver may have no station control-volume record.
+priv fn check_station_balance(c: bw.flow.FittedControl, r: MatchResult) fails { CommandError } {
+    let whole = r.pitch_mm*(r.field.wake.z_mm-r.field.upstream.z_mm)
+    let gradient = 1e-6*r.field.gradient_pa_m
+    let x = r.mean.pitch_n_m-c.storage_pitch_n_m-c.momentum_pitch_n_m+c.viscous_pitch_n_m
+    let z = r.mean.axial_n_m-c.storage_axial_n_m-c.momentum_axial_n_m+c.viscous_axial_n_m-c.pressure_axial_n_m
+    if !(c.peak_discharge_error >= 0.0 && c.fluid_area_mm2 > 0.0 && c.blade_area_mm2 > 0.0) ||
+       !match_number(c.fluid_area_mm2+c.blade_area_mm2,whole) || !match_number(c.blade_gradient_n_m,gradient*c.blade_area_mm2) ||
+       !match_number(c.plane_gradient_n_m,gradient*whole) || !match_number(c.remainder_pitch_n_m,x) ||
+       !match_number(c.remainder_axial_n_m,z) { fail study_input("station balance") }
+}
+
+priv fn decode_study_run(source: str) -> StudyRun fails { CommandError } {
+    let report = std.json.decode<MatchReport>(source) catch { _ => fail study_input("loads and field measurements") }
+    let p = report.params
+    let a = report.result
+    if p.grid.is_some() || !p.panels.is_some() || !p.probes.is_some() {
+        fail bad_file("expected a fitted report","use --compare for a Cartesian and fitted pair")
+    }
+    let extra = std.json.decode<SavedFitted>(source) catch { _ => fail study_input("fitted settings or diagnostics") }
+    let s = extra.params
+    let r = extra.result
+    check_fitted_mesh(r,p.panels ?? 0,a.field)?
+    if r.control is .Some(control) { check_station_balance(control,a)? }
+    if (s.transport != "trace" && s.transport != "dual") || r.trace != (s.transport == "trace") ||
+       !(s.upwind >= 0.0 && s.upwind <= 1.0 && r.upwind == s.upwind && s.cfl >= 0.025 && s.cfl <= 0.75) {
+        fail study_input("transport or CFL")
+    }
+    if r.steps < 4 || r.steps > 2000000 || a.field.samples < 2 || a.field.samples > r.steps-2 ||
+       !(r.peak_cfl > 0.0 && r.peak_cfl <= 1.0 && r.axial_transits > 0.0) ||
+       !match_number(r.axial_transits,a.duration_s*p.axial/(0.002*a.pitch_mm)) {
+        fail study_input("time integration")
+    }
+    if !(r.divergence_s >= 0.0 && r.between_rms_m_s >= 0.0 && r.wall_speed_m_s >= 0.0 &&
+         r.wall_trace_rms_m_s >= 0.0 && r.energy.viscous_w_m >= 0.0 && r.energy.upwind_w_m >= 0.0) {
+        fail study_input("residuals or losses")
+    }
+    if a.slip is .Some(slip) {
+        if !(slip.normal_peak_m_s >= 0.0 && slip.tangent_rms_m_s >= 0.0) { fail study_input("slip diagnostics") }
+    }
+    check_fitted_traction(r,a.field.dynamic_pa,a.slip.is_some())?
+    StudyRun { common: report, settings: extra.params, data: extra.result }
+}
+
+priv fn read_study_run(path: str) -> StudyRun needs { std.sys.Fs } fails { CommandError } {
+    let source = std.sys.Fs.read_text(path) catch { _ => fail bad_file("cannot read $path","choose a saved bw fitted --json report") }
+    decode_study_run(source) catch { e => fail bad_file("${e.message} ($path)",e.next) }
+}
+
+priv fn check_study_pair(first: StudyRun, second: StudyRun, half: bool) -> FittedDifference fails { CommandError } {
+    let a = first.common.params
+    let b = second.common.params
+    let f = first.data
+    let g = second.data
+    let pair = if half { "fine and half CFL" } else { "H${f.panels} and H${g.panels}" }
+    if a.pitches != b.pitches { fail study_input("passage count ($pair)") }
+    if a.tangential != b.tangential || a.axial != b.axial { fail study_input("inlet velocities ($pair)") }
+    if (a.probes ?? 0) != (b.probes ?? 0) { fail study_input("probe count ($pair)") }
+    if (a.wall ?? "no-slip") != (b.wall ?? "no-slip") { fail study_input("wall condition ($pair)") }
+    if first.settings.transport != second.settings.transport || first.settings.upwind != second.settings.upwind {
+        fail study_input("transport or upwind fraction ($pair)")
+    }
+    if half {
+        if f.panels != g.panels || f.longest_edge_mm != g.longest_edge_mm || f.min_wall_height_mm != g.min_wall_height_mm ||
+           f.max_wall_height_mm != g.max_wall_height_mm {
+            fail study_input("same fine mesh at half CFL")
+        }
+        if second.settings.cfl != 0.5*first.settings.cfl {
+            fail bad_file("last report has CFL ${second.settings.cfl}","use the same H${f.panels} case at initial CFL ${0.5*first.settings.cfl}")
+        }
+        if f.steps == g.steps && f.peak_cfl == g.peak_cfl && first.common.result.field.samples == second.common.result.field.samples &&
+           std.json.encode(f) == std.json.encode(g) {
+            fail study_input("duplicated fine run")
+        }
+    } else if g.panels != 2*f.panels || first.settings.cfl != second.settings.cfl {
+        fail study_input("doubling panels at fixed CFL")
+    }
+    // This also checks each report against the CAD cut, fluid, sampling
+    // coordinates, averaging window, pressure gauge and traverse integrals.
+    fitted_difference(first.common,second.common) catch {
+        e => fail bad_file("${e.message} ($pair)","use matching bw fitted --json reports and check their physical sampling windows")
+    }
+}
