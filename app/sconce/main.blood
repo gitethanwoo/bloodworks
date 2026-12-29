@@ -1,17 +1,30 @@
 /// Builds the wall sconce, holds it against the acceptance checks of its plan, and draws it.
 namespace sconce
 
-const USAGE: str = "usage: sconce OUT_DIR [--drawings DIR] [--photos DIR] [--pictures N]\n  Builds every part, makes the checks of the plan on them, and writes a report, one STL and one STEP file per part, the whole lamp as STEP, and drawings.\n  --drawings  where plan.cad and first.cad are, to compare outlines with (app/sconce/reference)\n  --photos    where front.bmp, side.bmp and angle.bmp are, to line the lamp up with\n  --pictures  also draws the lamp as in the photos, with this many rays per pixel; 8 is quick, 64 is fine but takes long\n  Ends with 0 if every check was made and passed, with 3 if the lamp only differs from the drawings, and with 1 otherwise.\n"
+const USAGE: str = "usage: sconce OUT_DIR [--set key=value]... [--drawings DIR] [--photos DIR] [--pictures N]\n       sconce --params [--set key=value]...\n  Writes the checks, parameters.json, one STL and STEP per part, the assembly as STEP and drawings.\n  --params    lists the same sizes and edit limits as sconce.show, without building\n  --set       applies a viewer dimension once, e.g. --set plate_grown=1.0\n  --drawings  where plan.cad and first.cad are, to compare outlines with (app/sconce/reference)\n  --photos    where front.bmp, side.bmp and angle.bmp are, to line the lamp up with\n  --pictures  also draws the lamp as in the photos, with this many rays per pixel. 8 is quick, 64 is fine but takes long\n  Exits 0 for a complete pass, 3 for differences from estimates alone, 2 for wrong usage and 1 for errors or missing checks.\n"
 
-struct Job { out: str, drawings: str, photos: Option<str>, pictures: Option<u64> }
+struct Job { wish: bw.show.Request, drawings: str, photos: Option<str>, pictures: Option<u64> }
 
+/// Hand the file, --params and --set to the viewer parser. Keep verification options separate.
 fn read_job(args: Vec<str>) -> Option<Job> {
-    if args.is_empty() || args[0].starts_with("-") || args.len() % 2 == 0 { return .None }
-    let job = Job { out: args[0].clone(), drawings: "app/sconce/reference", photos: .None, pictures: .None }
-    let i: u64 = 1
+    let job = Job { wish: bw.show.Request {}, drawings: "app/sconce/reference", photos: .None, pictures: .None }
+    let shared: Vec<str> = []
+    let i: u64 = 0
     while i < args.len() {
-        let value = args[i + 1].clone()
-        match args[i] {
+        let word = args[i].clone()
+        i += 1
+        if word == "--params" || !word.starts_with("-") {
+            shared.push(word)
+            continue
+        }
+        if i == args.len() { return .None }
+        let value = args[i].clone()
+        i += 1
+        match word {
+            "--set" => {
+                shared.push(word)
+                shared.push(value)
+            }
             "--drawings" => { job.drawings = value }
             "--photos" => { job.photos = .Some(value) }
             "--pictures" => {
@@ -21,14 +34,36 @@ fn read_job(args: Vec<str>) -> Option<Job> {
             }
             _ => return .None
         }
-        i += 2
     }
+    let .Some(wish) = bw.show.request(shared) else { return .None }
+    if wish.list && shared.len() != args.len() { return .None }
+    job.wish = wish
     .Some(job)
+}
+
+/// This snapshot is also what sconce.show --params writes. Include defaults so a report
+/// stays reproducible even if a later revision changes its starting dimensions.
+fn Params.snapshot(p: Params) -> bw.show.Parameters {
+    bw.show.Parameters { design: "sconce.show", sizes: sconce.show.sizes_of(p) }
+}
+
+fn inputs(p: Params, snapshot: bw.show.Parameters) -> str {
+    let text = "Sconce verification, ${PARTS.len()} parts. Dimensions in mm except the plate factor.\n"
+    for s in snapshot.sizes {
+        if s.edit is .Some(e) { text.push(" --set ${e.key}=${std.json.encode(s.value)}") }
+    }
+    text.push("\nFinished plate side ${bw.report.fixed(p.plate_width * p.plate_grown, 3)} mm. See parameters.json for every size.\n")
+    if !bw.show.settings(snapshot.sizes).is_empty() {
+        text.push("Edited design. Fixed baseline size and volume targets still count towards the exit status.\n")
+    }
+    text
 }
 
 /// Checks 1 to 8, which need nothing but the parts.
 pub fn Report.check_parts(mut r: Report, p: Params, s: Sconce) needs { std.tasks.Tasks } fails { bw.solid.Error } {
-    r.check_solids(s)
+    r.check_solids(s, !bw.show.settings(sconce.show.sizes_of(p)).is_empty())
+    let initial = Params {}
+    if p.plate_width != initial.plate_width || p.plate_grown != initial.plate_grown { r.check_requested_plate(p, s.plate) }
     r.check_thin(p, s)?
     r.check_contacts(s)?
     r.check_gaps_at_wall(p, s)?
@@ -137,21 +172,34 @@ fn write_shots(s: Sconce, shots: Vec<Shot>, samples: u64, out: str) needs { std.
 
 /// Does everything, and gives the number to end with.
 fn run(job: Job) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bw.solid.Error, std.sys.IoError } {
-    let p = Params {}
+    let p = sconce.show.params_of(job.wish)?
+    let snapshot = p.snapshot()
+    let json = "${std.json.encode(snapshot)}\n"
+    if job.wish.list {
+        std.sys.Stdio.write_out(json)?
+        return 0
+    }
+    let out = job.wish.file
+    let heading = inputs(p, snapshot)
+    std.sys.Stdio.write_out(heading)?
+    std.sys.Fs.make_dir_all(out)?
+    std.sys.Fs.write_atomic("$out/report.txt", std.bytes.of_str("${heading}NOT COMPLETE\n"))?
+    std.sys.Fs.write_atomic("$out/parameters.json", std.bytes.of_str(json))?
     let s = p.build_local()?
-    std.sys.Fs.make_dir_all(job.out)?
-    write_solids(s, "${job.out}/stl")?
+    write_solids(s, "$out/stl")?
     let r = Report {}
     r.check_parts(p, s)?
     r.check_drawings(p, s, job.drawings)?
     let shots: Vec<Shot> = []
     let eyes = s.eyes()?
     for view in views() { shots.push(r.check_view(s, eyes, job.photos, view)) }
-    std.sys.Fs.write_atomic("${job.out}/report.txt", std.bytes.of_str(r.text()))?
-    std.sys.Stdio.write_out(r.text())?
-    write_true_solids(s, "${job.out}/step")?
-    write_drawings(p, s, job.out)?
-    if job.pictures is .Some(rays) { write_shots(s, shots, rays, job.out)? }
+    let report = r.text()
+    std.sys.Stdio.write_out(report)?
+    std.sys.Fs.write_atomic("$out/report.txt", std.bytes.of_str("$heading${report}NOT COMPLETE - exports pending\n"))?
+    write_true_solids(s, "$out/step")?
+    write_drawings(p, s, out)?
+    if job.pictures is .Some(rays) { write_shots(s, shots, rays, out)? }
+    std.sys.Fs.write_atomic("$out/report.txt", std.bytes.of_str("$heading$report"))?
     r.exit_code()
 }
 
