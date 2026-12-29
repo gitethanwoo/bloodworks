@@ -1,0 +1,136 @@
+/// Fewer rounds: each new guess is the mix of the last few rounds that leaves the least change (Anderson, 1965; in the
+/// form of Walker and Ni, 2011). A mix of flows that close is a flow that closes.
+namespace bw.fluid
+
+struct Haste {
+    keep: u64
+    /// The state before the round that is running, and the last round's change and outcome.
+    before: Vec<f64>
+    change: Vec<f64>
+    after: Vec<f64>
+    /// How change and outcome moved from round to round, oldest overwritten first.
+    turns: Vec<Vec<f64>>
+    steps: Vec<Vec<f64>>
+    /// Products of all turns with each other.
+    pairs: Vec<f64>
+    seen: u64 = 0
+    /// Momentum left over before the round that is running.
+    left: f64 = std.f64.MAX
+}
+
+/// Numbers per piece of loops over whole states.
+priv const RUN: u64 = 65536
+
+fn Haste.new(keep: u64) -> Haste { Haste { keep, before: [], change: [], after: [], turns: [], steps: [], pairs: Vec.filled(keep*keep, 0.0f64) } }
+
+/// Velocity, pressure, flow through faces and the eddy variable in one row.
+priv fn Solver.pack(s: Solver, mut out: [f64]) needs { std.tasks.Tasks } {
+    let (n, nf) = (s.u.len(), s.flux.len())
+    std.tasks.par_for_chunks_mut(mut out, RUN, { k, mut part =>
+        for q in 0..part.len() {
+            let i = k*RUN+q
+            part[q] = if i < 3*n { pick(s.u[i/3], i%3) } else if i < 4*n { s.p[i-3*n] } else if i < 4*n+nf { s.flux[i-4*n] } else { s.eddy[i-4*n-nf] }
+        }
+    })
+}
+
+priv fn Solver.unpack(mut s: Solver, from: [f64]) needs { std.tasks.Tasks } {
+    let (n, nf) = (s.u.len(), s.flux.len())
+    std.tasks.par_for_chunks_mut(mut s.u, CHUNK, { k, mut part => for q in 0..part.len() { let i = 3*(k*CHUNK+q); part[q] = bw.math.Vec3 { x: from[i], y: from[i+1], z: from[i+2] } } })
+    std.tasks.par_for_chunks_mut(mut s.p, RUN, { k, mut part => let _ = std.slice.copy_from(mut part, from[3*n+k*RUN..3*n+k*RUN+part.len()]) })
+    std.tasks.par_for_chunks_mut(mut s.flux, RUN, { k, mut part => let _ = std.slice.copy_from(mut part, from[4*n+k*RUN..4*n+k*RUN+part.len()]) })
+    std.tasks.par_for_chunks_mut(mut s.eddy, RUN, { k, mut part => let _ = std.slice.copy_from(mut part, from[4*n+nf+k*RUN..4*n+nf+k*RUN+part.len()]) })
+}
+
+priv fn less(a: [f64], b: [f64], mut out: [f64]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, RUN, { k, mut part => for q in 0..part.len() { part[q] = a[k*RUN+q]-b[k*RUN+q] } })
+}
+
+/// Products of one change with every turn: over velocities by volume, and over pressures as the speeds they stand for.
+priv fn Haste.products(h: Haste, s: Solver, a: [f64], pace: f64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let (n, m) = (s.u.len(), h.turns.len())
+    let v: view Vec<f64> = s.case.mesh.volume
+    let blocks = (n+CHUNK-1)/CHUNK
+    let sums = Vec.filled(blocks*m, 0.0f64)
+    let weight = 1.0/(pace*pace)
+    std.tasks.par_for_chunks_mut(mut sums, m, { k, mut part =>
+        for j in 0..m {
+            let b: view Vec<f64> = h.turns[j]
+            let sum: f64 = 0.0
+            for i in k*CHUNK..std.num.min((k+1)*CHUNK, n) {
+                sum += v[i]*(a[3*i]*b[3*i]+a[3*i+1]*b[3*i+1]+a[3*i+2]*b[3*i+2]+weight*a[3*n+i]*b[3*n+i])
+            }
+            part[j] = sum
+        }
+    })
+    let out = Vec.filled(m, 0.0f64)
+    for k in 0..blocks { for j in 0..m { out[j] += sums[k*m+j] } }
+    out
+}
+
+/// Put the state in store before the first round that is to be sped up.
+fn Haste.start(mut h: Haste, s: Solver) needs { std.tasks.Tasks } {
+    let size = 5*s.u.len()+s.flux.len()
+    h.before = Vec.filled(size, 0.0f64)
+    h.change = Vec.filled(size, 0.0f64)
+    h.after = Vec.filled(size, 0.0f64)
+    s.pack(mut h.before)
+    h.forget()
+}
+
+priv fn Haste.forget(mut h: Haste) { h.turns = []; h.steps = []; h.seen = 0; h.left = std.f64.MAX }
+
+/// After a round: move the state on to the best mix. A mix that proves worse than the round before it is undone.
+fn Haste.mix(mut h: Haste, mut s: Solver) needs { std.tasks.Tasks } {
+    let size = h.before.len()
+    if s.left > 1.5*h.left && h.seen > 1 {
+        s.unpack(h.after)
+        let _ = std.slice.copy_from(mut h.before, h.after)
+        h.forget()
+        return
+    }
+    h.left = s.left
+    let after = Vec.filled(size, 0.0f64)
+    s.pack(mut after)
+    let change = Vec.filled(size, 0.0f64)
+    less(after, h.before, mut change)
+    if h.seen > 0 {
+        let slot = (h.seen-1)%h.keep
+        if h.turns.len() <= slot { h.turns.push(Vec.filled(size, 0.0f64)); h.steps.push(Vec.filled(size, 0.0f64)) }
+        less(change, h.change, mut h.turns[slot])
+        less(after, h.after, mut h.steps[slot])
+        let pace: f64 = 0.0
+        let volume: f64 = 0.0
+        for i in 0..s.u.len() { pace += s.case.mesh.volume[i]*s.u[i].norm_sq(); volume += s.case.mesh.volume[i] }
+        pace = (pace/volume).sqrt().max(1e-300)
+        let row = h.products(s, h.turns[slot], pace)
+        for j in 0..row.len() { h.pairs[slot*h.keep+j] = row[j]; h.pairs[j*h.keep+slot] = row[j] }
+        let share = h.products(s, change, pace)
+        solve_pairs(h.pairs, h.keep, mut share)
+        let steps: view Vec<Vec<f64>> = h.steps
+        std.tasks.par_for_chunks_mut(mut h.before, RUN, { k, mut part =>
+            let _ = std.slice.copy_from(mut part, after[k*RUN..k*RUN+part.len()])
+            for j in 0..share.len() {
+                let (c, d) = (share[j], steps[j][k*RUN..k*RUN+part.len()])
+                for q in 0..part.len() { part[q] -= c*d[q] }
+            }
+        })
+        s.unpack(h.before)
+    } else { let _ = std.slice.copy_from(mut h.before, after) }
+    h.seen += 1
+    h.after = after
+    h.change = change
+}
+
+/// Solve the small symmetric system in place (Cholesky). Turns that add nothing new get no share.
+priv fn solve_pairs(pairs: [f64], wide: u64, mut x: [f64]) {
+    let m = x.len()
+    let l = Vec.filled(m*m, 0.0f64)
+    for i in 0..m { for j in 0..=i {
+        let sum = pairs[i*wide+j]
+        for k in 0..j { sum -= l[i*m+k]*l[j*m+k] }
+        if i == j { l[i*m+i] = if sum > 1e-10*pairs[i*wide+i] { sum.sqrt() } else { std.f64.INFINITY } } else { l[i*m+j] = sum/l[j*m+j] }
+    } }
+    for i in 0..m { for k in 0..i { x[i] -= l[i*m+k]*x[k] }; x[i] = x[i]/l[i*m+i] }
+    for r in 0..m { let i = m-1-r; for k in i+1..m { x[i] -= l[k*m+i]*x[k] }; x[i] = x[i]/l[i*m+i] }
+}

@@ -54,7 +54,31 @@ struct Solver {
     face_p: Vec<f64>
     /// Momentum left over in the last round, over what passes through the cells.
     imbalance: f64 = 1.0
+    /// The same, not divided by anything.
+    left: f64 = 0.0
     pressure_steps: u64 = 0
+    /// The speed that inlets, walls and pressures can bring about. A flow at rest does not show it yet, so it sets the first steps.
+    pace: f64
+    /// Rounds done.
+    turn: u64 = 0
+    /// Share of the pressure's error left after each round.
+    loose: f64 = 0.3
+}
+
+/// Highest speed at the rims, or that which the pressures between openings or the push on the fluid can give it.
+priv fn Case.pace(c: Case) -> f64 {
+    let (most, low, high): (f64, f64, f64) = (c.start.norm(), std.f64.MAX, -std.f64.MAX)
+    for k in 0..c.mesh.patches.len() {
+        match c.rims[k] {
+            .Outlet { pressure } => { low = low.min(pressure); high = high.max(pressure) }
+            .Slip => {}
+            _ => { for f in c.mesh.patches[k].from..c.mesh.patches[k].to { most = most.max(c.rims[k].speed(c.mesh.at[f], c.start, c.mesh.area[f]).norm()) } }
+        }
+    }
+    if high > low { most = most.max((2.0*(high-low)/c.density).sqrt()) }
+    let volume: f64 = 0.0
+    for v in c.mesh.volume { volume += v }
+    most.max((2.0*c.body.norm()*volume.cbrt()).sqrt())
 }
 
 fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error } {
@@ -104,13 +128,31 @@ fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error }
         slope: Vec.filled(n, blank), press: Vec.filled(n, zero)
         pass: Vec.filled(nf, Pass { push: zero, near: 0.0, far: 0.0, nu: 0.0 }), cell: Vec.filled(n, Cell { rest: zero, rate: 0.0, links: 0.0, drag: 0.0 })
         move_u: Vec.filled(n, zero), old_u: Vec.filled(n, zero), link: Vec.filled(links, 0.0f64), diag: Vec.filled(n, 0.0f64)
-        lead: Vec.filled(nf, Lead { flow: 0.0, give: 0.0 }), fix: Vec.filled(n, 0.0f64), rest: Vec.filled(n, 0.0f64), face_p: Vec.filled(nf, 0.0f64)
+        lead: Vec.filled(nf, Lead { flow: 0.0, give: 0.0 }), fix: Vec.filled(n, 0.0f64), rest: Vec.filled(n, 0.0f64), face_p: Vec.filled(nf, 0.0f64), pace: c.pace()
         case: c, shape
     }
 }
 
 /// Face behind entry e of the links of cell i.
 @inline fn Mesh.face_of(m: Mesh, s: Shape, i: u64, e: u64) -> u64 { m.face[m.start[i].to_u64()+e-s.start[i].to_u64()].to_u64() }
+
+/// Pressure over density at an opening: less than outside where air comes in.
+@inline fn Solver.outside(s: Solver, f: u64, pressure: f64) -> f64 {
+    let v = if s.flux[f] < 0.0 { s.entry(f).norm_sq() } else { 0.0 }
+    pressure/s.case.density-0.5*v
+}
+
+/// The change of that pressure when this round changes the flow through the opening.
+@inline fn Solver.sway(s: Solver, f: u64) -> f64 {
+    let v = s.flux[f]
+    if v < 0.0 { -v*(v-s.lead[f].flow)/s.case.mesh.area[f].norm_sq() } else { 0.0 }
+}
+
+/// Velocity of air that comes in through an opening.
+@inline fn Solver.entry(s: Solver, f: u64) -> bw.math.Vec3 {
+    let a = s.case.mesh.area[f]
+    a.scale((s.flux[f]+swirl(s.case.spin, s.case.mesh.at[f]).dot(a))/a.norm_sq())
+}
 
 /// Slopes of velocity and pressure in every cell.
 fn Solver.slopes(mut s: Solver) needs { std.tasks.Tasks } {
@@ -138,15 +180,15 @@ fn Solver.slopes(mut s: Solver) needs { std.tasks.Tasks } {
     s.slope = slope
     let press = std.mem.take(mut s.press)
     let face_p = std.mem.take(mut s.face_p)
-    s.press_faces(s.p, 1.0, mut press, mut face_p)
+    s.press_faces(s.p, true, mut press, mut face_p)
     s.gather(face_p, mut press)
     s.press = press
     s.face_p = face_p
 }
 
-/// Pressure at every face, from the cells. `rim` scales the pressure set at outlets: 0 for a change of pressure.
+/// Pressure at every face, from the cells. Not `whole` when it is this round's change of pressure.
 /// `slope` is overwritten with plain slopes on the way.
-fn Solver.press_faces(s: Solver, value: [f64], rim: f64, mut slope: [bw.math.Vec3], mut face: [f64]) needs { std.tasks.Tasks } {
+fn Solver.press_faces(s: Solver, value: [f64], whole: bool, mut slope: [bw.math.Vec3], mut face: [f64]) needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut slope, CHUNK, { k, mut part =>
         let m: view Mesh = s.case.mesh
         for q in 0..part.len() {
@@ -157,7 +199,7 @@ fn Solver.press_faces(s: Solver, value: [f64], rim: f64, mut slope: [bw.math.Vec
                 let f = m.face[e].to_u64()
                 let v = p
                 if f < m.inner { v = value[(if m.own[f].to_u64() == i { m.far[f] } else { m.own[f] }).to_u64()] }
-                else if s.case.rims[m.patch_of(f)] is .Outlet { pressure } { v = rim*pressure/s.case.density }
+                else if s.case.rims[m.patch_of(f)] is .Outlet { pressure } { v = if whole { s.outside(f, pressure) } else { s.sway(f) } }
                 g = g.add(s.shape.press_slope[e].scale(v-p))
             }
             part[q] = g
@@ -173,7 +215,7 @@ fn Solver.press_faces(s: Solver, value: [f64], rim: f64, mut slope: [bw.math.Vec
                 let j = m.far[f].to_u64()
                 let miss = if f >= m.join_from { m.join.back(t.miss) } else { t.miss }
                 part[q] = t.share*(value[i]+slope[i].dot(t.miss))+(1.0-t.share)*(value[j]+slope[j].dot(miss))
-            } else if s.case.rims[m.patch_of(f)] is .Outlet { pressure } { part[q] = rim*pressure/s.case.density }
+            } else if s.case.rims[m.patch_of(f)] is .Outlet { pressure } { part[q] = if whole { s.outside(f, pressure) } else { s.sway(f) } }
             else { part[q] = value[i]+slope[i].dot(t.near) }
         }
     })
@@ -231,7 +273,7 @@ fn Solver.carry(mut s: Solver) needs { std.tasks.Tasks } {
             }
             part[q] = match s.case.rims[m.patch_of(f)] {
                 .Slip => Pass { push: bw.math.Vec3.zero(), near: 0.0, far: 0.0, nu: s.thick[i] }
-                .Outlet { .. } => Pass { push: u.add(if flow > 0.0 { g.along(t.near) } else { bw.math.Vec3.zero() }).scale(flow), near: 0.0, far: 0.0, nu: s.thick[i] }
+                .Outlet { .. } => Pass { push: (if flow > 0.0 { u.add(g.along(t.near)) } else { s.entry(f) }).scale(flow), near: 2.0*(-flow).max(0.0), far: 0.0, nu: s.thick[i] }
                 .Inlet { velocity, .. } => {
                     let c = s.thick[i]*t.straight
                     Pass { push: velocity.scale(flow).sub(velocity.sub(u).scale(c)), near: c+(-flow).max(0.0), far: 0.0, nu: s.thick[i] }
@@ -246,6 +288,8 @@ fn Solver.carry(mut s: Solver) needs { std.tasks.Tasks } {
     s.pass = pass
 }
 
+@inline fn along_wall(area: bw.math.Vec3, v: bw.math.Vec3) -> bw.math.Vec3 { v.sub(area.scale(v.dot(area)/area.norm_sq())) }
+
 /// Conductance of a wall face, and its pull on the fluid over density.
 @inline fn Solver.drag(s: Solver, f: u64) -> (f64, bw.math.Vec3) {
     let m: view Mesh = s.case.mesh
@@ -253,20 +297,27 @@ fn Solver.carry(mut s: Solver) needs { std.tasks.Tasks } {
     let i = m.own[f].to_u64()
     let size = t.area.norm()
     let gap = (t.near.dot(t.area)/size).max(1e-300)
-    let slip = s.case.rims[m.patch_of(f)].speed(m.at[f], s.u[i], t.area).sub(s.u[i])
+    let wall = s.case.rims[m.patch_of(f)].speed(m.at[f], s.u[i], t.area)
     // Only the part along the wall drags: what runs at the wall is turned by pressure.
-    slip = slip.sub(t.area.scale(slip.dot(t.area)/(size*size)))
-    let nu = s.nu
-    if !(s.case.model is .Laminar) {
-        let re = slip.norm()*gap/s.nu
-        if re > 1.0 { let v = spalding(re); nu = s.nu*re/(v*v) }
+    let slip = along_wall(t.area, wall.sub(s.u[i]))
+    if s.case.model is .Laminar {
+        let b = s.shape.brace[f-m.inner]
+        let c = s.nu*size
+        let pull = slip.scale(c*b.near)
+        if b.far > 0.0 { let j = b.cell.to_u64(); pull = pull.sub(along_wall(t.area, wall.sub(s.u[j]).sub(s.slope[j].along(b.shift))).scale(c*b.far)) }
+        return (c*b.near, pull)
     }
+    let re = slip.norm()*gap/s.nu
+    let nu = s.nu
+    if re > 1.0 { let v = spalding(re); nu = s.nu*re/(v*v) }
     let c = nu*size/gap
     (c, slip.scale(c))
 }
 
 /// Add up the faces of each cell: what is out of balance, and how fast each cell may change.
 fn Solver.balance(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } {
+    // Fades once the flow has found its way, or slow corners would never catch up.
+    let floor = s.pace/6.0*0.9f64.pow((s.turn.to_f64()-20.0).max(0.0))
     let cell = std.mem.take(mut s.cell)
     std.tasks.par_for_chunks_mut(mut cell, CHUNK, { k, mut part =>
         let m: view Mesh = s.case.mesh
@@ -275,11 +326,12 @@ fn Solver.balance(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } {
             let u = s.u[i]
             let v = m.volume[i]
             let rest = s.case.body.sub(s.press[i]).sub(swirl(s.case.spin, u)).scale(v)
-            let (links, drag, out): (f64, f64, f64) = (0.0, 0.0, 0.0)
+            let (links, drag, out, skin): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
             let lift = bw.math.Vec3.zero()
             for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
                 let f = m.face[e].to_u64()
                 let p = s.pass[f]
+                skin += m.area[f].norm()
                 if m.own[f].to_u64() == i { rest = rest.sub(p.push); lift = lift.add(m.area[f].scale(p.nu)); links += p.near; out += s.flux[f]; if f >= m.inner { drag += p.near } }
                 else {
                     let (push, area) = if f >= m.join_from { (m.join.back(p.push), m.join.back(m.area[f])) } else { (p.push, m.area[f]) }
@@ -288,7 +340,7 @@ fn Solver.balance(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } {
             }
             // The rest of the stress acts only where viscosity changes from place to place.
             rest = rest.add(u.scale(out)).add(s.slope[i].across(lift))
-            part[q] = Cell { rest, rate: links/(v*cfl)+1e-30, links: links/v, drag: drag/v }
+            part[q] = Cell { rest, rate: links.max(floor*skin)/(v*cfl)+1e-30, links: links/v, drag: drag/v }
         }
     })
     s.cell = cell
@@ -383,8 +435,11 @@ fn Solver.lead(mut s: Solver) needs { std.tasks.Tasks } {
             part[q] = match s.case.rims[m.patch_of(f)] {
                 .Outlet { pressure } => {
                     let now = s.u[i].dot(t.area)-ground
-                    let kink = t.straight*(s.press[i].dot(t.span)-(pressure/s.case.density-s.p[i]))
-                    Lead { flow: now+s.move_u[i].dot(t.area)+(c.rate*(s.flux[f]-now)+kink)/(c.rate+c.links), give: t.straight*c.answer() }
+                    let kink = t.straight*(s.press[i].dot(t.span)-(s.outside(f, pressure)-s.p[i]))
+                    let give = t.straight*c.answer()
+                    // More air in means less pressure at the opening.
+                    if s.flux[f] < 0.0 { give = give/(1.0+give*s.entry(f).norm()/t.area.norm()) }
+                    Lead { flow: now+s.move_u[i].dot(t.area)+(c.rate*(s.flux[f]-now)+kink)/(c.rate+c.links), give }
                 }
                 _ => Lead { flow: s.flux[f], give: 0.0 }
             }
@@ -429,10 +484,11 @@ fn Solver.close(mut s: Solver) needs { std.tasks.Tasks } fails { Error } {
     })
     s.diag = diag
     s.rest = rest
-    s.grid.refresh(s.link, s.diag)
+    s.grid.refresh(s.link, s.diag, s.turn < 20 || s.turn%5 == 0)
+    s.turn += 1
     let fix = std.mem.take(mut s.fix)
     std.tasks.par_for_chunks_mut(mut fix, 4*CHUNK, { _, mut part => std.slice.fill(mut part, 0.0) })
-    s.pressure_steps += s.grid.solve(s.rest, 0.05, 40, mut fix)?
+    s.pressure_steps += s.grid.solve(s.rest, s.loose, 40, mut fix)?
     s.fix = fix
     let face_p = std.mem.take(mut s.face_p)
     let flux = std.mem.take(mut s.flux)
@@ -446,7 +502,7 @@ fn Solver.close(mut s: Solver) needs { std.tasks.Tasks } fails { Error } {
     })
     s.flux = flux
     let g = std.mem.take(mut s.press)
-    s.press_faces(s.fix, 0.0, mut g, mut face_p)
+    s.press_faces(s.fix, false, mut g, mut face_p)
     s.gather(face_p, mut g)
     s.face_p = face_p
     s.press = g
@@ -471,7 +527,7 @@ fn Solver.close(mut s: Solver) needs { std.tasks.Tasks } fails { Error } {
 }
 
 /// Momentum left over in all cells, over what passes through them.
-priv fn Solver.measure(s: Solver) -> f64 needs { std.tasks.Tasks } {
+priv fn Solver.measure(mut s: Solver) needs { std.tasks.Tasks } {
     let n = s.u.len()
     let sums = Vec.filled((n+CHUNK-1)/CHUNK, bw.math.Vec2.zero())
     std.tasks.par_for_chunks_mut(mut sums, 1, { k, mut part =>
@@ -484,14 +540,15 @@ priv fn Solver.measure(s: Solver) -> f64 needs { std.tasks.Tasks } {
     })
     let (left, through): (f64, f64) = (0.0, 0.0)
     for p in sums { left += p.x; through += p.y }
-    left/through.max(1e-300)
+    s.left = left
+    s.imbalance = left/through.max(1e-300)
 }
 
 fn Solver.round(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } fails { Error } {
     s.slopes()
     s.carry()
     s.balance(cfl)
-    s.imbalance = s.measure()
+    s.measure()
     if !s.imbalance.is_finite() { fail .Unstable }
     s.weave()
     s.relax(2)
@@ -508,19 +565,37 @@ pub struct Effort {
     pub goal: f64 = 1e-6
     /// Length of a cell's step, in times the flow takes to cross it.
     pub cfl: f64 = 20.0
+    /// Rounds remembered to speed up the settling of laminar flow. 0 for none. Turbulent flow settles no sooner with it.
+    pub keep: u64 = 10
 }
 
 /// Settle the flow. Fails when it does not come to rest: some flows shed for ever.
 pub fn Case.settle(move c: Case, e: Effort) -> Flow needs { std.tasks.Tasks } fails { Error } {
     let s = Solver.open(c)?
+    let rounds = s.march(e)?
+    s.result(rounds)
+}
+
+/// Rounds until the flow is settled. Returns how many it took.
+fn Solver.march(mut s: Solver, e: Effort) -> u64 needs { std.tasks.Tasks } fails { Error } {
     let cfl = e.cfl.min(1.0)
+    let keep = if s.case.model is .Laminar { e.keep } else { 0 }
+    // The flow settles in as many rounds with 0.3 as with 0.005, but rounds that are mixed must not carry that much noise.
+    s.loose = if keep > 0 { 0.05 } else { 0.3 }
+    let h = Haste.new(keep)
     for k in 0..e.rounds {
         s.round(cfl)?
-        cfl = (1.05*cfl).min(e.cfl)
-        if k >= 5 && s.imbalance < e.goal { return s.result(k+1) }
+        cfl = (GAIN*cfl).min(e.cfl)
+        if k >= 5 && s.imbalance < e.goal { return k+1 }
+        if keep > 0 && k == EASE { h.start(s) }
+        if keep > 0 && k > EASE { h.mix(mut s) }
     }
     fail .Unconverged
 }
+
+/// How steps grow over the first rounds, and how many rounds run before they are mixed.
+priv const GAIN: f64 = 1.15
+priv const EASE: u64 = 15
 
 fn Solver.result(move s: Solver, rounds: u64) -> Flow {
     let density = s.case.density

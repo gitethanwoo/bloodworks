@@ -1,0 +1,92 @@
+/// Published flows, on grids the mesher makes itself.
+namespace bw.fluid
+
+fn spot(x: f64, y: f64, z: f64) -> bw.math.Vec3 { bw.math.Vec3.new(x, y, z) }
+
+test "a ball at Reynolds number 100 has the drag and the wake that others found" {
+    provide { std.tasks.PoolTasks } {
+        // 1 m across, in a room of 24 by 16 by 16 m.
+        let ball = bw.solid.Sketch.start(0.0, -500.0).arc((500.0, 0.0), (0.0, 500.0)).revolve(tolerance: 0.5)?
+        let near: Vec<(bw.math.Vec3, bw.math.Vec3, u64)> = [(spot(-1.0, -1.0, -1.0), spot(3.0, 1.0, 1.0), 4), (spot(-2.0, -2.0, -2.0), spot(6.0, 2.0, 2.0), 3)]
+        let mesh = Room { low: spot(-8.0, -8.0, -8.0), high: spot(16.0, 8.0, 8.0), cell: 1.0, fineness: Fineness { surface: 4, most: 4, boxes: near } }.fill([ball])?
+        let air = spot(1.0, 0.0, 0.0)
+        let rims: Vec<Rim> = [Rim.Inlet { velocity: air, eddy: 0.0 }, .Outlet { pressure: 0.0 }, .Slip, .Slip, .Slip, .Slip]
+        while rims.len() < mesh.patches.len() { rims.push(Rim.still()) }
+        let s = Solver.open(Case { mesh, density: 1.0, viscosity: 0.01, rims, start: air })?
+        assert s.march(Effort {})? < 120
+        let (drag, wake): (f64, f64) = (0.0, 0.0)
+        for k in 6..s.case.mesh.patches.len() { let l = s.load(k); drag += (l.pressure.x+l.friction.x)/(std.f64.PI/8.0) }
+        for i in 0..s.u.len() {
+            let p = s.case.mesh.centre[i]
+            if p.x > 0.5 && p.y.abs() < 0.07 && p.z.abs() < 0.07 && s.u[i].x < 0.0 { wake = wake.max(p.x-0.5) }
+        }
+        // 1.08 (Johnson and Patel, 1999) to 1.085 (Fornberg, 1988), with a wake 0.88 long. Cells of 1/8, 1/16 and 1/32 give
+        // 1.036, 1.064 and 1.080.
+        assert (drag/1.085-1.0).abs() < 0.025
+        assert (wake-0.88).abs() < 0.0625
+    }
+}
+
+test "flow in a cut pipe closes in on the exact answer four times as fast as its cells shrink" {
+    provide { std.tasks.PoolTasks } {
+        let bore = bw.solid.Solid.cylinder(radius: 1000.0, height: 1000.0, tolerance: 0.05)?
+        let off: Vec<f64> = []
+        for n in [16u64, 32] {
+            let mesh = Room { low: spot(-1.25, -1.25, -0.25), high: spot(1.25, 1.25, 1.25), cell: 2.5/n.to_f64(), inside: true, fineness: Fineness { surface: 0, most: 0 } }.fill([bore.clone()])?
+            let rims: Vec<Rim> = [if p.name == "cylinder top" { Rim.Outlet { pressure: 0.0 } } else if p.name == "cylinder base" { Rim.Outlet { pressure: 800.0 } } else { Rim.still() } for p in mesh.patches]
+            let s = Solver.open(Case { mesh, density: 1.0, viscosity: 200.0, rims })?
+            assert s.march(Effort {})? < 120
+            let q: f64 = 0.0
+            for p in s.case.mesh.patches { if p.name == "cylinder top" { for f in p.from..p.to { q += s.flux[f] } } }
+            off.push((q/(0.5*std.f64.PI)-1.0).abs())
+        }
+        assert off[1] < 0.003 && off[0] > 3.5*off[1]
+    }
+}
+
+test "air through a short pipe between two openings settles on the coarsest grid" {
+    provide { std.tasks.PoolTasks } {
+        let bore = bw.solid.Solid.cylinder(radius: 1000.0, height: 1000.0, tolerance: 0.05)?
+        let mesh = Room { low: spot(-1.25, -1.25, -0.25), high: spot(1.25, 1.25, 1.25), cell: 0.3125, inside: true, fineness: Fineness { surface: 0, most: 0 } }.fill([bore])?
+        let rims: Vec<Rim> = [if p.name == "cylinder top" { Rim.Outlet { pressure: 0.0 } } else if p.name == "cylinder base" { Rim.Outlet { pressure: 0.08 } } else { Rim.still() } for p in mesh.patches]
+        let flow = Case { mesh, density: 1.0, viscosity: 0.0002, rims }.settle(Effort {})?
+        // The pressure can drive it to 0.4 m/s. At the edge of a thin layer next to the wall a coarse grid overshoots.
+        assert flow.rounds < 120
+        for v in flow.velocity { assert v.norm() < 0.44 }
+    }
+}
+
+test "a cube with a moving lid matches Albensoeder and Kuhlmann (2005) at Reynolds number 1000" {
+    provide { std.tasks.PoolTasks } {
+        let n = 48u64
+        let x = [0.5-0.5*(std.f64.PI*k.to_f64()/n.to_f64()).cos() for k in 0..=n]
+        let mesh = Block { count: [n, n, n], points: planes(x, x, x) }.mesh()?
+        let at = mesh.centre.clone()
+        let rims: Vec<Rim> = [Rim.still(), Rim.still(), Rim.still(), .Wall { slide: spot(1.0, 0.0, 0.0), spin: 0.0 }, Rim.still(), Rim.still(), Rim.still()]
+        let flow = Case { mesh, density: 1.0, viscosity: 0.001, rims }.settle(Effort { goal: 1e-5 })?
+        // Speeds on the two lines through the middle, from the four cells round each.
+        let (up, along) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+        let gap = x[n/2+1]-x[n/2]
+        for i in 0..at.len() {
+            let (v, p) = (flow.velocity[i], at[i])
+            if (p.z-0.5).abs() > gap { continue }
+            for k in 0..n {
+                if (p.x-0.5).abs() < gap && p.y > x[k] && p.y < x[k+1] { up[k] += 0.25*v.x }
+                if (p.y-0.5).abs() < gap && p.x > x[k] && p.x < x[k+1] { along[k] += 0.25*v.y }
+            }
+        }
+        let place = [0.5*(x[k]+x[k+1]) for k in 0..n]
+        let us: Vec<(f64, f64)> = [(0.9766, 0.589641), (0.8516, 0.121829), (0.5, 0.0080177), (0.2813, -0.109989), (0.1016, -0.272929)]
+        let vs: Vec<(f64, f64)> = [(0.9453, -0.335112), (0.9063, -0.434231), (0.5, 0.0367355), (0.1563, 0.229236), (0.0938, 0.244074)]
+        // Shares of the lid's speed. 64 cells a side come within 0.004.
+        for (y, want) in us { assert (between(place, up, y)-want).abs() < 0.012 }
+        for (y, want) in vs { assert (between(place, along, y)-want).abs() < 0.012 }
+    }
+}
+
+fn between(place: [f64], list: [f64], y: f64) -> f64 {
+    let k: u64 = 0
+    while k+2 < place.len() && place[k+1] < y { k += 1 }
+    let t = (y-place[k])/(place[k+1]-place[k])
+    list[k]*(1.0-t)+list[k+1]*t
+}
