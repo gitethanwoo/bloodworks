@@ -1,0 +1,127 @@
+namespace bw.flow
+
+// Preserve the two walls and the central crease. Alternate transverse
+// shifts between axial rows in a periodic unit square.
+priv fn drag_node(n: u64, skew: f64, i: u64, j: u64) -> FittedVertex {
+    let x = i.to_f64()
+    if i != 0 && i != n && 2*i != n { x += if j%2 == 0 { skew } else { -skew } }
+    FittedVertex {
+        id: i+(n+1)*(j%n)
+        point: bw.math.Vec2.new(x/n.to_f64(),j.to_f64()/n.to_f64())
+    }
+}
+
+priv fn drag_channel(n: u64, skew: f64) -> FittedMesh fails { Error } {
+    if skew == 0.0 { return fitted_channel(n)? }
+    let b = FittedBuilder { mesh: FittedMesh { pitch: 1.0, start: 0.0, center: 0.5, height: 1.0 } }
+    for j in 0..n {
+        for i in 0..n {
+            let a = drag_node(n,skew,i,j)
+            let c = drag_node(n,skew,i+1,j+1)
+            fitted_triangle(mut b,a,drag_node(n,skew,i+1,j),c)?
+            fitted_triangle(mut b,c,drag_node(n,skew,i,j+1),a)?
+        }
+    }
+    for i in 0..b.mesh.edges.len() {
+        let e = b.mesh.edges[i]
+        if e.right == std.u64.MAX { b.mesh.wall.push(i) }
+        if e.mid.y == 0.0 { b.mesh.cut.push(i) }
+    }
+    assert b.mesh.wall.len() == 2*n && b.mesh.cut.len() == n
+    b.mesh
+}
+
+// Axial velocity W is affine per triangle. Its primitive is quadratic.
+// The rotated gradient of its nodal linear interpolant has exactly the
+// prescribed edge fluxes. It can have nonzero pitch speed 'cross'.
+priv fn drag_carrier(g: FittedMesh) -> (Vec<f64>,f64) {
+    let force = Vec.filled(g.edges.len(),0.0f64)
+    let transverse: f64 = 0.0
+    for c in g.cells {
+        let a = c.p.x
+        let b = c.q.x
+        let d = c.opposite.x
+        let slope = if a+b+d < 1.5 { 4.0f64 } else { -4.0 }
+        let cross = -slope*(b-a)*(d-a)*(d-b)/(4.0*c.area)
+        transverse += c.area*cross*cross
+        for i in [c.a,c.b,c.c] { force[i] -= (c.area/3.0)*slope*cross }
+    }
+    (force,transverse.sqrt())
+}
+
+@derive(Copy)
+priv struct DragShear { rate: f64, drift: f64, loss: f64 }
+
+priv fn drag_shear(n: u64, skew: f64) -> DragShear fails { Error } {
+    let g = drag_channel(n,skew)?
+    let op = fitted_transport(g,bw.math.Vec2.new(0.0,1.0),0.0,1.0,false,true)?
+    let q = [bw.math.Vec2.new(0.0,4.0*e.mid.x.min(1.0-e.mid.x)) for e in g.edges]
+    let work = fitted_work(g)
+    assert fitted_discharge(g,q) == 1.0 && fitted_dissipation(g,op,q).1 == 0.0
+    for t in g.cells { assert fitted_flux(t,q) == 0.0 }
+    for i in 0..q.len() {
+        let e = g.edges[i]
+        let tangent = bw.math.Vec2.new(-e.normal.y,e.normal.x)
+        let diff = drag_difference(g.cells[e.left],q,tangent)
+        if e.right == std.u64.MAX { assert q[i].norm_sq()+diff.norm_sq() == 0.0 }
+        else { assert diff.sub(drag_difference(g.cells[e.right],q,tangent)).norm() < 1e-14 }
+    }
+    let _ = fitted_momentum(g,op,q,mut work)?
+    let (exact,cross) = drag_carrier(g)
+    let m0: f64 = 0.0
+    let m1: f64 = 0.0
+    let m2: f64 = 0.0
+    let err: f64 = 0.0
+    let rate: Vec<bw.math.Vec2> = []
+    for i in 0..q.len() {
+        let e = g.edges[i]
+        err = err.max(work.force[i].sub(bw.math.Vec2.new(0.0,exact[i])).norm()/e.area)
+        rate.push(work.force[i].scale(1.0/e.area))
+        if e.right == std.u64.MAX { continue }
+        let w = e.area*e.normal.x*e.normal.x/e.normal.norm_sq()
+        let f = exact[i]/e.area
+        m0 += w
+        m1 += w*f
+        m2 += w*f*f
+    }
+    // Pressure changes only edge normals. Minimise the squared tangential
+    // error over all uniform axial drives for an independent lower bound.
+    assert err < 2e-13
+    let lower = (m2-m1*m1/m0).sqrt()
+    let drive = fitted_drive(g,op.projection,0.0,mut rate,mut work.phi)
+    let projected = (2.0*fitted_kinetic(g,rate)).sqrt()
+    assert drive.abs() < 1e-13 && projected >= lower
+    if skew == 0.0 { assert cross == 0.0 && projected < 3e-14 }
+    else { assert cross > 0.0 && lower > 0.8*projected && projected > 0.004 }
+    let state = fitted_start(g,op,q.clone())
+    let sum = fitted_sum(g)
+    let end = 0.125f64
+    let elapsed: f64 = 0.0
+    let steps = 0u64
+    while elapsed < end {
+        if steps >= 500 { fail .Unconverged }
+        elapsed += fitted_advance(g,op,mut state,end-elapsed,0.5,true,mut sum)?
+        steps += 1
+    }
+    let energy = fitted_energy(state.budget,fitted_kinetic(g,state.q)-fitted_kinetic(g,q),1.0/end)?
+    let drift: f64 = 0.0
+    for i in 0..q.len() { drift += g.edges[i].area*q[i].sub(state.q[i]).norm_sq() }
+    assert energy.residual_w_m.abs() < 1e-12
+    DragShear { rate: projected, drift: drift.sqrt(), loss: energy.upwind_w_m }
+}
+
+test "fitted drag carrier crosses exactly represented stationary shear on skew triangles" {
+    let previous = DragShear { rate: 1.0, drift: 1.0, loss: 1.0 }
+    for n in [8u64,16,32,64] {
+        let aligned = drag_shear(n,0.0)?
+        assert aligned.loss < 1e-20 && aligned.drift < 1e-13
+        let a = drag_shear(n,0.25)?
+        let b = drag_shear(n,-0.25)?
+        assert (a.rate-b.rate).abs() < 1e-13
+        assert (a.drift-b.drift).abs() < 1e-13 && (a.loss-b.loss).abs() < 1e-16
+        assert a.rate < 0.36*previous.rate
+        assert a.drift > 0.0003 && a.drift < 0.36*previous.drift
+        assert a.loss > 1e-7 && 8.0*a.loss < previous.loss
+        previous = a
+    }
+}

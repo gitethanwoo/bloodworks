@@ -1,0 +1,109 @@
+namespace bw.flow
+
+// L² projection of the piecewise constant RT0 carrier onto the CR
+// basis. A shared normal flux is retained by either cell average.
+priv fn drag_average(g: FittedMesh, q: [bw.math.Vec2]) -> Vec<bw.math.Vec2> {
+    let out = Vec.filled(q.len(),bw.math.Vec2.zero())
+    for t in g.cells {
+        let u = t.na.dot(q[t.a])
+        let v = t.nb.dot(q[t.b])
+        let a = bw.math.Vec2.new(t.nb.y*u-t.na.y*v,t.na.x*v-t.nb.x*u).scale(1.0/6.0)
+        for i in [t.a,t.b,t.c] { out[i] = out[i].add(a) }
+    }
+    for i in 0..out.len() {
+        let e = g.edges[i]
+        out[i] = out[i].scale(1.0/e.area)
+        if !g.slip && e.right == std.u64.MAX { out[i] = bw.math.Vec2.zero() }
+        // Suppress roundoff in the normal component of the difference.
+        let delta = out[i].sub(q[i])
+        assert e.normal.dot(delta).abs() < 1e-11
+        out[i] = out[i].sub(drag_project(e.normal,delta))
+        assert e.normal.dot(out[i].sub(q[i])).abs() < 1e-15
+    }
+    out
+}
+
+// Exact squared element fluctuation about the cell mean. Midpoint
+// quadrature integrates quadratics on a triangle exactly.
+@derive(Copy)
+priv struct DragStart {
+    rms: f64
+    fraction: f64
+    jump: f64
+}
+
+priv fn drag_initial(g: FittedMesh, op: FittedTransport, q: [bw.math.Vec2], rho: f64) -> DragStart {
+    let area: f64 = 0.0
+    let variance: f64 = 0.0
+    let away: f64 = 0.0
+    for t in g.cells {
+        let mean = q[t.a].add(q[t.b]).add(q[t.c]).scale(1.0/3.0)
+        let wall = false
+        let local: f64 = 0.0
+        for i in [t.a,t.b,t.c] {
+            if g.edges[i].right == std.u64.MAX { wall = true }
+            local += t.area*q[i].sub(mean).norm_sq()/3.0
+        }
+        area += t.area
+        variance += local
+        if !wall { away += local }
+    }
+    DragStart {
+        rms: (variance/area).sqrt(), fraction: away/variance
+        jump: rho*fitted_dissipation(g,op,q).1
+    }
+}
+
+priv fn drag_startup(h: u64, slip: bool) -> (DragStart,DragStart) fails { Error } {
+    let s = fitted_case(h)
+    s.laplacian_slip = slip
+    let g = fitted_mesh(s)?
+    let rho = s.fluid.density_kg_m3
+    let inlet = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let op = fitted_transport(g,inlet,s.fluid.viscosity_pa_s/rho,1.0,true,true)?
+    let state = fitted_start(g,op,Vec.filled(g.edges.len(),inlet))
+    let lifted = drag_average(g,state.q)
+    assert (fitted_discharge(g,lifted)-inlet.y).abs() < 1e-11
+    (drag_initial(g,op,state.q,rho),drag_initial(g,op,lifted,rho))
+}
+
+test "fitted drag startup can shed edge fluctuation at fixed discharge and identical carrier" {
+    for slip in [true,false] {
+        let (a,b) = drag_startup(16,slip)?
+        let (c,d) = drag_startup(32,slip)?
+        assert c.rms > 0.95*a.rms && c.jump > 2.0*a.jump
+        assert c.fraction > 0.9 && c.fraction > a.fraction
+        assert b.rms < 0.5*a.rms && d.rms < 0.65*b.rms
+        assert 5.0*b.jump < a.jump && 8.0*d.jump < c.jump
+    }
+}
+
+// In a periodic slip channel a transverse potential impulse should be
+// entirely pressure. On these triangles pressure only sees edge normals.
+// An added axial impulse of 1/3 permits a solution with every flux zero.
+test "fitted drag pressure projection leaves a finite tangential mode invisible to transport flux" {
+    for n in [8u64,16,32] {
+        let g = fitted_channel(n)?
+        g.slip = true
+        let p = fitted_projection(g)?
+        let q = Vec.filled(g.edges.len(),bw.math.Vec2.new(1.0,0.0))
+        let phi = Vec.filled(g.cells.len(),0.0f64)
+        let drive = fitted_drive(g,p,0.0,mut q,mut phi)
+        assert (drive-1.0/3.0).abs() < 1e-13
+        let impulse = bw.math.Vec2.new(1.0,1.0/3.0)
+        for i in 0..q.len() {
+            let normal = g.edges[i].normal
+            let expected = impulse.sub(drag_project(normal,impulse))
+            assert q[i].sub(expected).norm() < 1e-12
+            assert normal.dot(q[i]).abs() < 1e-14
+        }
+        let wall: f64 = 0.0
+        for i in g.wall {
+            let e = g.edges[i]
+            wall -= e.normal.x*phi[e.left]
+        }
+        assert (wall+4.0/9.0-1.0/(3.0*n.to_f64())).abs() < 1e-13
+        assert (fitted_kinetic(g,q)-1.0/3.0).abs() < 1e-13
+        assert fitted_kinetic(g,drag_average(g,q)) < 1e-24
+    }
+}
