@@ -1,0 +1,84 @@
+namespace enclosure.show
+
+test "enclosure viewer replays exactly the printed height and wall grid" {
+    let start = params_of(bw.show.Request {})?
+    assert start.process == .Print && start.height == 35.0 && start.wall == 2.5
+    let sizes = sizes_of(start)
+    assert sizes.all({ s => s.unit == "mm" }) && [s.name.clone() for s in sizes if s.edit.is_some()].len() == 2
+    assert sizes[0].edit is .Some(h) && h.key == "height" && h.min == 30.0 && h.max == 40.0 && h.step == 5.0
+    assert sizes[1].edit is .Some(w) && w.key == "wall" && w.min == 2.5 && w.max == 3.5 && w.step == 0.5
+    assert (sizes[2].value - 17.4).abs() < 1e-10 && sizes[2].edit.is_none()
+    for height in [30.0f64, 35.0, 40.0] {
+        for wall in [2.5f64, 3.0, 3.5] {
+            let p = params_of(bw.show.Request { edits: ["wall=$wall", "height=$height"] })?
+            let expected = enclosure.Params { height, wall, ..enclosure.Params.of(.Print) }
+            assert std.json.encode(p) == std.json.encode(expected)
+            let edits = ["$k=$x" for (k, x) in bw.show.settings(sizes_of(p))]
+            assert std.json.encode(params_of(bw.show.Request { edits })?) == std.json.encode(expected)
+        }
+    }
+    for bad in ["process=1", "lid=6", "load_n=1", "height=29", "height=36", "height=45", "wall=2.4", "wall=2.6", "wall=3.0000000000001", "wall=4", "wall=nan"] {
+        assert (try params_of(bw.show.Request { edits: [bad.clone()] })).is_err()
+    }
+    assert (try params_of(bw.show.Request { edits: ["wall=3", "wall=2.5"] })).is_err()
+    assert (try bw.show.changed(sizes, "height", 35.0, .Some("in"))).is_err()
+}
+
+test "enclosure viewer packs the actual base, board and lid in assembly order at the least headroom" {
+    provide { std.tasks.PoolTasks } {
+        let p = params_of(bw.show.Request { edits: ["height=30", "wall=3.5"] })?
+        let parts = pieces_of(p)?
+        assert parts.len() == 24 && parts[0].name == "base" && parts[0].way.is_none()
+        for i in 1..parts.len() { assert parts[i].way is .Some(w) && w.z == -1.0 }
+        for (i, name) in [(1u64, "lid insert 1"), (5, "board insert 1"), (9, "board"), (10, "board screw 1"),
+                          (14, "cable"), (15, "lid"), (16, "washer 1"), (20, "lid screw 1"), (23, "lid screw 4")] {
+            assert parts[i].name == name
+        }
+        assert parts[10].facts.size == bw.parts.Metric.M3.order(.Cap, 6.0)?
+        assert parts[20].facts.size == bw.parts.Metric.M3.order(.Cap, 8.0)?
+        let (bottom, joint) = parts[0].solid.mesh().bounds()
+        let (seat, board) = parts[9].solid.mesh().bounds()
+        let top = parts[15].solid.mesh().bounds().1
+        assert bottom.z.abs() < 1e-9 && (joint.z - 23.5).abs() < 1e-9
+        assert (seat.z - 10.5).abs() < 1e-9 && (top.z - 30.0).abs() < 1e-9
+        let bytes = bw.show.filled(parts, "[]")?.model(TITLE, sizes_of(p))?
+        let sizes = bw.show.sizes_in(bytes)?
+        assert std.json.encode(sizes) == std.json.encode(sizes_of(p))
+        assert (joint.z - board.z - sizes[2].value).abs() < 1e-9
+    }
+}
+
+test "enclosure viewer exports a sound STEP assembly and a separate lid" {
+    provide { std.tasks.PoolTasks } {
+        let parts = pieces_of(initial())?
+        let read = bw.step.read(bw.show.step_of(TITLE, parts)?)?
+        assert read.parts.len() == parts.len()
+        for q in read.parts {
+            assert q.solid.inspect().sound && parts.any({ item => item.name == q.name })
+        }
+        let one = bw.step.read(bw.show.step_of(TITLE, parts, .Some("lid"))?)?
+        assert one.parts.len() == 1 && one.parts[0].solid.inspect().sound
+        assert (one.parts[0].solid.mesh().bounds().1.z - 35.0).abs() < 1e-6
+        assert (try bw.show.step_of(TITLE, parts, .Some("not a part"))).is_err()
+    }
+}
+
+test "enclosure viewer sheets carry the edited dimensions and the same STEP" {
+    provide { std.tasks.PoolTasks } {
+        let p = params_of(bw.show.Request { edits: ["height=40", "wall=3.5"] })?
+        let parts = pieces_of(p)?
+        let (files, faults) = pages.files_of(TITLE, parts, whole(p), "2026-12-29", false)?
+        assert faults.is_empty()
+        let step = std.bytes.of_str(bw.show.step_of(TITLE, parts)?)
+        assert files.any({ f => f.path == "printed-enclosure.step" && f.body == step })
+        assert files.any({ f => f.path == "printed-enclosure.pdf" && !f.body.is_empty() })
+        for f in files {
+            if f.path == "parts/base/index.html" {
+                let text = std.text.from_utf8_slice(f.body.view_of())?
+                assert text.contains("Wall and floor 3.5 mm") && text.contains("PETG-CF")
+                return
+            }
+        }
+        std.test.fail_msg("missing base sheet")
+    }
+}
