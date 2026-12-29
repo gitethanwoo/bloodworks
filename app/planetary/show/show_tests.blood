@@ -1,0 +1,116 @@
+namespace planetary.show
+
+fn index_of(all: Vec<bw.show.Piece>, name: str) -> u64 fails { bw.solid.Error } {
+    let .Some(i) = all.find_index({ q => q.name == name }) else { fail bw.solid.Error.BadInput { message: "missing $name" } }
+    i
+}
+
+/// Rebuild through the design rather than the preview. Check every triangle of the
+/// solved solids that planetary.main would send to the assembly exporter.
+fn same_as_stage(all: Vec<bw.show.Piece>, p: planetary.Params) fails { bw.solid.Error, bw.kin.Error } {
+    let s = p.build()?
+    let solids = s.placed(s.standing(0.0)?)?
+    assert all.len() == s.pieces.len()
+    for i in 0..s.pieces.len() {
+        let q = s.pieces[i]
+        let got = all[index_of(all, q.name)?]
+        let a = got.solid
+        let b = solids[i]
+        assert got.colour == q.colour && a.face == b.face
+        assert a.verts.len() == b.verts.len() && a.tris.len() == b.tris.len()
+        for k in 0..a.verts.len() { assert a.verts[k].sub(b.verts[k]).length() == 0.0 }
+        for k in 0..a.tris.len() {
+            let (u, v) = (a.tris[k], b.tris[k])
+            assert u.a == v.a && u.b == v.b && u.c == v.c
+        }
+    }
+}
+
+/// The three bearing seats lie 120 degrees apart at the pitch centre distance.
+fn seats(all: Vec<bw.show.Piece>, distance: f64, width: f64) fails { bw.solid.Error } {
+    let half = distance * 0.5
+    let y = half * 3.0f64.sqrt()
+    for (name, x, h) in [("planet 1", distance, 0.0f64), ("planet 2", -half, y), ("planet 3", -half, -y)] {
+        let q = all[index_of(all, name)?].solid
+        let (low, high) = q.mesh().bounds()
+        assert (high.z - low.z - width).abs() < 1e-8
+        assert q.faces.any({ f => f.name == "seat wall" && f.kind is .Cylinder { origin, axis, .. }
+            && (origin.x - x).abs() < 1e-8 && (origin.y - h).abs() < 1e-8 && (axis.z.abs() - 1.0).abs() < 1e-8 })
+    }
+}
+
+test "planetary preview uses the 46 placed solids at zero and the drawing's two directions" {
+    provide { std.tasks.PoolTasks } {
+        let p = params_of(bw.show.Request {})?
+        let shown = p.review_parts()?
+        assert shown.len() == 46 && shown[0].name == "low plate" && shown[0].way.is_none()
+        same_as_stage(shown, planetary.Params {})?
+        seats(shown, 42.0, 16.0)?
+        for i in 1..shown.len() { assert shown[i].way.is_some() }
+        let up: Vec<str> = ["low bush 1", "planet 1", "planet 3", "planet 1 bearing 1", "planet 3 bearing 1", "planet 1 bearing 2",
+            "planet 3 bearing 2", "high bush 1", "sun", "high plate", "high main bearing", "lid", "lid screw 6"]
+        let down: Vec<str> = ["axle 1", "high sun bearing", "spacer", "low sun bearing", "axle screw 3", "low main bearing", "housing"]
+        for (sequence, sign) in [(up, -1.0f64), (down, 1.0)] {
+            let last: u64 = 0
+            for name in sequence {
+                let i = index_of(shown, name)?
+                assert i > last && shown[i].way is .Some(v) && v.z == sign
+                last = i
+            }
+        }
+    }
+}
+
+test "planetary preview resizes the gear train and removes three physical bearings" {
+    provide { std.tasks.PoolTasks } {
+        let p = params_of(bw.show.Request { edits: ["sun_teeth=30", "width=12"] })?
+        let sizes = sizes_of(p)?
+        assert sizes.any({ row => row.name == "Reduction" && row.value == 3.2 })
+        assert sizes.any({ row => row.name == "Ring teeth" && row.value == 66.0 })
+        assert sizes.any({ row => row.name == "Diameter without lugs" && row.value == 148.0 })
+        let shown = p.review_parts()?
+        assert shown.len() == 43 && !shown.any({ q => q.name.ends_with("bearing 2") })
+        seats(shown, 48.0, 12.0)?
+        same_as_stage(shown, planetary.Params { sun_teeth: 30, width: 12.0 })?
+        let model = bw.show.filled(shown, "[]")?.model("Planetary stage", sizes)?
+        assert std.json.encode(bw.show.sizes_in(model)?) == std.json.encode(sizes)
+    }
+}
+
+test "planetary preview rejects a source change that loses a bearing press fit" {
+    provide { std.tasks.PoolTasks } {
+        let loose = planetary.Params { seat_extra: 0.05 }
+        let fault = try {
+            let _ = loose.review_parts()?
+            ""
+        } catch {
+            bw.solid.Error.BadInput { message } => message
+            e => fail e
+        }
+        assert fault.contains("press fit") && fault.contains("failed fits")
+    }
+}
+
+test "planetary preview offers only complete tooth steps and bounded gear widths" {
+    let sizes = sizes_of(planetary.Params {})?
+    assert sizes[0].edit is .Some(e) && e.key == "sun_teeth" && e.min == 21.0 && e.max == 30.0 && e.step == 3.0 && e.initial == 24.0
+    assert sizes[1].edit is .Some(e) && e.key == "width" && e.min == 12.0 && e.max == 20.0 && e.step == 2.0 && e.initial == 16.0
+    assert bw.show.settings(sizes).is_empty()
+    for sun in [21u64, 24, 27, 30] {
+        for width in [12.0f64, 14.0, 16.0, 18.0, 20.0] {
+            let p = params_of(bw.show.Request { edits: ["width=$width", "sun_teeth=$sun"] })?
+            assert p.values() == (planetary.Params { sun_teeth: sun, width }).values()
+            let l = p.layout()?
+            assert l.stacked == (if width >= 16.0 { 2 } else { 1 })
+            assert l.ring.teeth == sun + 36 && l.reach == sun.to_f64() + 18.0
+            assert l.sun.meshing(l.planet, .Some(l.reach))?.runs()
+            assert l.planet.meshing(l.ring, .Some(l.reach))?.runs()
+        }
+    }
+    for bad in ["sun_teeth=18", "sun_teeth=22", "sun_teeth=24.5", "sun_teeth=33", "width=10", "width=15", "width=22", "width=nan",
+        "width=inf", "width", "width==16", "planets=2", "planet_offset=0", "tolerance=0.008"] {
+        assert (try params_of(bw.show.Request { edits: [bad.clone()] })).is_err()
+    }
+    assert (try params_of(bw.show.Request { edits: ["width=16", "width=12"] })).is_err()
+    assert (try bw.show.changed(sizes, "sun_teeth", 27.0, .Some("mm"))).is_err()
+}
