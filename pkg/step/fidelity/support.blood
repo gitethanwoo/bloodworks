@@ -1,0 +1,134 @@
+namespace bw.step
+
+// Check each complete cubic against both faces. Reserved margin for
+// arithmetic and reconstruction of the controls hidden by double knots.
+const EDGE_AIM: f64 = 6e-8
+const EDGE_PIECES: u64 = 256
+
+// The written form retains only the handles beside each interior joint.
+// Bound the displacement of every joint recovered from rounded knots.
+// The cubic on each unit interval moves by at most that same amount.
+fn PatchEdge.tight_controls(r: PatchEdge) -> bool {
+    if r.at.len() < 2 || r.at.len() > EDGE_PIECES + 1 || r.net.len() != 3 * r.at.len() - 2 { return false }
+    for p in r.net { if !(p.length() < 1e4) { return false } }
+    let .Some(at) = wall_knots(r.at) else { return false }
+    for j in 1..at.len() - 1 {
+        if !(cross_joint(r.net, at, j).sub(r.net[3 * j]).length() < 1e-9) { return false }
+    }
+    true
+}
+
+fn tight_support(s: bw.solid.Surface) -> bool {
+    if s.patch is .Some(p) {
+        if !(s.kind is .Free) || p.us.len() > EDGE_PIECES + 1 || p.vs.len() > EDGE_PIECES + 1 { return false }
+        let .Some(written) = smooth_wall(p) else { return false }
+        for j in 0..p.net.len() {
+            if !(p.net[j].length() < 1e4 && written.net[j].sub(p.net[j]).length() < 1e-9) { return false }
+        }
+        return true
+    }
+    match s.kind {
+        .Plane { normal, offset } => (normal.length() - 1.0).abs() < 1e-13 && offset.abs() < 1e4
+        .Cylinder { origin, axis, radius } => (axis.length() - 1.0).abs() < 1e-13 && radius > FIT && radius < 1e4 && origin.length() < 1e4
+        _ => false
+    }
+}
+
+// A section of a cubic segment is another cubic. An end beyond this
+// segment takes its nearest endpoint as the witness on this surface.
+fn PatchEdge.edge_piece(r: PatchEdge, k: u64, from: f64, to: f64) -> [bw.solid.V3; 4] {
+    let h = r.at[k + 1] - r.at[k]
+    let a = ((from - r.at[k]) / h).clamp(0.0, 1.0)
+    let b = ((to - r.at[k]) / h).clamp(0.0, 1.0)
+    let (p, v) = r.at(k, a)
+    let (q, w) = r.at(k, b)
+    let step = (b - a) / 3.0
+    [p, p.add(v.scale(step)), q.sub(w.scale(step)), q]
+}
+
+// For one candidate C and a surface A + v (B-A), 0 <= v <= 1,
+// bound the distance to each ruling and the distance past either end.
+// Write D = B - A. The distance is the norm of (C-A)×D and the
+// positive overrun max((A-C)·D, (C-B)·D, 0), divided by |D|.
+// The numerator is convex in these quantities. Each is degree six.
+priv fn bounded_rulings(net: Vec<bw.solid.V3>, m: u64, a: [bw.solid.V3; 4], b: [bw.solid.V3; 4]) -> bool {
+    let axis = b[0].sub(a[0]).unit()
+    let low = std.f64.INFINITY
+    let d = b
+    for i in 0..4 {
+        d[i] = b[i].sub(a[i])
+        low = low.min(d[i].dot(axis))
+    }
+    if !(low > FIT) { return false }
+    for v in d { if !(v.length() < 4.0 * low) { return false } }
+    let cubic = [1.0f64, 3.0, 3.0, 1.0]
+    let sixth = [1.0f64, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0]
+    for k in 0..7 {
+        let (across, before, past) = (bw.solid.ORIGIN, 0.0f64, 0.0f64)
+        for i in 0..4 {
+            if i > k || k - i > 3 { continue }
+            let j = k - i
+            let way = d[j].scale(cubic[i] * cubic[j] / sixth[k])
+            let p = net[m + i]
+            across = across.add(p.sub(a[i]).cross(way))
+            before += a[i].sub(p).dot(way)
+            past += p.sub(b[i]).dot(way)
+        }
+        if !(across.length().hypot(before.max(past).max(0.0)) < EDGE_AIM * low) { return false }
+    }
+    true
+}
+
+priv fn PatchEdge.edge_on_rim(r: PatchEdge, base: PatchEdge) -> bool {
+    for j in 0..r.at.len() - 1 {
+        let (x, y) = (r.at[j], r.at[j + 1])
+        let k = piece_before(base.at, 0.5 * (x + y))
+        let p = base.edge_piece(k, x, y)
+        for i in 0..4 { if !(r.net[3 * j + i].sub(p[i]).length() < EDGE_AIM) { return false } }
+    }
+    true
+}
+
+fn edge_ruled(s: bw.solid.Patch) -> bool {
+    if s.vs.len() != 2 { return false }
+    for i in 0..s.net.len() / 4 {
+        let p = s.net[4 * i]
+        let d = s.net[4 * i + 3].sub(p)
+        for j in 1..3 {
+            if !(p.add(d.scale(j.to_f64() / 3.0)).sub(s.net[4 * i + j]).length() < 1e-10) { return false }
+        }
+    }
+    true
+}
+
+priv fn PatchEdge.along_patch(r: PatchEdge, outline: Vec<PatchEdge>, ruled: bool) -> bool {
+    for side in outline { if r.edge_on_rim(side) { return true } }
+    if !ruled { return false }
+    for j in 0..r.at.len() - 1 {
+        let (x, y) = (r.at[j], r.at[j + 1])
+        let k = piece_before(outline[2].at, 0.5 * (x + y))
+        let a = outline[2].edge_piece(k, x, y)
+        let b = outline[3].edge_piece(k, x, y)
+        if !bounded_rulings(r.net, 3 * j, a, b) { return false }
+    }
+    true
+}
+
+fn PatchEdge.edge_on_patch(r: PatchEdge, s: bw.solid.Patch) -> bool {
+    let outline = rims(s)
+    let ruled = edge_ruled(s)
+    r.along_patch(outline, ruled) || r.reversed().along_patch(outline, ruled)
+}
+
+fn PatchEdge.edge_on(r: PatchEdge, s: bw.solid.Surface) -> bool {
+    match s.kind {
+        .Free => s.patch is .Some(p) && r.edge_on_patch(p)
+        .Plane { normal, offset } => for p in r.net { if !((p.dot(normal) - offset).abs() < EDGE_AIM) { break false } } else { true }
+        .Cylinder { origin, axis, radius } => {
+            let c = Bore { origin, axis, radius }
+            for k in 0..r.at.len() - 1 { if !c.fits_piece(r.net, 3 * k, 0.0, EDGE_AIM) { return false } }
+            true
+        }
+        _ => false
+    }
+}

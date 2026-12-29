@@ -1,0 +1,130 @@
+namespace bw.step
+
+// Read the actual double-knot B-splines with de Boor, independently of
+// the Bernstein checks. Measure distance to both original cylinder axes.
+priv fn written_bore_gap(b: Brep) -> f64 needs { std.test.Asserts } fails { ReadError } {
+    let l = listing(b.step("drill"))?
+    let walls = [f.surface.kind for f in b.faces if f.surface.kind is .Cylinder { .. }]
+    assert walls.len() == 2
+    let (worst, curves) = (0.0f64, 0u64)
+    for entry in l.entries {
+        if !l.is(entry.id, "B_SPLINE_CURVE_WITH_KNOTS") { continue }
+        let .Free(s) = l.track(entry.id, MM)?.0 else { assert false; return std.f64.INFINITY }
+        let at = s.along.joints()
+        assert at.len() <= EDGE_PIECES + 1
+        for j in 1..at.len() {
+            for i in 0..13 {
+                let p = s.at(at[j - 1] + (at[j] - at[j - 1]) * i.to_f64() / 12.0)
+                for kind in walls {
+                    let .Cylinder { origin, axis, radius } = kind else { assert false; continue }
+                    let d = p.sub(origin)
+                    let distance = d.sub(axis.scale(d.dot(axis))).length()
+                    worst = worst.max((distance - radius).abs())
+                }
+            }
+        }
+        curves += 1
+    }
+    assert curves >= 2
+    worst
+}
+
+test "tight splines bound written cross-bores through oblique, offset and reflected cuts" {
+    provide { std.tasks.PoolTasks } {
+        let stock = rod(8.0, 32.0, bw.solid.ORIGIN, bw.solid.V3.Z, .Under)?
+        let slant = v(0.96, 0.0, 0.28)
+        let angled = stock.cut(rod(1.5, 26.0, v(0.0, 0.4, 1.0), slant, .Over)?)?
+        let square = stock.cut(rod(2.0, 26.0, bw.solid.ORIGIN, bw.solid.V3.Y, .Over)?)?
+        let mirror = angled.mirrored(normal: v(2.0, 3.0, -1.0))?.moved(v(-45.25, 73.0, 115.0))?
+        for s in [square, angled, mirror] {
+            let old = trace(s)?
+            let b = trace_with_tight_splines(s)?
+            assert old.corners.len() == b.corners.len() && old.edges.len() == b.edges.len()
+            assert old.faces.len() == b.faces.len() && loops_in(old) == loops_in(b)
+            for k in 0..b.corners.len() { assert b.corners[k].sub(old.corners[k]).length() == 0.0 }
+            assert written_bore_gap(old)? > SAME
+            assert written_bore_gap(b)? < SAME
+            let readback = read(b.step("drill"))?
+            assert readback.parts.len() == 1 && readback.notes.is_empty()
+            assert readback.parts[0].solid.inspect().sound
+            assert written_bore_gap(trace_with_tight_splines(readback.parts[0].solid)?)? < SAME
+        }
+    }
+}
+
+test "tight splines keep a full turn mandatory for the seam writer" {
+    let axis = bw.solid.V3.Z
+    let c = Bore { origin: bw.solid.ORIGIN, axis, radius: 1.0 }
+    let ring: Vec<bw.solid.V3> = [bw.solid.V3.X]
+    for k in 1..9 {
+        let (s, u) = (k.to_f64() * std.f64.TAU / 8.0).sin_cos()
+        let to = if k == 8 { ring[0] } else { v(u, s, 0.0) }
+        let from = ring[ring.len() - 1]
+        for j in 1..4 { ring.push(from.add(to.sub(from).scale(j.to_f64() / 3.0))) }
+    }
+    assert c.turn_limit(ring, axis, true).is_some() && c.turn_limit(ring, axis, false).is_none()
+    let arc = [ring[k] for k in 0..7]
+    assert c.turn_limit(arc, axis, true).is_none()
+    assert c.arc_limit(arc, axis, true, 0.5 * std.f64.PI).is_some()
+    assert c.arc_limit(arc, axis, true, 0.5 * std.f64.PI + 2.0 * SAME).is_none()
+    arc[1].y = -1e-5
+    assert c.arc_limit(arc, axis, true, 0.5 * std.f64.PI).is_none()
+    let line = [v(1.0 + MEET, 0.0, k.to_f64()) for k in 0..4]
+    assert c.fits_piece(line, 0, 0.0)
+    assert !c.fits_piece(line, 0, 0.0, EDGE_AIM) && !c.fits_piece(line, 0, 0.0, 2.0 * FIT)
+}
+
+test "tight splines reject a change of branch and nearly tangent bores" {
+    provide { std.tasks.PoolTasks } {
+        let stock = rod(5.0, 20.0, bw.solid.ORIGIN, bw.solid.V3.Z, .Under)?
+        let b = trace(stock.cut(rod(2.0, 20.0, bw.solid.ORIGIN, bw.solid.V3.X, .Over)?)?)?
+        let all = [f.surface.clone() for f in b.faces]
+        let beside = b.faces_beside()
+        let checked = 0u64
+        for k in 0..b.edges.len() {
+            let .Spline { at, net } = b.edges[k].curve else { continue }
+            let on = beside[k]
+            let r = PatchEdge { at: at.clone(), net: net.clone() }
+            assert r.bores(all, on).is_some()
+            // Split explicitly so that changes in the faceter's choice
+            // of a cyclic start cannot hide a regression on open arcs.
+            let arc = r.part(at[0], at[at.len() / 4])
+            for a in [arc.clone(), arc.reversed()] {
+                let .Some(cut) = a.bores(all, on) else { assert false; return }
+                assert cut.net[0].sub(a.net[0]).length() == 0.0
+                assert cut.net[cut.net.len() - 1].sub(a.net[a.net.len() - 1]).length() == 0.0
+                assert cut.edge_on(all[on[0]]) && cut.edge_on(all[on[1]])
+            }
+            let wrong = r.clone()
+            wrong.net[3].x = 0.0 - wrong.net[3].x
+            assert wrong.bores(all, on).is_none()
+            for mode in 0..2 {
+                let bad = all.clone()
+                for f in on {
+                    let .Cylinder { origin, axis, radius } = all[f].kind else { continue }
+                    if radius > 3.0 { continue }
+                    let tilt = if mode == 0 { axis } else { bw.solid.V3.Z }
+                    bad[f].kind = .Cylinder { origin: origin.add(v(0.0, 3.0 - 0.5 * FIT, 0.0)), axis: tilt, radius }
+                }
+                assert r.bores(bad, on).is_none()
+            }
+            checked += 1
+        }
+        assert checked == 2
+    }
+}
+
+test "tight splines leave analytic edges alone and name unsupported spline supports" {
+    provide { std.tasks.PoolTasks } {
+        let cube = box(3.0, 4.0, 5.0)?
+        assert trace_with_tight_splines(cube)?.step("block") == trace(cube)?.step("block")
+        assert (try trace_with_tight_splines(cube, -1.0)) is .Err(.BadInput { .. })
+        assert (try trace_with_tight_splines(cube, std.f64.INFINITY)) is .Err(.BadInput { .. })
+        let cut = ball(5.0)?.cut(rod(1.2, 14.0, v(2.0, 0.0, 0.0), bw.solid.V3.Z, .Over)?)?
+        let ordinary = trace(cut)?.step("offset")
+        assert ordinary.contains("B_SPLINE_CURVE_WITH_KNOTS(")
+        let .Err(.Stuck { message }) = try trace_with_tight_splines(cut) else { assert false; return }
+        assert message.contains("cannot bound cubic edges") && message.contains("1e-7 mm")
+        assert trace(cut)?.step("offset") == ordinary
+    }
+}

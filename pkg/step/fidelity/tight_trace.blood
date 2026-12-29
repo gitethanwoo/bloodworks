@@ -1,0 +1,127 @@
+namespace bw.step
+
+/// Trace with the usual maximum facet corner travel `slack` in mm.
+/// Require every point of each cubic edge to lie within 1e-7 mm of
+/// both supporting surfaces, respecting the parameter limits of patches.
+/// Lines, circles and ellipses keep the usual checks. This does not
+/// validate a downstream reader's UV curves or trimming decisions.
+///
+/// Fails when the original trace fails, a support or intersection is
+/// outside the bounded cases in docs/edge-fidelity.md, or the tighter
+/// check is inconclusive. There is no fallback to a looser cubic.
+pub fn trace_with_tight_splines(s: bw.solid.Solid, slack: f64 = 0.2) -> Brep needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if !(slack >= 0.0 && slack.is_finite()) { fail bw.solid.Error.BadInput { message: "trace slack must be finite and nonnegative in mm" } }
+    let b = trace(s, slack)?
+    if !b.edges.any({ e => e.curve is .Spline { .. } }) { return b }
+    let n = Net.of(s)?
+    n.absorb()
+    // Match either the plain trace or the trace united after contact.
+    if b.flaw(n).is_some() {
+        n.unite()
+        if b.flaw(n) is .Some(why) { fail stuck(why) }
+    }
+    let reach = b.tighten(n, slack)?
+    if b.flaw(n) is .Some(why) { fail stuck(why) }
+    b.moved = b.moved.max(reach)
+    if b.faked() is .Some(why) { fail bw.solid.Error.BadInput { message: why } }
+    if b.band_flaw() is .Some(why) { fail stuck(why) }
+    let _ = b.plane_cuts()?
+    b
+}
+
+// Only an isolated three-way meeting of two planes and a ruled patch.
+// All three strands must identify the very same source vertex. The
+// plane-plane line and both open cubics will share the corrected end.
+fn Brep.tight_corner(mut b: Brep, n: Net, k: u64, ends: Vec<u64>, beside: Vec<Vec<u64>>, all: Vec<bw.solid.Surface>, slack: f64) -> Option<f64> {
+    if ends.len() != 3 { return .None }
+    let (raw, lines) = (n.solid.verts.len(), 0u64)
+    let on: Vec<u64> = []
+    for id in ends {
+        let e = b.edges[id]
+        if e.from == e.to || e.sides.is_empty() || beside[id].len() != 2 || beside[id][0] == beside[id][1] { return .None }
+        let v = n.tail(if e.from == k { e.sides[0] } else { after(e.sides[e.sides.len() - 1]) })
+        if raw != n.solid.verts.len() && raw != v { return .None }
+        raw = v
+        for f in beside[id] { if !on.contains(f) { on.push(f) } }
+        if e.curve is .Line {
+            lines += 1
+            let other = if e.from == k { e.to } else { e.from }
+            if !edge_fits(all, beside[id], b.corners[other], SAME) { return .None }
+            for f in beside[id] { if !(all[f].kind is .Plane { .. }) { return .None } }
+        } else if !(e.curve is .Spline { .. }) { return .None }
+    }
+    if lines != 1 || on.len() != 3 { return .None }
+    if !on.any({ f => all[f].patch is .Some(s) && edge_ruled(s) }) { return .None }
+    let p = b.corners[k]
+    let q = pulled(all, on, p, 1e-10)
+    let normals = [reading(all[i], q).way for i in on]
+    let reach = q.sub(n.solid.verts[raw]).length()
+    if !(normals[0].cross(normals[1]).dot(normals[2]).abs() > 0.05) { return .None }
+    if !(reach <= slack && q.sub(p).length() < MEET && edge_fits(all, on, q, 1e-10)) { return .None }
+    b.corners[k] = q
+    .Some(reach)
+}
+
+priv fn PatchEdge.refitted(r: PatchEdge, all: Vec<bw.solid.Surface>, on: Vec<u64>, p: bw.solid.V3, q: bw.solid.V3, mut left: u64) -> Option<PatchEdge> needs { std.tasks.Tasks } {
+    let a = all[on[0]]
+    let d = all[on[1]]
+    if a.kind is .Cylinder { .. } && d.kind is .Cylinder { .. } { return r.bores(all, on) }
+    let cut = if a.patch is .Some(s) { edge_cut(s, d, p, q) } else if d.patch is .Some(s) { edge_cut(s, a, p, q) } else { return .None }
+    if cut is .Some(new) && r.follows_cut(new, mut left) { cut } else { .None }
+}
+
+fn Brep.tighten(mut b: Brep, n: Net, slack: f64) -> f64 needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let beside = b.faces_beside()
+    let all = [guided(f.surface) for f in b.faces]
+    let ends: Vec<Vec<u64>> = [[] for _ in b.corners]
+    let checked = Vec.filled<bool>(all.len(), false)
+    let refit = Vec.filled<bool>(b.edges.len(), false)
+    let (cost, reach, left) = (0u64, 0.0f64, PIECES)
+    for id in 0..b.edges.len() {
+        ends[b.edges[id].from].push(id)
+        ends[b.edges[id].to].push(id)
+        let .Spline { at, net } = b.edges[id].curve else { continue }
+        let on = beside[id]
+        if on.len() != 2 || on[0] == on[1] { fail stuck("a tight cubic needs two different faces") }
+        for f in on {
+            if checked[f] { continue }
+            if !tight_support(all[f]) { fail stuck("cannot bound cubic edges on \"${all[f].name}\" within 1e-7 mm") }
+            checked[f] = true
+        }
+        let r = PatchEdge { at: at.clone(), net: net.clone() }
+        if !r.tight_controls() { fail stuck("cannot bound the cubic knots on \"${all[on[0]].name}\"") }
+        cost += at.len() - 1
+        if cost > PIECES { fail stuck("too many cubic pieces for a tight trace") }
+        refit[id] = !r.edge_on(all[on[0]]) || !r.edge_on(all[on[1]])
+    }
+    for id in 0..b.edges.len() {
+        if !refit[id] { continue }
+        let on = beside[id]
+        for k in [b.edges[id].from, b.edges[id].to] {
+            if edge_fits(all, on, b.corners[k], 1e-10) { continue }
+            let .Some(distance) = b.tight_corner(n, k, ends[k], beside, all, slack) else {
+                fail stuck("cannot tighten the corner of \"${all[on[0]].name}\" and \"${all[on[1]].name}\" near ${spot(b.corners[k])}")
+            }
+            reach = reach.max(distance)
+        }
+    }
+    for id in 0..b.edges.len() {
+        let e = b.edges[id]
+        let .Spline { at, net } = e.curve else { continue }
+        let (p, q) = (b.corners[e.from], b.corners[e.to])
+        if !refit[id] && net[0].sub(p).length() == 0.0 && net[net.len() - 1].sub(q).length() == 0.0 { continue }
+        let on = beside[id]
+        let r = PatchEdge { at: at.clone(), net: net.clone() }
+        let .Some(z) = r.refitted(all, on, p, q, mut left) else {
+            fail stuck("cannot bound the cubic between \"${all[on[0]].name}\" and \"${all[on[1]].name}\" within 1e-7 mm")
+        }
+        cost = cost - (r.at.len() - 1) + (z.at.len() - 1)
+        if cost > PIECES || !z.tight_controls() { fail stuck("cannot bound the new cubic knots on \"${all[on[0]].name}\"") }
+        let c = Curve.Spline { at: z.at.clone(), net: z.net.clone() }
+        if !(z.net[0].sub(p).length() == 0.0 && z.net[z.net.len() - 1].sub(q).length() == 0.0 && spline_fits(c, all, on, SAME)) {
+            fail stuck("the tight cubic misses \"${all[on[0]].name}\" or \"${all[on[1]].name}\"")
+        }
+        b.edges[id].curve = c
+    }
+    reach
+}
