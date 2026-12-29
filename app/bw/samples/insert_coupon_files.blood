@@ -1,0 +1,89 @@
+namespace bw.samples.insert_coupon
+
+// Read back the two circular edges of a bore. Swapping the two M4 cutters preserves volume but must fail.
+fn Site.matches(h: Site, b: bw.step.Brep, f: bw.step.Face) -> bool {
+    let .Cylinder { radius, .. } = f.surface.kind else { return false }
+    if !f.flipped || (2.0 * radius - h.bore_mm).abs() > bw.step.FIT || f.loops.len() != 2 { return false }
+    let (mouth, floor) = (false, false)
+    let end = h.z_mm + (if h.bed_side { h.depth_mm } else { -h.depth_mm })
+    for walk in f.loops {
+        if walk.len() != 1 { return false }
+        let e = b.edges[walk[0].edge]
+        let .Circle { centre, radius: r, axis } = e.curve else { return false }
+        if e.from != e.to || (r - radius).abs() > bw.step.FIT || axis.cross(bw.solid.V3.Z).length() > 1e-8 { return false }
+        if (centre.x - h.x_mm).abs() > bw.step.FIT || (centre.y - h.y_mm).abs() > bw.step.FIT { return false }
+        if (centre.z - h.z_mm).abs() < bw.step.FIT { mouth = true }
+        if (centre.z - end).abs() < bw.step.FIT { floor = true }
+    }
+    mouth && floor
+}
+
+fn check_sites(c: Coupon, b: bw.step.Brep) fails { bw.solid.Error } {
+    let bores = [k for k in 0..b.faces.len() if b.faces[k].flipped && b.faces[k].surface.kind is .Cylinder { .. }]
+    if bores.len() != 6 || c.sites.len() != 6 { fail bw.solid.Error.Stuck { message: "$COUPON requires six blind bores" } }
+    for h in c.sites {
+        let found = [k for k in bores if h.matches(b, b.faces[k])]
+        if found.len() != 1 { fail bw.solid.Error.Stuck { message: "$COUPON ${h.id} differs from the STEP bore" } }
+        bores = [k for k in bores if k != found[0]]
+    }
+}
+
+fn checked_step(c: Coupon, s: bw.solid.Solid) -> str needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let b = bw.step.trace(s)?
+    let text = b.step("$COUPON PETG-CF fit coupon")
+    let read = bw.step.read(text, MESH) catch {
+        bw.step.ReadError { message, .. } => fail bw.solid.Error.Stuck { message }
+    }
+    if !bw.io.audit_step_text(text, b.faces.len(), b.edges.len()).ok || read.parts.len() != 1 || !read.notes.is_empty() {
+        fail bw.solid.Error.Stuck { message: "$COUPON STEP exchange is incomplete" }
+    }
+    let back = read.parts[0].solid
+    let h = back.inspect()
+    if !h.sound || h.bodies != 1 || h.holes != .Some(0) || h.voids != 0 || h.touches != 0 {
+        fail bw.solid.Error.Stuck { message: "$COUPON must be one closed body with no through holes" }
+    }
+    check_sites(c, bw.step.trace(back)?)?
+    text
+}
+
+fn write_coupon(out: str) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { bw.solid.Error, std.sys.IoError }
+{
+    if std.sys.Fs.exists(out)? {
+        std.sys.Stdio.eprintln("Keep existing measurements. Choose a new directory instead of $out.")
+        return 2
+    }
+    let c = layout()?
+    let part = body(c)?
+    let step = checked_step(c, part)?
+    let stl = std.bytes.Bytes.into_vec(part.mesh().stl())
+    let model = bw.io.encode_3mf(part, "$COUPON PETG-CF fit coupon")?
+    let audit = bw.io.audit_stl_binary(stl)
+    if !audit.ok || audit.triangle_count != part.tris.len() || !bw.io.audit_3mf_archive(model).ok {
+        fail bw.solid.Error.Stuck { message: "$COUPON mesh export failed its checks" }
+    }
+    std.sys.Fs.make_dir_all(out)?
+    std.sys.Fs.write_atomic("$out/$COUPON.step", std.bytes.of_str(step))?
+    std.sys.Fs.write_atomic("$out/$COUPON.3mf", model)?
+    std.sys.Fs.write_atomic("$out/$COUPON.stl", stl)?
+    std.sys.Fs.write_atomic("$out/$COUPON.json", std.bytes.of_str(std.json.encode(c)))?
+    std.sys.Fs.write_atomic("$out/run.csv", std.bytes.of_str(run_record()))?
+    std.sys.Fs.write_atomic("$out/measurements.csv", std.bytes.of_str(records(c)))?
+    std.sys.Fs.write_atomic("$out/index.html", std.bytes.of_str(guide(c)))?
+    std.sys.Stdio.write_out("$out/index.html   $COUPON   PETG-CF\n$HOLD\n")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() != 1 || args[0].trim().is_empty() || args[0].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: blood run bw.samples.insert_coupon.main --release -- NEW_DIR")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        write_coupon(args[0]) catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot write $path"); 1 }
+            e => { std.sys.Stdio.eprintln("$e"); 1 }
+        }
+    }
+}
