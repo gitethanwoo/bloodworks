@@ -1,0 +1,120 @@
+// Read the actual clamped, unweighted cubic records. The ordinary reader
+// may approximate other splines or adjust their parameter speeds.
+namespace bw.step
+
+fn Listing.panel_entity(l: Listing, id: u64, kind: str, label: str = "") -> bool {
+    let .Some(k) = l.place.lookup(id) else { return false }
+    let e = l.entries[k]
+    if e.records.len() != 1 || e.records[0].name != kind || e.records[0].args.is_empty() { return false }
+    e.records[0].args[0] is .Text(raw) && raw == label
+}
+
+priv fn Listing.panel_knots(l: Listing, id: u64, times: u64, values: u64, at: Vec<f64>) -> bool fails { ReadError } {
+    if at.len() < 2 || at.len() > PIECES { return false }
+    let mult = l.numbers(id, l.list(id, times)?)?
+    if mult.len() != at.len() || l.numbers(id, l.list(id, values)?)? != at { return false }
+    for k in 0..at.len() {
+        if mult[k] != (if k == 0 || k+1 == at.len() { 4.0 } else { 2.0 }) { return false }
+        if !(at[k].abs() < 1e9) || (k > 0 && !(at[k] - at[k-1] > 1e-10)) { return false }
+    }
+    true
+}
+
+fn Listing.panel_curve(l: Listing, h: Hull, edge: u64, closed: bool = false) -> Option<PatchEdge> fails { ReadError } {
+    let r = h.rims[edge]
+    let id = l.ref_(r.entity, 3)?
+    if !l.panel_entity(id, "B_SPLINE_CURVE_WITH_KNOTS") || !l.flag(r.entity, 4)? ||
+        l.flag(id, 4)? != closed || l.flag(id, 5)? || (r.from == r.to) != closed { return .None }
+    let .Some(e) = sweep_controls(r) else { return .None }
+    if !l.panel_knots(id, 6, 7, e.at)? { return .None }
+    if !(e.net[0].sub(h.corners[r.from]).length() < SWEEP_EPS &&
+        e.net[e.net.len()-1].sub(h.corners[r.to]).length() < SWEEP_EPS) { return .None }
+    .Some(e)
+}
+
+fn Listing.panel_surface(l: Listing, side: Side, u: Units) -> Option<bw.solid.Patch> fails { ReadError } {
+    let id = l.ref_(side.entity, 2)?
+    if !l.panel_entity(id, "B_SPLINE_SURFACE_WITH_KNOTS") || l.flag(id, 5)? || l.flag(id, 6)? || l.flag(id, 7)? { return .None }
+    let .Some(p) = side.patch.clone() else { return .None }
+    if p.us.len() < 3 || p.net.len() > 4 * PIECES || is_closed(p) != (false, false) { return .None }
+    let s = l.sheeting(id, u)?
+    if s.weighted || !sweep_knots(s.u, p.us) || !sweep_knots(s.v, p.vs) { return .None }
+    p.us = s.u.joints()
+    p.vs = s.v.joints()
+    if !l.panel_knots(id, 8, 10, p.us)? || !l.panel_knots(id, 9, 11, p.vs)? { return .None }
+    // Retain every stored pole exactly. Restore only the implicit joints
+    // and check the result against the surface used to mesh the child.
+    let columns = kept(p.row())
+    let n = 0u64
+    for i in kept(p.net.len() / p.row()) { for j in columns {
+        if n >= s.net.len() { return .None }
+        p.net[i * p.row() + j] = s.net[n].p
+        n += 1
+    } }
+    if n != s.net.len() { return .None }
+    let .Some(q) = smooth_wall(p) else { return .None }
+    if q.us != p.us || q.vs != p.vs { return .None }
+    let .Some(mesh) = side.patch else { return .None }
+    for i in 0..q.net.len() { if !(q.net[i].sub(mesh.net[i]).length() < SWEEP_EPS) { return .None } }
+    .Some(q)
+}
+
+priv fn panel_row(a: bw.solid.Patch, b: bw.solid.Patch, e: PatchEdge) -> bool {
+    let n = a.row()
+    if e.at != a.vs || e.net.len() != n { return false }
+    for j in 0..n {
+        let p = a.net[a.net.len()-n+j]
+        let off = p.sub(e.net[j]).length()
+        if p.sub(b.net[j]).length() != 0.0 || !(off < SWEEP_EPS) { return false }
+        if (j == 0 || j+1 == n || j % 3 != 0) && off != 0.0 { return false }
+    }
+    true
+}
+
+// Remove only the inserted row between the children. The terminal rows
+// coincide in position but their derivatives need not agree.
+fn panel_whole(a: bw.solid.Patch, b: bw.solid.Patch, seam: PatchEdge, divide: PatchEdge) -> Option<bw.solid.Patch> {
+    if a.vs != b.vs || a.us[a.us.len()-1] != b.us[0] || a.net.len() + b.net.len() > 4 * PIECES + a.row() { return .None }
+    if !panel_row(b, a, seam) || !panel_row(a, b, divide) { return .None }
+    let n = a.row()
+    let p = bw.solid.Patch { us: a.us.clone(), vs: a.vs.clone(), net: a.net.clone() }
+    for i in 1..b.us.len() { p.us.push(b.us[i]) }
+    for i in n..b.net.len() { p.net.push(b.net[i]) }
+    let whole = smooth_wall(p)?
+    for j in a.net.len()-n..a.net.len() {
+        if !(whole.net[j].sub(p.net[j]).length() < SWEEP_EPS) { return .None }
+    }
+    .Some(whole)
+}
+
+// Both halves of each labelled rim must come from a single double knot.
+// A coincident endpoint alone would also accept a corner or a crease.
+fn panel_joint(a: PatchEdge, b: PatchEdge) -> bool {
+    let j = a.at.len()-1
+    if a.at[j] != b.at[0] { return false }
+    let t = (a.at[j] - a.at[j-1]) / (b.at[1] - a.at[j-1])
+    let q = a.net[a.net.len()-2].scale(1.0-t).add(b.net[1].scale(t))
+    a.net[a.net.len()-1].sub(b.net[0]).length() == 0.0 && q.sub(b.net[0]).length() < SWEEP_EPS
+}
+
+fn panel_on_mate(s: Side, e: PatchEdge, base: bool) -> bool {
+    let (wall, slope) = match s.kind {
+        .Cylinder { origin, axis, radius } if base => (Bore { origin, axis, radius }, 0.0f64)
+        .Cone { apex, axis, slope } if !base => {
+            for p in e.net { if !(p.sub(apex).dot(axis) > FIT) { return false } }
+            (Bore { origin: apex, axis, radius: 0.0 }, slope)
+        }
+        _ => return false
+    }
+    for j in 0..e.at.len()-1 { if !wall.fits_piece(e.net, 3*j, slope) { return false } }
+    true
+}
+
+// The complete opening must fit the assigned child as well as its bore,
+// and its hull must miss every cell of the other child.
+fn panel_aperture(a: bw.solid.Patch, b: bw.solid.Patch, e: PatchEdge, mate: bw.solid.SurfaceKind) -> bool {
+    let .Cylinder { origin, axis, radius } = mate else { return false }
+    if !panel_misses(b, e.net) || panel_misses(a, e.net) { return false }
+    let drill = Bore { origin, axis, radius }
+    drill.fits_opening(a, e.net, e.at)
+}

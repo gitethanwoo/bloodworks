@@ -1,0 +1,250 @@
+// One pair at most in a shell. Read the original directed loops as well
+// as the mesher's uses: coincident vertices can have different STEP IDs.
+namespace bw.step
+
+priv struct PanelPair {
+    key: Vec<u64>, low: u64, high: u64
+    owner: Map<(u64, bool), u64>, degree: Vec<u64>
+}
+
+priv fn Listing.panel_pair(l: Listing, h: Hull) -> Option<PanelPair> {
+    if h.sides.len() < 5 || h.rims.len() < 8 { return .None }
+    let free = 0u64
+    for s in h.sides { if s.patch.is_some() { free += 1 } }
+    if free < 2 { return .None }
+    let names = ["panel seam", "panel divide", "panel base before", "panel base after",
+        "panel start before", "panel start after", "panel end before", "panel end after"]
+    let key = Vec.filled<u64>(8, h.rims.len())
+    for i in 0..h.rims.len() {
+        let e = h.rims[i].entity
+        let label = l.label(e)
+        if !label.starts_with("panel ") { continue }
+        let .Some(j) = names.find_index({ s => s == label }) else { return .None }
+        if key[j] != h.rims.len() || !l.panel_entity(e, "EDGE_CURVE", label) { return .None }
+        key[j] = i
+    }
+    if key.contains(h.rims.len()) { return .None }
+    let owner: Map<(u64, bool), u64> = Map.new()
+    let degree = Vec.filled<u64>(h.corners.len(), 0)
+    for r in h.rims { degree[r.from] += 1; degree[r.to] += 1 }
+    for i in 0..h.sides.len() { for x in h.sides[i].uses {
+        if owner.contains((x.edge, x.forward)) { return .None }
+        owner.insert((x.edge, x.forward), i)
+    } }
+    let plus = owner.lookup((key[0], true))?
+    let minus = owner.lookup((key[0], false))?
+    if plus == minus || owner.len() != 2 * h.rims.len() { return .None }
+    let (low, high) = if h.sides[plus].outward { (minus, plus) } else { (plus, minus) }
+    let a = h.sides[low]
+    let b = h.sides[high]
+    if a.entity == b.entity || a.name != b.name || a.outward != b.outward { return .None }
+    if !l.panel_entity(a.entity, "ADVANCED_FACE", a.name) || !l.panel_entity(b.entity, "ADVANCED_FACE", a.name) { return .None }
+    .Some(PanelPair { key, low, high, owner, degree })
+}
+
+priv fn Listing.panel_rings(l: Listing, h: Hull, k: u64) -> Vec<Vec<Use>> fails { ReadError } {
+    let s = h.sides[k]
+    if l.name(s.entity) != "ADVANCED_FACE" || l.flag(s.entity, 3)? != s.outward { return [] }
+    let rings: Vec<Vec<Use>> = []
+    let i = 0u64
+    for bound in l.refs(s.entity, l.list(s.entity, 1)?)? {
+        if !l.panel_entity(bound, "FACE_BOUND") || !l.flag(bound, 2)? { return [] }
+        let id = l.ref_(bound, 1)?
+        if !l.panel_entity(id, "EDGE_LOOP") { return [] }
+        let start = i
+        let (first, last) = (0u64, 0u64)
+        for use in l.refs(id, l.list(id, 1)?)? {
+            if i >= s.uses.len() || !l.panel_entity(use, "ORIENTED_EDGE") { return [] }
+            let v = s.uses[i]
+            let edge = h.rims[v.edge].entity
+            if l.ref_(use, 3)? != edge || l.flag(use, 4)? != v.forward { return [] }
+            let from = l.ref_(edge, if v.forward { 1 } else { 2 })?
+            if i == start { first = from } else if from != last { return [] }
+            last = l.ref_(edge, if v.forward { 2 } else { 1 })?
+            i += 1
+        }
+        if i == start || first != last { return [] }
+        rings.push(s.uses[start..i].to_vec())
+    }
+    if i == s.uses.len() { rings } else { [] }
+}
+
+// The base is either a two-edge ring or the complete far rim of an
+// existing cylinder cut. In the latter case only that line also meets B0.
+priv fn Listing.panel_column(l: Listing, h: Hull, t: PanelPair, other: u64, ring: Vec<Use>, rings: Vec<Vec<Use>>) -> bool fails { ReadError } {
+    let start = h.rims[t.key[0]].from
+    if ring.len() == 2 { return t.degree[start] == 3 }
+    if ring.len() != 5 || t.degree[start] != 4 || !ring[1].forward || ring[4].forward || ring[1].edge != ring[4].edge { return false }
+    if rings.len() != 2 || rings[1].len() != 1 { return false }
+    let hole = rings[1][0]
+    let .Some(mate) = t.owner.lookup((hole.edge, !hole.forward)) else { return false }
+    let .Some(e) = l.panel_curve(h, hole.edge, true)? else { return false }
+    if mate == other || !panel_on_mate(h.sides[other], e, true) || !panel_on_mate(h.sides[mate], e, true) { return false }
+    let line = h.rims[ring[1].edge]
+    let circle = h.rims[ring[0].edge]
+    if circle.from != circle.to || line.from != circle.from || line.to != start || !line.ahead { return false }
+    if !l.panel_entity(line.entity, "EDGE_CURVE", "bore seam") || !l.panel_entity(l.ref_(line.entity, 3)?, "LINE") { return false }
+    if !circle.ahead || !l.panel_entity(l.ref_(circle.entity, 3)?, "CIRCLE") { return false }
+    let .Round { centre, x, y } = circle.track else { return false }
+    let .Line { at, way } = line.track else { return false }
+    let .Cylinder { origin, axis, radius } = h.sides[other].kind else { return false }
+    if !(centre.sub(origin).cross(axis).length() < SAME && (x.length() - radius).abs() < SAME &&
+        x.dot(axis).abs() < SAME && y.dot(axis).abs() < SAME) { return false }
+    let c = Bore { origin, axis, radius }
+    let (a, b) = (h.corners[line.from], h.corners[line.to])
+    c.generator(a, b) && at.sub(a).length() < SWEEP_EPS && way.sub(b.sub(a).unit()).length() < SWEEP_EPS
+}
+
+// Before/after follow the original curve parameter, even for a reversed
+// face use. Both must occur consecutively on the same opposite face.
+priv fn Listing.panel_mates(l: Listing, h: Hull, t: PanelPair, edges: Vec<PatchEdge>, u: Units) -> bool fails { ReadError } {
+    let marked = ["panel base", "panel start", "panel end"]
+    let a = h.rims[t.key[0]]
+    let z = h.rims[t.key[1]]
+    let origin = l.ref_(a.entity, 1)?
+    if !l.panel_entity(origin, "VERTEX_POINT") { return false }
+    let at = [l.ref_(z.entity, 1)?, l.ref_(a.entity, 2)?, l.ref_(z.entity, 2)?]
+    // The ordinary reader welds very close vertices. No panel marker
+    // may use a different coincident vertex as evidence for its position.
+    for (id, v) in [(origin,a.from), (at[0],z.from), (at[1],a.to), (at[2],z.to)] {
+        if l.point(l.ref_(id, 1)?, u)?.sub(h.corners[v]).length() != 0.0 { return false }
+    }
+    let seen: Set<u64> = Set.new()
+    for k in 0..3 {
+        let j = 2 * k + 2
+        let (x, y) = (t.key[j], t.key[j+1])
+        if (h.rims[x].from == h.rims[y].to) != (k == 0) { return false }
+        let vertex = h.rims[x].to
+        if t.degree[vertex] != 3 || !l.panel_entity(at[k], "VERTEX_POINT", marked[k]) { return false }
+        if l.ref_(h.rims[x].entity, 2)? != at[k] || l.ref_(h.rims[y].entity, 1)? != at[k] { return false }
+        for i in 0..h.corners.len() {
+            if i != vertex && !(h.corners[i].sub(h.corners[vertex]).length() > FIT) { return false }
+        }
+        let .Some(plus) = t.owner.lookup((x, true)) else { return false }
+        let sense = plus != t.low && plus != t.high
+        let .Some(other) = t.owner.lookup((x, sense)) else { return false }
+        if !seen.insert(other) || t.owner.lookup((y, sense)) != .Some(other) { return false }
+        let s = h.sides[other]
+        let kind = if k == 0 { "CYLINDRICAL_SURFACE" } else { "CONICAL_SURFACE" }
+        if !l.panel_entity(l.ref_(s.entity, 2)?, kind) || !panel_joint(edges[j], edges[j+1]) { return false }
+        for i in j..j+2 { if !panel_on_mate(s, edges[i], k == 0) { return false } }
+        let (one, two) = if sense { (x,y) } else { (y,x) }
+        let found = false
+        let rings = l.panel_rings(h, other)?
+        for ring in rings {
+            let .Some(i) = ring.find_index({ r => r.edge == one }) else { continue }
+            if ring.len() < (if k == 0 { 2 } else { 3 }) || ring[(i+1) % ring.len()].edge != two { return false }
+            if k == 0 && !l.panel_column(h, t, other, ring, rings)? { return false }
+            found = true
+        }
+        if !found { return false }
+    }
+    true
+}
+
+// The outer walk of each child follows its base, one complete V path,
+// the upper chain and the other path in reverse. Compare both upper lips
+// through all four controls, including their interior handles.
+priv fn Listing.panel_child_ring(l: Listing, h: Hull, t: PanelPair, k: u64, child: bw.solid.Patch,
+    edges: Vec<PatchEdge>, paths: Vec<PatchPath>, ring: Vec<Use>, mut left: u64) -> bool fails { ReadError } {
+    let n = ring.len()
+    if n < 5 || n > PIECES { return false }
+    let outward = h.sides[k].outward
+    let path = if (k == t.low) != outward { 0u64 } else { 1u64 }
+    if ring[1].edge != t.key[path] || !ring[1].forward || ring[n-1].edge != t.key[1-path] || ring[n-1].forward { return false }
+    let base = ring[0]
+    let part = if base.edge == t.key[2] { 2u64 } else if base.edge == t.key[3] { 3u64 } else { return false }
+    let border = rims(child)
+    let lower = if base.forward == outward { border[2].clone() } else { border[2].reversed() }
+    let upper = if outward { border[3].reversed() } else { border[3].clone() }
+    if lower.at != edges[part].at || lower.net.len() != edges[part].net.len() { return false }
+    // Only the inserted endpoint and the implicit double knots were
+    // calculated separately. The original retained controls are identical.
+    for j in 0..lower.net.len() {
+        let off = lower.net[j].sub(edges[part].net[j]).length()
+        let original = j % 3 != 0 || (if part == 2 { j == 0 } else { j+1 == lower.net.len() })
+        if !(off < SWEEP_EPS) || (original && off != 0.0) { return false }
+    }
+    for i in 2..n-1 {
+        let x = ring[i]
+        let e = if i == 2 || i == n-2 {
+            let near = if i == 2 { path } else { 1-path }
+            let id = 4 + near * 2 + (if x.forward == (i == 2) { 1u64 } else { 0u64 })
+            if x.edge != t.key[id] { return false }
+            edges[id].clone()
+        } else {
+            if !l.panel_entity(h.rims[x.edge].entity, "EDGE_CURVE") { return false }
+            let .Some(other) = t.owner.lookup((x.edge, !x.forward)) else { return false }
+            if other == t.low || other == t.high { return false }
+            let .Some(trim) = l.panel_curve(h, x.edge)? else { return false }
+            trim
+        }
+        if e.at.len() > left { return false }
+        left -= e.at.len()
+        if !x.forward { e.net.reverse() }
+        for j in 0..4 {
+            if i == 2 && !(upper.net[j].sub(e.net[j]).length() < SWEEP_EPS) { return false }
+            if i == n-2 && !(upper.net[upper.net.len()-1-j].sub(e.net[e.net.len()-1-j]).length() < SWEEP_EPS) { return false }
+        }
+        for j in 0..e.at.len()-1 {
+            if !(i == 2 && j == 0) && !paths[path].misses(e.net, 3*j) { return false }
+            if !(i == n-2 && j+2 == e.at.len()) && !paths[1-path].misses(e.net, 3*j) { return false }
+        }
+    }
+    true
+}
+
+priv fn Listing.panel_original(l: Listing, h: Hull, t: PanelPair, u: Units) -> Option<bw.solid.Patch> fails { ReadError } {
+    let edges: Vec<PatchEdge> = []
+    for id in t.key {
+        let .Some(edge) = l.panel_curve(h, id)? else { return .None }
+        edges.push(edge)
+    }
+    if !l.panel_mates(h, t, edges, u)? { return .None }
+    let .Some(a) = l.panel_surface(h.sides[t.low], u)? else { return .None }
+    let .Some(b) = l.panel_surface(h.sides[t.high], u)? else { return .None }
+    let .Some(p) = panel_whole(a, b, edges[0], edges[1]) else { return .None }
+    let .Some(first) = patch_path(p) else { return .None }
+    let .Some(last) = patch_path(p, a.us.len()-1) else { return .None }
+    let paths: Vec<PatchPath> = [first, last]
+    let retained: Set<u64> = Set.new()
+    let aperture = false
+    let left = PIECES
+    for k in [t.low, t.high] {
+        let rings = l.panel_rings(h, k)?
+        if rings.is_empty() || rings.len() > 2 { return .None }
+        let (child, other) = if k == t.low { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+        if !l.panel_child_ring(h, t, k, child, edges, paths, rings[0], mut left)? { return .None }
+        // The complete upper chain visits every original corner once.
+        for i in 2..rings[0].len()-2 {
+            let use = rings[0][i]
+            let rim = h.rims[use.edge]
+            if !retained.insert(if use.forward { rim.to } else { rim.from }) { return .None }
+        }
+        if rings.len() == 1 { continue }
+        if aperture || rings[1].len() != 1 { return .None }
+        aperture = true
+        let x = rings[1][0]
+        if !l.panel_entity(h.rims[x.edge].entity, "EDGE_CURVE") || !retained.insert(h.rims[x.edge].from) { return .None }
+        let .Some(mate) = t.owner.lookup((x.edge, !x.forward)) else { return .None }
+        if !l.panel_entity(l.ref_(h.sides[mate].entity, 2)?, "CYLINDRICAL_SURFACE") || l.panel_rings(h, mate)?.is_empty() { return .None }
+        let .Some(e) = l.panel_curve(h, x.edge, true)? else { return .None }
+        for path in paths { for j in 0..e.at.len()-1 { if !path.misses(e.net, 3*j) { return .None } } }
+        if !panel_aperture(child, other, e, h.sides[mate].kind) { return .None }
+    }
+    .Some(p)
+}
+
+// Ordinary shell agreement and meshing have succeeded. Keep all triangles
+// and trim incidences. Only their two surface indices become one.
+fn Listing.rejoin_panels(l: Listing, h: Hull, u: Units, mut part: bw.solid.Solid) {
+    if part.faces.len() != h.sides.len() { return }
+    let .Some(t) = l.panel_pair(h) else { return }
+    let .Ok(.Some(p)) = try l.panel_original(h, t, u) else { return }
+    let (keep, drop) = (std.num.min(t.low, t.high), std.num.max(t.low, t.high))
+    part.faces[keep].patch = .Some(p)
+    part.faces = [part.faces[i].clone() for i in 0..part.faces.len() if i != drop]
+    for i in mut part.face {
+        if i == drop { i = keep } else if i > drop { i -= 1 }
+    }
+}
