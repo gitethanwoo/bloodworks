@@ -1,13 +1,14 @@
 // Follow an elliptical cylinder opening to the opposite end, either
-// another ellipse or a closed cubic on two crossing cylinders. A cone
-// cut also needs two charts. The writer checks numerical error separately.
+// another ellipse or a closed cubic on two crossing cylinders. Cone and
+// radial cuts also need two charts. The writer checks numerical error.
 namespace bw.io
 
 struct RimAudit {
     points: Set<u64> = Set.new()
     xyz: Set<u64> = Set.new()
     cubics: Map<u64, (str, bool)> = Map.new()
-    conics: Set<u64> = Set.new()
+    cuts: Set<u64> = Set.new()
+    radials: Set<u64> = Set.new()
     open: Set<u64> = Set.new()
     angular: Map<u64, (str, bool)> = Map.new()
     crossings: Map<u64, (u64, u64)> = Map.new()
@@ -51,7 +52,7 @@ priv fn RimAudit.cross_row(mut r: RimAudit, id: u64, body: str, refs: [u64]) {
 
 priv fn RimAudit.cross_pair(mut r: RimAudit, id: u64, master: u64, a: u64, z: u64) {
     let .Some((knots, closed)) = r.cubics.lookup(master) else { return }
-    if !closed && !r.conics.contains(id) { return }
+    if !closed && !r.cuts.contains(id) { return }
     let .Some((bore, left)) = r.basis.lookup(a) else { return }
     let .Some((host, right)) = r.basis.lookup(z) else { return }
     let .Some((x, false)) = r.angular.lookup(left) else { return }
@@ -64,6 +65,14 @@ priv fn RimAudit.cross_pair(mut r: RimAudit, id: u64, master: u64, a: u64, z: u6
 
 // The writer defines each item before use.
 fn RimAudit.record(mut r: RimAudit, id: u64, body: str, refs: [u64]) {
+    // An open cubic with angular charts must retain its declaration.
+    // Removing a label must not turn off the two-face ownership check.
+    if body.starts_with("SURFACE_CURVE(") && !body.starts_with("SURFACE_CURVE('cone cut',") &&
+        !body.starts_with("SURFACE_CURVE('radial cut',") && refs.len() == 3 && r.cubics.lookup(refs[0]) is .Some((_, false)) &&
+        r.basis.lookup(refs[1]) is .Some((_, path)) && r.angular.contains(path) {
+        let _ = r.cuts.insert(id)
+        return
+    }
     let point = "CARTESIAN_POINT('',("
     if body.starts_with(point) && body.ends_with("));") && body.len() > point.len() + 3 {
         let xy = body[point.len()..body.len() - 3].clone().split(",")
@@ -85,9 +94,13 @@ fn RimAudit.record(mut r: RimAudit, id: u64, body: str, refs: [u64]) {
         r.definitions.insert(id, refs[0])
     } else if body.starts_with("PCURVE('',#") && refs.len() == 2 {
         if r.definitions.lookup(refs[1]) is .Some(path) { r.basis.insert(id, (refs[0], path)) }
-    } else if body.starts_with("SURFACE_CURVE('cone cut',") {
-        let _ = r.conics.insert(id)
-        if refs.len() == 3 && body == "SURFACE_CURVE('cone cut',#${refs[0]},(#${refs[1]},#${refs[2]}),.CURVE_3D.);" {
+    } else if body.starts_with("SURFACE_CURVE('cone cut',") || body.starts_with("SURFACE_CURVE('radial cut',") {
+        let _ = r.cuts.insert(id)
+        let name = if body.starts_with("SURFACE_CURVE('radial cut',") {
+            let _ = r.radials.insert(id)
+            "radial cut"
+        } else { "cone cut" }
+        if refs.len() == 3 && body == "SURFACE_CURVE('$name',#${refs[0]},(#${refs[1]},#${refs[2]}),.CURVE_3D.);" {
             r.cross_pair(id, refs[0], refs[1], refs[2])
         }
     } else if body.starts_with("SURFACE_CURVE('',#") && body.ends_with("),.CURVE_3D.);") {
@@ -102,19 +115,26 @@ fn RimAudit.record(mut r: RimAudit, id: u64, body: str, refs: [u64]) {
     }
 }
 
-// Every declared cone cut must serve exactly one edge. The seam checks
+// Every declared cut must serve exactly one edge. The seam checks
 // additionally require the circular mouth opposite a closed aperture.
-fn CrossAudit.cone_paths(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing, rings: Vec<Vec<u64>>) -> bool {
+fn CrossAudit.paired_paths(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing, rings: Vec<Vec<u64>>) -> bool {
     let seen: Set<u64> = Set.new()
     for e in c.rims.edges.items_view() {
         let .Some((p, q, curve)) = a.ends.lookup(e) else { return false }
-        if !c.rims.conics.contains(curve) { continue }
+        if !c.rims.cuts.contains(curve) { continue }
         let .Some((wall, host)) = c.rims.crossings.lookup(curve) else { return false }
         let .Some(left) = at.owner.lookup((e, true)) else { return false }
         let .Some(right) = at.owner.lookup((e, false)) else { return false }
-        let (bore, cone) = if s.faces[left].surface == wall { (left, right) } else { (right, left) }
-        if !seen.insert(curve) || !c.cylinders.contains(wall) || !c.cones.contains(host) { return false }
-        if s.faces[bore].surface != wall || s.faces[cone].surface != host || rings[bore].len() != 1 { return false }
+        let (i, j) = if s.faces[left].surface == wall { (left, right) } else { (right, left) }
+        if !seen.insert(curve) || s.faces[i].surface != wall || s.faces[j].surface != host { return false }
+        if c.rims.radials.contains(curve) {
+            if p == q || !c.rims.open.contains(curve) || !a.open_splines.contains(curve) { return false }
+            if !c.open_patches.contains(host) || rings[j].len() != 1 || a.loops[rings[j][0]].len() < 3 { return false }
+            if !c.cylinders.contains(wall) && !c.cones.contains(wall) { return false }
+            continue
+        }
+        let (bore, cone) = (i, j)
+        if !c.cylinders.contains(wall) || !c.cones.contains(host) || rings[bore].len() != 1 { return false }
         if c.rims.open.contains(curve) {
             if p == q || rings[cone].len() != 1 { return false }
         } else {
@@ -122,7 +142,7 @@ fn CrossAudit.cone_paths(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossin
             if !at.alone.contains((e, left == cone)) || at.degree.lookup(p) != .Some(3) { return false }
         }
     }
-    seen.len() == c.rims.conics.len()
+    seen.len() == c.rims.cuts.len()
 }
 
 fn CrossAudit.oval_pair(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing, face: u64, ring: Vec<u64>) -> bool {

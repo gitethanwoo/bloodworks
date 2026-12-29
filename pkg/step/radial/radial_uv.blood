@@ -1,0 +1,83 @@
+namespace bw.step
+
+// Keep every knot of the spatial spline. Elevate U and V to the same
+// degree as the angle/height path used on the analytic support.
+priv fn RadialPath.chart(path: RadialPath, backwards: bool) -> Vec<(f64, f64)> {
+    let uv: Vec<(f64, f64)> = []
+    let at = path.r.at
+    for k in 0..at.len() - 1 {
+        let u = graph_product([path.u[3*k+i] for i in 0..4], [1.0, 1.0, 1.0, 1.0])
+        if k == 0 { uv.push((u[0], at[k])) }
+        for j in 1..6 { uv.push((u[j], at[k] + (at[k+1] - at[k]) * j.to_f64() / 6.0)) }
+        uv.push((u[6], at[k+1]))
+    }
+    if backwards { uv.reverse() }
+    uv
+}
+
+// Recover the path from the written master. Constant-U rims can have
+// exact cubics already. For interior cuts, use the very same cell proof
+// as the refit, this time with both sets of implicit joints restored.
+fn PatchEdge.radial_pair(r: PatchEdge, s: bw.solid.Patch, wall: bw.solid.Surface,
+    some: bw.solid.V3) -> Option<(Vec<(f64, f64)>, Vec<(f64, f64)>)>
+{
+    let f = radial_wall(wall)?
+    let net = r.drill_controls()?
+    let analytic = if f.slope > 0.0 { cone_path(wall, some, net)? } else { f.c.cross_uv(net, sideways(f.c.axis))? }
+    if analytic[0] == analytic[analytic.len()-1] { return .None }
+    let first = radial_v(s, net[0])?
+    let last = radial_v(s, net[net.len()-1])?
+    let curve = PatchEdge { net, at: wall_knots(r.at)? }
+    if first > last { curve = curve.reversed() }
+    let at = curve.at.clone()
+    let (lo, hi) = (at[0], at[at.len()-1])
+    if !(hi - lo > FIT && (first.min(last) - lo).abs() < 1e-9 && (first.max(last) - hi).abs() < 1e-9) { return .None }
+    for u in [s.us[0], s.us[s.us.len()-1]] {
+        if patch_at(s, u, lo).p.sub(curve.net[0]).length() >= EDGE_AIM { continue }
+        let rim = RadialPath { r: curve.clone(), u: Vec.filled<f64>(curve.net.len(), u) }
+        if rim.fits(s) { return .Some((analytic, rim.chart(first > last))) }
+    }
+    if !f.transverse(s, lo, hi) { return .None }
+    let path = f.section(s, at, curve.net[0], curve.net[curve.net.len()-1])?
+    path.r = curve
+    if !path.fits(s) { return .None }
+    .Some((analytic, path.chart(first > last)))
+}
+
+fn Sheet.radial_charts(mut sheet: Sheet, b: Brep, book: DrillBook, corners: Vec<bw.solid.V3>,
+    mut surfaces: Map<u64, u64>, mut curves: Map<u64, u64>)
+{
+    let (space, left) = (0u64, 16384u64)
+    for k in 0..b.edges.len() {
+        let e = b.edges[k]
+        let .Spline { at, net } = e.curve else { continue }
+        let pair = book.beside[k]
+        if pair.len() != 2 || pair[0].2 == pair[1].2 || curves.contains(k) || e.from == e.to { continue }
+        let i = if b.faces[pair[0].0].surface.patch.is_some() { 0u64 } else { 1u64 }
+        let (a, z) = (pair[1-i].0, pair[i].0)
+        let f = b.faces[a]
+        let skin = b.faces[z]
+        if !(f.surface.kind is .Cylinder { .. } || f.surface.kind is .Cone { .. }) { continue }
+        let .Some(p) = skin.surface.patch else { continue }
+        if skin.loops.len() != 1 || skin.loops[0].len() < 3 || f.loops.is_empty() || f.loops[0].is_empty() { continue }
+        if at.len() < 2 || at.len() > EDGE_PIECES + 1 || net.len() != 3 * at.len() - 2 { continue }
+        if !(corners[e.from].sub(net[0]).length() == 0.0 && corners[e.to].sub(net[net.len()-1]).length() == 0.0) { continue }
+        if at.len() > left { return }
+        left -= at.len()
+        if !radial_grid(p, mut left) || !tight_support(skin.surface) { continue }
+        let .Some(s) = smooth_wall(p) else { continue }
+        let r = PatchEdge { at: at.clone(), net: net.clone() }
+        // Same reference height for the cone as in Sheet.face.
+        let some = b.corners[b.edges[f.loops[0][0].edge].from]
+        let .Some((first, second)) = r.radial_pair(s, f.surface, some) else { continue }
+        if space == 0 { space = sheet.add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))") }
+        let wall = surfaces.lookup(a) ?? sheet.surface(f, b, some)
+        let patch = surfaces.lookup(z) ?? sheet.patch(p)
+        surfaces.insert(a, wall)
+        surfaces.insert(z, patch)
+        let master = sheet.cubic(at, net)
+        let left_path = sheet.drill_path(at, first, wall, space)
+        let right_path = sheet.drill_path(at, second, patch, space)
+        curves.insert(k, sheet.add("SURFACE_CURVE('radial cut',#$master,(#$left_path,#$right_path),.CURVE_3D.)"))
+    }
+}

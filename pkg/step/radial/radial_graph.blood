@@ -1,0 +1,110 @@
+// An open cut across a bicubic strip. Each cross section must pass
+// through a cylinder or the positive half of a cone exactly once.
+namespace bw.step
+
+@derive(Copy)
+struct RadialWall { c: Bore, slope: f64 }
+
+fn radial_wall(s: bw.solid.Surface) -> Option<RadialWall> {
+    if s.patch.is_some() || !tight_support(s) { return .None }
+    match s.kind {
+        .Cone { apex, axis, slope } => .Some(RadialWall { c: Bore { origin: apex, axis, radius: 0.0 }, slope })
+        .Cylinder { origin, axis, radius } => .Some(RadialWall { c: Bore { origin, axis, radius }, slope: 0.0 })
+        _ => .None
+    }
+}
+
+// Charge before walking the control grid. Keep both partial derivatives
+// modest so rounding a chart ordinate cannot move it far on the surface.
+fn radial_grid(s: bw.solid.Patch, mut left: u64) -> bool {
+    let (n, m) = (s.us.len(), s.vs.len())
+    if n < 2 || m < 2 || n > EDGE_PIECES + 1 || m > EDGE_PIECES + 1 { return false }
+    let cells = (n - 1) * (m - 1)
+    if cells > EDGE_PIECES || cells > left || s.net.len() != (3*n - 2) * (3*m - 2) { return false }
+    left -= cells
+    let (around, along) = is_closed(s)
+    if around || along { return false }
+    for (knots, stride, across, count) in [(s.us.clone(), s.row(), 1u64, s.row()), (s.vs.clone(), 1u64, s.row(), 3*n - 2)] {
+        if !(knots[0].abs() < 1e4) { return false }
+        for i in 0..knots.len() - 1 {
+            let h = knots[i+1] - knots[i]
+            if !(h > 1e-6 && knots[i+1].abs() < 1e4) { return false }
+            for j in 0..count {
+                let start = 3*i*stride + j*across
+                for k in 0..3 {
+                    let a = start + k*stride
+                    if !(3.0 * s.net[a+stride].sub(s.net[a]).length() < 64.0 * h) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn RadialWall.gap(f: RadialWall, p: bw.solid.V3) -> f64 {
+    let d = p.sub(f.c.origin)
+    d.cross(f.c.axis).length() - (f.c.radius + f.slope * d.dot(f.c.axis))
+}
+
+// Half the gradient of the difference of squared radii. Affine in p.
+fn RadialWall.gradient(f: RadialWall, p: bw.solid.V3) -> bw.solid.V3 {
+    let d = p.sub(f.c.origin)
+    let r = f.c.radius + f.slope * d.dot(f.c.axis)
+    f.c.axis.cross(d.cross(f.c.axis)).sub(f.c.axis.scale(f.slope * r))
+}
+
+// Products of pairs of end controls bound the implicit function on
+// that entire end of the strip. Test opposite signs with room to spare.
+priv fn RadialWall.side(f: RadialWall, s: bw.solid.Patch, start: u64, sign: f64) -> bool {
+    for i in 0..4 {
+        let d = s.net[start+i].sub(f.c.origin)
+        let r = f.c.radius + f.slope * d.dot(f.c.axis)
+        for j in i..4 {
+            let t = s.net[start+j].sub(f.c.origin)
+            let rho = f.c.radius + f.slope * t.dot(f.c.axis)
+            let gap = d.cross(f.c.axis).dot(t.cross(f.c.axis)) - r*rho
+            if !(gap * sign > FIT * (r + rho)) { return false }
+        }
+    }
+    true
+}
+
+// Bound F_u away from zero with every pair of gradient and U derivative
+// controls. The U motion is nearly perpendicular to the axis. The V
+// motion advances on the axis even after adding -P_u F_v / F_u.
+priv fn RadialWall.cell(f: RadialWall, s: bw.solid.Patch, start: u64, sign: f64, up: bw.solid.V3) -> bool {
+    let row = s.row()
+    for i in 0..4 { for j in 0..4 {
+        let k = start + i*row + j
+        let p = s.net[k]
+        if !(f.c.radius + f.slope * p.sub(f.c.origin).dot(f.c.axis) > FIT) { return false }
+        if j < 3 {
+            let v = s.net[k+1].sub(p)
+            if !(v.length() > FIT && v.dot(up) > 0.1 * v.length()) { return false }
+        }
+        if i == 3 { continue }
+        let u = s.net[k+row].sub(p)
+        if !(u.length() > FIT && u.dot(up).abs() < 1e-10 * u.length()) { return false }
+        for x in 0..4 { for y in 0..4 {
+            let g = f.gradient(s.net[start + x*row + y])
+            if !(g.dot(u) * sign > 0.1 * g.length() * u.length()) { return false }
+        } }
+    } }
+    true
+}
+
+fn RadialWall.transverse(f: RadialWall, s: bw.solid.Patch, lo: f64, hi: f64) -> bool {
+    if !(hi - lo > FIT && lo >= s.vs[0] && hi <= s.vs[s.vs.len()-1]) { return false }
+    let first = 3 * piece_before(s.vs, lo)
+    let sign = if f.gap(s.net[first]) < 0.0 { 1.0f64 } else { -1.0f64 }
+    let up = if s.net[first+1].sub(s.net[first]).dot(f.c.axis) > 0.0 { f.c.axis } else { f.c.axis.scale(-1.0) }
+    let end = s.net.len() - s.row()
+    for j in 0..s.vs.len() - 1 {
+        if s.vs[j+1] <= lo || s.vs[j] >= hi { continue }
+        if !f.side(s, 3*j, -sign) || !f.side(s, end + 3*j, sign) { return false }
+        for i in 0..s.us.len() - 1 {
+            if !f.cell(s, 3*i*s.row() + 3*j, sign, up) { return false }
+        }
+    }
+    true
+}
