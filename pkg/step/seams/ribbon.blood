@@ -1,0 +1,156 @@
+// A ring fillet with a fitted trim can use the same meridian as a round
+// fillet if both starts already agree and each rim crosses it only once.
+namespace bw.step
+
+@derive(Copy)
+struct Ribbon { centre: bw.solid.V3, axis: bw.solid.V3, major: f64, minor: f64 }
+
+@derive(Copy)
+struct RibbonEnd { positive: bool, low: f64, high: f64 }
+
+// Bound squared distance to the axis in degree-six Bernstein form. The
+// rectangle in (radius,height) contains the entire cubic. Its nearest and
+// farthest points bound distance to the tube centre in an axial section.
+priv fn Ribbon.fits(r: Ribbon, p: [bw.solid.V3; 4], budget: f64, left: u64) -> bool {
+    let d = p
+    let (low, high) = (std.f64.INFINITY, -std.f64.INFINITY)
+    for i in 0..4 {
+        d[i] = p[i].cross(r.axis)
+        let h = p[i].dot(r.axis)
+        low = low.min(h)
+        high = high.max(h)
+    }
+    let cubic = [1.0f64, 3.0, 3.0, 1.0]
+    let sixth = [1.0f64, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0]
+    let q = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 { for j in 0..4 {
+        q[i+j] += cubic[i] * cubic[j] * d[i].dot(d[j]) / sixth[i+j]
+    } }
+    let (lo, hi) = (std.f64.INFINITY, 0.0f64)
+    for x in q {
+        if !x.is_finite() { return false }
+        lo = lo.min(x)
+        hi = hi.max(x)
+    }
+    lo = lo.max(0.0).sqrt() - r.major
+    hi = hi.sqrt() - r.major
+    let nearest = lo.max(-hi).max(0.0).hypot(low.max(-high).max(0.0))
+    let farthest = lo.abs().max(hi.abs()).hypot(low.abs().max(high.abs()))
+    if nearest > r.minor - budget && farthest < r.minor + budget { return true }
+    if left == 0 || farthest <= r.minor - budget || nearest >= r.minor + budget { return false }
+    let a = p[0].add(p[1]).scale(0.5)
+    let b = p[1].add(p[2]).scale(0.5)
+    let c = p[2].add(p[3]).scale(0.5)
+    let x = a.add(b).scale(0.5)
+    let y = b.add(c).scale(0.5)
+    let m = x.add(y).scale(0.5)
+    r.fits([p[0], a, x, m], budget, left - 1) && r.fits([m, y, c, p[3]], budget, left - 1)
+}
+
+// A single closed edge, with no attached corner. The opposite face must
+// use it as a complete opening too. Neither start can then slide along a
+// chain of cylindrical or conical bands during writing.
+priv fn Brep.ribbon_neighbour(b: Brep, u: Use) -> Option<bw.solid.Surface> {
+    let other: Option<bw.solid.Surface> = .None
+    let count = 0u64
+    for face in b.faces { for ring in face.loops { for use in ring {
+        if use.edge != u.edge { continue }
+        if ring.len() != 1 { return .None }
+        count += 1
+        if use.forward != u.forward {
+            if other.is_some() { return .None }
+            other = .Some(face.surface.clone())
+        }
+    } } }
+    if count == 2 { other } else { .None }
+}
+
+priv fn Ribbon.end(r: Ribbon, b: Brep, u: Use, count: Vec<u64>) -> Option<RibbonEnd> {
+    let e = b.edges[u.edge]
+    if e.from != e.to || count[e.from] != 2 { return .None }
+    let .Some(other) = b.ribbon_neighbour(u) else { return .None }
+    let p = b.corners[e.from]
+    if !(reading(other, p).off.abs() < SAME) { return .None }
+    let scale = r.major + r.minor
+    let cone: Option<(Bore, f64)> = .None
+    match other.kind {
+        .Plane { normal, .. } => {
+            if !((normal.length() - 1.0).abs() < 1e-12 && normal.cross(r.axis).length() * scale < SAME) { return .None }
+            if b.band_end(u, count, r.centre, r.axis) is .Some(a) {
+                if !((a.normal.length() - 1.0).abs() < 1e-12 && p.sub(a.centre).unit().dot(a.normal).abs() < 1e-13) { return .None }
+                let h = a.centre.sub(r.centre).dot(r.axis)
+                return .Some(RibbonEnd { positive: u.forward == (a.normal.dot(r.axis) > 0.0), low: h - SAME, high: h + SAME })
+            }
+        }
+        .Cone { apex, axis, slope } => {
+            if !(slope > 0.0 && slope.is_finite() && (axis.length() - 1.0).abs() < 1e-12) { return .None }
+            if !(axis.cross(r.axis).length() * scale < SAME && apex.sub(r.centre).cross(r.axis).length() < SAME) { return .None }
+            cone = .Some((Bore { origin: apex, axis, radius: 0.0 }, slope))
+        }
+        _ => return .None
+    }
+    let .Spline { at, net: controls } = e.curve else { return .None }
+    if at.len() < 2 || controls.len() != 3 * (at.len() - 1) + 1 { return .None }
+    let net = controls.clone()
+    if !(p.sub(net[0]).length() < SAME && p.sub(net[net.len() - 1]).length() < SAME) { return .None }
+    // Reconstruct every omitted joint from the written double knot.
+    let knots: Vec<f64> = []
+    for x in at {
+        if !x.is_finite() { return .None }
+        let knot = std.num.parse_f64(real(x)) catch { std.Malformed { .. } => return .None }
+        if !knots.is_empty() && !(knot > knots[knots.len() - 1]) { return .None }
+        knots.push(knot)
+    }
+    for j in 1..at.len() - 1 {
+        net[3 * j] = cross_joint(controls, knots, j)
+        if !(net[3 * j].sub(controls[3 * j]).length() < SAME &&
+            net[3 * j].sub(cross_joint(controls, at, j)).length() < 1e-13 * scale) { return .None }
+    }
+    let bore = Bore { origin: r.centre, axis: r.axis, radius: r.major }
+    let positive = u.forward == (p.sub(r.centre).cross(net[1].sub(p)).dot(r.axis) > 0.0)
+    let .Some(high) = bore.spline_limit(b, u, r.axis, !positive) else { return .None }
+    let low = std.f64.INFINITY
+    for x in net {
+        if !x.length().is_finite() { return .None }
+        scale = scale.max(x.length())
+        low = low.min(x.sub(r.centre).dot(r.axis))
+        if cone is .Some((c, slope)) {
+            let h = x.sub(c.origin).dot(c.axis)
+            if !(h > FIT && h * slope > FIT) { return .None }
+        } else if !(reading(other, x).off.abs() < FIT) { return .None }
+    }
+    let budget = FIT - 1e-13 * scale.max(1.0)
+    if !(budget > 0.0) { return .None }
+    for j in 0..at.len() - 1 {
+        let i = 3 * j
+        if cone is .Some((c, slope)) && !c.fits_piece(net, i, slope) { return .None }
+        let row = [net[i].sub(r.centre), net[i+1].sub(r.centre), net[i+2].sub(r.centre), net[i+3].sub(r.centre)]
+        if !r.fits(row, budget, 10) { return .None }
+    }
+    .Some(RibbonEnd { positive, low, high })
+}
+
+fn Brep.ribbon_seam(b: Brep, f: Face, count: Vec<u64>) -> Option<Seam> {
+    let .Torus { centre, spin, radius } = f.surface.kind else { return .None }
+    let (axis, major) = (spin.unit(), spin.length())
+    if !(major > radius + FIT && radius > FIT) { return .None }
+    let r = Ribbon { centre, axis, major, minor: radius }
+    let (first, last) = (f.loops[0][0], f.loops[1][0])
+    let .Some(a) = r.end(b, first, count) else { return .None }
+    let .Some(d) = r.end(b, last, count) else { return .None }
+    if a.positive == d.positive || !(a.high + FIT < d.low || d.high + FIT < a.low) { return .None }
+    let (from, to) = (b.start(first), b.start(last))
+    let (p, q) = (b.corners[from], b.corners[to])
+    let (_, _, side) = about(centre, axis, p)
+    let (_, _, other) = about(centre, axis, q)
+    if !(side.sub(other).length() * (major + radius) < SAME) { return .None }
+    let middle = centre.add(side.scale(major))
+    let (u, v) = (p.sub(middle), q.sub(middle))
+    if !((u.length() - radius).abs() < SAME && (v.length() - radius).abs() < SAME) { return .None }
+    // The normal selects the directed short arc into this face, including
+    // arcs past a quarter turn, but excluding coincident and antipodal ends.
+    let normal = if a.positive != f.flipped { side.cross(axis) } else { axis.cross(side) }
+    let turn = u.cross(v)
+    if !(turn.dot(normal) > FIT * radius && turn.unit().sub(normal).length() * radius < SAME) { return .None }
+    .Some(Seam { from, to, meridian: .Some(middle), ribbon: true })
+}
