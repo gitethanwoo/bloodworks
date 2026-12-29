@@ -11,11 +11,15 @@ The [writer](../pkg/step/write_seam.blood) can cut a periodic face open for exch
 | `profile seam` | The same cubic curve defines a surface of revolution and the cut between its two full circular rims. |
 | `profile tip` | The last endpoint of a cubic meridian is on the axis. The file adds one isolated pole. The cut runs to the pole and back along that meridian. |
 | `bore seam` | A cylinder with cross holes gets one generator between its end rims. Each opening remains a separate loop on the same face. |
+| `ribbon seam` | An exact torus meridian joins two [fitted rims](step-ribbons.md) whose starts share the same half-plane through the axis. |
+| `cone ribbon` | Two fitted fillets meet a cone. A fixed generator joins their rims without changing either fitted boundary. |
 | `cone window` | Two circular rims of a cone already start on one generator. Each opening is a closed spline shared with a checked bore and clear of the line. |
 | `mouth seam` | A smaller bore ends at a closed spline on a crossing cylinder. The line through its fixed start reaches a planar section or an already aligned spline at the other end. |
 | `bore turn` | When the two closed splines start at different angles, two straight generators meet a short circular arc inside a clear section of the bore. |
 | `torus meridian` and `torus parallel` | A [whole ring torus](step-tori.md) uses two closed circles sharing one new vertex. A [whole sphere](step-spheres.md) needs only a pole. |
 | `sweep seam` and `sweep divide` | A complete circular cubic sweep with matching named planar caps can split at an existing knot. Each half spans a regular patch, with opposite uses of both shared curves. |
+
+The same labels also cover [fitted slots on a cylinder](step-slot-seams.md), [an inward cone with a stepped rim](step-ribbons.md#an-inside-cone-with-a-stepped-rim) and [a cylindrical wall between a fitted end and a transverse bore](step-column-seam.md). Each has a separate clearance test.
 
 For a cone tip the writer checks clearance from every existing corner and other supporting surface. A freeform neighbour anywhere on that solid prevents this cut. A bore crossing the cone or touching the tip also prevents it. Unsupported shapes retain their original bounds and may still need a seam on import. See [touching boundaries](step-contacts.md) for the separate handling of pinches.
 

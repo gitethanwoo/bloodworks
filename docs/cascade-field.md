@@ -50,6 +50,8 @@ Use the same gauge, dynamic pressure and physical probe locations in a body-fitt
 
 ## Velocity and momentum
 
+For a [force balance between the two stations](cascade-stations.md), retain the storage and viscous terms as well as pressure and momentum flux. The saved profiles alone cannot recover the two time-stage fields.
+
 `upstream` is at the minimum section z minus P/4. `wake` is at the maximum section z plus P/4. Both give `z_mm` and a `profile` of M samples across one pitch. Their x positions are the midpoint of the section's x range plus P × ((j + ½) / M − ½), starting at j = 0. The half-cell shift moves the grid while keeping these positions fixed. Probes wrap across the pitch seam. A station requiring interpolation in the reset region is refused.
 
 At each position read `pitch_m_s`, `axial_m_s`, `pressure_pa` and the two signed convective momentum deficits. Angle brackets denote the physical-time average.

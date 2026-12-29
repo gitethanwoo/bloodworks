@@ -2,6 +2,8 @@
 
 **Keep both candidates off the order for the default design.** Both can put the magnet into the encoder. The longer STEPPERONLINE front shaft can also hit the second sun. Neither source establishes continuous torque for this actuator. The [assumed NEMA 17](../app/actuator/motors.blood), its mass and all geometry remain unchanged.
 
+The [PKP245D23B2 trial](motor-trial.md) tests a housing extension. At 4 mm the long end of the shaft range still gives contact. At 5 mm the sensor gap spans 1–3 mm. Moving only the board hits the existing posts. The sensor's usable range and the other fit and duty checks remain open.
+
 Reviewed 2026-12-29. Reproduce the [comparison](../app/actuator/motor_review.blood) and the independent checks against the modeled faces with
 
 ```sh
