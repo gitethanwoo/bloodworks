@@ -1,6 +1,6 @@
 # Where the upwind work changes
 
-**The decrease in normalized upwind work is spread across the nose, blade interior, skin and wake.** This check covers the 189 mm section at 96, 128 and 192 cells per pitch. The [local observer](../pkg/flow/cascade_local_tests.blood) samples both accepted Heun stage inputs during passages 9–16. It runs only in a scratch build. The production solver, JSON and gates are unchanged.
+**The decrease in normalized upwind work is spread across the nose, blade interior, skin and wake.** This check covers the 189 mm section at 96, 128, 192, 256, 384 and 512 cells per pitch. The [local observer](../pkg/flow/cascade_local_tests.blood) samples both accepted Heun stage inputs during passages 9–16. It runs only in a scratch build. The production solver, JSON and gates are unchanged.
 
 ## Two assignments of the same work
 
@@ -33,13 +33,16 @@ Use x = −arc and downstream z in the blade frame. Wrap each staggered location
 
 ## Results
 
-Each grid uses the default contour wall, phase 0, marker spacing 1.25 cells, CFL 0.35 and `cf=0`. After removing the scratch array, all three reports matched the uninstrumented JSON byte for byte. Both whole-grid sums agree with `mean.advection_w_m` (A) within 1.82 × 10⁻¹³ W/m. B is the mixed-out power per span. All columns after A are dimensionless.
+Each grid uses the default contour wall, phase 0, marker spacing 1.25 cells, CFL 0.35 and `cf=0`. After removing the scratch array, the first three reports matched the uninstrumented JSON byte for byte. For the three larger grids, each value outside the optional probe field matched its separate [drag budget](cascade-budget.md) solve exactly. Both whole-grid sums agree with `mean.advection_w_m` (A) within 1.82 × 10⁻¹³ W/m. B is the mixed-out power per span. All columns after A are dimensionless.
 
 | Grid | B (W/m) | A (W/m) | 1,000 A/B | 1,000 C/B | 1,000 G/B | 1,000 CD |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 96 | 800.952 | 33.236 | 41.496 | 53.241 | −11.745 | 73.607 |
 | 128 | 765.558 | 32.076 | 41.899 | 51.445 | −9.546 | 96.163 |
 | 192 | 768.684 | 18.279 | 23.780 | 35.848 | −12.068 | 52.207 |
+| 256 | 770.425 | 12.214 | 15.854 | 23.838 | −7.984 | 33.709 |
+| 384 | 761.579 | 7.481 | 9.823 | 13.752 | −3.928 | 21.685 |
+| 512 | 754.148 | 5.111 | 6.777 | 9.895 | −3.118 | 16.477 |
 
 The spatial table uses the same 1,000/B scaling for all entries. A drop is the 96-cell contribution minus the 192-cell contribution, each normalized before subtraction. The two rightmost columns add to the drop under the second assignment.
 
@@ -59,7 +62,26 @@ The first five masks account for 62.4% (F) or 60.1% (C + G) of the normalized ad
 
 The nose disk accounts for 23.2% or 24.3%, and the wake for 24.3% or 26.5%. The trailing disk offsets 0.8% or 1.8% of the decrease over these endpoints, despite a sizeable decrease from 128 to 192. The reset mask measures transport work there, distinct from the explicit reset loss Q in the drag budget.
 
-The nonnegative curvature term accounts for 98.2% of the endpoint drop. From 96 to 128, C/B falls but the signed correction grows less negative by enough to raise A/B. The raw power A falls over that step, with B falling faster. Total CD rises. These small grids cannot locate the change on the 256–512 sequence or establish convergence.
+The nonnegative curvature term accounts for 98.2% of the endpoint drop. From 96 to 128, C/B falls but the signed correction grows less negative by enough to raise A/B. The raw power A falls over that step, with B falling faster. Total CD rises. The results change on finer grids.
+
+## Fine-grid localization
+
+The [48 region measurements](cascade-local.csv) preserve both assignments and the underlying power in W/m. This table uses 1,000/B and the drop from N256 to N512. A negative drop means the contribution grew.
+
+| Mask | F₂₅₆ | F₃₈₄ | F₅₁₂ | Drop F | Drop (C + G) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nose disk | 6.252 | 3.664 | 2.857 | 3.395 | 3.340 |
+| Trailing disk | 1.868 | 0.851 | 0.433 | 1.435 | 1.403 |
+| Interior | 0.428 | 0.468 | 0.182 | 0.245 | −1.633 |
+| Inner skin band | 1.467 | 1.672 | 1.298 | 0.169 | 2.098 |
+| Outer skin band | 0.365 | 0.113 | 0.040 | 0.324 | 0.296 |
+| Wake | 4.892 | 2.792 | 1.816 | 3.076 | 3.157 |
+| Reset | 0.341 | 0.200 | 0.130 | 0.211 | 0.256 |
+| Remainder | 0.243 | 0.063 | 0.021 | 0.222 | 0.160 |
+
+The first five regions explain **61.3% or 60.6%** of the normalized advection decrease. The nose alone contributes 37.4% or 36.8%, the wake 33.9% or 34.8%. The drop in C/B is 153.6% of the total. G/B offsets the excess. The difference between the two interior estimates warns against attributing work to the fluid inside the blade alone. The [strip momentum check](cascade-interior.md) separately limits the contribution of interior storage.
+
+These are shares of one term in the energy balance. From N256 to N512, A/B decreases by 0.00908 while CD decreases by 0.01723. Wake, time integration, viscous and storage terms also change. No load correction follows from these shares.
 
 ## Reproduce
 
@@ -99,7 +121,7 @@ mv "${f}_local_tests.blood" observer
 sed '/^namespace /d; /^test "/,$d' observer >> solve
 mv solve "$f.blood"
 nice -n 12 blood build bw.main --release -o ./observe
-for n in 96 128 192
+for n in 96 128 192 256 384 512
 do
   nice -n 12 ./observe cascade --json --set grid=$n --set pitches=16 > "$n.json"
   nice -n 12 "$original" cascade --json --set grid=$n --set pitches=16 > "base-$n.json"

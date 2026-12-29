@@ -42,20 +42,23 @@ The projection check covers the complete underlying patch along its middle norma
 
 Two retained faces can cover a strip twice even when the shared mesh looks sound. For example, on a 6 mm lid, ending one panel at U = 0.5 and starting the next at U = 0.4999995 duplicates a 0.000003 mm strip. Sewing names both faces in the overlap error. Cut them at a common boundary. An exact shared edge or a matching insert in a hole is valid.
 
-The check handles two cases.
+The check handles three cases.
 
 - **Trims of the same surface.** The polynomial surfaces must have matching knots and controls, allowing a swap of U and V. The check accepts degrees through three, up to 128 controls per surface and up to 64 straight trim edges per face including holes. A vertex strictly inside the other retained region, a transverse edge crossing, or a shared span with material on the same side proves positive area in common.
+- **[Circular trims on the same support](curved-overlap.md).** For up to 64 lines or circular arcs on each face, test interior points against both complete outlines. A circular plug extending 0.000003 mm into a surrounding lid now fails even if the sewing tolerance would absorb the difference.
 - **Complete affine plates.** The four straight edges of each plate must retain its whole knot domain. The check requires exact coplanarity of the original corners. In projection, a separating line along any side rules out overlap, including edge or corner contact.
 
-The overlap test uses no seam allowance. The existing edge and mesh checks still run when this limited search finds no proof, including for curved trims and differing parameterizations.
+The overlap test uses no seam allowance. The existing edge and mesh checks still run when this limited search finds no proof, including for unsupported outlines and differing parameterizations.
 
 ## Crossings between mesh vertices
 
-A shallow dip can pass through a plane even when every mesh vertex stays above it. Before meshing, sewing checks single-span, unweighted Bézier faces of degree at most three in each direction with polygonal trims. The opposing face must be an affine patch whose four straight sides retain the whole knot domain.
+A shallow dip can pass through a plane even when every mesh vertex stays above it. The first check before meshing covers single-span, unweighted Bézier faces of degree at most three in each direction with polygonal trims. The opposing face must be an affine patch whose four straight sides retain the whole knot domain.
 
 The check samples the original surface at interior Bernstein grid points and interval midpoints, excluding trim boundaries and holes. It reports a crossing only when two retained samples lie on opposite sides by more than 0.000008 mm each and the entire control hull projects inside the opposing face. The retained region is connected, so some path between those samples must cross the finite face. Overlapping control hulls alone do not establish a crossing.
 
-This is a limited search. It can miss a dip between samples or a tangency. Other surface pairs still rely on the mesh inspection. Refine the mesh for features below its resolution.
+An [adaptive second check](trim-crossings.md) subdivides rational Bézier spans, including multi-span faces. It seeks samples with the same signed clearances and checks every cell that could meet the opposing plate. That plate must be exactly affine. Polygonal holes can prevent a false crossing report if the surface passes through the opening. The regression detects a 0.000020 mm dip between samples on four lid variants.
+
+Both searches have limits. They can miss a tangency, a dip within the clearance or a crossing outside their supported families. Unresolved pairs still rely on mesh inspection. Refine the mesh for features below its resolution.
 
 ## Reproduce the checks
 
