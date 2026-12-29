@@ -11,6 +11,16 @@ A reader can choose a seam through a corner where two boundaries meet and lose p
 - A sphere can cover all but a band around a ring while just touching its outside. The [contact check](../pkg/step/check/ring_band.blood) uses the distance between centers in an axial section and a lower bound on overlap in every section. It requires two closed edges at the same true corner. A small gap between facets at that corner must not create two separate vertices.
 - At a crossing with parallel normals, the [spline fitter](../pkg/step/curve.blood) solves for directions of equal normal curvature and chooses the tangent at each end independently. At a pinch one closed edge can leave and return on different branches. Its fit uses the tighter analytic surface tolerance. Checking samples does not certify the maximum deviation along the whole curve.
 
+## Two rims around a torus tube
+
+For an ordinary ring torus, take the cross-section nearest the center of the cutting ball. Suppose the ball contains that whole circular section and touches it internally at one point. If the opposite section lies wholly outside the ball, each rim must go once around the tube. To see why, turn any point of the near circle through angle θ about the torus axis. Its squared distance to the ball center increases by 2dρ(1 − cos θ), where d and ρ are their distances from that axis. Both are positive. Except at the contact itself, the point must cross the sphere once in each direction before reaching the far side.
+
+The [tracer](../pkg/step/check/ring_band.blood) checks this case for a ball center offset from the axis by less than the major radius. It runs the contact search even if a single smooth-looking edge fits the facets. The two rims must share one vertex at the calculated point and wind in opposite directions. This test allows several edges per rim. A second tangency at the far section is outside the argument.
+
+In the original `torus-tube-over-spin-0.step`, a single spline missed the contact by about 0.00593 mm on both passes. The corrected export has three faces, three edges and two vertices. The extra vertex starts a rim away from the pinch. This was the only changed STEP file in a comparison with the 179 original files using the same writer.
+
+For the corrected file with SHA-256 `88fee2506d7bf1f807fe9b83818ee6d403ba9fc4f2558f8fa657e80059d0f5f4`, Open CASCADE read one solid, one shell and three faces with zero faulty faces. It added a missing seam edge on face `#736`. It measured 66.44207301953013 mm³ against the section integral of 66.4420730604699 mm³.
+
 ## A spline hole touching a flat rim
 
 When a single closed spline hole touches the outside loop of a flat, some readers reverse the hole or reject the face. The [planar split](../pkg/step/check/planar_cut.blood) finds an existing spline knot and an outer vertex. A supporting line through that knot must separate the connector from all the spline control points. The connector must also stay inside every line, circle or ellipse supporting the outer rim. A concave arc, missing target vertex or uncertain clearance can stop export.
@@ -54,7 +64,7 @@ The [wall check](../pkg/step/walls.blood) still stops 11 traces at 0.01 mm. In s
 
 ## Regression checks
 
-Run `blood test --release -k 'STEP contact'` for the [writer](../pkg/step/contact_write_tests.blood) and [readback](../pkg/step/contact_read_tests.blood) checks. They inspect the actual file frames and edge uses, compare split curves with the original and read the results back. External measurements are a separate check.
+Run `blood test --release -k 'STEP contact'` for the [writer](../pkg/step/contact_write_tests.blood), [tube](../pkg/step/contact_tube_tests.blood) and [readback](../pkg/step/contact_read_tests.blood) checks. They inspect the actual file frames and edge uses, compare split curves with the original and read the results back. External measurements are a separate check.
 
 The original 104-file list is unavailable. Among 69 baseline exports reconstructed from [seeded shapes](../pkg/step/touching_random_tests.blood), [pinched bands](../pkg/step/write_tests.blood) and short-edge controls, Open CASCADE 7.9.3.1 rejected eight or reported invalid faces. The same 69 inputs passed its validity and body-count checks after these changes. A reader may still insert periodic seams or natural bounds. Check the retained volume as well as validity.
 
