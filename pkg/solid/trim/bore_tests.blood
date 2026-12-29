@@ -1,0 +1,177 @@
+namespace bw.solid
+
+// S(u,v) = (16u, 20v, 2u² + 2uv + 3v²).
+priv fn bore_graph() -> Nurbs fails { Error } {
+    let k = Knots.uniform(2, 3)?
+    let pts: Vec<V3> = []
+    for i in 0..3 { for j in 0..3 {
+        let z = (i*j).to_f64() * 0.5 + (if i == 2 { 2.0 } else { 0.0 }) + (if j == 2 { 3.0 } else { 0.0 })
+        pts.push(v3(i.to_f64() * 8.0, j.to_f64() * 10.0, z))
+    } }
+    Nurbs { u: k.clone(), v: k, net: pts }
+}
+
+priv fn bore_height(x: f64, y: f64) -> f64 {
+    let (u, v) = (x / 16.0, y / 20.0)
+    2.0*u*u + 2.0*u*v + 3.0*v*v
+}
+
+test "graph bore retains the exact rational loop on shifted parameters and a nonplanar lip" {
+    let q = bore_graph()?
+    q.u = Knots { degree: 2, values: [-7.0, -7.0, -7.0, 9.0, 9.0, 9.0] }
+    q.v = Knots { degree: 2, values: [1.0, 1.0, 1.0, 9.0, 9.0, 9.0] }
+    let hole = Spline.ellipse_uv((0.0, 5.0), (5.0, 2.0))?
+    hole.knots.values = [-3.0, -3.0, -3.0, -2.0, -2.0, 1.0, 1.0, 3.0, 3.0, 7.0, 7.0, 7.0]
+    hole.weights = [2.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 2.0]
+    let t = q.trim_bore(hole, v3(0.0, 0.0, 5.0))?
+    let rim = t.opening()
+    assert rim.knots.values == hole.knots.values && rim.weights == hole.weights
+    assert t.untrim().u.values == q.u.values && t.untrim().v.values == q.v.values
+    assert t.radius() == 5.0 && !t.contains(0.0, 5.0) && t.contains(-7.0, 9.0)
+    assert t.at(0.0, 5.0)? is .None && !t.contains(3.0, 12.0)
+    for i in 0..101 {
+        let uv = rim.at(-3.0 + 0.1 * i.to_f64())?
+        let p = t.at(uv.x, uv.y)?.get()?.p
+        assert ((p.x - 7.0).hypot(p.y - 10.0) - 5.0).abs() < 1e-12
+        assert (p.z - bore_height(p.x, p.y)).abs() < 1e-12
+        assert !t.contains(0.999999 * uv.x, 5.0 + 0.999999 * (uv.y - 5.0))
+    }
+    // Opposite pairs in a planar section would have equal height sums.
+    let a = t.at(5.0, 5.0)?.get()?.p.z + t.at(-5.0, 5.0)?.get()?.p.z
+    let b = t.at(0.0, 7.0)?.get()?.p.z + t.at(0.0, 3.0)?.get()?.p.z
+    assert (a - b).abs() > 0.01
+    let mesh = t.mesh(0.005)?
+    for p in mesh.verts { assert (p.z - bore_height(p.x, p.y)).abs() < 1e-10 }
+    let area = 0.0f64
+    for tri in mesh.tris {
+        let p = mesh.verts[tri.a]
+        let z = mesh.verts[tri.b].sub(p).cross(mesh.verts[tri.c].sub(p)).z
+        assert z > 0.0
+        area += z * 0.5
+    }
+    assert (area - (320.0 - 25.0 * std.f64.PI)).abs() < std.f64.TAU * 5.0 * 0.005
+    let solid = t.solid(0.005)?
+    let .Some(patch) = solid.faces[0].patch else { assert false; return }
+    assert patch.us == [-7.0, 9.0] && patch.vs == [1.0, 9.0]
+}
+
+test "graph bore preserves the cylinder, four planes and winding in either direction" {
+    provide { std.tasks.PoolTasks } {
+        let q = bore_graph()?
+        let hole = Spline.ellipse_uv((0.4375, 0.5), (0.3125, 0.25))?
+        for sign in [1.0f64, -1.0] {
+            let by = v3(0.0, 0.0, 5.0 * sign)
+            let t = q.trim_bore(hole, by)?
+            let s = t.solid(0.005, "shell")?
+            let h = s.inspect()
+            assert h.sound && h.bodies == 1 && h.holes == .Some(1) && h.touches == 0
+            assert (h.volume - 5.0 * (320.0 - 25.0 * std.f64.PI)).abs() < 5.0 * std.f64.TAU * 5.0 * 0.005
+            let .Some(a) = s.faces[0].patch else { assert false; return }
+            let .Some(b) = s.faces[1].patch else { assert false; return }
+            assert s.faces.len() == 7 && a.net.len() == b.net.len()
+            for i in 0..a.net.len() { assert a.net[i].add(by).sub(b.net[i]).length() == 0.0 }
+            let .Cylinder { origin, axis, radius } = s.faces[6].kind else { assert false; return }
+            assert radius == 5.0 && axis.z == sign && s.faces[6].patch.is_none()
+            for i in 0..s.tris.len() {
+                let f = s.face[i]
+                if f < 2 { continue }
+                let tri = s.tris[i]
+                let p = s.verts[tri.a]
+                let d = s.verts[tri.b].sub(p).cross(s.verts[tri.c].sub(p))
+                if f == 6 {
+                    assert d.dot(p.sub(origin)) < 0.0
+                    assert (p.sub(origin).cross(axis).length() - radius).abs() < 1e-12
+                } else {
+                    let .Plane { normal, offset } = s.faces[f].kind else { assert false; return }
+                    assert d.dot(normal) > 0.0 && (p.dot(normal) - offset).abs() < 1e-12
+                }
+            }
+        }
+    }
+}
+
+// A proper rotation. These integer numerators keep the rotated input
+// grid exactly representable in binary, including its mixed height terms.
+priv fn bore_turn(p: V3) -> V3 {
+    v3((-20.0*p.x - 12.0*p.y + 9.0*p.z) / 25.0,
+        (15.0*p.x - 16.0*p.y + 12.0*p.z) / 25.0, (15.0*p.y + 20.0*p.z) / 25.0)
+}
+
+test "graph bore accepts a tilted bicubic grid and rigid placement of the finished part" {
+    provide { std.tasks.PoolTasks } {
+        let k = Knots.uniform(3, 4)?
+        let points: Vec<V3> = []
+        for i in 0..4 { for j in 0..4 {
+            let h = i.to_f64() - j.to_f64()
+            points.push(v3(10.0 * i.to_f64(), 12.5 * j.to_f64(), 25.0 * h*h / 64.0))
+        } }
+        let a = Nurbs { u: k.clone(), v: k, net: points }
+        let b = a.clone()
+        let offset = v3(14.0, -32.0, 7.0)
+        for p in mut b.net { p = bore_turn(p).add(offset) }
+        let hole = Spline.ellipse_uv((0.5, 0.5), (0.3125, 0.25))?
+        let d = v3(0.0, 0.0, 6.25)
+        let (one, two) = (a.trim_bore(hole, d)?, b.trim_bore(hole, bore_turn(d))?)
+        assert one.radius() == 9.375 && (two.radius() - one.radius()).abs() < 1e-12
+        for i in 0..21 {
+            let uv = hole.at(i.to_f64() / 20.0)?
+            let p = one.at(uv.x, uv.y)?.get()?.p
+            let q = two.at(uv.x, uv.y)?.get()?.p
+            assert q.sub(bore_turn(p).add(offset)).length() < 1e-12
+        }
+        let placed = one.solid(0.01)?.rotated(Solid.Rotation { degrees: 37.0, axis: v3(1.0, 2.0, 3.0) })?.moved(offset)?
+        for s in [placed, two.solid(0.01)?] {
+            let h = s.inspect()
+            assert h.sound && h.holes == .Some(1) && h.bodies == 1
+            assert (h.volume - 6.25 * (1125.0 - 9.375 * 9.375 * std.f64.PI)).abs() < 6.25 * std.f64.TAU * 9.375 * 0.01
+        }
+    }
+}
+
+test "graph bore rejects tiny transverse changes, including cancellation hidden in ordinary differences" {
+    let q = bore_graph()?
+    let h = Spline.ellipse_uv((0.4375, 0.5), (0.3125, 0.25))?
+    let d = v3(0.0, 0.0, 5.0)
+    let off = q.clone()
+    for i in 0..3 { off.net[i].x = 2.220446049250313e-16 }
+    assert off.net[3].x - off.net[0].x == 8.0 && off.net[6].x - off.net[0].x == 16.0
+    assert (try off.trim_bore(h, d)).is_err()
+    let warp = q.clone()
+    warp.net[4].x += 1e-13
+    assert (try warp.trim_bore(h, d)).is_err()
+    let bend = q.clone()
+    bend.net[4].z += 0.125
+    assert bend.trim_bore(h, d)?.radius() == 5.0
+    let oblique = v3(1e-12, 0.0, 5.0)
+    assert oblique.length() == d.length() && (try q.trim_bore(h, oblique)).is_err()
+    let skew = q.clone()
+    for i in 0..3 { for j in 0..3 { skew.net[i*3+j].x += j.to_f64() * 0.125 } }
+    assert (try skew.trim_bore(h, d)).is_err()
+    assert (try q.trim_bore(h, ORIGIN)).is_err() && (try q.trim_bore(h, V3.X)).is_err()
+    assert (try q.trim_ellipse(h)).is_err()
+}
+
+test "graph bore requires a regular one-cell projection and an interior rational circle or ellipse" {
+    let q = bore_graph()?
+    let sq = q.clone()
+    for p in mut sq.net { p.y *= 0.8 }
+    let h = Spline.circle_uv((0.5, 0.5), 0.25)?
+    let d = v3(0.0, 0.0, 5.0)
+    let t = sq.trim_bore(h, d)?
+    assert t.radius() == 4.0 && t.opening().weights.len() == 9
+    assert (try t.solid(1e-6)).is_err() && (try t.mesh(0.0)).is_err()
+    assert (try q.trim_bore(h, d)).is_err()
+    assert (try sq.trim_bore(Spline.circle_uv((0.25, 0.5), 0.25)?, d)).is_err()
+    let malformed = h.clone()
+    malformed.weights[3] += 1e-14
+    assert (try sq.trim_bore(malformed, d)).is_err()
+    let folded = sq.clone()
+    for p in mut folded.net { p.x = 0.0; p.y = 0.0 }
+    assert (try folded.trim_bore(h, d)).is_err()
+    let weighted = sq.clone()
+    weighted.weights = Vec.filled<f64>(9, 1.0)
+    assert (try weighted.trim_bore(h, d)).is_err()
+    let multi = sq.insert(.U, 0.25)?
+    let high = sq.elevated(.V, 4)?
+    assert (try multi.trim_bore(h, d)).is_err() && (try high.trim_bore(h, d)).is_err()
+}

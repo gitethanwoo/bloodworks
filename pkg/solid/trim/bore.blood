@@ -1,0 +1,141 @@
+/// A true round bore through a Bézier graph and its translate.
+namespace bw.solid
+
+/// One rational opening in a graph cap. The other cap is its translate
+/// by the original bore vector, so every axial slice has the same length.
+pub struct BoreTrim {
+    priv face: EllipseTrim
+    priv by: V3
+    priv origin: V3
+    priv radius: f64
+    priv u_normal: V3
+    priv v_normal: V3
+}
+
+/// Rational quadratic UV circle, clockwise from positive U, for Nurbs.trim_bore.
+pub fn Spline.circle_uv(centre: (f64, f64), radius: f64) -> Spline fails { Error } {
+    let hole = ellipse_controls(v3(centre.0, centre.1, 0.0), v3(radius, radius, 0.0))
+    let (_, r) = ellipse_axes(hole, true)?
+    if r.x != radius || r.y != radius { fail shapes_bad("bore trim: use exactly representable symmetric extrema") }
+    hole
+}
+
+/// Cut a cylindrical bore through one unweighted degree 1–3 Bézier
+/// cell translated by `by`. The projected support must be affine and
+/// the rational UV opening must project to a circle normal to `by`.
+pub fn Nurbs.trim_bore(s: Nurbs, hole: Spline, by: V3) -> BoreTrim fails { Error } {
+    s.check()?
+    shapes_need([shapes_size_fault("bore trim", "by", by.length())])?
+    if !s.weights.is_empty() || s.u.degree > 3 || s.v.degree > 3 ||
+        s.u.count() != s.u.degree + 1 || s.v.count() != s.v.degree + 1 {
+        fail shapes_bad("bore trim: supply one unweighted Bezier cell of degree at most three in each direction")
+    }
+    for p in s.net { shapes_need([shapes_point_fault("bore trim", "translated control", p.add(by))])? }
+    let t = ellipse_chart(s, hole, true)?
+    let (u, v, radius) = bore_projection(s, by, t.radii)?
+    let clear = (hole.points[4].x - s.u.low()).min(s.u.high() - hole.points[0].x) / t.radii.x
+    let apart = (hole.points[2].y - s.v.low()).min(s.v.high() - hole.points[6].y) / t.radii.y
+    if !(clear.min(apart) * radius > SHAPES_TINY) {
+        fail shapes_bad("bore trim: leave material around the entire bore")
+    }
+    let sense = if u.cross(v).dot(by) < 0.0 { -1.0f64 } else { 1.0 }
+    let origin = s.at(t.centre.x, t.centre.y)?.p
+    BoreTrim { face: t, by, origin, radius, u_normal: u.scale(sense), v_normal: v.scale(sense) }
+}
+
+/// Radius of the cylinder in mm, measured normal to its axis.
+pub fn BoreTrim.radius(t: BoreTrim) -> f64 { t.radius }
+
+/// Recover the supplied weighted spline in the original knot domain.
+pub fn BoreTrim.opening(t: BoreTrim) -> Spline { t.face.opening() }
+
+/// Recover the original cap, including the region removed by the bore.
+pub fn BoreTrim.untrim(t: BoreTrim) -> Nurbs { t.face.untrim() }
+
+/// Membership on the first cap. Both rims belong to the retained face.
+pub fn BoreTrim.contains(t: BoreTrim, u: f64, v: f64) -> bool { t.face.contains(u, v) }
+
+/// Position and derivatives on the first cap, absent inside the opening.
+pub fn BoreTrim.at(t: BoreTrim, u: f64, v: f64) -> Option<PatchSpot> fails { Error } { t.face.at(u, v)? }
+
+// The usual sampler proposes chords. Bound the whole lifted arc against
+// each proposal with the positive-weight controls of its composition with
+// the cap. The extrusion uses exactly the same stations on both rims.
+priv fn BoreTrim.resolution(t: BoreTrim, tolerance: f64) -> f64 fails { Error } {
+    shapes_need([shapes_tolerance_fault("bore trim", tolerance)])?
+    let chart = t.face.chart
+    let p = chart.surface.patch()?
+    let e = chart.loops[1][0]
+    let marks = e.stations()
+    let tol = tolerance
+    for _ in 0..3 {
+        let step = trim_limits(p, tol - 1e-6)?.rim
+        let ts: Vec<f64> = [0.0]
+        for j in 1..marks.len() { trim_sample(p, e, marks[j-1], marks[j], step, 0, mut ts)? }
+        let bounded = for j in 1..ts.len() {
+            let a = trim_lift(p, e, ts[j-1]).0
+            let b = trim_lift(p, e, ts[j]).0
+            let span = trim_span(p, e, ts[j-1], ts[j])?
+            if span.xyz.any({ h => !(shapes_to_segment(trim_point(h), a, b) < tolerance - 1e-6) }) { break false }
+        } else { true }
+        if bounded { return tol }
+        if tol <= 1e-4 { break }
+        tol = (0.5 * tol).max(1e-4)
+    }
+    fail shapes_bad("bore trim: cannot bound the curved rim at this mesh tolerance")
+}
+
+/// Triangulate the original open face with the bore removed.
+pub fn BoreTrim.mesh(t: BoreTrim, tolerance: f64 = 0.02) -> Mesh fails { Error } { t.face.mesh(t.resolution(tolerance)?)? }
+
+// Every lifted outside edge lies in the plane through its projected
+// line parallel to the bore. Check all actual wall vertices as well.
+priv fn BoreTrim.walls(t: BoreTrim, mut out: Solid, name: str) fails { Error } {
+    let s = t.face.source
+    let (u, v) = (t.u_normal, t.v_normal)
+    let starts = [0u64, s.u.degree * s.v.count(), s.net.len() - 1, s.v.degree]
+    let normals = [u, v, u.scale(-1.0), v.scale(-1.0)]
+    for k in 0..4 {
+        let id = 2 + k
+        out.faces[id] = trim_plane(out.faces[id].name, s.net[starts[k]], normals[k])
+    }
+    let axis = t.by.unit()
+    out.faces[6] = Surface { name: "$name bore", kind: .Cylinder { origin: t.origin, axis, radius: t.radius } }
+    for i in 0..out.tris.len() {
+        let f = out.face[i]
+        if f < 2 { continue }
+        let tri = out.tris[i]
+        for id in [tri.a, tri.b, tri.c] {
+            let p = out.verts[id]
+            let gap = if f == 6 { p.sub(t.origin).cross(axis).length() - t.radius }
+                else { p.sub(s.net[starts[f - 2]]).dot(normals[f - 2]) }
+            if !(gap.abs() < 1e-8) { fail shapes_bad("bore trim: rescale the cap for more accurate wall coordinates") }
+        }
+    }
+}
+
+/// Enclose both translated cap regions with four planes and a cylindrical
+/// wall. Both rims use the same vertices on their cap and on the bore.
+pub fn BoreTrim.solid(t: BoreTrim, tolerance: f64 = 0.02, name: str = "trim") -> Solid fails { Error } {
+    let out = t.face.chart.extrude(t.by, t.resolution(tolerance)?, name)?
+    if out.faces.len() != 7 { fail shapes_bad("bore trim: expected two caps, four outside walls and one bore") }
+    if out.faces[0].patch is .Some(chart) {
+        // Retain the caller's knot coordinates on the two true surfaces.
+        let p = t.face.source.patch()?
+        if p.net.len() != chart.net.len() { fail shapes_bad("bore trim: inconsistent cap charts") }
+        for i in 0..p.net.len() {
+            if !(p.net[i].sub(chart.net[i]).length() < 1e-8) { fail shapes_bad("bore trim: rescale the knot intervals") }
+        }
+        let high = Patch { us: p.us.clone(), vs: p.vs.clone(), net: [x.add(t.by) for x in p.net] }
+        let way = if t.u_normal.cross(t.v_normal).dot(t.by) < 0.0 { t.by.scale(-1.0) } else { t.by }
+        p.check_projection(way)?
+        high.check_projection(way)?
+        out.faces[1].patch = .Some(high)
+        out.faces[0].patch = .Some(p)
+    }
+    t.walls(mut out, name)?
+    out
+}
+
+/// Signed displacement from the first graph cap to the second.
+pub fn BoreTrim.translation(t: BoreTrim) -> V3 { t.by }
