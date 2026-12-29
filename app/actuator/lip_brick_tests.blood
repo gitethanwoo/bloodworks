@@ -1,0 +1,157 @@
+/// Small-displacement elasticity on the three-dimensional corner mesh.
+/// Trilinear motion in Cartesian axes and full 2 × 2 × 2 quadrature.
+namespace actuator
+
+struct LipBasis { shape: [f64; 8], grad: [bw.solid.V3; 8] }
+
+fn lip_basis(p: bw.solid.V3) -> LipBasis {
+    let b = LipBasis { shape: [0.0; 8], grad: [bw.solid.ORIGIN; 8] }
+    let (s, x, y, z) = ([-1.0f64, 1.0], [1.0 - p.x, p.x], [1.0 - p.y, p.y], [1.0 - p.z, p.z])
+    for i in 0u64..8 {
+        let (a, d, c) = (i % 2, i / 2 % 2, i / 4)
+        b.shape[i] = x[a] * y[d] * z[c]
+        b.grad[i] = point(s[a] * y[d] * z[c], x[a] * s[d] * z[c], x[a] * y[d] * s[c])
+    }
+    b
+}
+
+fn lip_gauss() -> Vec<LipBasis> {
+    let a = 0.5 - 0.5 / 3.0f64.sqrt()
+    let x = [a, 1.0 - a]
+    [lip_basis(point(x[i % 2], x[i / 2 % 2], x[i / 4])) for i in 0u64..8]
+}
+
+struct LipJacobian {
+    a: bw.solid.V3, b: bw.solid.V3, c: bw.solid.V3, det: f64
+}
+
+fn LipGrid.jacobian(g: LipGrid, at: u64, basis: LipBasis) -> LipJacobian fails { bw.math.LinearError } {
+    let (x, y, z) = (bw.solid.ORIGIN, bw.solid.ORIGIN, bw.solid.ORIGIN)
+    for i in 0u64..8 {
+        let p = g.nodes[g.groups[at + i]].sub(g.nodes[g.groups[at]])
+        let v = basis.grad[i]
+        x = x.add(p.scale(v.x))
+        y = y.add(p.scale(v.y))
+        z = z.add(p.scale(v.z))
+    }
+    let det = x.dot(y.cross(z))
+    if !(det > 0.0 && det.is_finite()) { fail .SingularMatrix }
+    LipJacobian { a: y.cross(z).scale(1.0 / det), b: z.cross(x).scale(1.0 / det), c: x.cross(y).scale(1.0 / det), det }
+}
+
+fn LipJacobian.gradient(j: LipJacobian, b: LipBasis) -> [bw.solid.V3; 8] {
+    let out = [bw.solid.ORIGIN; 8]
+    for i in 0u64..8 {
+        let v = b.grad[i]
+        out[i] = j.a.scale(v.x).add(j.b.scale(v.y)).add(j.c.scale(v.z))
+    }
+    out
+}
+
+/// det J has degree at most two in each natural coordinate. Convert
+/// the samples at 0, ½ and 1 to Bernstein controls in each direction.
+/// Require a positive lower bound throughout each brick.
+fn LipGrid.check_lip_cells(g: LipGrid) fails { bw.math.LinearError } {
+    let x = [0.0f64, 0.5, 1.0]
+    let samples = [lip_basis(point(x[i % 3], x[i / 3 % 3], x[i / 9])) for i in 0u64..27]
+    for e in 0..g.groups.len() / 8 {
+        let det = [0.0f64; 27]
+        for i in 0u64..27 { det[i] = g.jacobian(8 * e, samples[i])?.det }
+        for k in [1u64, 3u64, 9u64] {
+            for i in 0u64..27 {
+                if i / k % 3 == 1 { det[i] = 2.0 * det[i] - 0.5 * (det[i - k] + det[i + k]) }
+            }
+        }
+        for d in det { if !(d > 0.0) { fail .SingularMatrix } }
+    }
+}
+
+@derive(Copy)
+struct LipModuli { lambda: f64, mu: f64 }
+
+fn lip_moduli(m: bw.fea.Material) -> LipModuli {
+    let nu = m.poisson_ratio
+    let mu = m.youngs_modulus_mpa / (2.0 * (1.0 + nu))
+    LipModuli { lambda: 2.0 * mu * nu / (1.0 - 2.0 * nu), mu }
+}
+
+/// K_ia,jb = λ N_i,a N_j,b + μ (N_i,b N_j,a + δ_ab grad N_i · grad N_j).
+fn LipGrid.stiffness(g: LipGrid, elastic: LipModuli) -> bw.math.Sparse fails { bw.math.LinearError } {
+    let matrix = bw.math.Sparse.linking(g.nodes.len(), 3, g.groups.view_of(), 8)?
+    let rule = lip_gauss()
+    for e in 0..g.groups.len() / 8 {
+        let at = 8 * e
+        let k = Vec.filled<f64>(24 * 24, 0.0)
+        for b in rule {
+            let j = g.jacobian(at, b)?
+            let grad = j.gradient(b)
+            let (lambda, mu) = (elastic.lambda * j.det / 8.0, elastic.mu * j.det / 8.0)
+            for i in 0u64..8 { for h in 0u64..8 {
+                let (u, v) = (grad[i], grad[h])
+                let d = mu * u.dot(v)
+                for a in 0u64..3 {
+                    let index = 24 * (3 * i + a) + 3 * h
+                    k[index + a] += d
+                    for c in 0u64..3 {
+                        k[index + c] += lambda * u.along(a) * v.along(c) + mu * u.along(c) * v.along(a)
+                    }
+                }
+            } }
+        }
+        matrix.add_group(g.groups[at..at + 8], k.view_of())?
+    }
+    matrix
+}
+
+struct LipSolution { u: Vec<bw.solid.V3>, elastic: LipModuli, work: f64, steps: u64 }
+
+fn LipGrid.solve(g: LipGrid, material: bw.fea.Material, prescribed: Vec<bw.solid.V3>) -> LipSolution
+    needs { std.test.Asserts }
+    fails { bw.math.LinearError }
+{
+    let elastic = lip_moduli(material)
+    g.check_lip_cells()?
+    let m = g.stiffness(elastic)?
+    let fixed = Vec.filled<Option<f64>>(m.size(), .None)
+    // Remove a common translation before solving. All cut faces hold
+    // prescribed motion. The bore, groove and shoulder stay traction-free.
+    for i in 0..g.nodes.len() {
+        if !g.cut[i] { continue }
+        let v = prescribed[i].sub(prescribed[0])
+        for j in 0u64..3 { fixed[3 * i + j] = .Some(v.along(j)) }
+    }
+    let zero = Vec.filled<f64>(m.size(), 0.0)
+    let answer = m.solve_fixed(zero.view_of(), fixed.view_of(), bw.math.PcgOptions {})?
+    assert answer.residual <= 1e-9
+    let (force, torque) = (bw.solid.ORIGIN, bw.solid.ORIGIN)
+    let (work, error) = (0.0f64, 0.0f64)
+    let u: Vec<bw.solid.V3> = []
+    let r: Vec<f64> = []
+    m.times(answer.x.view_of(), mut r)
+    for i in 0..g.nodes.len() {
+        let v = point(answer.x[3 * i], answer.x[3 * i + 1], answer.x[3 * i + 2])
+        let f = point(r[3 * i], r[3 * i + 1], r[3 * i + 2])
+        u.push(v.add(prescribed[0]))
+        if !g.cut[i] { error = error.max(f.length()); continue }
+        force = force.add(f)
+        torque = torque.add(g.nodes[i].sub(g.nodes[0]).cross(f))
+        work += v.dot(f)
+    }
+    assert error < 1e-7 && force.length() < 1e-6 && torque.length() < 1e-6
+    LipSolution { u, elastic, work, steps: answer.steps }
+}
+
+fn LipSolution.stress(s: LipSolution, nodes: [u64], grad: [bw.solid.V3; 8]) -> bw.fea.Stress {
+    let (x, y, z) = (bw.solid.ORIGIN, bw.solid.ORIGIN, bw.solid.ORIGIN)
+    for i in 0u64..8 {
+        let u = s.u[nodes[i]].sub(s.u[nodes[0]])
+        x = x.add(u.scale(grad[i].x))
+        y = y.add(u.scale(grad[i].y))
+        z = z.add(u.scale(grad[i].z))
+    }
+    let (p, mu) = (s.elastic.lambda * (x.x + y.y + z.z), s.elastic.mu)
+    bw.fea.Stress {
+        xx: p + 2.0 * mu * x.x, yy: p + 2.0 * mu * y.y, zz: p + 2.0 * mu * z.z
+        xy: mu * (x.y + y.x), yz: mu * (y.z + z.y), zx: mu * (z.x + x.z)
+    }
+}
