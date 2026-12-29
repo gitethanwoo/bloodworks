@@ -1,7 +1,7 @@
 /// Matched near-skin pressure and velocity traverses for a single translating cascade.
 namespace bw.flow
 
-/// One input vertex and its outward probe two cells away. Cp uses inlet dynamic pressure.
+/// One input vertex and its outward probe two sample spacings away. Cp uses inlet dynamic pressure.
 @derive(Copy, std.Json)
 pub struct CascadePressure {
     pub x_mm: f64, pub z_mm: f64
@@ -92,6 +92,7 @@ struct RowVelocity {
 
 struct RowSamples {
     start: f64 = 0.0, elapsed: f64 = 0.0, steps: u64 = 0
+    count: u64 = 0, spacing: f64 = 0.0
     upstream: f64 = 0.0, wake: f64 = 0.0
     velocity: Vec<RowVelocity> = []
     skin: Vec<CascadePressure> = []
@@ -102,14 +103,23 @@ struct RowSamples {
 fn row_samples(s: CascadeStudy, g: RowGrid, x: [f64], z: [f64], tail: f64, time: f64,
                mut pressure: Vec<RowPressure>) -> RowSamples fails { Error } {
     let pitch = s.pitch_mm*0.001
-    let r = RowSamples { start: time, upstream: g.start+0.5*pitch, wake: tail+0.25*pitch }
+    let count = s.probes ?? g.n
+    let r = RowSamples {
+        start: time, upstream: g.start+0.5*pitch, wake: tail+0.25*pitch
+        count, spacing: pitch/count.to_f64()
+    }
+    // Interpolate on the actual MAC mesh. Report positions in the same
+    // physical frame as a mesh with one cell per probe.
+    let ratio = g.n.to_f64()/count.to_f64()
+    let origin = g.offset-s.phase*g.h
     for station in [r.upstream,r.wake] {
         let b = (station-g.start)/g.h
-        for j in 0..g.n {
-            let a = j.to_f64()+0.5+s.phase
+        for j in 0..count {
+            let mid = j.to_f64()+0.5
+            let a = mid*ratio+s.phase
             pressure.push(RowPressure { probe: row_probe(g,a-0.5,b-0.5)? })
             r.velocity.push(RowVelocity {
-                x: a*g.h-g.offset
+                x: if count == g.n { a*g.h-g.offset } else { mid*r.spacing-origin }
                 pitch: row_probe(g,a-1.0,b-0.5)?, axial: row_probe(g,a-0.5,b-1.0)?
             })
         }
@@ -121,7 +131,7 @@ fn row_samples(s: CascadeStudy, g: RowGrid, x: [f64], z: [f64], tail: f64, time:
         area += (x[j]-x[0])*(z[i]-z[0])-(x[i]-x[0])*(z[j]-z[0])
     }
     if area == 0.0 || !area.is_finite() { fail .InvalidMask }
-    let offset = if area > 0.0 { 2.0*g.h } else { -2.0*g.h }
+    let offset = if area > 0.0 { 2.0*r.spacing } else { -2.0*r.spacing }
     for i in 0..n {
         let a = if i == 0 { i } else { i-1 }
         let b = if i+1 == n { i } else { i+1 }
@@ -164,13 +174,13 @@ priv fn PressureScale.pa(p: PressureScale, sample: RowPressure, z: f64) -> f64 {
     p.scale*(sample.total-p.zero)+p.slope*(z-p.origin)
 }
 
-priv fn row_station(s: CascadeStudy, g: RowGrid, r: RowSamples, pressure: [RowPressure],
+priv fn row_station(s: CascadeStudy, r: RowSamples, pressure: [RowPressure],
                     p: PressureScale, z: f64, start: u64) -> CascadeStation fails { Error } {
     let profile: Vec<CascadeVelocity> = []
     let scale = s.fluid.density_kg_m3/r.elapsed
     let pitch: f64 = 0.0
     let axial: f64 = 0.0
-    for j in start..start+g.n {
+    for j in start..start+r.count {
         let a = r.velocity[j]
         let v = a.v/r.elapsed
         let w = a.w/r.elapsed
@@ -178,8 +188,8 @@ priv fn row_station(s: CascadeStudy, g: RowGrid, r: RowSamples, pressure: [RowPr
         let dw = a.dw*scale
         let pa = p.pa(pressure[j],z)
         if !(v+w+dv+dw+pa).is_finite() { fail .Unstable }
-        pitch += dv*g.h
-        axial += dw*g.h
+        pitch += dv*r.spacing
+        axial += dw*r.spacing
         profile.push(CascadeVelocity {
             x_mm: 1000.0*a.x, pitch_m_s: v, axial_m_s: w, pitch_deficit_pa: dv
             axial_deficit_pa: dw, pressure_pa: pa
@@ -197,26 +207,26 @@ fn cascade_field(s: CascadeStudy, g: RowGrid, move r: RowSamples, pressure: [Row
     let dynamic = 0.5*rho*(v*v+w*w)
     if !(r.elapsed > 0.0 && dynamic > 0.0 && dynamic.is_finite()) { fail .Unstable }
     let zero: f64 = 0.0
-    for i in 0..g.n { zero += pressure[i].total }
+    for i in 0..r.count { zero += pressure[i].total }
     // phi = dt*p/(rho*h). The uniform axial impulse is outside the periodic
     // Poisson solve. Drive work divided by bulk speed gives its impulse sum.
     let p = PressureScale {
-        scale: rho*g.h/r.elapsed, zero: zero/g.n.to_f64()
+        scale: rho*g.h/r.elapsed, zero: zero/r.count.to_f64()
         slope: -rho*drive/(w*g.size.to_f64()*r.elapsed), origin: r.upstream
     }
     for i in 0..r.skin.len() {
-        let pa = p.pa(pressure[2*g.n+i],r.skin[i].probe_z_mm*0.001)
+        let pa = p.pa(pressure[2*r.count+i],r.skin[i].probe_z_mm*0.001)
         let cp = pa/dynamic
         if !(pa+cp).is_finite() { fail .Unstable }
         r.skin[i].pressure_pa = pa
         r.skin[i].cp = cp
     }
-    let upstream = row_station(s,g,r,pressure,p,r.upstream,0)?
-    let wake = row_station(s,g,r,pressure,p,r.wake,g.n)?
+    let upstream = row_station(s,r,pressure,p,r.upstream,0)?
+    let wake = row_station(s,r,pressure,p,r.wake,r.count)?
     CascadeField {
         start_s: r.start, end_s: end, samples: r.steps
         density_kg_m3: rho, inlet_pitch_m_s: v, inlet_axial_m_s: w
-        dynamic_pa: dynamic, gradient_pa_m: p.slope, offset_mm: 2000.0*g.h
+        dynamic_pa: dynamic, gradient_pa_m: p.slope, offset_mm: 2000.0*r.spacing
         pressure: r.skin, upstream, wake
     }
 }

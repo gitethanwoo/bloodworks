@@ -66,6 +66,42 @@ priv fn match_load(a: MatchLoad, b: MatchLoad) -> MatchLoad fails { CommandError
     d
 }
 
+// Separate accumulations over the full window and the two equal halves
+// can round differently. Scale by inlet dynamic force per span as well
+// as the two partial loads, so opposite signs need no relative test at zero.
+priv fn force_average(mean: f64, early: f64, late: f64, reference: f64) -> bool {
+    let scale = reference.max(early.abs()).max(late.abs())
+    scale.is_finite() && (mean-(0.5*early+0.5*late)).abs() <= 1e-11*scale
+}
+
+// Each window has its own mixed-out direction. Only the forces average
+// linearly. Check coefficients against the projection before differencing
+// reports, including when both files contain the same mistake.
+priv fn check_forces(p: MatchParams, r: MatchResult, rho: f64, pitch: f64) fails { CommandError } {
+    let chord = 0.001*r.chord_mm
+    let reference = r.field.dynamic_pa*chord
+    if !force_average(r.mean.pitch_n_m,r.early.pitch_n_m,r.late.pitch_n_m,reference) ||
+       !force_average(r.mean.axial_n_m,r.early.axial_n_m,r.late.axial_n_m,reference) {
+        fail mismatch("mean force over early and late windows")
+    }
+    let w = p.axial
+    for q in [r.mean,r.early,r.late] {
+        let x = q.pitch_n_m
+        let z = q.axial_n_m
+        let change = x/(rho*w*pitch)
+        let u = p.tangential+0.5*change
+        let speed = (u*u+w*w).sqrt()
+        let den = 0.5*rho*speed*speed*speed*chord
+        // Bound roundoff on the unnormalised products. Drag in particular
+        // can be the tiny difference of two large terms.
+        let tol = 64.0*std.f64.EPSILON*(p.tangential+change.abs()+w)*(x.abs()+z.abs())
+        if !(den > 0.0 && (den+tol).is_finite() &&
+             (q.lift*den-(u*z-w*x)).abs() <= tol && (q.drag*den+(u*x+w*z)).abs() <= tol) {
+            fail mismatch("mixed-out lift and drag")
+        }
+    }
+}
+
 priv fn station_difference(a: bw.flow.FittedStation, b: bw.flow.FittedStation,
                            count: u64) -> StationDifference fails { CommandError } {
     if a.profile.len() != count || b.profile.len() != count || !match_number(a.z_mm,b.z_mm) { fail mismatch("station") }
@@ -153,10 +189,13 @@ priv fn check_match(report: MatchReport) -> u64 fails { CommandError } {
     let r = report.result
     let f = r.field
     let n = if p.grid is .Some(grid) {
-        if p.probes.is_some() || p.panels.is_some() || grid > 512 || r.slip.is_some() { fail mismatch("mesh") }
+        let count = p.probes ?? grid
+        let m = if grid%3 == 0 { grid/3 } else { grid }
+        if count > grid || grid < 16 || grid > 512 || (m & (m-1)) != 0 ||
+           p.panels.is_some() || r.slip.is_some() { fail mismatch("mesh") }
         let wall = p.wall ?? ""
         if wall != "sharp" && wall != "contour" && wall != "volume" { fail mismatch("finite blade thickness") }
-        grid
+        count
     } else {
         let h = p.panels ?? 0
         if h < 16 || h > 128 || h%16 != 0 { fail mismatch("mesh") }
@@ -181,6 +220,7 @@ priv fn check_match(report: MatchReport) -> u64 fails { CommandError } {
         fail mismatch("operating point")
     }
     check_geometry(base.section,pitch,r,n)?
+    check_forces(p,r,fluid.density_kg_m3,0.001*pitch)?
     n
 }
 
