@@ -2,7 +2,7 @@
 // and the axis, endpoints and direction of that arc in the file itself.
 namespace bw.io
 
-priv fn TorusAudit.ribbon_use(t: TorusAudit, lines: Vec<str>, id: u64) -> Option<(u64, bool)> {
+fn TorusAudit.ribbon_use(t: TorusAudit, lines: Vec<str>, id: u64) -> Option<(u64, bool)> {
     let use = t.body(lines, id)
     let refs = torus_refs(use)
     let forward = use.ends_with(",.T.);")
@@ -12,9 +12,13 @@ priv fn TorusAudit.ribbon_use(t: TorusAudit, lines: Vec<str>, id: u64) -> Option
     .Some((refs[0], forward))
 }
 
-// Index only single-edge openings of planes and cones by edge and sense.
-priv fn TorusAudit.openings(t: TorusAudit, lines: Vec<str>) -> Map<(u64, bool), bool> {
-    let openings: Map<(u64, bool), bool> = Map.new()
+@derive(Copy)
+enum RibbonHost { Plane, Cone, Joined }
+
+// Index the single-edge openings first. A cone cut at the same vertices
+// as two toroidal fillets must prove both uses before it can join them.
+priv fn TorusAudit.openings(t: TorusAudit, lines: Vec<str>) -> Map<(u64, bool), RibbonHost> {
+    let openings: Map<(u64, bool), RibbonHost> = Map.new()
     for face in t.walls {
         let ids = torus_refs(t.body(lines, face))
         if ids.len() < 2 || t.degree.lookup(face) != .Some(1) { continue }
@@ -22,34 +26,35 @@ priv fn TorusAudit.openings(t: TorusAudit, lines: Vec<str>) -> Map<(u64, bool), 
         let plane = other.starts_with("PLANE('',#")
         if !plane && !cross_cone(other) { continue }
         for i in 0..ids.len() - 1 {
-            let bound = t.body(lines, ids[i])
-            let loop_ = torus_refs(bound)
-            if loop_.len() != 1 || bound != "FACE_BOUND('',#${loop_[0]},.T.);" { continue }
-            let ring = t.body(lines, loop_[0])
-            let uses = torus_refs(ring)
-            if uses.len() != 1 || ring != "EDGE_LOOP('',(#${uses[0]}));" { continue }
-            if t.degree.lookup(ids[i]) != .Some(1) || t.degree.lookup(loop_[0]) != .Some(1) { continue }
-            if t.ribbon_use(lines, uses[0]) is .Some(key) { openings.insert(key, plane) }
+            let uses = t.ribbon_loop(lines, ids[i])
+            if uses.len() == 1 && t.ribbon_use(lines, uses[0]) is .Some(key) {
+                openings.insert(key, if plane { .Plane } else { .Cone })
+            }
         }
     }
     openings
 }
 
-priv struct RibbonRim { point: bw.solid.V3, positive: bool, spline: bool }
+struct RibbonRim { point: bw.solid.V3, positive: bool, spline: bool, joined: bool = false }
 
-priv fn TorusAudit.ribbon_rim(t: TorusAudit, lines: Vec<str>, frame: TorusFrame, use: u64, vertex: u64, openings: Map<(u64, bool), bool>) -> Option<RibbonRim> {
+priv fn TorusAudit.ribbon_rim(t: TorusAudit, lines: Vec<str>, frame: TorusFrame, use: u64, vertex: u64, openings: Map<(u64, bool), RibbonHost>) -> Option<RibbonRim> {
     let .Some((edge, forward)) = t.ribbon_use(lines, use) else { return .None }
-    let .Some(plane) = openings.lookup((edge, !forward)) else { return .None }
+    let .Some(host) = openings.lookup((edge, !forward)) else { return .None }
+    t.rim_curve(lines, frame, edge, forward, vertex, host)
+}
+
+fn TorusAudit.rim_curve(t: TorusAudit, lines: Vec<str>, frame: TorusFrame, edge: u64, forward: bool, vertex: u64, host: RibbonHost) -> Option<RibbonRim> {
+    let degree = if host is .Joined { 4u64 } else { 3u64 }
     let e = t.body(lines, edge)
     let ids = torus_refs(e)
     if ids.len() != 3 || e != "EDGE_CURVE('',#$vertex,#$vertex,#${ids[2]},.T.);" { return .None }
     let start = t.body(lines, vertex)
     let v = torus_refs(start)
-    if v.len() != 1 || start != "VERTEX_POINT('',#${v[0]});" || t.degree.lookup(vertex) != .Some(3) { return .None }
+    if v.len() != 1 || start != "VERTEX_POINT('',#${v[0]});" || t.degree.lookup(vertex) != .Some(degree) { return .None }
     let .Some(point) = t.xyz(lines, v[0], "CARTESIAN_POINT") else { return .None }
     let c = t.body(lines, ids[2])
     let p = torus_refs(c)
-    if plane && p.len() == 1 {
+    if host is .Plane && p.len() == 1 {
         let .Some(r) = torus_numbers(c, "CIRCLE('',#${p[0]},", ");", 1) else { return .None }
         let .Some(a) = t.frame(lines, p[0]) else { return .None }
         if !(r[0] > TORUS_FIT && a.origin.sub(frame.origin).cross(frame.z).length() < TORUS_FIT &&
@@ -72,10 +77,10 @@ priv fn TorusAudit.ribbon_rim(t: TorusAudit, lines: Vec<str>, frame: TorusFrame,
     let tangent = handle.sub(point)
     let sign = point.sub(frame.origin).cross(tangent).dot(frame.z)
     if !(sign.abs() > TORUS_FIT * tangent.length()) { return .None }
-    .Some(RibbonRim { point, positive: forward == (sign > 0.0), spline: true })
+    .Some(RibbonRim { point, positive: forward == (sign > 0.0), spline: true, joined: host is .Joined })
 }
 
-priv fn TorusAudit.ribbon(t: TorusAudit, lines: Vec<str>, face: u64, openings: Map<(u64, bool), bool>) -> Option<u64> {
+priv fn TorusAudit.ribbon(t: TorusAudit, lines: Vec<str>, face: u64, openings: Map<(u64, bool), RibbonHost>) -> Option<(u64, u64)> {
     let .Some((surface, outward, uses)) = t.ring(lines, face) else { return .None }
     let .Some((seam, forward)) = t.ribbon_use(lines, uses[1]) else { return .None }
     if !forward || !t.ribbons.contains(seam) || t.ribbon_use(lines, uses[3]) != .Some((seam, false)) { return .None }
@@ -102,15 +107,21 @@ priv fn TorusAudit.ribbon(t: TorusAudit, lines: Vec<str>, face: u64, openings: M
     if !(g.z.sub(normal).length() * m[0] < TORUS_FIT && u.sub(g.x.scale(m[0])).length() < TORUS_FIT &&
         (v.length() - m[0]).abs() < TORUS_FIT && v.dot(g.z).abs() < TORUS_FIT &&
         u.cross(v).dot(normal) > bw.step.FIT * m[0]) { return .None }
-    .Some(seam)
+    let joins = (if p.joined { 1u64 } else { 0u64 }) + (if q.joined { 1u64 } else { 0u64 })
+    .Some((seam, joins))
 }
 
 fn TorusAudit.valid_ribbons(t: TorusAudit, lines: Vec<str>) -> bool {
-    if t.ribbons.is_empty() { return true }
+    if t.ribbons.is_empty() { return t.cones.is_empty() }
     let openings = t.openings(lines)
+    if !t.cone_rims(lines, mut openings) { return false }
     let seen: Set<u64> = Set.new()
+    let count = 0u64
     for face in t.walls {
-        if t.ribbon(lines, face, openings) is .Some(seam) && !seen.insert(seam) { return false }
+        if t.ribbon(lines, face, openings) is .Some((seam, joins)) {
+            if !seen.insert(seam) { return false }
+            count += joins
+        }
     }
-    seen.len() == t.ribbons.len()
+    seen.len() == t.ribbons.len() && count == 2 * t.cones.len()
 }

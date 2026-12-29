@@ -59,3 +59,25 @@ and zero faulty faces. The largest absolute volume change was under
 height gives 29432.4578503 mm³ for the undrilled solid. Its three
 imports measured 29432.44874 to 29432.45738 mm³. The 179 contact
 exports and manifest were byte-identical.
+
+## A cone between two fitted fillets
+
+A cone can use a straight generator between two certified ribbon starts
+when both rims turn once about the cone axis in opposite senses. The
+writer checks that their height ranges are disjoint and both starts
+follow the same ray on the positive side of the tip. No point moves.
+
+Any side opening must already have an independently verified cylindrical
+bore ending on the cone. Its entire control hull must be between the rims
+and strictly behind the tangent plane containing the proposed generator.
+A hole across the cut leaves the previous separate bounds in place.
+
+The audit checks the directed line against the cone radius and angle.
+It allows a fourth incident edge at either start only when both adjacent
+toroidal cuts are accounted for and each window belongs to a bore mouth.
+Run `blood test --release -k "cone ribbon"` for clear and obstructed
+openings, altered records and reversed edge uses.
+
+Against `d6ec832`, the outer cut removed the drum outside warning in
+Open CASCADE 7.9.3.1. Counts and measured volume were unchanged at
+95936.87294168853 mm³. The inside wall still required a separate cut.
