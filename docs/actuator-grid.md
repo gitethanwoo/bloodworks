@@ -1,13 +1,13 @@
 # Compare the actuator search on 16 and 24 designs
 
-**The heuristic selected the lightest direct build in each grid.** Allowing narrower output planets saved 18.04 g in modeled mass. Both searches used revision `1571040`, the printed housing, NEMA 17 motor, 64× reduction, 15 N·m torque and 200 N radial load. Each grid varies two widths in 0.5 mm steps within one [search root](actuator-search.md), beyond the eight-design cutoff for keeping every alternative.
+**The heuristic selected the lightest direct build in each grid.** Allowing narrower output planets saved 18.04 g in modeled mass. Both searches used revision `24b74ea` with [loaded pin spans](actuator-equilibrium.md), the printed housing, NEMA 17 motor, 64× reduction, 15 N·m torque and 200 N radial load. Each grid varies two widths in 0.5 mm steps within one [search root](actuator-search.md), beyond the eight-design cutoff for keeping every alternative.
 
 | Search | Motor-side / output width | Model mass | Housing ratio | Carrier ratio | Findings | Wall time |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16-design control | 6 / 12 mm | 1,847.77 g | 0.990 | 1.018 | 518 passed | 235 s |
-| 24 designs | 6 / 11 mm | 1,829.73 g | 0.991 | 1.006 | 518 passed | 232 s |
+| 16-design control | 6 / 12 mm | 1,847.77 g | 0.990 | 1.018 | 518 passed | 250 s |
+| 24 designs | 6 / 11 mm | 1,829.73 g | 0.991 | 1.006 | 518 passed | 254 s |
 
-The ratios compare fine and coarse peak stress under [pressure loads](../app/actuator/strength.blood). The allowed range is 0.850–1.150. **Sharp-edge stress remains unresolved.** At 6 / 11 mm the front housing check uses 6.31 MPa across layers, a safety factor of 4.12. Including nodes near the held threads and pin grooves gives a fine-mesh peak of 11.1 MPa. Its safety factor is 2.34, below the 2.50 target. Those peaks depend on the mesh. The design checks those regions by formula. Validate the local stresses before fabrication.
+The ratios compare fine and coarse peak stress under [pressure loads](../app/actuator/strength.blood). The allowed range is 0.850–1.150. **Sharp-edge stress remains unresolved.** At 6 / 11 mm the front housing check uses 6.36 MPa across layers, a safety factor of 4.09. Including nodes near the held threads and pin grooves gives a fine-mesh peak of 12.33 MPa. Its safety factor is 2.11, below the 2.50 target. The 6 / 12 mm control also misses that target at 12.68 MPa and a factor of 2.05. Those peaks depend on the mesh. The design checks those regions by formula. Validate the local stresses before fabrication.
 
 ## 16-design control
 
@@ -37,9 +37,9 @@ The smallest gap in mass order was 1.04 g in the control and 1.03 g in the large
 
 ## What the heuristic checked
 
-Each search evaluated three points by formula and sent one through quick and full checks. Its separate local comparison covered nine points by formula only. The direct builds took 134 seconds for the control plus 65 seconds for the eight additions. Runs used two threads, one job at a time, with peak resident memory of 6.23 GiB.
+Each search evaluated three points by formula and sent one through quick and full checks. Its separate local comparison covered nine points by formula only. The direct quick builds on one thread took 236 seconds for the control plus 117 seconds for the eight additions. The two-thread release searches ran sequentially with peak resident memory of 6.17 GiB. Other studies shared the machine.
 
-Each winner's parameters, parts list, assembly STEP and individual STEP, STL and 3MF files matched its direct build byte for byte. Fresh quick builds at `0d9c923` reproduced both sets of exports. Each winner was lighter than every alternative in its grid, so only two full checks were needed. The remaining 22 designs have only quick results. This comparison tests candidate selection using the same geometry, mass assumptions and engineering checks. Other grids can still yield a miss.
+Each winner's parameters, parts list, assembly STEP and individual STEP, STL and 3MF files matched its direct build byte for byte. The change from the full bore to the loaded part of the bore preserved both sets of exports and the mass ranking. Each winner was lighter than every alternative in its grid, so only two full checks were needed. The remaining 22 designs have only quick results. This comparison tests candidate selection using the same geometry, mass assumptions and engineering checks. Other grids can still yield a miss.
 
 ## Reproduce the comparison
 

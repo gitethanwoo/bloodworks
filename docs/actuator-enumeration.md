@@ -4,12 +4,12 @@
 
 ## Direct builds and search result
 
-Tests at `1571040` use the [corrected reaction moments](actuator-equilibrium.md). At each width choose the parameters directly, independent of the search. The builds share the same geometry and analysis code. The front housing ratio compares the peak stress across printed layers on fine and coarse meshes. The acceptance interval is 0.850–1.150.
+Tests at `24b74ea` include the [corrected reaction moments and loaded pin spans](actuator-equilibrium.md). The earlier `1571040` analysis distributed pin pressure over the whole bore. Both select the same geometry. At each width choose the parameters directly, independent of the search. The builds share the same geometry and analysis code. The front housing ratio compares the peak stress across printed layers on fine and coarse meshes. The acceptance interval is 0.850–1.150.
 
 | Width | Direct parts list sum | Search mass | Output pins | Direct checks passed | Housing ratio |
 | --- | ---: | ---: | ---: | --- | ---: |
-| 11 mm | 1,870.57 g | 1,870.57 g | 20 mm | 518 full | 0.992 |
-| 11.5 mm | 1,879.59 g | 1,879.59 g | 20 mm | 518 full | 0.990 |
+| 11 mm | 1,870.57 g | 1,870.57 g | 20 mm | 518 full | 0.989 |
+| 11.5 mm | 1,879.59 g | 1,879.59 g | 20 mm | 518 full | 0.989 |
 | 12 mm | 1,888.61 g | 1,888.61 g | 20 mm | 518 full | 0.991 |
 | 12.5 mm | 1,897.61 g | 1,897.63 g | 20 mm | 465 quick | Unmeasured |
 | 13 mm | 1,939.56 g | 1,939.57 g | 24 mm | 465 quick | Unmeasured |
@@ -20,8 +20,8 @@ The three-width and five-width searches each checked every point by formula and 
 
 | Search | Quick builds | Full checks | Wall time | Peak resident memory |
 | --- | ---: | ---: | ---: | ---: |
-| 11–12 mm | 3 | 1 | 252.67 s | 6.42 GiB |
-| 11–13 mm | 5 | 1 | 260.10 s | 6.34 GiB |
+| 11–12 mm | 3 | 1 | 253.59 s | 6.32 GiB |
+| 11–13 mm | 5 | 1 | 261.48 s | 6.46 GiB |
 
 These two-thread release runs include output time and exclude compilation. Other studies shared the host. The figures are indicative.
 

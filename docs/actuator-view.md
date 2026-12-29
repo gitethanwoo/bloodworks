@@ -30,7 +30,7 @@ blood run actuator.main --release -- target/actuator-search --goal \
 blood run view.main --release -- actuator.best.show
 ```
 
-The 24-choice search selected **6 / 11 mm at 1,829.73 g**. It built and fully checked one candidate. A separate run with `first_width=8` and `second_width=11..12` selected **8 / 11 mm at 1,870.57 g**. Both saved reports passed all 518 findings after the [reaction correction](actuator-equilibrium.md). The front housing stress ratios between the finer and coarser meshes were 0.991 and 0.992 respectively, inside the 0.850–1.150 limits. These results apply to the saved parameters.
+The 24-choice search selected **6 / 11 mm at 1,829.73 g**. It built and fully checked one candidate. A separate run with `first_width=8` and `second_width=11..12` selected **8 / 11 mm at 1,870.57 g**. Both saved reports passed all 518 findings with [corrected reactions and loaded pin spans](actuator-equilibrium.md). The front housing stress ratios between the finer and coarser meshes were 0.991 and 0.989 respectively, inside the 0.850–1.150 limits. These results apply to the saved parameters. The rechecked 8 / 12, 8 / 11 and 6 / 11 mm previews retained identical model bytes. All three [unfiltered housing peaks](actuator-peaks.md) require engineering review.
 
 The design names have separate viewer state and library placements. `actuator.show` starts from the source defaults. `actuator.best.show` loads the first design in the saved search and requires it to have passed all checks. The viewer compares the parameters, tooth counts and reduction and reruns the formula checks. A failed search, incomplete report or inconsistent result stops the build. Restart the viewer after replacing the pair of files.
 

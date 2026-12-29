@@ -10,17 +10,19 @@ goal='ratio=64..64, module=0.8, ring_teeth=84, output_bearing=6808, housing_scre
 BLOOD_THREADS=2 ./target/actuator ./output/actuator-width --goal "$goal"
 ```
 
-The current two-thread run selected **11 mm at 1,870.57 g**. All three widths passed the quick checks. Only the lightest needed the full analysis. The table includes separate full runs for the two heavier widths to check the ranking. Each passed all 518 internal findings. The front housing check compares peak stress across the printed layers on the finer and coarser meshes. It accepts a ratio from 0.850 through 1.150.
+The two-thread run at `24b74ea` with pressure over the loaded pin spans selected **11 mm at 1,870.57 g**. All three widths passed the quick checks. Only the lightest needed the full analysis. The table includes separate full runs for the two heavier widths to check the ranking. Each passed all 518 internal findings. The front housing check compares peak stress across the printed layers on the finer and coarser meshes. It accepts a ratio from 0.850 through 1.150.
 
-| Output stage width | Built mass | Housing fine / coarse | Output fine / coarse | Housing factor with excluded edges restored |
-| --- | ---: | ---: | ---: | ---: |
-| 11 mm | 1,870.57 g | 0.992 | 1.012 | 2.44 |
-| 11.5 mm | 1,879.59 g | 0.990 | 1.039 | 2.23 |
-| 12 mm | 1,888.61 g | 0.991 | 0.974 | 2.64 |
+| Output stage width | Built mass | Housing fine / coarse | Output fine / coarse | Housing peak with edges restored | Factor at peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 11 mm | 1,870.57 g | 0.989 | 1.012 | 13.70 MPa | 1.90 |
+| 11.5 mm | 1,879.59 g | 0.989 | 1.039 | 12.19 MPa | 2.13 |
+| 12 mm | 1,888.61 g | 0.991 | 0.974 | 12.66 MPa | 2.05 |
 
-**Hold for engineering review.** The checks use a stress screen away from idealized sharp edges. The last column uses the full reported peak, which falls short of the 2.5 design target for two widths. Determine how the stress changes with distance from the edge and with the actual fillet before relying on either design. The [motor](motor-trial.md), [bearing support](seat-lateral.md) and [fits](actuator-fit.md) also require verification.
+**Hold for engineering review.** The checks use a stress screen away from idealized sharp edges. All three safety factors calculated from the full peak fall short of the 2.50 target. Determine how the stress changes with distance from the edge and with the actual fillet before relying on any of these designs. The [motor](motor-trial.md), [bearing support](seat-lateral.md) and [fits](actuator-fit.md) also require verification.
 
 The formula predicted 1,871.28 g for the lightest candidate. The built model saves 18.04 g over the 12 mm design. [Five independent builds](actuator-enumeration.md) reproduce the selection across two batches. The previous load model rejected 11 mm at 1.157 and selected 11.5 mm at 1.139. The [support correction](actuator-equilibrium.md) changed the forces and restored moment balance. The geometry, mesh limits and safety target stayed fixed.
+
+The [bearing and housing screw search](actuator-roots.md) spans different design families. Its masses and safety factors belong to a separate comparison.
 
 ## Which candidates reach a full check?
 

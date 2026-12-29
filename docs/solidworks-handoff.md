@@ -46,6 +46,8 @@ The [STEP writer](../pkg/step/write.blood#L30-L47) places geometry in world coor
 
 Run [Interference Detection][interference] over all distinct leaf pairs, including hidden components, fasteners and ignored results. Expand subassemblies. Record positive shared volumes in `interference.pairs`, one `{first, second, volume_mm3}` per unordered occurrence pair. Exclude contact alone. Set `interference.complete` to `false` for skipped pairs, [possible interferences][pair] left unresolved or unknown volumes. Keep confirmed overlaps even when coverage is partial. Every confirmed overlap fails replay.
 
+If the operator exported SI observations, [convert the raw records offline](solidworks-observations.md) before replay. Keep the original data with the import log.
+
 ## Replay the returns
 
 Put each returned record beside the original export, replacing `.step` with `.solidworks.json`. For example, `drawn/step/wall-sconce.solidworks.json` belongs to the as-drawn assembly. Keep the two trees separate.

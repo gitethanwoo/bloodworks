@@ -67,4 +67,6 @@ blood run sconce.show.main --release -- target/sconce-pages --pages --set plate_
 blood run enclosure.show.main --release -- target/enclosure.step --step --set height=35 --set wall=2.5
 ```
 
+Use [the saved preview as input](preview-checks.md) to check an edited enclosure, fan or sconce. This copies the declared dimensions into the engineering run and verifies their ranges.
+
 For the sconce, [replay the same edits](sconce-verification.md) with `sconce.main` and check `parameters.json`. The 26-part verification model includes the flex and two wall-box screws omitted from the 23-part viewer. The fan's `fan.main --live` program has its own saved sizes and engineering checks.
