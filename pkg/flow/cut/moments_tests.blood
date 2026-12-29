@@ -1,0 +1,202 @@
+/// Transfer physical cell impulses to a staggered cut grid without changing
+/// their work. Link masses are h times the actual opening, at unit density.
+namespace bw.flow
+
+@derive(Copy)
+priv struct Lever {
+    // Vector from the centroid of each incident piece to the midpoint of
+    // this opening. Choose its local periodic representative on each side.
+    a: bw.math.Vec2
+    b: bw.math.Vec2
+}
+
+priv fn square_middle(g: OpenGrid, k: u64) -> bw.math.Vec2 {
+    let c = g.pieces[k].cell
+    g.origin.add(bw.math.Vec2.new((c%g.n).to_f64()+0.5,(c/g.n).to_f64()+0.5).scale(g.h))
+}
+
+priv fn link_lever(g: OpenGrid, e: OpenLink) -> Lever {
+    let b = e.centre
+    let c = g.pieces[e.a].cell
+    if e.axial {
+        if c/g.n+1 == 2*g.n { b.y -= 2.0*g.h*g.n.to_f64() }
+    } else if c%g.n+1 == g.n { b.x -= g.h*g.n.to_f64() }
+    Lever { a: e.centre.sub(g.pieces[e.a].centroid), b: b.sub(g.pieces[e.b].centroid) }
+}
+
+// Geometric connectivity and closure come from the clipping pass.
+// A link carries its face mean. Use midpoint quadrature only in the
+// transverse term of the open-face first moment. The wall admits no flux.
+priv fn piece_mean(g: OpenGrid, speed: [f64]) -> Vec<bw.math.Vec2> fails { Error } {
+    if speed.len() != g.links.len() { fail .InvalidGrid }
+    let u = Vec.filled(g.pieces.len(),bw.math.Vec2.zero())
+    for k in 0..g.links.len() {
+        let e = g.links[k]
+        let f = speed[k]*e.length
+        let r = link_lever(g,e)
+        u[e.a] = u[e.a].add(r.a.scale(f))
+        u[e.b] = u[e.b].sub(r.b.scale(f))
+    }
+    for i in 0..u.len() {
+        let area = g.pieces[i].area
+        if !(area > 0.0 && area.is_finite()) { fail .InvalidMask }
+        u[i] = u[i].scale(1.0/area)
+        if !u[i].norm_sq().is_finite() { fail .Unstable }
+    }
+    u
+}
+
+// The mass adjoint of piece_mean. Supply a cell impulse per unit mass.
+// A common impulse reduces to its normal component plus a discrete
+// gradient, so pressure projection removes all differences on cut cells.
+priv fn piece_kick(g: OpenGrid, impulse: [bw.math.Vec2]) -> Vec<f64> fails { Error } {
+    if impulse.len() != g.pieces.len() { fail .InvalidGrid }
+    let du: Vec<f64> = []
+    for e in g.links {
+        let r = link_lever(g,e)
+        let d = (r.a.dot(impulse[e.a])-r.b.dot(impulse[e.b]))/g.h
+        if !d.is_finite() { fail .Unstable }
+        du.push(d)
+    }
+    du
+}
+
+// Compute the change in total momentum and the pressure impulse ON the wall
+// independently. The wall term includes each local linear extension of the
+// body impulse from the fluid centroid and of the bulk drive from the square
+// midpoint. Ignoring either extension counts a layer of solid as fluid.
+@derive(Copy)
+priv struct CutImpulse {
+    body: bw.math.Vec2 = bw.math.Vec2.zero()
+    wall: bw.math.Vec2 = bw.math.Vec2.zero()
+    link_change: bw.math.Vec2 = bw.math.Vec2.zero()
+    fluid_change: bw.math.Vec2 = bw.math.Vec2.zero()
+    flux_defect: bw.math.Vec2 = bw.math.Vec2.zero()
+}
+
+priv fn cut_impulse(g: OpenGrid, before: [f64], after: [f64], impulse: [bw.math.Vec2],
+                    pressure: [f64], drive: f64) -> CutImpulse fails { Error } {
+    if pressure.len() != g.pieces.len() || impulse.len() != g.pieces.len() { fail .InvalidGrid }
+    let u = piece_mean(g,before)?
+    let v = piece_mean(g,after)?
+    let b = CutImpulse {}
+    let axial = bw.math.Vec2.new(0.0,drive)
+    let residual = Vec.filled(g.pieces.len(),0.0f64)
+    for k in 0..g.links.len() {
+        let e = g.links[k]
+        let q = (after[k]-before[k])*e.length
+        residual[e.a] += q
+        residual[e.b] -= q
+        if e.axial { b.link_change.y += q*g.h } else { b.link_change.x += q*g.h }
+    }
+    for i in 0..g.pieces.len() {
+        let p = g.pieces[i]
+        b.body = b.body.add(impulse[i].add(axial).scale(p.area))
+        b.fluid_change = b.fluid_change.add(v[i].sub(u[i]).scale(p.area))
+        b.flux_defect = b.flux_defect.add(p.centroid.sub(square_middle(g,i)).scale(residual[i]))
+    }
+    for side in g.wall {
+        let i = side.piece
+        let mid = side.start.add(side.end).scale(0.5)
+        let d = side.end.sub(side.start)
+        let p = pressure[i]+mid.sub(g.pieces[i].centroid).dot(impulse[i])+mid.sub(square_middle(g,i)).dot(axial)
+        b.wall = b.wall.add(bw.math.Vec2.new(d.y,-d.x).scale(p))
+    }
+    if !(b.body.norm_sq()+b.wall.norm_sq()+b.link_change.norm_sq()+b.fluid_change.norm_sq()+b.flux_defect.norm_sq()).is_finite() { fail .Unstable }
+    b
+}
+priv fn moment_balance(g: OpenGrid) fails { Error } {
+    let push: Vec<bw.math.Vec2> = []
+    let pressure: Vec<f64> = []
+    let drive = 0.383f64
+    for i in 0..g.pieces.len() {
+        let a = i.to_f64()
+        push.push(bw.math.Vec2.new((0.19*a+0.7).cos(),(0.59*a-0.5).sin()))
+        pressure.push(g.h*(0.71*a).cos())
+    }
+    let du = piece_kick(g,push)?
+    let work1: f64 = 0.0
+    let speed: Vec<f64> = []
+    let next: Vec<f64> = []
+    for i in 0..g.links.len() {
+        let e = g.links[i]
+        let u = 0.5+(0.15*i.to_f64()).cos()
+        work1 += u*du[i]*g.h*e.length
+        speed.push(u)
+        next.push(u+du[i]+(pressure[e.a]-pressure[e.b])/g.h+(if e.axial { drive } else { 0.0 }))
+    }
+    let mean = piece_mean(g,speed)?
+    let work2: f64 = 0.0
+    for i in 0..g.pieces.len() { work2 += push[i].dot(mean[i])*g.pieces[i].area }
+    let scale = g.n.to_f64()*g.h
+    let tolerance = 5e-13*scale*scale
+    assert (work1-work2).abs() < tolerance
+    let b = cut_impulse(g,speed,next,push,pressure,drive)?
+    assert b.body.sub(b.wall).sub(b.link_change).norm() < tolerance
+    assert b.fluid_change.add(b.flux_defect).sub(b.link_change).norm() < tolerance
+}
+
+test "cut moments retain both seam components and reject inconsistent fields" {
+    let g = open_domain(16,0.1)
+    let v = bw.math.Vec2.new(-2.8,1.6)
+    let face = piece_kick(g,Vec.filled(g.pieces.len(),v))?
+    for i in 0..face.len() {
+        assert (face[i]-(if g.links[i].axial { v.y } else { v.x })).abs() < 1e-13
+    }
+    let mean = piece_mean(g,face)?
+    for x in mean { assert x.sub(v).norm() < 1e-13 }
+    moment_balance(g)?
+    assert (try piece_kick(g,[])) is .Err(.InvalidGrid)
+    assert (try piece_mean(g,[])) is .Err(.InvalidGrid)
+    g.pieces[1].area = 0.0
+    assert (try piece_mean(g,face)) is .Err(.InvalidMask)
+}
+
+// A skew quadrilateral straddles the periodic seam. Each side of the
+// sole opening belongs to a triangular fragment. The two wall normals
+// on each fragment add to a vector opposing its opening normal.
+priv fn moment_box(s: f64, transpose: bool) -> OpenGrid {
+    let n = 4u64
+    let g = OpenGrid { n, h: 1.0, origin: bw.math.Vec2.zero(), pieces: [], links: [], wall: [] }
+    for i in 0..2u64 {
+        let x = if i == 0 { if transpose { 8.0f64 } else { 4.0 } } else { 0.0 }
+        let a = bw.math.Vec2.new(x,0.25)
+        let b = bw.math.Vec2.new(x,0.75)
+        let c = if i == 0 { bw.math.Vec2.new(x-s,0.25) } else { bw.math.Vec2.new(x+0.5,0.75) }
+        let cell = if i == 1 { 0u64 } else if transpose { 28 } else { 3 }
+        if transpose {
+            a = bw.math.Vec2.new(a.y,a.x)
+            b = bw.math.Vec2.new(b.y,b.x)
+            c = bw.math.Vec2.new(c.y,c.x)
+        }
+        let centroid = a.add(b).add(c).scale(1.0/3.0)
+        g.pieces.push(OpenPiece { cell, centroid, area: if i == 0 { s*0.25 } else { 0.125 } })
+        if i == 0 { g.links.push(OpenLink { a: 0, b: 1, axial: transpose, length: 0.5, centre: a.add(b).scale(0.5) }) }
+        let keep = (i == 0) != transpose
+        g.wall.push(ClosedSide { piece: i, start: if keep { b } else { a }, end: c })
+        g.wall.push(ClosedSide { piece: i, start: c, end: if keep { a } else { b } })
+    }
+    g
+}
+
+test "cut moments recover the complete wall reaction on a skew periodic cavity" {
+    for s in [0.75f64,1.0/1048576.0] {
+        for ax in [false,true] {
+            let g = moment_box(s,ax)
+            moment_balance(g)?
+            let a = bw.math.Vec2.new(2.1,-0.875)
+            let force = Vec.filled(2,a)
+            let du = piece_kick(g,force)?
+            let drive = 1.375f64
+            // The only solenoidal solution is zero, so the wall receives
+            // the entire impulse even as the left lobe vanishes.
+            let dp = du[0]+(if ax { drive } else { 0.0 })
+            let r = cut_impulse(g,[0.0],[0.0],force,[2.0,2.0+dp],drive)?
+            let exact = a.add(bw.math.Vec2.new(0.0,drive)).scale(0.25*s+0.125)
+            assert r.body.sub(exact).norm() < 1e-14
+            assert r.wall.sub(exact).norm() < 1e-14
+            let naive = if ax { bw.math.Vec2.new(0.0,0.5*dp) } else { bw.math.Vec2.new(0.5*dp,0.0) }
+            assert naive.sub(exact).norm() > 0.055
+        }
+    }
+}
