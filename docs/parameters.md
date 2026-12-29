@@ -7,6 +7,14 @@ Start the viewer at the repository root with `blood run view.main --release -- s
 | `sconce.show` | `plate_width`, `plate_grown`, `glass_wall`, `glass_lip`, `lamp_radius`, `lamp_length` |
 | `fan.show` | `blades`, `tip_radius`, `blade_turn`, `lid` |
 
+## Resize the sconce or just its wall plate
+
+**Whole sconce scale** uses the reference plate width in the original drawing. Changing `plate_width` from 123 to 125 mm scales the visible outlines, including the arm and shade, and moves the lamp axis farther from the wall. Bought parts and many hidden features keep their own sizes.
+
+**Wall plate only** uses `plate_grown` to change the square plate's width and height together. The thickness, mounting holes and every other part stay in place. **Finished side length** shows the resulting side in mm.
+
+To request a particular side length, divide the target in mm by the current `plate_width`. With the default 123 mm reference, a 172.2 mm side needs `172.2 / 123 = 1.4`. Set `plate_grown` to `1.4` in the unit `times`. The starting factor of 1.3 gives 159.9 mm. Each step of 0.01 changes the side by 1.23 mm at this scale. If the target falls between steps, report the adjacent sizes before choosing one.
+
 ## Chat, voice and the browser
 
 A local client uses `GET /parameters` to read `design`, `version` and `sizes`. Wait for a successful build before editing. `GET /state` reports `busy` and `trouble`. The model header carries the same sizes. For example, the fan lid starts with this row.
@@ -48,6 +56,7 @@ The two `.show` programs also accept `--params` for discovery without a model bu
 blood run fan.show.main --release -- --params
 blood run fan.show.main --release -- target/fan.step --step --set lid=3.6 --set blades=6
 blood run sconce.show.main --release -- target/sconce.model --set glass_wall=3.2
+blood run sconce.show.main --release -- target/wider-plate.step --step --set plate_grown=1.4
 blood run sconce.show.main --release -- target/sconce-pages --pages --set plate_width=125
 ```
 
