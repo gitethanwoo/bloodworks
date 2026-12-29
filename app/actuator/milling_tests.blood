@@ -1,0 +1,155 @@
+/// Check the rear shell against the axial stack and the actual milling findings.
+namespace actuator
+
+fn milled_case() -> Params {
+    Params { housing: .Al6061, output_bearing: "6807", housing_screws: 4, first_width: 7.5, second_width: 8.0, mount: 4.0, rear_flange: 3.0 }
+}
+
+fn rear_part(p: Params) -> Actuator needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let (l, b) = (p.layout()?, Bench { all: [] })
+    b.put("rear housing", .Frame, .Milled, l.process.material(), (0.0, 0.0, 0.0), p.rear_housing(l)?)
+    Actuator { params: p.clone(), layout: l, pieces: b.all }
+}
+
+test "actuator milling follows both motors through a pin change and stops at the shaft limit" {
+    provide { std.tasks.PoolTasks } {
+        // Reach + motor + rear shaft + 13.6 mm encoder stack - 2.5 mm ahead of the planets.
+        for (motor, span, last) in [(MotorKind.Nema17, 93.1f64, 15.5f64), (MotorKind.Bldc5010, 64.1, 11.5)] {
+            let basis = Params { motor, ..milled_case() }
+            for i in 0..25 {
+                let width = 4.0 + 0.5 * i.to_f64()
+                let p = Params { first_width: width, ..basis.clone() }
+                if width > last {
+                    let refused: Option<Layout> = try p.layout()
+                    assert refused.is_none()
+                    continue
+                }
+                let l = p.layout()?
+                let depth = span - width - 4.0 - 3.0
+                assert (0.0 - l.mount - l.rear_flange - l.z.rear_end - depth).abs() < 1e-9
+                if width == 7.0 { assert (l.first_pin - 14.0).abs() < 1e-9 }
+                if width == 7.5 { assert (l.first_pin - 16.0).abs() < 1e-9 }
+                if width == 7.0 || width == 7.5 || width == last {
+                    let (lo, hi) = p.rear_housing(l)?.mesh().bounds()
+                    assert (hi.z - lo.z - p.rear_flange - depth).abs() < 1e-8
+                }
+            }
+        }
+    }
+}
+
+test "actuator milling advises only dimensions shortening the real rear rib cut" {
+    provide { std.tasks.PoolTasks } {
+        let p = milled_case()
+        let wide = Params { module: 1.0, first_width: 5.5, mount: 6.0, housing_screws: 8, ..p.clone() }
+        assert !p.layout()?.wide && wide.layout()?.wide
+        for q in [p.clone(), wide, Params { rear_wall: 2.0, housing_screws: 6, ..p.clone() }, Params { first_seat: 9.0, second_width: 11.0, ..p.clone() }] {
+            let failed = rear_pocket(q, 78.6)?
+            assert failed.len() == 1 && failed[0].advice.len() == 3
+            for key in ["first_width", "mount", "rear_flange"] {
+                assert failed[0].advice.any({ a => a.key == key && a.way == "more" && a.to.is_none() })
+            }
+        }
+        for key in ["first_width", "mount", "rear_flange"] {
+            let changed = p.clone()
+            changed.put(key, p.number_of(key) + 0.5)
+            assert rear_pocket(changed, 78.1)?.len() == 1
+            changed.put(key, p.number_of(key) + 0.6)
+            assert rear_pocket(changed, 78.0)?.is_empty()
+        }
+    }
+}
+
+test "actuator milling rejects unrelated features even at the same depth and tool limit" {
+    provide { std.tasks.PoolTasks } {
+        let s = rear_part(milled_case())?
+        let part = s.pieces[0]
+        let report = bw.dfm.check_cnc(part.solid, MILL, s.setups(part.kind))?
+        assert report.findings.len() == 1
+        let f = report.findings[0]
+        assert f.rule == .DeepPocket && (f.value - 78.6).abs() < 1e-8 && (f.limit - 78.0).abs() < 1e-8
+        assert s.rear_rib_cut(part, bw.dfm.Finding { text: "unrelated words", ..f.clone() })
+        assert !s.rear_rib_cut(Piece { kind: "encoder cap", ..part.clone() }, f)
+        assert !s.rear_rib_cut(Piece { origin: .Printed { up: true }, ..part.clone() }, f)
+        for other in [
+            bw.dfm.Finding { part: 1, ..f.clone() }
+            bw.dfm.Finding { rule: .DeepHole, ..f.clone() }
+            bw.dfm.Finding { rule: .NarrowSlot, ..f.clone() }
+            bw.dfm.Finding { value: 0.5 * f.value, ..f.clone() }
+            bw.dfm.Finding { limit: 75.0, ..f.clone() }
+            bw.dfm.Finding { at: f.at.add(bw.solid.V3.Z), ..f.clone() }
+            bw.dfm.Finding { at: on_axis(f.at.z), ..f.clone() }
+            bw.dfm.Finding { faces: ["housing outside side", "ridge side"], ..f.clone() }
+        ] {
+            assert !s.rear_rib_cut(part, other)
+            assert !s.making_levers(part, other).any({ l => l.key == "first_width" })
+        }
+        // A different blind pocket with 6.5 mm corner radii at the very same two heights.
+        let blank = bw.solid.Solid.block(width: 64.0, depth: 48.0, height: 82.0, at: on_axis(-89.0), name: "stock")?
+        let hole = bw.solid.Solid.block(width: 40.0, depth: 24.0, corner: 6.5, height: 80.0, at: on_axis(-85.6), name: "cavity")?
+        let block = Piece { solid: blank.cut(hole)?, ..part.clone() }
+        let actual = bw.dfm.check_cnc(block.solid, MILL, [bw.solid.V3.Z])?
+        assert actual.count(.DeepPocket) == 1
+        for other in actual.findings { if other.rule == .DeepPocket {
+            assert (other.value - f.value).abs() < 1e-8 && (other.limit - f.limit).abs() < 1e-8
+            assert (other.at.z - f.at.z).abs() < 1e-8 && !s.rear_rib_cut(block, other)
+        } }
+    }
+}
+
+test "actuator milling respects fixed limits and can combine two small changes" {
+    provide { std.tasks.PoolTasks } {
+        let text = POCKET_GOAL.replace("first_width=8..9", "first_width=7.5..8")
+        let narrow = read_goal(text, Params {})?.space
+        let both = read_goal(text.replace("mount=4", "mount=4..4.5"), Params {})?.space
+        let found = both.search(KEPT)
+        let d = found.best[0].clone()
+        let seen = [Params { ..candidate.params.clone() } for candidate in found.best]
+        let pool: Vec<Judged> = []
+        let out = Search { goal: text, ratio_between: [64.0, 64.0] }
+        out.retry(both, d, rear_pocket(d.params, 78.6)?, mut seen, mut pool)
+        assert pool.len() == 2 && out.alternatives_queued.is_none()
+        let together: Vec<Judged> = []
+        for first in pool {
+            let failed = rear_pocket(first.params, 78.1)?
+            // With the mount fixed, the width at its upper bound cannot grow again.
+            if first.params.first_width == 8.0 { assert narrow.repairs(first, failed).is_empty() }
+            assert both.repairs(first, failed).len() == 1
+            out.retry(both, first, failed, mut seen, mut together)
+        }
+        assert together.len() == 1 && out.alternatives_queued.is_none()
+        let q = together[0].params
+        assert q.first_width == 8.0 && q.mount == 4.5 && rear_pocket(q, 77.6)?.is_empty()
+    }
+}
+
+test "actuator milling repairs all four roots twice on the sixteen point grid" {
+    provide { std.tasks.PoolTasks } {
+        let text = POCKET_GOAL.replace("first_width=8..9", "first_width=7.5..9")
+        let s = read_goal(text, Params {})?.space
+        let found = s.search(KEPT)
+        assert found.roots == 4 && !found.all_by_formula && found.tried == 8 && found.best.len() == 4
+        let seen = [Params { ..d.params.clone() } for d in found.best]
+        let pool = found.best.clone()
+        let out = Search { goal: text, ratio_between: [64.0, 64.0], by_formula: found.tried }
+        for (width, depth) in [(7.5f64, 78.6f64), (8.0, 78.1)] {
+            assert pool.len() == 4 && out.quick_batch(pool, []) == 4
+            let batch = pool.clone()
+            pool = []
+            for d in batch {
+                assert d.params.first_width == width
+                let failed = rear_pocket(d.params, depth)?
+                assert failed.len() == 1 && s.repairs(d, failed).len() == 1
+                out.retry(s, d, failed, mut seen, mut pool)
+            }
+        }
+        assert out.by_formula == 8 && out.repair_trials == .Some(16) && out.repairs_cut_short.is_none()
+        assert out.alternatives_queued.is_none() && seen.len() == 12 && pool.len() == 4
+        for bearing in ["6807", "6808"] { for screws in [4u64, 6] {
+            let direct = Params { output_bearing: bearing.clone(), housing_screws: screws, first_width: 8.5, ..milled_case() }
+            assert calculated(direct)?.failures() == 0 && rear_pocket(direct, 77.6)?.is_empty()
+            assert pool.any({ d => d.params.same(direct) })
+        } }
+        assert !out.met && out.designs.is_empty() && out.fully_checked == 0
+    }
+}
