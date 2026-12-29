@@ -4,7 +4,7 @@
 
 ## Direct builds and search result
 
-Tests at `24b74ea` include the [corrected reaction moments and loaded pin spans](actuator-equilibrium.md). The earlier `1571040` analysis distributed pin pressure over the whole bore. Both select the same geometry. At each width choose the parameters directly, independent of the search. The builds share the same geometry and analysis code. The front housing ratio compares the peak stress across printed layers on fine and coarse meshes. The acceptance interval is 0.850–1.150.
+Tests at `24b74ea` include the [corrected reaction moments and loaded pin spans](actuator-equilibrium.md). The earlier `1571040` analysis distributed pin pressure over the whole bore. Both select the same geometry. The [new fixing checks](fixing-reactions.md#rechecking-the-complete-assemblies) bring the full count to 521 at 11, 11.5 and 12 mm. At each width choose the parameters directly, independent of the search. The builds share the same geometry and analysis code. The front housing ratio compares the peak stress across printed layers on fine and coarse meshes. The acceptance interval is 0.850–1.150.
 
 | Width | Direct parts list sum | Search mass | Output pins | Direct checks passed | Housing ratio |
 | --- | ---: | ---: | ---: | --- | ---: |

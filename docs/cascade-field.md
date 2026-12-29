@@ -98,6 +98,7 @@ Each entry gives three RMS differences in order, Cp, wake u (m/s) and wake w (m/
 | H64 no-slip | 0.2974, 3.021, 1.255 | 0.3075, 2.299, 1.013 | 0.3188, 2.098, 0.931 |
 | H128 no-slip | 0.1757, 2.969, 1.255 | 0.1551, 2.237, 0.986 | 0.1534, 2.066, 0.879 |
 | H64 [Laplacian slip](cascade-slip.md) | 0.1743, 2.746, 1.143 | 0.1155, 1.807, 0.800 | 0.0806, 1.486, 0.664 |
+| H128 Laplacian slip | 0.1894, 3.134, 1.277 | 0.1280, 2.150, 0.913 | 0.0884, 1.723, 0.728 |
 
 Close agreement in one quantity can hide a large drag difference. H128 no-slip gives 0.15% higher lift and 55.47% higher drag than Cartesian 256. H64 slip has the smallest profile differences against Cartesian 512 and gives 56.35% higher drag. The slip control leaves the tangential component free in a vector-Laplacian discretization. The fitted grid excludes the interior fluid carried by the Cartesian scheme. These are sensitivity comparisons. Neither wall treatment has been validated for the physical section here.
 
@@ -108,10 +109,13 @@ for h in 64 128
 do
     ./target/bw fitted --set panels="$h" --set probes=256 --json > "target/fitted-$h.json"
 done
-./target/bw fitted --set panels=64 --set probes=256 --set wall=laplacian-slip --json > target/slip-64.json
+for h in 64 128
+do
+    ./target/bw fitted --set panels=$h --set probes=256 --set wall=laplacian-slip --json > target/slip-$h.json
+done
 for n in 256 384 512
 do
-    for f in fitted-64 fitted-128 slip-64
+    for f in fitted-64 fitted-128 slip-64 slip-128
     do
         ./target/bw fitted --compare "target/$f.json" "target/cart-$n-p256.json" --json
     done

@@ -77,21 +77,27 @@ missing fine-run checks. Global discharge remains mandatory.
 The archived [no-slip](cascade-reference.md#matched-16-passage-runs)
 and [slip](cascade-slip.md#design-speed-sensitivity) cases use 16 passages,
 256 probes, trace transport, full upwinding and CFL 0.5 and 0.25. The
-no-slip reports predate `result.control`.
+[108 recorded checks](cascade-fitted-checks.csv) use new reports with
+`result.control`. Removing that field from the no-slip results reproduced
+the archived numerical results exactly.
 
 | Wall | Panels per skin | Mesh CL / CD | Half-CFL CL / CD | Fine drift CL / CD | Exit |
 | --- | --- | ---: | ---: | ---: | ---: |
 | No-slip | 16 → 32 → 64 | 21.14% / 14.14% | 0.32% / 9.75% | 12.22% / 7.64% | 1 |
 | No-slip | 32 → 64 → 128 | 9.18% / 146.73% | 0.34% / 7.27% | 0.79% / 0.48% | 1 |
 | Laplacian slip | 16 → 32 → 64 | 33.82% / 136.63% | 0.0000052% / 0.0000032% | 0.0032% / 0.0152% | 1 |
+| Laplacian slip | 32 → 64 → 128 | 5.45% / 70.80% | 0.0000021% / 0.0000019% | 0.0021% / 0.0196% | 1 |
 
 Both no-slip H128 runs pass the drift checks. The absolute drag
 increment still grows from 0.01828 to 0.07690, and quarter-point normal
 speeds exceed 3% of inlet speed at both CFL settings.
 
-Both slip time-step changes are tiny, yet the lift increment grows.
-The fine quarter-point normal speed reaches 2.00013% of inlet speed at
-both CFL settings. The check uses the unrounded values and fails.
+At H64 slip the lift increment grows. The quarter-point normal speed reaches
+2.00013% of inlet speed at both CFL settings. The check uses the unrounded
+values and fails. At H128 slip the same measure falls to 1.489% and the
+increments shrink. **Only the two mesh change tests still fail, out of 27.**
+At the same H128 resolution no-slip passes 21 of 27. The [pressure and
+startup controls](fitted-drag.md) help distinguish those failures.
 
 These four runs do not test grid placement or independent wall spacing.
 Pressure and wake differences, the traction–reaction discrepancy and the

@@ -40,6 +40,10 @@ The [additional inventory](step-extended.csv) records every remaining STEP path 
 
 Each path contributes once to the solid and face counts. Ten byte sequences are shared across requests. The additional request contains 324 single parts and one 23-component assembly. The assembly has no positive-volume intersections. Single-part checks skip component interference. There were no faulty faces, transfer warnings, missing measurements or stale input hashes. Neither reader received the other reader's volume results as input.
 
+### A separate check on the same files
+
+The [edge-to-face audit](step-face-audit.md) found trim discrepancies on 41 of these paths. It tests local geometry that the original import, volume and interference checks can miss. Keep both results. The CSV hashes identify the archived files, including exports that predate the [ellipse fix](cylinder-uv.md). Re-exported files need new measurements if the digest changes.
+
 ## Reproduce and interpret the measurements
 
 1. The core products and samples came from `a341954`. The [actuator searches](actuator-search.md) at `1571040` produced the same exported geometry as the support correction at `24b74ea`. Fan generation and replay used `dc2eeeb`. The per-file digests take precedence over matching filenames. The [179 contact fixtures](step-contacts.md#rerun-with-explicit-sphere-bounds) form a separate stress test.

@@ -13,6 +13,8 @@ Start the viewer at the repository root with `blood run view.main --release -- s
 | [`actuator.show`](actuator-view.md) | `second_width`, `rear_wall`, `first_width` for the default drive |
 | [`actuator.best.show`](actuator-view.md#open-a-saved-search) | The same keys for the checked result in `target/actuator-search` |
 
+For individual fasteners and bearings, [query the standard sizes](toolbox-sizes.md). Those choices come from a finite catalog and may depend on several dimensions at once.
+
 ## Resize the sconce or just its wall plate
 
 **Whole sconce scale** uses the reference plate width in the original drawing. Changing `plate_width` from 123 to 125 mm scales the visible outlines, including the arm and shade, and moves the lamp axis farther from the wall. Bought parts and many hidden features keep their own sizes.
@@ -67,6 +69,6 @@ blood run sconce.show.main --release -- target/sconce-pages --pages --set plate_
 blood run enclosure.show.main --release -- target/enclosure.step --step --set height=35 --set wall=2.5
 ```
 
-Use [the saved preview as input](preview-checks.md) to check the [drive or planetary stage](preview-drives.md), [turntable](preview-turntable.md), enclosure, fan or sconce. The importer verifies the declared dimensions and their ranges. [Snapshots with added library parts](preview-placements.md) require a separate assembly review.
+Use [the saved preview as input](preview-checks.md) to check the [drive or planetary stage](preview-drives.md), [turntable](preview-turntable.md), enclosure, fan or sconce. The importer verifies the declared dimensions and their ranges. For a saved [drive](preview-saved-drive.md) or [enclosure](preview-saved-box.md), also pass `--search-dir DIR` pointing to the original search and report. [Snapshots with added library parts](preview-placements.md) require a separate assembly review.
 
 For the sconce, [replay the same edits](sconce-verification.md) with `sconce.main` and check `parameters.json`. The 26-part verification model includes the flex and two wall-box screws omitted from the 23-part viewer. The fan's `fan.main --live` program has its own saved sizes and engineering checks.

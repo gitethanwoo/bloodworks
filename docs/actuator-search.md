@@ -10,7 +10,7 @@ goal='ratio=64..64, module=0.8, ring_teeth=84, output_bearing=6808, housing_scre
 BLOOD_THREADS=2 ./target/actuator ./output/actuator-width --goal "$goal"
 ```
 
-The two-thread run at `24b74ea` with pressure over the loaded pin spans selected **11 mm at 1,870.57 g**. All three widths passed the quick checks. Only the lightest needed the full analysis. The table includes separate full runs for the two heavier widths to check the ranking. Each passed all 518 internal findings. The front housing check compares peak stress across the printed layers on the finer and coarser meshes. It accepts a ratio from 0.850 through 1.150.
+The two-thread run at `24b74ea` with pressure over the loaded pin spans selected **11 mm at 1,870.57 g**. All three widths passed the quick checks. Only the lightest needed the full analysis. The table includes separate full runs for the two heavier widths to check the ranking. Each passed all 518 internal findings. The [rechecks with individual fixing loads](fixing-reactions.md#rechecking-the-complete-assemblies) passed 521 at each of the same three widths. The front housing check compares peak stress across the printed layers on the finer and coarser meshes. It accepts a ratio from 0.850 through 1.150.
 
 | Output stage width | Built mass | Housing fine / coarse | Output fine / coarse | Housing peak with edges restored | Factor at peak |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -26,7 +26,7 @@ The [bearing and housing screw search](actuator-roots.md) spans different design
 
 ## Which candidates reach a full check?
 
-An [aluminium housing example](actuator-coverage.md) shows how the milling check can eliminate every first choice. The queue now retains one previously evaluated alternative for each initial nominee when available. Suggested repairs take priority. All paths share the same 80-build ceiling.
+An [aluminium housing example](actuator-coverage.md) shows how the milling check can eliminate every first choice. The queue now retains one previously evaluated alternative for each initial nominee when available. Suggested repairs take priority. The [cutter-depth example](actuator-milling.md) uses an axial dimension to reach a machinable candidate beyond the first fallback. All paths share the same 80-build ceiling.
 
 A root fixes the motor, housing, module, tooth combination, output bearing and number of housing screws. Multiply the number of roots by the number of values on **every** remaining shape axis to count the grid. The [search](../app/actuator/search.blood) tests each factor against the space still available before multiplying, so a large grid cannot overflow into the small case.
 

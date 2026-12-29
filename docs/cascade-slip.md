@@ -57,9 +57,11 @@ These runs use the [189 mm section and design inlet](cascade-reference.md#same-p
 | 32 | 0.50 | 0.14758 | 0.85672 | 0.06096 | 1.09740 | 0.1880 | 3.091 / 1.204 |
 | 48 | 0.50 | 0.13710 | 1.19421 | 0.03234 | 0.75401 | 0.1467 | 2.479 / 1.059 |
 | 64 | 0.50 | 0.12930 | 1.29449 | 0.02576 | 0.61792 | 0.1743 | 2.746 / 1.143 |
+| 128 | 0.50 | 0.05241 | 1.36909 | 0.01508 | 0.45993 | 0.1894 | 3.134 / 1.277 |
 | 32 | 0.25 | — | 0.86930 | 0.06028 | 1.10959 | 0.1820 | 3.050 / 1.195 |
 | 48 | 0.25 | — | 1.19421 | 0.03234 | 0.75401 | 0.1467 | 2.479 / 1.059 |
 | 64 | 0.25 | 0.11670 | 1.29449 | 0.02576 | 0.61792 | 0.1743 | 2.746 / 1.143 |
+| 128 | 0.25 | 0.05621 | 1.36909 | 0.01508 | 0.45993 | 0.1894 | 3.134 / 1.277 |
 
 ### Where the load changes
 
@@ -83,6 +85,8 @@ Adding the axial gradient correction of 0.28732 N/m to the slip reaction leaves 
 - **Window.** H64 slip early and late means at CFL 0.5 differ by 0.0032% in CL and 0.0152% in CD relative to the later window.
 - **Wall.** At H64 and CFL 0.5 the slip midpoint normal speed peaks below 10⁻¹⁴ m/s and RMS tangential speed reaches 23.59 m/s. The quarter-point normal speed of 0.617918 m/s exceeds the [2% screening limit](cascade.md#when-to-trust-the-numerics) of 0.617878 m/s.
 
+**H128 update.** The [four-run study](fitted-study.md#example-at-design-speed) fails mesh lift and drag, even though 25 checks pass. From H64 to H128, changes relative to H128 are 5.45% and 70.80%. Halving CFL increases the step count from 513,460 to 1,026,916 and changes both coefficients by less than 0.000003%. The H128 quarter-point normal speed meets the 2% screen. Agreement with the Cartesian 256 wake worsens relative to H64. See [drag decomposition](fitted-drag.md) for the limits of a pressure or energy comparison.
+
 ### Matching the finer Cartesian sampling
 
 The N = 512 Cartesian case uses the same inlet, time window and settings as N = 256. Its 65 Cp probes lie 0.515418 mm from the skin. Repeating the CFL 0.5 H64 slip run with `probes=512` matches that offset and all 512 positions per station. Changing the sample count leaves the fitted step count and energy budget identical. The upstream pressure gauge shifts wall pressure uniformly by 0.08329 Pa to within 3 × 10⁻¹³ Pa. Lift and drag coefficients change by less than 10⁻¹⁵.
@@ -96,13 +100,13 @@ The wall condition materially affects this calculation. The mesh dependence, tra
 Use the [no-slip and Cartesian runs](cascade-reference.md#reproduce-the-comparison) for the baseline files. Dashes indicate omitted baseline runs.
 
 ```sh
-for n in 16 32 48 64
+for n in 16 32 48 64 128
 do
     ./target/bw fitted --set panels="$n" --set wall=laplacian-slip --json > "target/slip-$n.json"
     ./target/bw fitted --compare "target/fit-$n.json" "target/slip-$n.json" --json
     ./target/bw fitted --compare "target/slip-$n.json" target/cart-256.json --json
 done
-for n in 32 48 64
+for n in 32 48 64 128
 do
     ./target/bw fitted --set panels="$n" --set wall=laplacian-slip --set cfl=0.25 --json > "target/slip-$n-half.json"
     ./target/bw fitted --compare "target/slip-$n.json" "target/slip-$n-half.json" --json

@@ -32,11 +32,14 @@ For an existing `target/preview.json`, run the row that matches its `design`. Yo
 | `enclosure.show` | `blood run enclosure.main --release -- print target/box-check --from-preview target/preview.json --no-pictures` |
 | [`planetary.show`](preview-drives.md#single-planetary-stage) | `blood run planetary.main --release -- target/stage-check --from-preview target/preview.json` |
 | [`actuator.show`](preview-drives.md#two-stage-actuator) | `blood run actuator.main --release -- target/drive-check --from-preview target/preview.json` |
+| [`actuator.best.show`](preview-saved-drive.md) | `blood run actuator.main --release -- target/drive-recheck --from-preview target/preview.json --search-dir target/actuator-search` |
+| [`enclosure.best.show`](preview-saved-box.md) | `blood run enclosure.main --release -- print target/box-recheck --from-preview target/preview.json --search-dir target/enclosure-search` |
+| [`enclosure.alternative.show`](preview-saved-box.md) | `blood run enclosure.main --release -- mill target/mill-recheck --from-preview target/preview.json --search-dir target/enclosure-alternative` |
 | [`turntable.show`](preview-turntable.md) | `blood run turntable.main --release -- target/deck-check --from-preview target/preview.json` |
 
 The file must contain the complete parameter JSON, at most 64 KiB. Keep the rows in their original order. The importer applies the editable values through the design's current parser. It compares every row, including defaults, units, limits, steps, read-only dimensions and derived values. A mismatch stops the run before it writes results. Export a fresh snapshot if the design changed.
 
-Use one file per command. Combining it with `--set`, a search goal, fan live mode or the mill process is unsupported. Saved searches can contain other inputs, such as a different load width. Reuse the original [enclosure search](enclosure-view.md) or [actuator parameters](actuator-view.md) for those designs.
+Use one file per command. Omit `--set`, a new goal and fan live mode. For an edit to a saved design, pass the original search directory and a fresh output path outside it. Choose `print` or `mill` to match the saved enclosure process. The ordinary enclosure viewer supports print only. The recheck verifies the edited design. It leaves the original ranking and goal verdict unchanged.
 
 When the current viewer reports [added parts](preview-placements.md) in `placed_count`, the verifier refuses the snapshot. The count cannot recover placements. Earlier snapshots without that field can describe only the base design. Keep the placement list separately. The viewer version is local to its session. Retain the source revision and snapshot with the report because defaults outside the list can change. For the [sconce](sconce-verification.md), the verifier includes three additional parts and needs `--photos DIR` to complete the photo comparisons.
 

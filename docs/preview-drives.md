@@ -16,7 +16,7 @@ The first command sets the input and output planet widths and the rear wall in m
 
 The quick run above produced the same 125 files as the original command with all three settings supplied by hand. It passed 465 findings. **Strength, play, full rotation and drawings were left out.** For all checks and drawings, omit `--quick` and choose a new output folder. The existing `--calculation` and `--only` options still select partial checks.
 
-The command refuses `actuator.best.show` because its starting inputs come from a [saved search](actuator-view.md#open-a-saved-search). Matching the visible widths cannot establish the other settings. For that case, retain the paired search and report and replay the full original parameter list with the intended changes.
+For `actuator.best.show`, include `--search-dir DIR` with the [original search and report](preview-saved-drive.md). The recorded pair supplies the other inputs. A capture without its checksum needs to be regenerated from those files.
 
 ## Single planetary stage
 

@@ -42,7 +42,7 @@ New search records include `review_sha256`, a checksum over the search record wi
 
 Before discovery or any edit, both views check the recorded parameters, process, material, density, grid, ranking, measured limits and verdict. They require a passing report with all check groups and evidence from both lid meshes. They rebuild the original assembly and compare part inspection findings, both shell volumes, headroom and unrounded shell mass. A failed check stops the preview. The replay text is read as data only.
 
-Shell mass covers the base and lid at full material density. Headroom runs from the bare board's top to the lid joint. It excludes components, the lid hollow, tongues and deflection. **Edited geometry and added library parts have no new engineering verification.** Use the saved replay command with adjusted dimensions and a fresh output path to check a proposed change.
+Shell mass covers the base and lid at full material density. Headroom runs from the bare board's top to the lid joint. It excludes components, the lid hollow, tongues and deflection. **Edited geometry and added library parts have no new engineering verification.** To [recheck the edited case](preview-saved-box.md), supply the saved parameter response and the original search directory to `enclosure.main`. Choose a fresh output path. Additional library parts require a separate review.
 
 ## Review the printed example without a search
 

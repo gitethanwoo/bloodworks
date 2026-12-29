@@ -8,6 +8,23 @@ The [shared-load calculation](../app/actuator/calculation.blood) still
 runs independently. Quick runs that omit strength keep the original
 calculation only.
 
+## Rechecking the complete assemblies
+
+**All ten full runs passed the three new checks.** The [run table](fixing-rechecks.csv) records each minimum safety factor, peak transverse moment and SHA-256 hashes of the assembly STEP and complete report. The eight distinct designs covered 6807 and 6808 bearings, four or six housing screws and milled or printed housings.
+
+| Reproduction | Run identifiers | Previous findings | With individual reactions |
+| --- | --- | ---: | ---: |
+| [Milled goal](actuator-coverage.md) | `three` | 461 | 464 |
+| [Four-screw search](actuator-roots.md) | `four` | 505 | 508 |
+| [Six-screw search](actuator-roots.md) | `two` | 518 | 521 |
+| [Two width grids](actuator-grid.md) | `grid-search`, `grid-24-search` | 518 | 521 |
+| [Default and direct widths](actuator-search.md) | `actuator`, `direct11`, `direct115` | 518 | 521 |
+| [Three](actuator-search.md) and [five widths](actuator-enumeration.md) | `winner`, `five` | 518 | 521 |
+
+Each rebuild used `86c1c29`, two threads and the previous parameters or saved goal. All prior findings, parts lists, STEP, STL and 3MF files matched. The 8 / 11 mm direct build and both width searches returned byte-identical reports. The newer [milling comparison](actuator-milling.md#full-recheck) retained the milled winner with the same report.
+
+The smallest reported factors were 13.43 for the screw section, 5.52 for housing wall pressure and 32.22 for pullout. **These checks do not resolve screw bending.** The mounting face, threads and clamp share the moment in unknown proportions. See the [load-sharing limits](fixing-flex.md) before interpreting those factors.
+
 ## What the fine mesh shows
 
 For the printed 6 mm / 11 mm actuator at 15 N m and 200 N, the

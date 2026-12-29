@@ -1,6 +1,8 @@
 # Recover a milled actuator after the first build fails
 
-**The revised search recovered a 2,018.75 g design that passed all 461 findings.** At `7184573` the [search](actuator-search.md) had already checked this design by formula. It dropped every root after the 8 mm motor-side planets led to a milling failure. Retaining one 8.5 mm alternative per root solved the nine-point case. A wider grid still misses the same design.
+**The 9, 12 and 16 point grids now all recover a 2,018.75 g design.** The [current comparison](actuator-milling.md#full-recheck) includes 19 direct builds, both lighter alternatives and [464 findings](fixing-reactions.md#rechecking-the-complete-assemblies) on the winner.
+
+This page records the earlier fallback and its limits. At `7184573` the [search](actuator-search.md) had already checked this design by formula. It dropped every root after the 8 mm motor-side planets led to a milling failure. Retaining one 8.5 mm alternative per root solved the nine-point case. The wider grid still missed the same design using the fallback alone.
 
 ## Independent picks
 
@@ -47,11 +49,11 @@ This run exposed a reporting error. The formula predicted a 0.4 g saving at 8 mm
 
 On the twelve-point grid, the revised search made eight initial formula trials and four fallback nominations, with eight quick builds total. It tested the 6808, four-screw, 8.5 mm design in full. **460 of 461 findings passed.** The [front housing](../app/actuator/strength.blood) fine-to-coarse stress ratio was 1.161, outside 0.850–1.150. The reported safety factor was 32.86, or 14.08 including excluded nodes. Neither settles mesh convergence.
 
-The first full report marked `complete=true`, `passed=false`. The STEP and parts list matched the direct build byte for byte. A resource guard stopped this run when the next candidate reached calculation, before a second full analysis. The two-thread run took 247 seconds with sampled peak resident memory of 4.54 GiB. The interrupted run has no final search verdict. Its next candidate is the separately verified winner of the nine-point search.
+The first full report marked `complete=true`, `passed=false`. The STEP and parts list matched the direct build byte for byte. A resource guard stopped this run when the next candidate reached calculation, before a second full analysis. The two-thread run took 247 seconds with sampled peak resident memory of 4.54 GiB. That interrupted run has no final search verdict. The [subsequent full run](actuator-milling.md#full-recheck) finished both candidates. Its next candidate is the separately verified winner of the nine-point search.
 
-### Remaining limit
+### Limit of the original fallback
 
-Start the twelve-point grid at 7.5 mm instead. All four 7.5 mm pockets measure 78.6 mm, so their builds fail. The four retained 8 mm alternatives also fail. In 41–42 seconds the sixteen-point search returned 1 with `by_formula=8`, `alternatives_queued=4`, `built=8`, `fully_checked=0`, `met=false` and no designs. **The verified 6807 four-screw design is two steps away.** The report warns that the search did not establish complete coverage. This failure leaves feasible designs untested.
+Start the twelve-point grid at 7.5 mm instead. All four 7.5 mm pockets measure 78.6 mm, so their builds fail. The four retained 8 mm alternatives also fail. In 41–42 seconds the sixteen-point search returned 1 with `by_formula=8`, `alternatives_queued=4`, `built=8`, `fully_checked=0`, `met=false` and no designs. **The verified 6807 four-screw design is two steps away.** The report warns that the search did not establish complete coverage. This failure left feasible designs untested. The [cutter-depth repair](actuator-milling.md#full-recheck) now recovers the 8.5 mm candidates.
 
 As a separate control, specifying 60 N·m on the twelve-point grid yielded byte-identical search JSON and text before and after the change. No builds were needed.
 

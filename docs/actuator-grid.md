@@ -39,7 +39,7 @@ The smallest gap in mass order was 1.04 g in the control and 1.03 g in the large
 
 Each search evaluated three points by formula and sent one through quick and full checks. Its separate local comparison covered nine points by formula only. The direct quick builds on one thread took 236 seconds for the control plus 117 seconds for the eight additions. The two-thread release searches ran sequentially with peak resident memory of 6.17 GiB. Other studies shared the machine.
 
-Each winner's parameters, parts list, assembly STEP and individual STEP, STL and 3MF files matched its direct build byte for byte. The change from the full bore to the loaded part of the bore preserved both sets of exports and the mass ranking. Each winner was lighter than every alternative in its grid, so only two full checks were needed. The remaining 22 designs have only quick results. This comparison tests candidate selection using the same geometry, mass assumptions and engineering checks. Other grids can still yield a miss.
+Each winner's parameters, parts list, assembly STEP and individual STEP, STL and 3MF files matched its direct build byte for byte. The change from the full bore to the loaded part of the bore preserved both sets of exports and the mass ranking. Each winner was lighter than every alternative in its grid, so only two full checks were needed. The [recheck with three additional fixing loads](fixing-reactions.md#rechecking-the-complete-assemblies) passed 521 findings for each winner. The remaining 22 designs received only quick results in this grid comparison. This comparison tests candidate selection using the same geometry, mass assumptions and engineering checks. Other grids can still yield a miss.
 
 ## Reproduce the comparison
 

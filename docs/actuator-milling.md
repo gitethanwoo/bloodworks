@@ -35,7 +35,25 @@ The [tests](../app/actuator/milling_tests.blood) run the formula search, check t
 
 Fourteen independent direct quick builds covered all candidates in the two new rows. Every 7.5 and 8 mm build failed only the rib cut at 78.6 or 78.1 mm respectively. All five distinct 8.5 mm candidates passed at 77.6 mm. For four screws and 6807 bearings, the STEP and parts files at all three widths and both passing report files matched the versions from `e4b0c2a` byte for byte. Only the advice changed in the two failing reports.
 
-**These checks stop before strength, play and turn.** Among the five quick passes, the lightest uses 6808 bearings and four screws. It failed [mesh convergence](actuator-coverage.md) on the model at `7184573`. A quick pass cannot establish a winner or clear the design for fabrication.
+Those quick builds omit strength, play and turn. Among the five quick passes, the lightest uses 6808 bearings and four screws. It failed [mesh convergence](actuator-coverage.md) on the model at `7184573`. A quick pass cannot establish a winner or clear the design for fabrication.
+
+## Full recheck
+
+All three release searches at `cd283fa` chose the same model and returned identical reports, parts lists and STEP files. The 12-choice case includes both bearings, four or six screws and widths from 8 to 9 mm. The 16-choice search reached all four candidates with 8.5 mm planets.
+
+| Grid | Initial trials | Repair trials | Quick builds | Full analyses | Winner |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9 | 6 | 6 | 6 | 1 | 2,018.75 g |
+| 12 | 8 | 8 | 8 | 2 | 2,018.75 g |
+| 16 | 8 | 16 | 12 | 2 | 2,018.75 g |
+
+Of the four 8.5 mm candidates on the widest grid, two reached the full analysis. The 2,007.71 g design with 6808 bearings and four housing screws failed front housing mesh agreement at 1.161 against a limit of 1.150. A direct build reproduced that failure. The same family at 9 mm also failed at 1.161. The search had skipped that 2,008.15 g alternative. Both mesh failures remain in force.
+
+The next candidate, with 6807 bearings, four screws and 8.5 mm planets, **met the modeled goal at 2,018.75 g**. All 464 checks passed. The complete report and STEP file matched the [previous nine-choice winner](actuator-coverage.md) byte for byte after adding the [three fixing checks](fixing-reactions.md). The search recorded 12 quick builds, 16 repair trials and two full evaluations. It did not certify a global minimum. The assumed motor rating, local restraint, material and assembly evidence still require review.
+
+The [19 distinct direct builds](actuator-milling.csv) cover the union of the grids. Nine failed the cutter depth limit. Ten cleared the quick checks. Three of those received full checks, covering the winner and every potentially lighter option. The seven quick passes without a full check weighed at least 0.44 g more by summed parts rows. Rounding each of the 34 rows to the nearest 0.01 g could change a pairwise comparison by at most 0.34 g. This bounds the ranking on these grids. The CSV uses those row sums, so the winner shows 2,018.74 g there and 2,018.75 g in the search report.
+
+To rerun, use the [16-point goal](actuator-coverage.md#repeat-the-test) without `--quick`. For the independent checks, use the four-screw, 6808 settings below with `w=8.5` and `w=9` and omit `--quick`. The quick loops below cover all 19 direct builds.
 
 ## Reproduce without full analyses
 
@@ -47,7 +65,7 @@ blood build actuator.main --release -o target/actuator
 for b in 6807 6808; do
   for s in 4 6 8; do
     if [ "$b" = 6808 ] && [ "$s" = 8 ]; then continue; fi
-    for w in 7.5 8 8.5; do
+    for w in 7.5 8 8.5 9; do
       if [ "$s" = 8 ] && [ "$w" = 7.5 ]; then continue; fi
       d=target/mill-$b-$s-$w
       code=0

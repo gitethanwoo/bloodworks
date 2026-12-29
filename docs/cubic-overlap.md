@@ -30,7 +30,7 @@ The per-coordinate guard is 512 machine epsilons times S, the largest absolute U
 
 The faces need identical unweighted controls and knots in the same or transposed order, degrees up to three and at most 128 surface controls. A face can have up to 64 cubic spans, arcs and straight segments in total. Cubic endpoints must agree exactly with the knot chain. A cyclic cubic must be its loop's sole edge. Partial, offset or unevenly parameterized curves are outside this test.
 
-The closed insert control draws its hole clockwise so the stored start agrees with the first knot. It varies the radius by 2⁻²¹ UV units. Some reversed cyclic sketches fail the earlier trim closure check, and close extra extrema near a knot can cause the existing boundary subdivision to refuse a curve.
+The closed insert control draws its hole clockwise and varies the radius by 2⁻²¹ UV units. The [cyclic trim checks](cyclic-trim.md) now preserve the first knot when a hole is reversed and evaluate extrema at the closing join. Close extra extrema still require a separate test.
 
 The search shares the five-million-check shell budget with the circular overlap test. Every cubic subdivision node spends one check. It can miss overlap between probes or near the numerical guard. Unresolved cases still go through normal sewing and mesh inspection.
 
