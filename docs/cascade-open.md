@@ -64,7 +64,7 @@ CL =  (a Z − W X) / (½ V³ c)
 CD = −(a X + W Z) / (½ V³ c).
 ```
 
-This correction changes only the reported loads. The original long runs retained the periodic wall impulse, drive work and reset for every interval. Reintegrating the geometric ramp and adding it to those records agrees with a fresh N16 run to roundoff. At N128 the periodic load alone gives CD 0.0216984. Full pressure gives 0.0180263. The [full data](cascade-open-runs.csv) retain both values.
+This correction changes only the reported loads. The original long runs retained the periodic wall impulse, drive work and reset for every interval. Reintegrating the geometric ramp and adding it to those records matches 96 fresh passage records across N16 and N32, both placements and the half-step controls. All 31 fields matched within 10⁻¹² absolute or 10⁻¹⁰ relative. At N128 the periodic load alone gives CD 0.0216984. Full pressure gives 0.0180263. The [full data](cascade-open-runs.csv) retain both values.
 
 ## Sixteen passages
 
@@ -90,7 +90,7 @@ The N128 grid still fails the mesh or phase screen. Keep the physical interpreta
 
 The table uses absolute differences divided by the **current unshifted** magnitude. Require changes ≤2% in lift and ≤5% in drag for grid and placement, and ≤1% in each for the time step. The [individual comparisons](cascade-open-changes.csv) are screens. They do not check wall resolution or replace the production study.
 
-The energy and impulse checks only detect accounting errors. A filter can dissipate substantial energy and still close its budget. Check how that loss varies with the cut geometry before using the drag for design. The pressure projection, merged fluxes and ramp in this note apply to the two-dimensional blade. Nothing here changes the moving-rotor model.
+The energy and impulse checks only detect accounting errors. A filter can dissipate substantial energy and still close its budget. The [loss breakdown](open-loss.md) locates most of the filter work near the nose at N128. A separate [wall stress check](cascade-wall-shear.md) accounts for the first transverse moment of each flux. The pressure projection, merged fluxes and ramp in this note apply to the two-dimensional blade. Nothing here changes the moving-rotor model.
 
 ## Reproduction
 

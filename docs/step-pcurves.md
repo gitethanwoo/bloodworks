@@ -110,7 +110,7 @@ The writer's apex and tip markers account for reader-added poles. The reader
 may reorder faces and edges. These checks cannot prove individual geometric
 correspondence or distinguish swapped occurrences with identical inventories.
 
-In the 365-file audit, 318 records passed, 41 failed and six were incomplete.
+In the [365-file audit](step-face-audit.md), 318 records passed, 41 failed and six were incomplete. Across 121,384 tested uses, the replay matched 124,418,600 grid probes, 4,588,971 additional probes and all 863 sampled disagreements. The [new writer comparison](step-face-retest.md) uses different files.
 The plate passed all 134 uses. The arm exceeded tolerance on 42 of 482 uses.
 The lamp had ten measured uses and one pole. The wall sconce retained both
 the arm failures and its own missing pole measurement.

@@ -4,6 +4,8 @@ A saved [parameter snapshot](parameters.md) describes the base design. If you ad
 
 **`--from-preview` refuses a snapshot with placed parts.** This applies to inspecting inputs with `--params` and to running the engineering checks. Checking the base design alone cannot establish the fit, loads or performance of the modified assembly.
 
+For a complete geometry review, [save a placement bundle](placement-bundles.md) from the matching model and placement list. Its replay rebuilds the six supported direct designs offline and verifies the result against the original capture. Engineering checks on the base design still exclude added parts.
+
 ## Choose what to keep
 
 - To review the full assembly, keep the original design revision and placement list with your edits. The viewer passes the list and the current dimensions to the model build and to supported STEP and sheet exports. Keep a copy of the placement list before making further changes. The viewer rewrites `target/view/DESIGN.show.placed` when placements change.

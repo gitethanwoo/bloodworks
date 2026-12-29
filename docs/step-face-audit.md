@@ -35,6 +35,10 @@ At least one sampled point was spatially off the edge on **39 paths**. Only the 
 - On `sconce/step/arm.step`, face 68, wire 1, use 5, t = 0.2177338026039925 gives 0.000334357 mm at equal t and about 0.000262165 mm to the entire spline. Of 42 affected uses, 40 show spatial separation.
 - The largest equal-parameter difference was 0.001632344 mm on `fan/step/drum.step`, toroidal face 3, wire 1, use 3. Much of it is along the edge. In `fan/desk-fan.step`, the corresponding use was within tolerance elsewhere at its largest equal-t discrepancy. Another sample at t = 28.182050493522986 remained about 0.000009574 mm from the whole edge against 0.000001848 mm tolerance. Checking only each use's largest equal-t discrepancy would miss 80 spatial excursions.
 
+## Recheck a saved measurement
+
+Use [the face-curve replay](step-pcurves.md) with the exact archived file. It verifies the reader, digest, inventory and submitted samples. A collapsed edge without a measurable spatial curve cannot pass by omission. To see which repairs survived a fresh build or a read and rewrite, use the [matched retest](step-face-retest.md).
+
 ## Verification recipe
 
 1. Read each original with Open CASCADE 7.9.3.1's XCAF STEP reader. Verify the digest before and after import and match occurrence, solid, shell and face counts. For each placed occurrence, visit faces, all wires and every oriented edge in explorer order, starting at one. A unique edge map is useful for grouping, but loses a seam use if used for traversal. Check the two opposite orientations and distinct UV lifts.
