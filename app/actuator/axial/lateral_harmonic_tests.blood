@@ -1,0 +1,165 @@
+/// Three displacement components per node on a rectangular meridian mesh.
+/// For m > 0 they multiply cos(mθ), sin(mθ) and cos(mθ), respectively.
+namespace actuator
+
+fn harmonic_cell(start: f64, dr: f64, dz: f64, metal: bw.fea.Material, m: f64) -> Vec<f64> {
+    let nu = metal.poisson_ratio
+    let mu = metal.youngs_modulus_mpa / (2.0 * (1.0 + nu))
+    let lambda = 2.0 * mu * nu / (1.0 - 2.0 * nu)
+    let k = Vec.filled<f64>(144, 0.0)
+    let g = 0.5 / 3.0f64.sqrt()
+    for x in [0.5 - g, 0.5 + g] { for y in [0.5 - g, 0.5 + g] {
+        let radius = start + dr * x
+        let weight = PI * radius * dr.abs() * dz / 4.0
+        // Three normal strains (r,θ,z) then engineering shears (rz,rθ,θz).
+        let strain: [[f64; 6]; 12] = [[0.0; 6]; 12]
+        for node in 0u64..4 {
+            let (a, da) = if node % 2 == 0 { (1.0 - x, -1.0 / dr) } else { (x, 1.0 / dr) }
+            let (b, db) = if node < 2 { (1.0 - y, -1.0 / dz) } else { (y, 1.0 / dz) }
+            let (nr, nz, h) = (da * b, a * db, a * b / radius)
+            strain[3 * node] = [nr, h, 0.0, nz, -m * h, 0.0]
+            strain[3 * node + 1] = [0.0, m * h, 0.0, 0.0, nr - h, nz]
+            strain[3 * node + 2] = [0.0, 0.0, nz, nr, 0.0, -m * h]
+        }
+        for i in 0u64..12 { for j in i..12 {
+            let (u, v) = (strain[i], strain[j])
+            let volume = (u[0] + u[1] + u[2]) * (v[0] + v[1] + v[2])
+            let normal = u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+            let shear = u[3] * v[3] + u[4] * v[4] + u[5] * v[5]
+            k[12 * i + j] += weight * (lambda * volume + mu * (2.0 * normal + shear))
+        } }
+    } }
+    k
+}
+
+struct Harmonic {
+    band: AnnulusBand, radius: Vec<f64>, dz: f64, pitch: u64, last: u64, fixed: [u64; 2]
+}
+
+fn SeatControl.harmonic(s: SeatControl, m: u64, ring: bool, scale: u64, last: u64) -> Harmonic fails { bw.math.LinearError } {
+    if m == 0 || scale == 0 || scale > 4 || last == 0 || last > 350 { fail .DimensionMismatch }
+    let dz = s.width / (32 * scale).to_f64()
+    let nr = (if ring { 4u64 } else { 8u64 }) * scale
+    let pitch = 3 * (nr + 1)
+    let (n, w) = (pitch * (last + 1), pitch + 6)
+    let a = AnnulusBand { n, width: w, k: Vec.filled<f64>(n * w, 0.0) }
+    // For m=1 remove X translation and Y rotation, away from the interface.
+    let fixed = if m == 1 && !ring { [3 * nr, last * pitch + 3 * nr] } else { [n, n] }
+    for j in fixed { if j < n { a.k[j * w] = 1.0 } }
+    let material = if ring { steel() } else { bw.fea.Material.al_7075_t6() }
+    let end = if ring { s.rim } else { s.hollow }
+    let radius: Vec<f64> = [s.radius]
+    for i in 0..nr {
+        let t = (i + 1).to_f64() / nr.to_f64()
+        radius.push(s.radius + (end - s.radius) * t * (0.1 + 0.9 * t))
+        let cell = harmonic_cell(radius[i], radius[i + 1] - radius[i], dz, material, m.to_f64())
+        for j in 0..last {
+            let base = j * pitch + 3 * i
+            for u in 0u64..12 {
+                let row = base + u % 6 + (u / 6) * pitch
+                if row == fixed[0] || row == fixed[1] { continue }
+                for v in u..12 {
+                    let col = base + v % 6 + (v / 6) * pitch
+                    if col != fixed[0] && col != fixed[1] { a.k[row * w + (col - row)] += cell[12 * u + v] }
+                }
+            }
+        }
+    }
+    Harmonic { band: a, radius, dz, pitch, last, fixed }
+}
+
+fn Harmonic.solve(h: Harmonic, move load: Vec<f64>) -> Vec<f64> {
+    for at in h.fixed { if at < h.band.n { load[at] = 0.0 } }
+    h.band.solve_load(load, 0)
+}
+
+/// First harmonic on an annular end. Uniform shear in X and linear axial
+/// traction −Mx/I. The resultant couple is positive about Y.
+fn Harmonic.end_load(h: Harmonic, mut load: Vec<f64>, at: u64, force: f64, moment: f64) {
+    let nr = h.radius.len() - 1
+    let (a, b) = (h.radius[0] * h.radius[0], h.radius[nr] * h.radius[nr])
+    let shear = force / (PI * (a - b).abs())
+    let bend = -4.0 * moment / (PI * (a * a - b * b).abs())
+    let g = 0.5 / 3.0f64.sqrt()
+    for i in 0..nr {
+        let dr = h.radius[i + 1] - h.radius[i]
+        for x in [0.5 - g, 0.5 + g] {
+            let r = h.radius[i] + dr * x
+            for (j, shape) in [(i, 1.0 - x), (i + 1, x)] {
+                let row = at * h.pitch + 3 * j
+                let weight = PI * r * dr.abs() * shape / 2.0
+                load[row] += shear * weight
+                load[row + 1] -= shear * weight
+                load[row + 2] += bend * r * weight
+            }
+        }
+    }
+}
+
+/// Evaluate the work through both rigid modes before imposing any datum.
+fn Harmonic.resultants(h: Harmonic, load: Vec<f64>) -> (f64, f64) {
+    let (f, m) = (0.0f64, 0.0f64)
+    for j in 0..=h.last { for i in 0..h.radius.len() {
+        let row = j * h.pitch + 3 * i
+        let x = load[row] - load[row + 1]
+        f += x
+        m += j.to_f64() * h.dz * x - h.radius[i] * load[row + 2]
+    } }
+    (f, m)
+}
+
+test "seat lateral second harmonic recovers exact pure deviatoric stress" {
+    let s = seat_control()?
+    for ring in [false, true] {
+        let h = s.harmonic(2, ring, 1, 32)?
+        let metal = if ring { steel() } else { bw.fea.Material.al_7075_t6() }
+        let strain = (1.0 + metal.poisson_ratio) / metal.youngs_modulus_mpa
+        let load = Vec.filled<f64>(h.band.n, 0.0)
+        // σxx=+1, σyy=−1 MPa. On a radial cut the θ component is −sin(2θ).
+        for j in 0..=h.last {
+            for i in [0u64, h.radius.len() - 1] {
+                let sign = if ring == (i == 0) { -1.0f64 } else { 1.0 }
+                let row = j * h.pitch + 3 * i
+                load[row] = sign * PI * h.radius[i] * h.dz * (if j == 0 || j == h.last { 0.5 } else { 1.0 })
+                load[row + 1] = -load[row]
+            }
+        }
+        h.band.factor()?
+        let u = h.solve(load)
+        for j in 0..=h.last { for i in 0..h.radius.len() {
+            let row = j * h.pitch + 3 * i
+            assert (u[row] - strain * h.radius[i]).abs() < 1e-10
+            assert (u[row + 1] + strain * h.radius[i]).abs() < 1e-10 && u[row + 2].abs() < 1e-10
+        } }
+    }
+}
+
+test "seat lateral first harmonic recovers free annulus in bending" {
+    provide { std.sys.SystemStdio } {
+        let s = seat_control()?
+        let b = s.radius * s.radius
+        let a = s.hollow * s.hollow
+        let moment = 1000.0f64
+        let curvature = moment * 4.0 / (PI * (b * b - a * a) * bw.fea.Material.al_7075_t6().youngs_modulus_mpa)
+        let previous = 1.0f64
+        for n in [1u64, 2u64, 4u64] {
+            let h = s.harmonic(1, false, n, 32 * n)?
+            let load = Vec.filled<f64>(h.band.n, 0.0)
+            h.end_load(mut load, h.last, 0.0, -moment)
+            h.end_load(mut load, 0, 0.0, moment)
+            let (force, couple) = h.resultants(load)
+            assert force.abs() < 1e-10 && couple.abs() < 1e-8
+            h.band.factor()?
+            let u = h.solve(load.clone())
+            let work = 0.0f64
+            for i in 0..load.len() { work += load[i] * u[i] }
+            let error = 1.0 - work / (moment * curvature * s.width)
+            let mid = u[(h.last / 2) * h.pitch] - 0.5 * (u[0] + u[h.last * h.pitch])
+            let bow = mid * 8.0 / (curvature * s.width * s.width)
+            std.sys.Stdio.eprintln("$n work shortfall $error sagitta ratio $bow")
+            assert error > 0.0 && error < previous
+            if n == 4 { assert error < 1.2e-5 && (bow - 1.0).abs() < 0.0002 }
+            previous = error
+        }
+    }
+}

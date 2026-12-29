@@ -1,0 +1,198 @@
+/// Replay just the signed first harmonic on separate curved TET10 grids.
+/// Its other three quadrants follow by symmetry and antisymmetry. Only
+/// the superposition with the fit and other harmonics is contact pressure.
+namespace actuator
+
+/// Cosine spacing puts short panels at the ends of the supported strips.
+fn PressureStrip.end(strip: PressureStrip, j: u64) -> f64 {
+    0.5 * strip.length * (1.0 - (PI * j.to_f64() / strip.panels.to_f64()).cos())
+}
+
+/// Average over each panel. A linear correction restores the first moment
+/// lost by spreading the nodal reactions across their tributary widths.
+fn PressureStrip.presses(strip: PressureStrip, radius: f64) -> Vec<f64> {
+    let panels = strip.panels
+    let dz = strip.length / (strip.q.len() - 1).to_f64()
+    let middle = [0.5 * (strip.end(i) + strip.end(i + 1) - strip.length) for i in 0..panels]
+    let p = Vec.filled<f64>(panels, 0.0)
+    let (moment, second) = (0.0f64, 0.0f64)
+    for i in 0..strip.q.len() {
+        let z = i.to_f64() * dz
+        let (lo, hi) = ((z - dz / 2.0).max(0.0), (z + dz / 2.0).min(strip.length))
+        moment += strip.q[i] * (z - strip.length / 2.0)
+        for j in 0..panels {
+            let overlap = (hi.min(strip.end(j + 1)) - lo.max(strip.end(j))).max(0.0)
+            p[j] += strip.q[i] * overlap / (hi - lo)
+        }
+    }
+    for j in 0..panels {
+        let area = PI * radius * (strip.end(j + 1) - strip.end(j))
+        moment -= p[j] * middle[j]
+        second += area * middle[j] * middle[j]
+        p[j] /= area
+    }
+    for j in 0..panels { p[j] += moment * middle[j] / second }
+    p
+}
+
+fn SeatControl.graded(s: SeatControl, strips: Vec<PressureStrip>, n: u64) -> bw.tet.TetMesh {
+    let hub = strips.len() == 2
+    let levels: Vec<f64> = [0.0]
+    for strip in strips {
+        let start = if hub { strip.start } else { 0.0 }
+        let here = levels[levels.len() - 1]
+        let gap = if here == 0.0 { n } else { 3 * n }
+        if start > here { for j in 1..=gap { levels.push(here + (start - here) * j.to_f64() / gap.to_f64()) } }
+        for j in 1..=strip.panels { levels.push(start + strip.end(j)) }
+    }
+    if !hub && strips[0].length < s.width {
+        for j in 1..=n { levels.push(s.loaded + (s.width - s.loaded) * j.to_f64() / n.to_f64()) }
+    }
+    let nz = levels.len() - 1
+    let nr = if hub { 2 * n } else { n }
+    let mesh = bw.tet.TetMesh.block(point(1.0, std.f64.HALF_PI, nz.to_f64()), (nr, 4 * n, nz))
+    for p in mut mesh.nodes {
+        p.x = if hub { s.radius - (s.radius - s.hollow) * (1.0 - p.x) * (1.0 - p.x) } else { s.radius + (s.rim - s.radius) * p.x * p.x }
+        p.z = levels[p.z.round().to_u64()]
+    }
+    bend_seat_mesh(mesh)
+}
+
+fn cosine_panels(mut mesh: bw.tet.TetMesh, mut loads: Vec<bw.fea.Load>, name: str, n: u64, start: f64, length: f64, p: Vec<f64>) {
+    let (base, count) = (mesh.faces.len(), 4 * n)
+    let angle = std.f64.HALF_PI / count.to_f64()
+    // Preserve total X force on the quadrant despite piecewise constant p.
+    let scale = angle / (2.0 * (0.5 * angle).sin())
+    for i in 0..p.len() { for j in 0..count {
+        let pressure = p[i] * scale * (angle * (j.to_f64() + 0.5)).cos()
+        mesh.faces.push("cos $base $i $j")
+        loads.push(.Pressure { face: "cos $base $i $j", mpa: pressure })
+    } }
+    for t in mut mesh.skin {
+        if mesh.faces[t.face] != name { continue }
+        let centre = mesh.nodes[t.a].add(mesh.nodes[t.b]).add(mesh.nodes[t.c]).scale(1.0 / 3.0)
+        let z = (centre.z - start) / length
+        if z < 0.0 || z >= 1.0 { continue }
+        let i = ((1.0 - 2.0 * z).acos() * p.len().to_f64() / PI).floor().to_u64()
+        let j = (centre.y.atan2(centre.x) / angle).floor().to_u64()
+        t.face = base + i * count + j
+    }
+}
+
+/// On the quarter end t_z = −M x/I. Integrate force and couple at the
+/// centroid of that quadrant, which is where the torque load is applied.
+fn SeatControl.quarter_end(s: SeatControl, load: SideLoad) -> Vec<bw.fea.Load> {
+    let (a, b) = (s.hollow, s.radius)
+    let x = (b * b * b - a * a * a) / 3.0
+    let centre = 4.0 * x / (PI * (b * b - a * a))
+    let z = -4.0 * load.couple * x / (PI * (b * b * b * b - a * a * a * a))
+    let torque = point(-load.couple / (2.0 * PI) - centre * z, load.couple / 4.0 + centre * z, 0.0)
+    [.Force { face: "top", total: point(load.force / 4.0, 0.0, z) }, .Torque { face: "top", total: torque }]
+}
+
+fn SeatControl.replay(s: SeatControl, strip: Vec<PressureStrip>, load: SideLoad, n: u64) -> bw.fea.StressResult
+    needs { std.test.Asserts, std.sys.Stdio }
+    fails { bw.fea.StressError }
+{
+    let hub = strip.len() == 2
+    let mesh = s.graded(strip, n)
+    let loads: Vec<bw.fea.Load> = []
+    if hub { loads = s.quarter_end(load) }
+    else {
+        let force = if strip[0].length == s.width { load.rear } else { load.front }
+        cosine_panels(mut mesh, mut loads, "right", n, 0.0, s.width, [force / (PI * s.rim * s.width)])
+    }
+    for band in strip {
+        let side = if hub { "right" } else { "left" }
+        let p = band.presses(s.radius)
+        let (force, moment) = (0.0f64, 0.0f64)
+        for i in 0..band.panels {
+            let (lo, hi) = (band.end(i), band.end(i + 1))
+            let q = PI * s.radius * (hi - lo) * p[i]
+            force += q
+            moment += 0.5 * (lo + hi - s.width) * q
+        }
+        let target = if band.length == s.width { load.rear } else { load.front }
+        assert (force - target).abs() < 1e-7 && moment.abs() < 1e-7
+        cosine_panels(mut mesh, mut loads, side, n, if hub { band.start } else { 0.0 }, band.length, p)
+    }
+    let size = point(0.05, 0.05, 0.05)
+    let at = mesh.nodes[0]
+    let height = if hub { strip[1].start + strip[1].length } else { s.width }
+    let cells = mesh.tets.len()
+    let result = bw.fea.solve_stress(mesh, bw.fea.StressStudy {
+        material: if hub { bw.fea.Material.al_7075_t6() } else { steel() }
+        supports: [
+            .Along { face: "front", direction: bw.solid.V3.Y }, .Slide { face: "rear", direction: bw.solid.V3.X }
+            .Along { face: "base", direction: bw.solid.V3.X, within: .Some(.Box { centre: at, size }) }
+            .Along { face: "top", direction: bw.solid.V3.X, within: .Some(.Box { centre: at.add(point(0.0, 0.0, height)), size }) }
+        ]
+        loads
+    })?
+    // The cut planes admit both X translation and Y rotation. The gauges
+    // alone resist any residual force and first moment on the actual mesh.
+    let (pins, moment) = (0.0f64, 0.0f64)
+    for i in 0..result.nodes.len() {
+        pins += result.reactions[i].x.abs()
+        moment += result.nodes[i].cross(result.reactions[i]).y
+    }
+    std.sys.Stdio.eprintln("$cells tets net X ${result.load.x} N, pin reactions $pins N, moment $moment N mm")
+    assert result.load.x.abs() < 1e-7 && result.load.add(result.reaction).length() < 1e-5
+    if hub {
+        assert pins < 0.002 && moment.abs() < 0.012
+        if n == 2 { assert pins < 0.0001 && moment.abs() < 0.001 }
+    } else { assert pins < 1e-7 && moment.abs() < 1e-7 }
+    result
+}
+
+/// Project onto cos θ and take the midpoint departure from a straight
+/// line. Translation and tilt may differ between the three meshes.
+fn SeatControl.bow(s: SeatControl, r: bw.fea.StressResult, start: f64, length: f64, n: u64) -> f64 needs { std.test.Asserts } {
+    let values = [0.0f64, 0.0f64, 0.0f64]
+    for k in 0u64..3 {
+        let z = start + length * k.to_f64() / 2.0
+        let weight = 0.0f64
+        for i in 0..r.nodes.len() {
+            let p = r.nodes[i]
+            let radial = point(p.x, p.y, 0.0)
+            if (p.z - z).abs() > 1e-8 || (radial.length() - s.radius).abs() > 1e-8 { continue }
+            let w = if p.x.abs() < 1e-8 || p.y.abs() < 1e-8 { 0.5f64 } else { 1.0 }
+            let cosine = p.x / s.radius
+            values[k] += w * cosine * radial.unit().dot(r.moved[i])
+            weight += w * cosine * cosine
+        }
+        assert (weight - 4.0 * n.to_f64()).abs() < 1e-8
+        values[k] /= weight
+    }
+    values[1] - 0.5 * (values[0] + values[2])
+}
+
+test "seat lateral first harmonic replay on three independent curved tetrahedral meshes" {
+    provide { std.sys.SystemStdio } {
+        let s = seat_control()?
+        let load = side_load()?
+        let g = s.pair(4)?
+        let first = g.perturb(s, load, 1, 4, [])?
+        let w = g.ring.nodes
+        let dz = s.width / (w - 1).to_f64()
+        let previous = [1.0f64, 1.0f64]
+        for n in [1u64, 2u64] {
+            let rear = PressureStrip { start: g.rear_start.to_f64() * dz, length: s.width, panels: 8 * n, q: first.q.slice(0, w) }
+            let front = PressureStrip { start: g.front_start.to_f64() * dz, length: s.loaded, panels: 8 * n, q: first.q.slice(w, first.q.len()) }
+            let hub = s.replay([rear.clone(), front.clone()], load, n)?
+            for (i, strip) in [(0u64, rear), (1u64, front)] {
+                let (lo, hi) = (i * w, i * w + strip.q.len() - 1)
+                let reference = first.profile[(lo + hi) / 2] - 0.5 * (first.profile[lo] + first.profile[hi])
+                let ring = s.replay([strip.clone()], load, n)?
+                let a = s.bow(hub, strip.start, strip.length, n)
+                let b = s.bow(ring, 0.0, strip.length, n)
+                let miss = (a - b).abs()
+                std.sys.Stdio.eprintln("n=$n start=${strip.start} bow in mm, meridian $reference hub $a ring $b miss $miss")
+                assert a * reference > 0.0 && b * reference > 0.0 && miss < previous[i] / 2.0
+                assert (a - reference) * (b - reference) < 0.0
+                if n == 2 { assert miss < 3e-6 && (a - reference).abs().max((b - reference).abs()) < 1.7e-6 }
+                previous[i] = miss
+            }
+        }
+    }
+}
