@@ -1,5 +1,6 @@
 // A cross-bore seam must bound one cylinder. Its closed spline openings must still belong to
-// that face and have their opposite uses on the crossing cylinders.
+// that face and have opposite uses on the crossing surfaces. Only a complete
+// mouth may end at a cone, in a separate opening on that cone.
 namespace bw.io
 
 struct CrossAudit {
@@ -7,13 +8,23 @@ struct CrossAudit {
     mouths: Set<u64>
     turns: Set<u64>
     cylinders: Set<u64>
+    cones: Set<u64>
     ellipses: Set<u64>
     closed: Set<u64>
     broken: bool = false
 }
 
 fn CrossAudit.new() -> CrossAudit {
-    CrossAudit { seams: Set.new(), mouths: Set.new(), turns: Set.new(), cylinders: Set.new(), ellipses: Set.new(), closed: Set.new() }
+    CrossAudit { seams: Set.new(), mouths: Set.new(), turns: Set.new(), cylinders: Set.new(), cones: Set.new(), ellipses: Set.new(), closed: Set.new() }
+}
+
+priv fn cross_cone(body: str) -> bool {
+    if !body.starts_with("CONICAL_SURFACE('',#") || !body.ends_with(");") { return false }
+    let fields = body.split(",")
+    if fields.len() != 4 { return false }
+    let r = std.num.parse_f64(fields[2]) catch { std.Malformed { .. } => return false }
+    let angle = std.num.parse_f64(fields[3][0..fields[3].len() - 2]) catch { std.Malformed { .. } => return false }
+    r >= 0.0 && r.is_finite() && angle > 0.0 && angle < 0.5 * std.f64.PI
 }
 
 fn CrossAudit.record(mut c: CrossAudit, id: u64, body: str) {
@@ -23,18 +34,28 @@ fn CrossAudit.record(mut c: CrossAudit, id: u64, body: str) {
         if body.starts_with("EDGE_CURVE('mouth seam',") { let _ = c.mouths.insert(id) }
         if body.starts_with("EDGE_CURVE('bore turn',") { let _ = c.turns.insert(id) }
     } else if body.starts_with("CYLINDRICAL_SURFACE(") { let _ = c.cylinders.insert(id) }
+    else if cross_cone(body) { let _ = c.cones.insert(id) }
     else if body.starts_with("ELLIPSE(") { let _ = c.ellipses.insert(id) }
     else if body.starts_with("B_SPLINE_CURVE_WITH_KNOTS(") && body.contains(",.UNSPECIFIED.,.T.,.F.,") { let _ = c.closed.insert(id) }
 }
 
-priv fn CrossAudit.opening(c: CrossAudit, a: SeamAudit, s: SplitAudit, owner: Map<(u64, bool), u64>, face: u64, use: u64) -> bool {
-    let .Some((e, f)) = a.uses.lookup(use) else { return false }
-    let .Some((p, q, curve)) = a.ends.lookup(e) else { return false }
-    let .Some(other) = owner.lookup((e, !f)) else { return false }
-    p == q && !c.seams.contains(e) && c.closed.contains(curve) && other != face && c.cylinders.contains(s.faces[other].surface)
+priv struct Crossing {
+    owner: Map<(u64, bool), u64>
+    alone: Set<(u64, bool)>
+    degree: Map<u64, u64>
 }
 
-priv fn CrossAudit.boundary(c: CrossAudit, a: SeamAudit, s: SplitAudit, owner: Map<(u64, bool), u64>, face: u64, ring: Vec<u64>, seam: u64) -> bool {
+priv fn CrossAudit.opening(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing, face: u64, use: u64, mouth: bool = false) -> bool {
+    let .Some((e, f)) = a.uses.lookup(use) else { return false }
+    let .Some((p, q, curve)) = a.ends.lookup(e) else { return false }
+    let .Some(other) = at.owner.lookup((e, !f)) else { return false }
+    let surface = s.faces[other].surface
+    p == q && !c.seams.contains(e) && c.closed.contains(curve) && other != face &&
+        (c.cylinders.contains(surface) || (mouth && c.cones.contains(surface) &&
+            at.alone.contains((e, !f)) && at.degree.lookup(p) == .Some(3)))
+}
+
+priv fn CrossAudit.boundary(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing, face: u64, ring: Vec<u64>, seam: u64) -> bool {
     let .Some((from, to, line)) = a.ends.lookup(seam) else { return false }
     if from == to || !a.lines.contains(line) || ring.len() < 4 { return false }
     if a.uses.lookup(ring[1]) != .Some((seam, true)) || a.uses.lookup(ring[ring.len() - 1]) != .Some((seam, false)) { return false }
@@ -42,9 +63,9 @@ priv fn CrossAudit.boundary(c: CrossAudit, a: SeamAudit, s: SplitAudit, owner: M
     let .Some((p, q, curve)) = a.ends.lookup(first) else { return false }
     if p != from || q != from { return false }
     if c.mouths.contains(seam) {
-        if ring.len() != 4 || !c.opening(a, s, owner, face, ring[2]) { return false }
-        if c.closed.contains(curve) { return c.opening(a, s, owner, face, ring[0]) }
-        let .Some(other) = owner.lookup((first, !sense)) else { return false }
+        if ring.len() != 4 || !c.opening(a, s, at, face, ring[2], true) { return false }
+        if c.closed.contains(curve) { return c.opening(a, s, at, face, ring[0], true) }
+        let .Some(other) = at.owner.lookup((first, !sense)) else { return false }
         return (c.ellipses.contains(curve) || a.circles.contains(curve)) && s.planes.contains(s.faces[other].surface)
     }
     if !a.circles.contains(curve) { return false }
@@ -63,8 +84,8 @@ priv fn CrossAudit.boundary(c: CrossAudit, a: SeamAudit, s: SplitAudit, owner: M
 // A single walk joins two closed spline ends by a line, a circle and a line, then returns
 // on the same edges. The two new vertices touch only the cut. Each old spline contributes
 // two ends at its start, so the generator there must be the third and last incident end.
-priv fn CrossAudit.turn(c: CrossAudit, a: SeamAudit, s: SplitAudit, owner: Map<(u64, bool), u64>, degree: Map<u64, u64>, face: u64, ring: Vec<u64>) -> bool {
-    if ring.len() != 8 || !c.opening(a, s, owner, face, ring[0]) || !c.opening(a, s, owner, face, ring[4]) { return false }
+priv fn CrossAudit.turn(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing, face: u64, ring: Vec<u64>) -> bool {
+    if ring.len() != 8 || !c.opening(a, s, at, face, ring[0], true) || !c.opening(a, s, at, face, ring[4], true) { return false }
     let vertices: Set<u64> = Set.new()
     let curves: Set<u64> = Set.new()
     for i in 1..4 {
@@ -72,7 +93,7 @@ priv fn CrossAudit.turn(c: CrossAudit, a: SeamAudit, s: SplitAudit, owner: Map<(
         if !c.turns.contains(id) || a.uses.lookup(ring[8 - i]) != .Some((id, false)) { return false }
         let .Some((p, q, path)) = a.ends.lookup(id) else { return false }
         if !vertices.insert(p) || (i == 3 && !vertices.insert(q)) || !curves.insert(path) { return false }
-        if degree.lookup(p) != .Some(if i == 1 { 3 } else { 2 }) || degree.lookup(q) != .Some(if i == 3 { 3 } else { 2 }) { return false }
+        if at.degree.lookup(p) != .Some(if i == 1 { 3 } else { 2 }) || at.degree.lookup(q) != .Some(if i == 3 { 3 } else { 2 }) { return false }
         if i == 2 { if !a.circles.contains(path) { return false } }
         else if !a.lines.contains(path) { return false }
     }
@@ -82,8 +103,7 @@ priv fn CrossAudit.turn(c: CrossAudit, a: SeamAudit, s: SplitAudit, owner: Map<(
 fn CrossAudit.valid(c: CrossAudit, a: SeamAudit, s: SplitAudit) -> bool {
     if c.seams.is_empty() { return true }
     if c.broken || s.loops.len() != a.loops.len() || s.bound.len() != s.loops.len() || s.owner.len() != s.loops.len() { return false }
-    let owner: Map<(u64, bool), u64> = Map.new()
-    let degree: Map<u64, u64> = Map.new()
+    let at = Crossing { owner: Map.new(), alone: Set.new(), degree: Map.new() }
     let rings = Vec.filled<Vec<u64>>(s.faces.len(), [])
     for k in 0..a.loops.len() {
         let .Some(bound) = s.bound.lookup(s.loops[k]) else { return false }
@@ -96,17 +116,18 @@ fn CrossAudit.valid(c: CrossAudit, a: SeamAudit, s: SplitAudit) -> bool {
             let .Some((next, sense)) = a.uses.lookup(ring[(i + 1) % ring.len()]) else { return false }
             let .Some((x, y, _)) = a.ends.lookup(next) else { return false }
             let to = if f { q } else { p }
-            if owner.contains((e, f)) || !s.vertices.contains(to) || to != (if sense { x } else { y }) { return false }
-            owner.insert((e, f), face)
-            if !c.turns.is_empty() { degree.insert(to, (degree.lookup(to) ?? 0) + 1) }
+            if at.owner.contains((e, f)) || !s.vertices.contains(to) || to != (if sense { x } else { y }) { return false }
+            at.owner.insert((e, f), face)
+            if ring.len() == 1 { let _ = at.alone.insert((e, f)) }
+            if !c.turns.is_empty() || !c.cones.is_empty() { at.degree.insert(to, (at.degree.lookup(to) ?? 0) + 1) }
         }
     }
-    if owner.len() != a.uses.len() || owner.len() != 2 * a.ends.len() { return false }
+    if at.owner.len() != a.uses.len() || at.owner.len() != 2 * a.ends.len() { return false }
     for seam in c.seams.items_view() {
-        let .Some(face) = owner.lookup((seam, true)) else { return false }
+        let .Some(face) = at.owner.lookup((seam, true)) else { return false }
         if !c.cylinders.contains(s.faces[face].surface) { return false }
         if c.turns.contains(seam) {
-            if rings[face].len() != 1 || !c.turn(a, s, owner, degree, face, a.loops[rings[face][0]]) { return false }
+            if rings[face].len() != 1 || !c.turn(a, s, at, face, a.loops[rings[face][0]]) { return false }
             continue
         }
         if (rings[face].len() == 1) != c.mouths.contains(seam) { return false }
@@ -114,9 +135,9 @@ fn CrossAudit.valid(c: CrossAudit, a: SeamAudit, s: SplitAudit) -> bool {
         for k in rings[face] {
             let ring = a.loops[k]
             if ring.len() == 1 {
-                if !c.opening(a, s, owner, face, ring[0]) { return false }
+                if !c.opening(a, s, at, face, ring[0]) { return false }
             } else {
-                if found || !c.boundary(a, s, owner, face, ring, seam) { return false }
+                if found || !c.boundary(a, s, at, face, ring, seam) { return false }
                 found = true
             }
         }
