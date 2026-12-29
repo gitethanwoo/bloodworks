@@ -1,0 +1,151 @@
+namespace bw.step
+
+// Only complete circles with an isolated marker and a verified planar neighbour can slide.
+priv fn Brep.free_slot_end(b: Brep, full: Use, pair: Vec<u64>) -> bool {
+    if pair.len() != 2 || pair[0] == pair[1] { return false }
+    let e = b.edges[full.edge]
+    for index in pair {
+        let f = b.faces[index]
+        if e.planar_marker(f) {
+            for ring in f.loops {
+                if ring.len() == 1 && ring[0].edge == full.edge && ring[0].forward != full.forward { return true }
+            }
+        }
+    }
+    false
+}
+
+// Above the highest point (or below the lowest point) the generator sees no
+// fitted side. Check every other arc at this same height for a second contact.
+priv fn Bore.slot_rim(c: Bore, b: Brep, ring: Vec<Use>, base: BandEnd, first: u64, positive: bool, mut corners: Vec<bw.solid.V3>) -> Option<Seam> {
+    let .Some(slot) = c.slot(b, ring, if positive { -1.0 } else { 1.0 }) else { return .None }
+    let h = base.centre.sub(c.origin).dot(c.axis)
+    if !(if positive { slot.low > h + FIT } else { slot.high < h - FIT }) { return .None }
+    let at = if positive { slot.bottom } else { slot.top }
+    let to = b.start(ring[at])
+    let q = b.corners[to]
+    let (_, _, ray) = about(c.origin, c.axis, q)
+    for u in ring {
+        let e = b.edges[u.edge]
+        if e.from == to || e.to == to { continue }
+        let .Circle { centre, axis, .. } = e.curve else { continue }
+        if centre.sub(q).dot(c.axis).abs() > FIT { continue }
+        let p = b.corners[e.from]
+        let angle = turned(p.sub(centre), ray, axis, false)
+        let sweep = e.sweep(p, b.corners[e.to]).1
+        if !((angle - sweep) * c.radius > FIT && (std.f64.TAU - angle) * c.radius > FIT) { return .None }
+    }
+    let p = base.facing(ray)
+    if !c.generator(p, q) { return .None }
+    corners[base.corner] = p
+    .Some(Seam { from: base.corner, to, first, at })
+}
+
+// Try the gaps between adjacent corners. The separating plane through the
+// generator must leave every arc triangle and every spline hull on its inner side.
+priv fn Bore.slot_gap(c: Bore, b: Brep, windows: Vec<Vec<Use>>, low: f64, high: f64) -> Option<bw.solid.V3> {
+    let points: Vec<bw.solid.V3> = []
+    let hull: Vec<bw.solid.V3> = []
+    let seen: Set<u64> = Set.new()
+    for ring in windows {
+        let .Some(slot) = c.slot(b, ring, 0.0) else { return .None }
+        if !(slot.low > low + FIT && slot.high < high - FIT) { return .None }
+        for p in slot.hull { hull.push(p) }
+        for u in ring {
+            if !seen.insert(b.start(u)) { return .None }
+            let (_, _, ray) = about(c.origin, c.axis, b.corners[b.start(u)])
+            points.push(ray)
+        }
+    }
+    if points.is_empty() { return .None }
+    let start = points[0]
+    points.sort_by_key({ p => turned(start, p, c.axis, false) })
+    for i in 0..points.len() {
+        let a = points[i]
+        let z = points[(i + 1) % points.len()]
+        let angle = 0.5 * turned(a, z, c.axis, false)
+        let ray = a.scale(angle.cos()).add(c.axis.cross(a).scale(angle.sin()))
+        if for p in hull { if !(p.dot(ray) < c.radius - 2.0 * FIT) { break false } } else { true } { return .Some(ray) }
+    }
+    .None
+}
+
+// The opposite end runs through a short toroidal fillet to another flat.
+// Carry the existing meridian along with its two full parallels as one rotation.
+priv fn Bore.turn_fillet(c: Bore, b: Brep, full: Use, ray: bw.solid.V3, count: Vec<u64>, beside: Vec<Vec<u64>>, mut corners: Vec<bw.solid.V3>, mut seams: Vec<Option<Seam>>) -> bool {
+    let pair = beside[full.edge]
+    if pair.len() != 2 || pair[0] == pair[1] { return false }
+    for j in pair {
+        let f = b.faces[j]
+        let .Torus { spin, radius, .. } = f.surface.kind else { continue }
+        let .Some(cut) = seams[j] else { return false }
+        if cut.meridian.is_none() || cut.half_axis.is_some() { return false }
+        if f.loops.len() != 2 || f.loops[0].len() != 1 || f.loops[1].len() != 1 { return false }
+        if !(spin.unit().cross(c.axis).length() * (spin.length() + radius) < SAME) { return false }
+        let shared = if f.loops[0][0].edge == full.edge { 0u64 } else { 1u64 }
+        let near = f.loops[shared][0]
+        let far = f.loops[1 - shared][0]
+        if near.edge != full.edge || near.forward == full.forward || !b.free_slot_end(far, beside[far.edge]) { return false }
+        let .Some(other) = b.band_end(far, count, c.origin, c.axis) else { return false }
+        let .Some(moved) = b.fillet_seam(f, count, .Some(ray)) else { return false }
+        if cut.from != moved.from || cut.to != moved.to { return false }
+        corners[other.corner] = other.facing(ray)
+        seams[j] = .Some(moved)
+        return true
+    }
+    false
+}
+
+priv fn Brep.has_slots(b: Brep, f: Face) -> bool {
+    if f.flipped || f.loops.len() < 2 || !(f.surface.kind is .Cylinder { .. }) { return false }
+    for ring in f.loops {
+        if ring.len() < 4 { continue }
+        for u in ring { if b.edges[u.edge].curve is .Spline { .. } { return true } }
+    }
+    false
+}
+
+fn Brep.slot_seams(b: Brep, count: Vec<u64>, mut corners: Vec<bw.solid.V3>, mut seams: Vec<Option<Seam>>) {
+    let candidates = [k for k in 0..b.faces.len() if seams[k].is_none() && b.has_slots(b.faces[k])]
+    if candidates.is_empty() { return }
+    let beside = b.faces_beside()
+    for k in candidates {
+        let f = b.faces[k]
+        let .Cylinder { origin, axis, radius } = f.surface.kind else { continue }
+        if !(radius > FIT && (axis.length() - 1.0).abs() < 1e-12) { continue }
+        let c = Bore { origin, axis, radius }
+        let ends: Vec<(u64, BandEnd, bool)> = []
+        let windows: Vec<Vec<Use>> = []
+        for n in 0..f.loops.len() {
+            let ring = f.loops[n]
+            if ring.len() != 1 { windows.push(ring.clone()); continue }
+            let .Some(e) = b.band_end(ring[0], count, origin, axis) else { break }
+            if !((e.radius - radius).abs() < SAME) { break }
+            ends.push((n, e, ring[0].forward == (e.normal.dot(axis) > 0.0)))
+        }
+        if windows.is_empty() || ends.is_empty() || windows.len() + ends.len() != f.loops.len() { continue }
+        let (first, base, positive) = ends[0]
+        let full = f.loops[first][0]
+        if f.loops.len() == 2 {
+            if b.free_slot_end(full, beside[full.edge]) {
+                seams[k] = c.slot_rim(b, windows[0], base, first, positive, mut corners)
+            }
+            continue
+        }
+        if ends.len() != 2 { continue }
+        let (second, end, last) = ends[1]
+        if positive == last { continue }
+        let a = base.centre.sub(origin).dot(axis)
+        let z = end.centre.sub(origin).dot(axis)
+        if positive != (a < z) { continue }
+        let .Some(ray) = c.slot_gap(b, windows, a.min(z), a.max(z)) else { continue }
+        let (p, q) = (base.facing(ray), end.facing(ray))
+        if !c.generator(p, q) { continue }
+        let other = f.loops[second][0]
+        let (loose, fixed) = if b.free_slot_end(full, beside[full.edge]) { (full, other) } else { (other, full) }
+        if !b.free_slot_end(loose, beside[loose.edge]) || !c.turn_fillet(b, fixed, ray, count, beside, mut corners, mut seams) { continue }
+        corners[base.corner] = p
+        corners[end.corner] = q
+        seams[k] = .Some(Seam { from: base.corner, to: end.corner, first, at: second })
+    }
+}
