@@ -1,0 +1,70 @@
+/// Goal parsing, ranking and evidence without launching a stress solver in the gate.
+namespace enclosure
+
+test "enclosure search accepts each goal once and preserves fixed values in either argument order" {
+    let .Some(job) = read_job(["print", "--set", "wall = 3", "out", "--goal", "lightest, headroom = 17, max_g=130", "--set", "load_n=123.456789", "--no-pictures"]) else { assert false
+        return }
+    assert job.goal is .Some(g) && g.headroom_mm == 17.0 && g.max_g == .Some(130.0)
+    assert job.domain().heights_mm == [30.0, 35.0, 40.0] && job.domain().walls_mm == [3.0]
+    assert job.replay(job.p, job.goal) == "enclosure print OUT_DIR --goal \"lightest, headroom=17.0, max_g=130.0\" --set wall=3.0 --set load_n=123.456789 --no-pictures"
+    let p = Params { height: 40.0, ..job.p.clone() }
+    let replay = job.replay(p).split(" ")
+    let direct = read_job(replay.slice(1, replay.len()))
+    assert direct is .Some(j) && j.goal.is_none() && !j.pictures && std.json.encode(j.p) == std.json.encode(p)
+    assert read_job(["mill", "out", "--set", "height=35", "--goal", "max_g=0"]) is .Some(k) && k.domain().heights_mm == [35.0] && k.domain().walls_mm.len() == 3
+    assert read_job(["mill", "--params", "--json", "--set", "height=33"]) is .Some(q) && q.list && q.json && q.p.height == 33.0
+}
+
+test "enclosure search refuses ambiguous goals and off-grid pins" {
+    for bad in ["", " ", ",", "lightest,", ",lightest", "lightest, lightest", "headroom", "headroom=2..5", "max_g=1, max_g=2",
+                "max_g=NaN", "headroom=inf", "headroom=-1", "max_g=-1", "volume=12", "headroom=2,max_g=", "height=30"] {
+        assert read_goal(bad).is_none()
+    }
+    for bad in ["height=31", "wall=2.6", "load_n=-1", "bolt_n=0", "other=2"] {
+        assert read_job(["print", "out", "--set", bad.clone(), "--goal", "lightest"]).is_none()
+    }
+    assert read_job(["print", "--params", "--goal", "lightest"]).is_none()
+    assert read_job(["mill", "out", "--json", "--goal", "lightest"]).is_none()
+    assert read_job(["print", "out", "--goal", "lightest", "--goal", "max_g=120"]).is_none()
+    assert read_job(["mill", "--goal", "headroom=14"]).is_none()
+}
+
+fn trial(height: f64, wall: f64, room: f64, grams: f64) -> Design {
+    Design { height_mm: height, wall_mm: wall, headroom_mm: room, base_mm3: 50000.0, lid_mm3: 40000.0, mass_g: grams }
+}
+
+test "enclosure search tests exact boundaries and rejects choosing a failed or dominated candidate" {
+    let job = Job { p: Params.of(.Print) }
+    let goal = Goal { headroom_mm: 17.0, max_g: .Some(130.0) }
+    let small = trial(30.0, 2.5, 16.999999, 100.0)
+    let good = trial(35.0, 2.5, 17.0, 130.0)
+    let large = trial(40.0, 3.0, 19.0, 130.000001)
+    let s = Search { goal, domain: job.domain(), inputs: job.p.clone(), material: "test", density_kg_m3: 1290.0, replay: "test", ranked: [small, large, good] }
+    s.ranked.sort_by { a, b => goal.rank(a, b) }
+    assert s.cross_check(0) && !s.cross_check(1) && !s.cross_check(2)
+    assert goal.missed(s.ranked[0]).is_empty()
+    assert goal.missed(s.ranked[1])[0].what == "base and lid mass, g"
+    assert goal.missed(s.ranked[2])[0].what == "board headroom, mm"
+    let fault = Finding { check: "load", what: "bend", measured: "0.3", limit: "0.2", passed: false }
+    s.ranked[0].failed.push(fault.clone())
+    assert !s.cross_check(0) && s.cross_check(1) && !s.cross_check(2)
+    s.ranked[1].failed.push(fault)
+    assert s.cross_check(2)
+    let impossible = Goal { headroom_mm: 1e90, max_g: .Some(0.0) }
+    assert impossible.missed(s.ranked[2]).len() == 2
+    assert impossible.rank(s.ranked[1], s.ranked[0]) == .Less
+    assert goal.rank(trial(35.0, 2.5, 17.0, 100.0), trial(35.0, 3.0, 17.0, 100.0)) == .Less
+}
+
+test "enclosure search publishes no alternative when a fixed screw cannot be ordered" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let .Some(job) = read_job(["mill", "out", "--goal", "lightest", "--set", "height=35", "--set", "wall=3", "--set", "lid_screw=8.15"]) else { assert false
+            return }
+        assert run(job)? == 1
+        let s: Search = std.json.decode(std.sys.Fs.read_text("out/search.json")?)?
+        assert !s.met && s.selected.is_none() && s.ranked.len() == 1 && !s.ranked[0].verified
+        assert s.ranked[0].failed[0].measured.contains("no M3 cap screw is sold")
+        assert !std.sys.Fs.exists("out/design")? && !std.sys.Fs.exists("out/alternative")?
+        assert std.sys.Fs.read_text("out/search.txt")?.contains("No verified design")
+    }
+}
