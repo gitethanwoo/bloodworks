@@ -1,0 +1,275 @@
+/// Sew independently drawn trim loops. Put every trim vertex on its adjoining edge,
+/// compare the complete mapped curves and give both face meshes the same vertex indices.
+/// The faces can have different knot domains, winding and numbers of boundary edges.
+namespace bw.solid
+
+priv struct TrimSheet {
+    name: str
+    patch: Patch
+    step: V3
+    normal: V3
+    loops: Vec<Vec<u64>>
+    uv: Vec<V3> = []
+    ids: Vec<u64> = []
+}
+
+priv struct TrimRun { face: u64, ring: u64, span: TrimSpan }
+
+/// Stop when the convex hull fits the allowed chord tube, the span progresses
+/// strictly along the chord and no boundary midpoint can be added by trim_fill.
+priv fn trim_runs(move span: TrimSpan, face: u64, ring: u64, step: V3, depth: u64, mut out: Vec<TrimRun>) fails { Error } {
+    if depth > 24 || out.len() >= 100000 { fail seam_error("trim sew: split a complex boundary") }
+    let (a,b) = (trim_point(span.xyz[0]),trim_point(span.xyz[span.xyz.len()-1]))
+    let long = trim_long(trim_point(span.uv[0]),trim_point(span.uv[span.uv.len()-1]),step)
+    if !long && trim_increases(span.xyz,b.sub(a)) {
+        let fits = for h in span.xyz {
+            if shapes_to_segment(trim_point(h),a,b) > 0.5*step.z { break false }
+        } else { true }
+        if fits { out.push(TrimRun { face,ring,span }); return }
+    }
+    let (left,right) = trim_halves(span,0.5)
+    trim_runs(move left,face,ring,step,depth+1,mut out)?
+    trim_runs(move right,face,ring,step,depth+1,mut out)?
+}
+
+priv fn trim_sheet(face: u64, name: str, s: Trimmed, tol: f64, mut runs: Vec<TrimRun>) -> TrimSheet fails { Error } {
+    let p = s.surface.patch()?
+    let (nu,nv) = p.steps(tol)?
+    let step = v3(trim_step(p.us,nu),trim_step(p.vs,nv),tol)
+    let mid = p.at((p.us[0]+p.us[p.us.len()-1])*0.5,(p.vs[0]+p.vs[p.vs.len()-1])*0.5)
+    let normal = mid.du.cross(mid.dv)
+    p.check_projection(normal) catch { _ => { fail seam_error("trim sew: split $name where its projection can fold") } }
+    for ring in 0..s.loops.len() { for e in s.loops[ring] {
+        let marks = trim_joints(p,e)?
+        let a = 0.0f64
+        for i in 1..marks.len() {
+            let b = marks[i]
+            if b == a { continue }
+            if b-a < 1e-12 && b != 1.0 && e.at(a).sub(e.at(b)).length() == 0.0 { continue }
+            trim_runs(trim_span(p,e,a,b)?,face,ring,step,0,mut runs)?
+            a = b
+        }
+    } }
+    TrimSheet { name: name.clone(),patch: p,step,normal,loops: Vec.filled<Vec<u64>>(s.loops.len(),[]) }
+}
+
+@derive(Copy,Eq,Hash)
+priv struct TrimCell { x: i64, y: i64, z: i64 }
+
+/// Look across cell walls too. Two possible representatives within tolerance
+/// are ambiguous. A chain of near misses cannot move a corner incrementally.
+priv struct TrimCorners { points: Vec<V3> = [], cells: Map<TrimCell,Vec<u64>> }
+
+priv fn TrimCorners.add(mut c: TrimCorners, p: V3) -> u64 fails { Error } {
+    let home = TrimCell { x: (p.x/TRIM_GAP).floor().to_i64(), y: (p.y/TRIM_GAP).floor().to_i64(), z: (p.z/TRIM_GAP).floor().to_i64() }
+    let found: Option<u64> = .None
+    for i in -1i64..2 { for j in -1i64..2 { for k in -1i64..2 {
+        let cell = TrimCell { x: home.x+i,y: home.y+j,z: home.z+k }
+        if c.cells.get_view(cell) is .Some(ids) { for id in ids {
+            if c.points[id].sub(p).length() > TRIM_GAP { continue }
+            if found.is_some() { fail seam_error("trim sew: ambiguous corners near ${p.text()}") }
+            found = .Some(id)
+        } }
+    } } }
+    if found is .Some(id) { return id }
+    let id = c.points.len()
+    c.points.push(p)
+    let group = c.cells.remove(home) ?? []
+    group.push(id)
+    c.cells.insert(home,group)
+    id
+}
+
+/// Order the corners on all three axes so a long thin edge can search the
+/// shortest range. Bound the search even for many overlapping projections.
+priv fn trim_orders(points: Vec<V3>) -> Vec<Vec<u64>> {
+    let orders: Vec<Vec<u64>> = []
+    for axis in 0..3 {
+        let ids = [i for i in 0..points.len()]
+        ids.sort_by { a,b => shapes_order(points[a].along(axis),points[b].along(axis)) }
+        orders.push(ids)
+    }
+    orders
+}
+
+/// Find every additional corner supplied by the neighbouring trims. Test
+/// the actual space curve, not just its chord or a rounded spatial cell.
+priv fn trim_stops(span: TrimSpan, ends: (u64,u64), points: Vec<V3>, orders: Vec<Vec<u64>>, mut budget: u64) -> Vec<(f64,u64)> fails { Error } {
+    let a = trim_point(span.xyz[0])
+    let d = trim_point(span.xyz[span.xyz.len()-1]).sub(a)
+    let (lo,hi) = (a,a)
+    for h in span.xyz {
+        lo = lo.low(trim_point(h))
+        hi = hi.high(trim_point(h))
+    }
+    let (best,from,to) = (0u64,0u64,points.len())
+    for axis in 0..3 {
+        let first = std.slice.partition_point(orders[axis],{ k => points[k].along(axis) < lo.along(axis)-TRIM_GAP })
+        let after = std.slice.partition_point(orders[axis],{ k => points[k].along(axis) <= hi.along(axis)+TRIM_GAP })
+        if after-first < to-from { best = axis; from = first; to = after }
+    }
+    if budget < to-from { fail seam_error("trim sew: too many neighbouring corners, split the model") }
+    budget -= to-from
+    let stops: Vec<(f64,u64)> = []
+    for k in from..to {
+        let id = orders[best][k]
+        if id == ends.0 || id == ends.1 { continue }
+        let p = points[id]
+        let (low,high) = (p.sub(lo),hi.sub(p))
+        if low.x.min(low.y).min(low.z) < -TRIM_GAP || high.x.min(high.y).min(high.z) < -TRIM_GAP { continue }
+        let along = p.sub(a).dot(d)
+        if along <= 0.0 || along >= d.dot(d) { continue }
+        let t = trim_fraction(span.xyz,d,p)
+        let (_,right) = trim_divide(span.xyz,t)
+        if trim_point(right[0]).sub(p).length() <= TRIM_GAP { stops.push((t,id)) }
+    }
+    stops.sort_by { a,b => shapes_order(a.0,b.0) }
+    stops
+}
+
+priv struct TrimUse { face: u64, forward: bool, curve: Vec<Weighted>, paired: bool = false }
+
+priv struct TrimJoins {
+    index: Map<u64,u64>
+    edges: Vec<TrimUse> = []
+    sides: Vec<Vec<(u64,bool)>>
+    budget: u64 = 1000000
+}
+
+/// Key by the unordered pair of shared corners. Count incidences before
+/// orienting the faces, while the original loop directions are still known.
+priv fn TrimJoins.add(mut joins: TrimJoins, mut sheet: TrimSheet, face: u64, ring: u64, move part: TrimSpan, a: u64, b: u64) fails { Error } {
+    if a == b { fail seam_error("trim sew: collapsed edge on ${sheet.name}") }
+    let origin = trim_point(part.uv[0])
+    if trim_long(origin,trim_point(part.uv[part.uv.len()-1]),sheet.step) {
+        fail seam_error("trim sew: boundary of ${sheet.name} exceeds its mesh step")
+    }
+    sheet.loops[ring].push(sheet.ids.len())
+    sheet.ids.push(a)
+    sheet.uv.push(origin)
+    let key = (std.num.min(a,b)<<32) | std.num.max(a,b)
+    let forward = a < b
+    if !forward { part.xyz.reverse() }
+    if joins.index.lookup(key) is .Some(i) {
+        let other = joins.edges[i].face
+        if joins.edges[i].paired || other == face { fail seam_error("trim sew: non-manifold edge on ${sheet.name} near ${shapes_spot(origin)}") }
+        if !trim_agree(joins.edges[i].curve,part.xyz,0,mut joins.budget) {
+            fail seam_error("trim sew: edge gap or uncertain fit on ${sheet.name} near ${shapes_spot(origin)}")
+        }
+        let same = joins.edges[i].forward == forward
+        joins.sides[face].push((other,same))
+        joins.sides[other].push((face,same))
+        joins.edges[i].paired = true
+    } else {
+        joins.index.insert(key,joins.edges.len())
+        joins.edges.push(TrimUse { face,forward,curve: part.xyz.clone() })
+    }
+}
+
+priv fn trim_pair(mut sheets: Vec<TrimSheet>, runs: Vec<TrimRun>) -> (Vec<V3>,Vec<bool>) fails { Error } {
+    let corners = TrimCorners { cells: Map.new() }
+    let ends: Vec<(u64,u64)> = []
+    let start: u64 = 0
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let a = corners.add(trim_point(r.span.xyz[0]))?
+        let b = corners.add(trim_point(r.span.xyz[r.span.xyz.len()-1]))?
+        if a == b { fail seam_error("trim sew: edge below joining tolerance on ${sheets[r.face].name}") }
+        ends.push((a,b))
+        if i > start && ends[i-1].1 != a { fail seam_error("trim sew: open trim on ${sheets[r.face].name}") }
+        if i+1 == runs.len() || runs[i+1].face != r.face || runs[i+1].ring != r.ring {
+            if b != ends[start].0 { fail seam_error("trim sew: loop does not close on ${sheets[r.face].name}") }
+            start = i+1
+        }
+    }
+    let orders = trim_orders(corners.points)
+    let joins = TrimJoins { index: Map.new(),sides: Vec.filled<Vec<(u64,bool)>>(sheets.len(),[]) }
+    let budget: u64 = 5000000
+    for i in 0..runs.len() {
+        let (face,ring) = (runs[i].face,runs[i].ring)
+        let span = runs[i].span.clone()
+        let a = ends[i].0
+        let prev = 0.0f64
+        for (t,id) in trim_stops(span,ends[i],corners.points,orders,mut budget)? {
+            if !(prev < t && t < 1.0) { fail seam_error("trim sew: indistinguishable splits on ${sheets[face].name}") }
+            let (left,right) = trim_halves(span,(t-prev)/(1.0-prev))
+            joins.add(mut sheets[face],face,ring,move left,a,id)?
+            span = right
+            a = id
+            prev = t
+        }
+        joins.add(mut sheets[face],face,ring,move span,a,ends[i].1)?
+    }
+    for e in joins.edges {
+        if !e.paired { fail seam_error("trim sew: unmatched edge of ${sheets[e.face].name} near ${trim_point(e.curve[0]).text()}") }
+    }
+    (corners.points.clone(),sew_turns(joins.sides)?)
+}
+
+priv fn trim_attach(mut out: Solid, s: TrimSheet, flip: bool) fails { Error } {
+    shapes_check_loops(s.name,s.uv,s.loops)?
+    let visited: Set<u64> = Set.new()
+    for id in s.ids {
+        if !visited.insert(id) { fail seam_error("trim sew: ${s.name} touches itself near ${out.verts[id].text()}") }
+    }
+    let mesh = trim_fill(s.uv,s.loops,s.step,s.patch)?
+    let ids = s.ids.clone()
+    for i in 0..ids.len() {
+        if !(mesh.verts[i].sub(out.verts[ids[i]]).length() <= TRIM_GAP) { fail seam_error("trim sew: corner gap on ${s.name}") }
+    }
+    for i in ids.len()..mesh.verts.len() {
+        ids.push(out.verts.len())
+        out.verts.push(mesh.verts[i])
+    }
+    if out.verts.len() > 500000 { fail seam_error("trim sew: too many corners, split a face or raise tolerance") }
+    let face = out.faces.len()
+    out.faces.push(Surface { kind: .Free,name: s.name.clone(),patch: .Some(s.patch.clone()) })
+    for t in mesh.tris {
+        let (a,b,c) = (ids[t.a],ids[t.b],ids[t.c])
+        if !(out.verts[b].sub(out.verts[a]).cross(out.verts[c].sub(out.verts[a])).dot(s.normal) > 0.0) {
+            fail seam_error("trim sew: folded mesh on ${s.name}, split the face or refine it")
+        }
+        if flip { shapes_tri(mut out,a,c,b,face) } else { shapes_tri(mut out,a,b,c,face) }
+    }
+}
+
+/// Sew named trimmed NURBS faces into one closed, connected solid. Every edge must
+/// have exactly two distinct incident faces. Both complete boundaries must agree
+/// within 0.00001 mm, independently of the mesh tolerance. Split folded surfaces first.
+pub fn sew_trimmed(faces: Vec<(str,Trimmed)>, tolerance: f64 = 0.02) -> Solid needs { std.tasks.Tasks } fails { Error } {
+    shapes_need([shapes_tolerance_fault("trim sew",tolerance)])?
+    if faces.is_empty() || faces.len() > 256 { fail seam_error("trim sew: supply 1 to 256 named faces") }
+    let names: Set<str> = Set.new()
+    let sheets: Vec<TrimSheet> = []
+    let runs: Vec<TrimRun> = []
+    for (name,s) in faces {
+        if name.trim().is_empty() || !names.insert(name.clone()) { fail seam_error("trim sew: each face needs a unique, nonempty name") }
+        sheets.push(trim_sheet(sheets.len(),name,s,tolerance-1e-5,mut runs)?)
+    }
+    let (verts,flip) = trim_pair(mut sheets,runs)?
+    let out = Solid { verts,tris: [],face: [],faces: [] }
+    for i in 0..sheets.len() { trim_attach(mut out,sheets[i],flip[i])? }
+    if out.mesh().volume() < 0.0 { for t in mut out.tris { t = Tri { a: t.a,b: t.c,c: t.b } } }
+    let h = out.inspect()
+    if !h.flaws.is_empty() {
+        // A crossing can also spoil a winding count. Report both skins first.
+        let f = for flaw in h.flaws { if flaw.kind == .Crossing { break flaw } } else { h.flaws[0] }
+        let (a,b) = (out.face[f.tri],out.face[f.other])
+        let why = match f.kind {
+            .Crossing => "crossing"
+            .Folded => "fold"
+            .Open => "open edge"
+            .Shared => "non-manifold edge"
+            .InsideOut | .Buried | .Reversed | .Broken => "invalid shell"
+        }
+        fail seam_error("trim sew: $why near ${f.at.text()} on ${sheets[a].name} and ${sheets[b].name}")
+    }
+    if !h.sound || h.shells.len() != 1 || h.bodies != 1 { fail seam_error("trim sew: need one sound shell") }
+    if h.touch_at is .Some(at) { fail seam_error("trim sew: faces touch near ${at.text()}") }
+    if h.slivers != 0 { fail seam_error("trim sew: ${h.slivers} sliver triangles, separate nearby corners") }
+    // Inspect counts each connected fan around a vertex. Euler's relation
+    // must also hold using the distinct vertex indices, ruling out pinches.
+    let .Some(handles) = h.shells[0].handles else { fail seam_error("trim sew: invalid shell topology") }
+    if out.verts.len()+2*handles != 2+out.tris.len()/2 { fail seam_error("trim sew: pinched shell at a shared corner") }
+    out
+}

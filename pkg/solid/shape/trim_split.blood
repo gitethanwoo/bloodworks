@@ -1,0 +1,210 @@
+/// Split one trimmed NURBS face with an open cut. Keep its original parameter domain and assign
+/// every hole to the region on one side of the cut. A cut with an ambiguous continuation fails.
+namespace bw.solid
+
+/// On each interval from trim_marks both coordinates are monotone. Used for
+/// landing on an outline and for breaking mapped trim edges at patch knots.
+priv fn trim_parameter(e: ShapesEdge, a: f64, b: f64, along_u: bool, value: f64) -> f64 {
+    let (lo,hi) = (a,b)
+    let start = e.at(a)
+    let end = e.at(b)
+    let rising = if along_u { start.x < end.x } else { start.y < end.y }
+    for _ in 0..54 {
+        let mid = (lo+hi)*0.5
+        let q = e.at(mid)
+        let x = if along_u { q.x } else { q.y }
+        if x == value { return mid }
+        if (x < value) == rising { lo = mid } else { hi = mid }
+    }
+    (lo+hi)*0.5
+}
+
+/// Allow numerical roundoff at a boundary. Never extend a short cut to the nearest edge.
+priv const TRIM_JOIN_UV: f64 = 1e-11
+
+priv fn trim_landing(rim: Vec<ShapesEdge>, p: V3) -> (u64,f64) fails { Error } {
+    for k in 0..rim.len() {
+        if rim[k].a.sub(p).length() <= TRIM_JOIN_UV { return (k,0.0) }
+    }
+    let found: Option<(u64,f64)> = .None
+    for k in 0..rim.len() {
+        let marks = trim_marks(rim[k])
+        for i in 1..marks.len() {
+            let (lo,hi) = (marks[i-1],marks[i])
+            let (a,b) = (rim[k].at(lo),rim[k].at(hi))
+            if p.x < a.x.min(b.x)-TRIM_JOIN_UV || p.x > a.x.max(b.x)+TRIM_JOIN_UV { continue }
+            if p.y < a.y.min(b.y)-TRIM_JOIN_UV || p.y > a.y.max(b.y)+TRIM_JOIN_UV { continue }
+            let u = (a.x-b.x).abs() > (a.y-b.y).abs()
+            let t = trim_parameter(rim[k],lo,hi,u,if u { p.x } else { p.y })
+            if rim[k].at(t).sub(p).length() > TRIM_JOIN_UV { continue }
+            if found is .Some((other,x)) && (other != k || (x-t).abs() > TRIM_JOIN_UV) {
+                fail shapes_bad("trim split: ambiguous end near ${shapes_spot(p)}")
+            }
+            found = .Some((k,t))
+        }
+    }
+    if found is .Some(place) { return place }
+    fail shapes_bad("trim split: end ${shapes_spot(p)} must be on the outer boundary")
+}
+
+/// Start with the cut and follow the counter-clockwise rim back to the start.
+/// The enclosed region must be on the left, even if both ends are on one edge.
+priv fn trim_bank(move cut: Vec<ShapesEdge>, rim: Vec<ShapesEdge>, from: u64, to: u64) -> Vec<ShapesEdge> {
+    let i = from
+    while i != to {
+        cut.push(rim[i].clone())
+        i = (i+1)%rim.len()
+    }
+    cut
+}
+
+/// Split by an open polyline of (u,v) points, returning (left,right) in travel order.
+/// Both ends must be on the outer boundary. The rest must stay strictly inside the
+/// retained region. Boundaries and the new cut belong to both incident regions.
+pub fn Trimmed.split(s: Trimmed, cut: Vec<(f64,f64)>) -> (Trimmed,Trimmed) fails { Error } {
+    if cut.len() < 2 || cut.len() > 500000 { fail shapes_bad("trim split: give 2 to 500000 points") }
+    let points = [shapes_flat(q) for q in cut]
+    for p in points { shapes_need([shapes_point_fault("trim split","cut",p)])? }
+    let last = points.len()-1
+    let places = [trim_landing(s.loops[0],points[0])?,trim_landing(s.loops[0],points[last])?].to_vec()
+    let (rim,ends) = shapes_split(s.loops[0],places)
+    if ends[0] == ends[1] { fail shapes_bad("trim split: need two distinct boundary points") }
+    for k in 0..2 {
+        let hit = rim[ends[k]].a
+        if points[k*last].sub(hit).length() > TRIM_JOIN_UV { fail shapes_bad("trim split: end too close to a corner") }
+        points[k*last] = hit
+    }
+    let path: Vec<ShapesEdge> = []
+    for i in 1..points.len() {
+        let (a,b) = (points[i-1],points[i])
+        if a.sub(b).length() < 1e-4 { fail shapes_bad("trim split: edge $i below sketch resolution") }
+        path.push(ShapesEdge { a,b,label: "cut $i" })
+    }
+    let left = trim_checked(s.surface,[trim_bank(path.clone(),rim,ends[1],ends[0])])?
+    let right = trim_checked(s.surface,[trim_bank(shapes_reversed(path),rim,ends[0],ends[1])])?
+    if s.loops.len() == 1 { return (left,right) }
+    let (a,b) = (left.loops.clone(),right.loops.clone())
+    for i in 1..s.loops.len() {
+        let q = s.loops[i][0].a
+        let l = left.contains(q.x,q.y)
+        let r = right.contains(q.x,q.y)
+        if l == r { fail shapes_bad("trim split: cannot separate the cut from hole $i") }
+        if l { a.push(s.loops[i].clone()) } else { b.push(s.loops[i].clone()) }
+    }
+    // A witness locates a hole, but does not rule out crossing it elsewhere.
+    (trim_checked(s.surface,move a)?,trim_checked(s.surface,move b)?)
+}
+
+/// Where the distance to a line can turn around along a trim edge. The normal
+/// coordinate in the rotated frame is the signed distance to the cut segment.
+priv fn trim_line_marks(e: ShapesEdge, a: V3, along: V3) -> Vec<f64> {
+    if e.kind == .Line { return [0.0,1.0] }
+    let local = e.clone()
+    if e.kind == .Arc { local.from -= along.y.atan2(along.x) }
+    if e.kind == .Curve {
+        for q in mut local.knots {
+            let d = q.sub(a)
+            q = v3(along.dot(d),shapes_cross(along,d),0.0)
+        }
+    }
+    trim_marks(local)
+}
+
+/// Restrict the search to a monotone interval. Test the side of the cut in
+/// the original coordinates, including when it passes through a trim corner.
+priv fn trim_line_hits(e: ShapesEdge, a: V3, b: V3, mut hits: Vec<(f64,V3)>) fails { Error } {
+    let length = b.sub(a).length()
+    let along = b.sub(a).scale(1.0/length)
+    let marks = trim_line_marks(e,a,along)
+    for i in 1..marks.len() {
+        let (lo,hi) = (marks[i-1],marks[i])
+        if hi == lo { continue }
+        let (p,q) = (e.at(lo),e.at(hi))
+        let (x,y) = (shapes_turn(a,b,p),shapes_turn(a,b,q))
+        if !shapes_opposed(x,y) && x.abs().min(y.abs()) > TRIM_JOIN_UV*length { continue }
+        if x.abs().max(y.abs()) <= TRIM_JOIN_UV*length {
+            let (u,v) = (p.sub(a).dot(along),q.sub(a).dot(along))
+            if u.max(v) < 0.0 || u.min(v) > length { continue }
+            fail shapes_bad("trim split: ambiguous contact along the outline")
+        }
+        if shapes_opposed(x,y) {
+            for _ in 0..54 {
+                let mid = (lo+hi)*0.5
+                let side = shapes_turn(a,b,e.at(mid))
+                if (side < 0.0) == (x < 0.0) { lo = mid } else { hi = mid }
+            }
+        } else if x.abs() < y.abs() { hi = lo } else { lo = hi }
+        let t = (lo+hi)*0.5
+        let hit = e.at(t)
+        let distance = hit.sub(a).dot(along)
+        if distance < -TRIM_JOIN_UV || distance > length+TRIM_JOIN_UV { continue }
+        let slope = e.slope(t)
+        if !(shapes_cross(along,slope).abs() > 1e-10*slope.length()) {
+            fail shapes_bad("trim split: tangent to the outline near ${shapes_spot(hit)}")
+        }
+        hits.push((distance,hit))
+    }
+}
+
+/// The underlying NURBS can extend beyond the outline. Trim only the two
+/// overhanging ends of a single crossing. Never choose among several entries.
+priv fn trim_clip(s: Trimmed, move pts: Vec<(f64,f64)>) -> Vec<(f64,f64)> fails { Error } {
+    let landed: u64 = 0
+    for k in [0u64,pts.len()-1] {
+        if (try trim_landing(s.loops[0],shapes_flat(pts[k]))).is_ok() { landed += 1 }
+        else if s.contains(pts[k].0,pts[k].1) { fail shapes_bad("trim split: intersection ends inside the face") }
+    }
+    if landed == 2 { return pts }
+    let work: u64 = 0
+    for e in s.loops[0] { work += e.knots.len() + (if e.kind == .Arc { 24 } else { 1 }) }
+    if work*pts.len() > 2000000 { fail shapes_bad("trim split: split a complex intersection before clipping") }
+    let hits: Vec<(u64,V3)> = []
+    for i in 1..pts.len() {
+        let (a,b) = (shapes_flat(pts[i-1]),shapes_flat(pts[i]))
+        if a.sub(b).length() < 1e-4 { fail shapes_bad("trim split: edge $i below sketch resolution") }
+        let on_line: Vec<(f64,V3)> = []
+        for e in s.loops[0] { trim_line_hits(e,a,b,mut on_line)? }
+        on_line.sort_by { x,y => shapes_order(x.0,y.0) }
+        for (_,p) in on_line {
+            if !hits.is_empty() {
+                let (prev,q) = hits[hits.len()-1]
+                let common = prev+1 == i && p.sub(a).length() <= TRIM_JOIN_UV
+                if (prev == i || common) && p.sub(q).length() <= TRIM_JOIN_UV { continue }
+            }
+            hits.push((i,p))
+            if hits.len() > 2 { fail shapes_bad("trim split: multiple crossings of the outline, separate the cuts") }
+        }
+    }
+    if hits.len() != 2 { fail shapes_bad("trim split: need two transverse hits on the outline") }
+    let ((start,a),(end,b)) = (hits[0],hits[1])
+    let cut: Vec<(f64,f64)> = [(a.x,a.y)]
+    for i in start..end {
+        let p = shapes_flat(pts[i])
+        if i == start && p.sub(a).length() <= TRIM_JOIN_UV { continue }
+        if i+1 == end && p.sub(b).length() <= TRIM_JOIN_UV { continue }
+        cut.push(pts[i])
+    }
+    cut.push((b.x,b.y))
+    cut
+}
+
+/// Split on an open surface intersection. Select the parameter plane in the original
+/// call order. Clip overhanging ends at a single transverse crossing of the trimmed
+/// face. Use contains on the two results to retain a known point on the part.
+pub fn Trimmed.split_by(s: Trimmed, cut: IntersectionCurve, side: IntersectionSide) -> (Trimmed,Trimmed) fails { Error } {
+    if cut.points.len() < 2 || cut.points.len() > 500000 { fail shapes_bad("trim split: give 2 to 500000 intersection points") }
+    if cut.closed || cut.closed_on(side) { fail shapes_bad("trim split: use outline for a closed intersection") }
+    let pts: Vec<(f64,f64)> = []
+    for hit in cut.points {
+        let (u,v) = if side == .First { (hit.u,hit.v) } else { (hit.s,hit.t) }
+        if !(u >= s.surface.u.low() && u <= s.surface.u.high() && v >= s.surface.v.low() && v <= s.surface.v.high()) {
+            fail shapes_bad("trim split: intersection outside knot domain")
+        }
+        let q = s.surface.lift(u,v,s.surface.u.span(u),s.surface.v.span(v)).project()?
+        if !(q.p.sub(hit.p).length() <= 1e-8) {
+            fail shapes_bad("trim split: intersection misses this surface at ($u, $v), check the selected side")
+        }
+        pts.push((u,v))
+    }
+    s.split(trim_clip(s,move pts)?)?
+}
