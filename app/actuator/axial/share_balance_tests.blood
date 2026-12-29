@@ -1,0 +1,115 @@
+/// Eight degrees of freedom. Independent journal translations and tilts,
+/// flange tilt and three face closures. The free inner spacer has identical
+/// contacts on its ends. Its angle and axial motion bisect the two rings'.
+namespace actuator
+
+struct LoadShare {
+    seat: SeatControl, load: SideLoad
+    a: f64, b: f64, x: f64, lever: f64
+    fit: f64, preload: f64, radial: f64, face: f64, screw: f64
+    panels: u64 = 32
+}
+
+/// Relative stiffnesses are controls, never inferred from installed parts.
+/// Radial stiffness matches only the uniform Lamé pressure per mm of fit.
+fn share_joint(name: str, face_ratio: f64, screw_ratio: f64)
+    -> LoadShare needs { std.test.Asserts } fails { bw.solid.Error }
+{
+    let p = ring_design(name, 4)
+    let l = p.layout()?
+    let s = seat_dimensions(l)?
+    let load = seat_reactions(p, l)?
+    let (a, b) = (s.radius + l.output_bearing.corner, s.rim - 0.1)
+    let x = l.r.flange_screws / 2.0
+    let (left, right, pins) = (0u64, 0u64, 0u64)
+    for (i, pin) in flange_places() {
+        let at = bw.solid.V3.around(l.r.flange_screws, i, 6, 0.0, l.flange_screw_seat())
+        if pin { assert at.y.abs() < SAME_END; pins += 1; continue }
+        assert (at.x.abs() - x).abs() < SAME_END
+        if at.x > 0.0 { right += 1 } else { left += 1 }
+    }
+    assert left == 2 && right == 2 && pins == 2
+    let radial = s.uniform().pressure / s.interference
+    let base = PI * s.radius * radial * s.loaded * s.loaded * s.loaded / 12.0
+    let (_, inertia) = shoulder_integrals(a, b)
+    LoadShare {
+        seat: s, load, a, b, x, lever: l.z.flange_top - l.z.lip
+        fit: s.interference, preload: 0.0, radial
+        face: face_ratio * base / inertia, screw: screw_ratio * base / (4.0 * x * x)
+    }
+}
+
+fn LoadShare.offset(j: LoadShare) -> f64 { (j.seat.width - j.seat.loaded) / 2.0 }
+fn LoadShare.demand(j: LoadShare) -> f64 { j.load.force * j.lever }
+
+/// Installed extension of four parallel screws plus compression of four
+/// axial contacts in series. Under load only this sum remains fixed.
+fn LoadShare.closure(j: LoadShare) -> f64 {
+    let (area, _) = shoulder_integrals(j.a, j.b)
+    j.preload * (1.0 / (4.0 * j.screw) + 4.0 / (j.face * area))
+}
+
+struct ShareBalance {
+    rear: ShareLaw, front: ShareLaw, stop: ShareLaw, spacer: ShareLaw, flange: ShareLaw, screws: ShareLaw
+    motion: Vec<f64>, residual: Vec<f64>, tangent: Vec<f64>
+}
+
+fn share_axis(i: u64, scale: f64 = 1.0) -> [f64; 8] {
+    let u = [0.0f64; 8]
+    u[i] = scale
+    u
+}
+
+/// Pull work and tangent back through the same two linear maps.
+fn ShareBalance.add(mut s: ShareBalance, law: ShareLaw, u: [f64; 8], v: [f64; 8], count: f64 = 1.0) {
+    for i in 0u64..8 {
+        let a = count * u[i]
+        let b = count * v[i]
+        s.residual[i] += a * law.force + b * law.moment
+        for k in 0u64..8 {
+            s.tangent[8 * i + k] += (a * law.direct + b * law.cross) * u[k] + (a * law.cross + b * law.bend) * v[k]
+        }
+    }
+}
+
+/// y = rear u, rear tilt, front u, front tilt, flange tilt, stop d,
+/// spacer d on each side, front d. Ring tilts are hub minus ring.
+fn LoadShare.balance(j: LoadShare, y: Vec<f64>) -> ShareBalance {
+    let (s, rk) = (j.seat, j.seat.radius * j.radial)
+    let rear = share_strip(s.width, rk, j.fit, y[0], y[1], j.panels)
+    let front = share_strip(s.loaded, rk, j.fit, y[2], y[3], j.panels)
+    let stop = share_face(j.a, j.b, j.face, y[5], -y[1])
+    let spacer = share_face(j.a, j.b, j.face, y[6], (y[1] - y[3]) / 2.0)
+    let flange = share_face(j.a, j.b, j.face, y[7], y[3] + y[4])
+    let extension = j.closure() - y[5] - 2.0 * y[6] - y[7]
+    let screws = share_screws(j.x, j.screw, extension, -y[4])
+    let result = ShareBalance {
+        rear, front, stop, spacer, flange, screws, motion: y.clone(), tangent: Vec.filled(64, 0.0)
+        residual: [-j.load.rear, 0.0, -j.load.front, -j.load.front * j.offset(), -j.demand(), 0.0, 0.0, 0.0]
+    }
+    result.add(rear, share_axis(0), share_axis(1))
+    result.add(front, share_axis(2), share_axis(3))
+    result.add(stop, share_axis(5), share_axis(1, -1.0))
+    result.add(spacer, share_axis(6), [0.0, 0.5, 0.0, -0.5, 0.0, 0.0, 0.0, 0.0], 2.0)
+    result.add(flange, share_axis(7), [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    result.add(screws, [0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -2.0, -1.0], share_axis(4, -1.0))
+    result
+}
+
+fn LoadShare.solve(j: LoadShare) -> ShareBalance fails { bw.math.LinearError } {
+    if !(j.fit >= 0.0 && j.preload >= 0.0 && j.face > 0.0 && j.screw > 0.0 && j.radial > 0.0
+        && j.face.is_finite() && j.screw.is_finite() && j.radial.is_finite() && j.demand().is_finite() && j.demand() > 0.0
+        && j.closure().is_finite() && j.fit.is_finite() && j.panels > 0 && j.panels <= 512
+        && j.seat.loaded > 0.0 && j.seat.loaded <= j.seat.width && j.b > j.a && j.a > j.x && j.x > 0.0) {
+        fail .DimensionMismatch
+    }
+    let y = Vec.filled<f64>(8, 0.0)
+    for _ in 0u64..24 {
+        let r = j.balance(y)
+        if r.residual.any({ f => !f.is_finite() }) { fail .NonConvergent }
+        if !r.residual.any({ f => f.abs() > 1e-8 }) { return r }
+        let step = bw.math.solve_dense(8, r.tangent.view_of(), r.residual.view_of())?
+        for i in 0..8 { y[i] -= step[i] }
+    }
+    fail .NonConvergent
+}
