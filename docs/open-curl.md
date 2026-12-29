@@ -81,12 +81,14 @@ awk '
     print "    b.kick = du[i]"
     print "    b.loss = curl_loss(m.curl,u,m.goal.norm(),dt,mut du)"
     print "    b.damp = du[i]-b.kick"
+    active=1
     next
 }
+active { if ($0=="    }") active=0; next }
 /^    let force = cut_impulse/ {
     print "    b.grad = (p.pressure[g.links[i].a]-p.pressure[g.links[i].b])/g.h"
 }
-{ sub("OpenMotion [{] ramp_area:", "OpenMotion { curl: curl_plan(g)?, ramp_area:"); print }
+{ sub("OpenMotion [{] terms:", "OpenMotion { curl: curl_plan(g)?, terms:"); print }
 ' "$f/momentum_tests.blood" > "$d/$f/momentum_tests.blood"
 awk '/^    b.wall =/ {
     print "    b.kick += weight*a.kick"
