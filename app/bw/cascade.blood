@@ -4,12 +4,13 @@ namespace bw
 fn cascade_spec() -> CommandSpec {
     CommandSpec {
         name: "cascade"
-        usage: "bw cascade [--panels] [--study] [--params] [--set KEY=VALUE]... [--json] [--field]"
+        usage: "bw cascade [--panels] [--study] [--params] [--set KEY=VALUE]... [--json] [--field] [--fine]"
         about: "Test transport and blade coupling on a translating periodic row at 189 mm radius."
         flags: [
             Flag { name: "--panels", help: "inviscid reference with grid panels per side (8..512), accepts only grid, axial and tangential" }
             Flag { name: "--study", help: "check three grids ending at grid, plus time step, shift and wall spacing for the flow solver. See docs/cascade.md" }
             Flag { name: "--field", help: "for one --json case include pressure and wake profiles (--set probes=16..grid per pitch, default grid), or signed surface speeds with --panels. See docs/cascade-field.md" }
+            Flag { name: "--fine", help: "expensive single --field --json calculation only. Set grid=768 or 1024 and probes=16..512, at most 16 passages. See docs/cascade-fine.md" }
             Flag { name: "--params", help: "show inputs without solving" }
             Flag { name: "--set", value: "KEY=VALUE", help: "grid 16..512 (2^k or 3*2^k, at least 64 for --study), pitches even 2..128, cfl 0.025..0.5, wall volume/contour/sharp/sheet, transport limited/upwind/dissipative, cf 0..0.1, phase 0..0.5, spacing 1..2 cells, axial and tangential in m/s" }
             JSON_FLAG
@@ -35,6 +36,15 @@ struct CascadeParams {
 }
 
 priv fn cascade_inputs(settings: Vec<str>, panels: bool, study: bool) -> CascadeParams fails { CommandError } {
+    cascade_options(settings,panels,study,false)?
+}
+
+priv fn fine_grid(n: u64, probes: Option<u64>, pitches: u64) -> bool {
+    let count = probes ?? 0
+    (n == 768 || n == 1024) && count >= 16 && count <= 512 && pitches <= 16
+}
+
+priv fn cascade_options(settings: Vec<str>, panels: bool, study: bool, fine: bool) -> CascadeParams fails { CommandError } {
     let p = CascadeParams { axial: 1.4/(std.f64.PI*(0.25*0.25-0.124*0.124)), tangential: 0.189*1486.0*std.f64.TAU/60.0 }
     for setting in settings {
         let (key, value) = split_last(setting, "--set", "--set KEY=VALUE")?
@@ -66,7 +76,11 @@ priv fn cascade_inputs(settings: Vec<str>, panels: bool, study: bool) -> Cascade
         return p
     }
     let m = if p.grid%3 == 0 { p.grid/3 } else { p.grid }
-    if p.grid < 16 || p.grid > 512 || (m & (m-1)) != 0 || (study && p.grid < 64) {
+    if fine {
+        if !fine_grid(p.grid,p.probes,p.pitches) {
+            fail called_wrong("invalid fine cascade settings","set grid=768 or 1024, probes=16..512 and even pitches=2..16")
+        }
+    } else if p.grid < 16 || p.grid > 512 || (m & (m-1)) != 0 || (study && p.grid < 64) {
         fail called_wrong("invalid cascade grid", "use 16, 24, 32, 48, 64, 96, 128, 192, 256, 384 or 512 and at least 64 for --study")
     }
     if p.pitches < 2 || p.pitches > 128 || p.pitches%2 != 0 || !(p.cfl >= 0.025 && p.cfl <= 0.5 && p.cf >= 0.0 && p.cf <= 0.1 && p.phase >= 0.0 && p.phase <= 0.5 && p.spacing >= 1.0 && p.spacing <= 2.0) {
@@ -110,10 +124,11 @@ struct RowReport {
     lift_drag: Option<f64>
 }
 
-priv fn row_report(p: CascadeParams, field: bool) -> RowReport fails { CommandError } {
+priv fn row_report(p: CascadeParams, field: bool, fine: bool) -> RowReport fails { CommandError } {
     let s = cascade_case(p)
     s.field = field
-    let result = bw.flow.solve_cascade(s) catch { e => fail cascade_failure(e) }
+    let result = if fine { bw.flow.solve_fine_cascade(s) catch { e => fail cascade_failure(e) } }
+        else { bw.flow.solve_cascade(s) catch { e => fail cascade_failure(e) } }
     let m = result.mean
     RowReport { params: p.clone(), result, lift_drag: if m.drag > 0.0 { .Some(m.lift/m.drag) } else { .None } }
 }
@@ -171,7 +186,7 @@ priv fn study_rows(p: CascadeParams) -> RowStudy needs { std.tasks.Tasks } fails
         alternate.spacing *= if p.spacing >= 1.25 { 0.8 } else { 1.25 }
         jobs.push(alternate)
     }
-    let results = std.tasks.par_map_dynamic(jobs,1) { job => try row_report(job,false) }
+    let results = std.tasks.par_map_dynamic(jobs,1) { job => try row_report(job,false,false) }
     let cases: Vec<RowReport> = []
     for result in results {
         match result {
@@ -273,7 +288,11 @@ fn cascade_command(words: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks
     let study = args.has("--study")
     let json = args.has("--json")
     let field = args.has("--field")
-    let p = cascade_inputs(args.all("--set"),panels,study)?
+    let fine = args.has("--fine")
+    if fine && (!field || !json || panels || study || args.has("--params")) {
+        fail called_wrong("fine grids require one transient field report","use --fine --field --json without --panels, --study or --params")
+    }
+    let p = cascade_options(args.all("--set"),panels,study,fine)?
     if field && (!json || study || args.has("--params")) {
         fail called_wrong("field requires a single JSON calculation","use --field --json without --study or --params")
     }
@@ -307,7 +326,7 @@ fn cascade_command(words: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks
             output.push(show_checks(r.checks))
         }
     } else {
-        let r = row_report(p,field)?
+        let r = row_report(p,field,fine)?
         output = if json { std.json.encode(r) } else { row_summary(r) }
     }
     std.sys.Stdio.write_out(if output.ends_with("\n") { output } else { "$output\n" })?
