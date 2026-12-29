@@ -63,7 +63,7 @@ Read the top-level `fits` totals alongside `totals` and the individual `files[].
 - `matched` counts observed pairs that the design called for. `unexpected` counts other observed pairs. For validated declarations, `missing` counts pairs absent after a complete search and `unconfirmed` counts those still unresolved. `unclassified` counts observations that could not be compared safely.
 - `stale`, `invalid`, `ambiguous` and `incomplete` count rows with the corresponding [fit status](#explaining-expected-interference). `blocked` means the request digest agrees with the declaration, but the STEP or measurements could not be replayed. These declarations contribute no pair counts because their component names could not be checked.
 
-**Every observed overlap still fails replay.** A complete search missing a required pair or a stale declaration also gives exit 1. An invalid declaration gives exit 4 unless a failure takes precedence. A matching pair says nothing about interference depth. Each requested path contributes separately, even when exports share a digest.
+**Every observed overlap still fails replay.** A complete search missing a required pair or a stale declaration also gives exit 1. An invalid declaration gives exit 4 unless a failure takes precedence. A matching pair alone says nothing about [interference depth](#comparing-penetration-depth). Each requested path contributes separately, even when exports share a digest.
 
 ## Collecting measurements
 
@@ -134,11 +134,40 @@ In this example, replace the placeholder with the lowercase SHA-256 of the origi
 }
 ```
 
-**Every observed overlap still fails the interference check and returns exit 1**, including a declared pair. The optional `fits` report only compares pair identities. Its `depth_verified` field is always false. Neither a declaration nor a measured overlap volume establishes the amount of interference at a surface.
+**Every observed overlap still fails the interference check and returns exit 1**, including a declared pair. Pair identity and depth are separate comparisons. Without independent depth measurements and design limits, `depth_verified` remains false.
 
 - `matched` includes the declared reason and measured volume. `unexpected` lists measured overlaps without a declaration. The status is `SAME_PAIRS` or `DIFFERENT` for a complete comparison.
 - A complete search that misses a declared positive overlap adds a failure and lists the pair and reason in `missing`. An incomplete search or missing component inventory leaves unseen declarations in `unconfirmed` with status `INCOMPLETE`.
 - `STALE` means the measurements or declarations refer to different STEP bytes. `AMBIGUOUS` signals inconsistent component names or invalid or duplicate observations. Neither result attributes an overlap to a declaration. `INVALID` means the declaration file could not be used. The original replay findings remain visible and take precedence over a declaration file error (exit 4).
+
+### Comparing penetration depth
+
+Use the same commands and schemas. Add `depth_mm` to each relevant pair in the **declaration**, using limits from the design. For example, a shaft pressed into a ring might have this requirement.
+
+```json
+{"first":"ring","second":"shaft","reason":"Press fit","depth_mm":{"kind":"radial","nominal":0.25,"min":0.2,"max":0.3}}
+```
+
+In the **measurement** record, add the independently measured value and method to that pair in `interference.pairs`. The overlap volume is still required and never supplies the depth. The names can appear in either order.
+
+```json
+{"first":"shaft","second":"ring","volume_mm3":25.9181394,"depth_mm":{"kind":"radial","method":"coaxial_radii","value":0.247}}
+```
+
+| Kind | Measurement method | Measure on imported faces |
+| --- | --- | --- |
+| `radial` | `coaxial_radii` | Outer radius minus bore radius, after confirming the axes coincide. |
+| `per_side` | `offset_radii` | For one side of a cable seat, parallel axis separation plus cable radius minus channel radius. Confirm the interference is on that side of the trimmed surface. |
+
+All dimensions must be finite. Measured depth, nominal and maximum must be positive. Minimum may be zero. Supply at least one of `nominal`, `min` and `max`. Bounds are inclusive and must be ordered. A nominal value must lie within any stated limits. A nominal value alone or a zero minimum alone supplies no acceptance limit. Omit unavailable measurements. A missing measurement never becomes a zero.
+
+The single-file report shows the design, measurement and status in `fits.matched[].depth_mm`. Read the same `fits.depth` counts on a batch, a row or a single replay. They cover matched pairs only.
+
+- `measured` counts usable measurements. `within_limits`, `outside_limits` and `no_limits` divide that count according to the supplied bounds.
+- `unavailable` counts missing measurements. `invalid` counts invalid measurements or mismatched kinds. An invalid or out-of-range value adds a failed `fit_depth` check. A missing depth or missing limits leave the comparison unavailable. With no depth records at all the old output is unchanged.
+- `depth_verified` checks **only the submitted measurements against the supplied limits**. It requires a nonempty set of matched pairs, a complete search and matching inventory, and every matched depth within explicit limits. A mixed batch includes older matches without measurements in `unavailable`. A blocked, stale, ambiguous or incomplete comparison prevents batch verification.
+
+The checker cannot authenticate a method claim. Preserve the original geometry measurements and importer log. The [fit evidence guide](fit-evidence.md) describes the independent measurements and the separate combined cable squeeze check. Individual depth limits do not establish contact pressure, retention or a manufacturing tolerance stack.
 
 ## What passes
 
