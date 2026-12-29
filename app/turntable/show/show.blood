@@ -3,9 +3,29 @@ namespace turntable.show
 
 const TITLE: str = "Product turntable"
 
-fn angle_of(wish: bw.show.Request) -> f64 fails { bw.solid.Error } {
+pub fn angle_of(wish: bw.show.Request) -> f64 fails { bw.solid.Error } {
     let changes = wish.settings(turntable.review_sizes(0.0))?
     if changes.is_empty() { 0.0 } else { changes[0].1 }
+}
+
+/// Validate every editable and read-only row against the current model before lifting out the angle.
+pub fn imported(bytes: [u8]) -> f64 fails { bw.solid.Error } {
+    bw.show.from_preview<f64>(bytes, "turntable.show", { w => try angle_of(w) }, turntable.review_sizes)?
+}
+
+/// Parameter files cannot carry placed objects. Restrict a replay to a fresh, complete drawing set.
+fn print_request(args: Vec<str>) -> Option<(bw.show.Request, Option<str>)> {
+    let .Some(index) = args.find_index({ word => word == "--from-preview" }) else {
+        let .Some(w) = bw.show.request(args, true) else { return .None }
+        return .Some((w, .None))
+    }
+    if args.len() != 4 || index + 1 >= args.len() { return .None }
+    let path = args[index + 1]
+    if path.trim() == "" || path.starts_with("-") { return .None }
+    let regular = [args[i].clone() for i in 0..args.len() if i != index && i != index + 1]
+    let .Some(w) = bw.show.request(regular, true) else { return .None }
+    if !w.pages || w.file.starts_with("-") || w.file.trim() == "" { return .None }
+    .Some((w, .Some(path.clone())))
 }
 
 fn sheet_facts(angle: f64) -> bw.show.Facts {
@@ -23,8 +43,8 @@ fn revisions(own: Vec<bw.show.Piece>) -> Vec<bw.sheet.Intent> {
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let .Some(wish) = bw.show.request(std.os.args(), true) else {
-        std.sys.Stdio.eprintln("usage: turntable.show FILE [--with PLACED] [--step [--part NAME] | --pages] [--set angle=DEGREES]\n       turntable.show --params [--set angle=DEGREES]")
+    let .Some((wish, source)) = print_request(std.os.args()) else {
+        std.sys.Stdio.eprintln("usage: turntable.show FILE [--with PLACED] [--step [--part NAME] | --pages] [--set angle=DEGREES]\n       turntable.show --params [--set angle=DEGREES]\n       turntable.show NEW_DIR --pages --from-preview FILE")
         return 2
     }
     if wish.pages && wish.step || !wish.step && wish.part.is_some() {
@@ -32,7 +52,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         return 2
     }
     try {
-        let angle = angle_of(wish)?
+        let replay: Option<turntable.DeckPose> = if source is .Some(path) { .Some(turntable.preview_pose(path)?) } else { .None }
+        let angle = if replay is .Some(p) { p.angle } else { angle_of(wish)? }
         let sizes = turntable.review_sizes(angle)
         if wish.list {
             let reply = bw.show.Parameters { design: "turntable.show", sizes }
@@ -45,7 +66,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
             let all = bw.show.filled(own, list)?
             if wish.pages {
                 std.sys.Stdio.write_out("${turntable.HOLD}\n")?
-                turntable.write_hold(wish.file)?
+                if replay is .Some(p) {
+                    p.prints(wish.file, all.pieces)?
+                    std.sys.Stdio.write_out("${p.detail()}\n")?
+                } else {
+                    turntable.protect_review(wish.file)?
+                    turntable.write_hold(wish.file)?
+                }
                 for i in own.len()..all.pieces.len() {
                     all.pieces[i].facts.description = "HOLD - ${all.pieces[i].facts.description}"
                     all.pieces[i].facts.note = "${turntable.HOLD_SHORT} ${all.pieces[i].facts.note}"
@@ -53,7 +80,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
                 let date = std.time.format_date(std.time.local(std.sys.Clock.wall())?.date)
                 let done = pages.write(wish.file, TITLE, all.pieces, sheet_facts(angle), date, false, [], revisions(own))?
                 let kinds = bw.sheet.kinds(all.pieces)
-                turntable.page_references(wish.file, kinds)?
+                turntable.page_references(wish.file, kinds, angle, replay.is_some())?
                 for file in ["index.html", "inspection.html", "decisions.html"] { mark_page("${wish.file}/$file")? }
                 for k in kinds { mark_page("${wish.file}/parts/${k.link}/index.html", "../../")? }
                 for f in done.faults { std.sys.Stdio.eprintln("drawing: $f") }
@@ -67,6 +94,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         }
         0
     } catch {
+        std.sys.IoError { kind: .Exists, path } => stopped("$path already exists. Choose a new directory for this pose.")
         std.sys.IoError { path, .. } => stopped("cannot read or write $path")
         std.Malformed { .. } => stopped("the list of library parts is not text")
         bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => stopped(message)
