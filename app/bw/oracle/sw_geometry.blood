@@ -1,0 +1,77 @@
+/// The collector supplies root-frame extreme points independently of the traced STEP frame.
+namespace bw
+
+fn sw_directions() -> Vec<str> { ["min_x", "min_y", "min_z", "max_x", "max_y", "max_z"] }
+
+priv fn sw_volume(value: f64) -> f64 fails { CommandError } {
+    let mm3 = value * 1e9
+    if !(mm3.is_finite() && mm3 > 0.0) { fail bad_observation("expected a finite positive volume in cubic metres") }
+    mm3
+}
+
+/// Withhold the whole box when any directional query is missing. Never guess it from the other five.
+priv fn sw_bounds(points: Map<str, Vec<f64>>) -> Option<Vec<f64>> fails { CommandError } {
+    let labels = sw_directions()
+    let limits: Vec<f64> = []
+    for i in 0..labels.len() {
+        let .Some(p) = points.get_view(labels[i]) else { continue }
+        if p.len() != 3 || !p.all({ x => (x * 1000.0).is_finite() }) {
+            fail bad_observation("an extreme point needs three finite root coordinates in metres")
+        }
+        limits.push(p[i % 3] * 1000.0)
+    }
+    if limits.len() != 6 { return .None }
+    for axis in 0..3 {
+        let lo = limits[axis]
+        let hi = limits[axis + 3]
+        if lo >= hi { fail bad_observation("extreme points have no positive extent") }
+        for label in labels {
+            if points.get_view(label) is .Some(p) && (p[axis] * 1000.0 < lo || p[axis] * 1000.0 > hi) {
+                fail bad_observation("an extreme point lies beyond another directional limit")
+            }
+        }
+    }
+    .Some(limits)
+}
+
+/// IMathTransform.ArrayData stores the three transformed axes in consecutive rows.
+/// Check the original basis without renormalizing it or moving the root extrema again.
+priv fn MeasuredComponent.sw_pose(mut part: MeasuredComponent, t: Vec<f64>) fails { CommandError } {
+    if t.len() != 16 || !t.all({ v => v.is_finite() }) || t[12] != 1.0 {
+        fail bad_observation("expected 16 finite transform values with scale 1")
+    }
+    let x = bw.solid.v3(t[0], t[1], t[2])
+    let y = bw.solid.v3(t[3], t[4], t[5])
+    let z = bw.solid.v3(t[6], t[7], t[8])
+    let errors = [x.dot(x) - 1.0, y.dot(y) - 1.0, z.dot(z) - 1.0, x.dot(y), y.dot(z), z.dot(x), x.cross(y).dot(z) - 1.0]
+    if !errors.all({ e => e.abs() <= 1e-12 }) { fail bad_observation("expected a right-handed orthonormal transform") }
+    let shift: Vec<f64> = [t[9] * 1000.0, t[10] * 1000.0, t[11] * 1000.0]
+    if !shift.all({ v => v.is_finite() }) { fail bad_observation("translation overflows millimetres") }
+    part.translation_mm = .Some(shift)
+    part.rotation = .Some([x.x, y.x, z.x, x.y, y.y, z.y, x.z, y.z, z.z])
+}
+
+fn SwOccurrence.measurement(item: SwOccurrence) -> MeasuredComponent fails { CommandError } {
+    let part = MeasuredComponent { name: item.name.clone(), bodies: item.bodies }
+    if item.volume_m3 is .Some(value) { part.volume_mm3 = .Some(sw_volume(value)?) }
+    if item.root_extrema_m is .Some(points) { part.bounds_mm = sw_bounds(points)? }
+    if item.step_to_root is .Some(t) { part.sw_pose(t)? }
+    part
+}
+
+fn SwInterference.measurement(search: SwInterference, names: Set<str>, mapped: bool) -> MeasuredInterference fails { CommandError } {
+    let seen: Set<(str, str)> = Set.new()
+    let result = MeasuredInterference { complete: search.complete, pairs: [] }
+    for pair in search.pairs {
+        let a = pair.first.clone()
+        let b = pair.second.clone()
+        if a == b || !evidence_text(a) || !evidence_text(b) || (mapped && (!names.contains(a) || !names.contains(b))) {
+            fail bad_observation("an overlap needs two distinct mapped occurrences")
+        }
+        if seen.contains((b.clone(), a.clone())) || !seen.insert((a.clone(), b.clone())) {
+            fail bad_observation("duplicate interference pair")
+        }
+        result.pairs.push(MeasuredOverlap { first: a, second: b, volume_mm3: sw_volume(pair.volume_m3)? })
+    }
+    result
+}

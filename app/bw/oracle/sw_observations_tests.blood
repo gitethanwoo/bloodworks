@@ -1,0 +1,185 @@
+/// Analytic boxes only. These records deliberately exercise the same converter as an operator.
+namespace bw
+
+priv fn sw_box(name: str, lo: f64, hi: f64, top: f64, volume: f64) -> SwOccurrence {
+    let points: Map<str, Vec<f64>> = Map.new()
+    points.insert("max_z", [lo, 0.0, top])
+    points.insert("min_y", [hi, 0.0, top])
+    points.insert("min_x", [lo, 0.003, top])
+    points.insert("max_x", [hi, 0.0, 0.0])
+    points.insert("min_z", [lo, 0.003, 0.0])
+    points.insert("max_y", [hi, 0.003, top])
+    SwOccurrence {
+        name: name.clone(), bodies: .Some(1), volume_m3: .Some(volume), root_extrema_m: .Some(points)
+        step_to_root: .Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+    }
+}
+
+priv fn sw_fixture(text: str) -> SwObservations {
+    SwObservations {
+        schema: "bw.solidworks.si.v1", units: "SI", kernel: "synthetic", version: "boxes 1"
+        step_sha256: oracle_digest(std.bytes.of_str(text)), imported: true, errors: .Some([]), warnings: .Some([])
+        faulty_faces: .Some(0), component_count: .Some(2), body_count: .Some(2)
+        components: .Some([sw_box("B", 0.004, 0.008, 0.003, 36e-9), sw_box("A", 0.0, 0.002, 0.004, 24e-9)])
+        interference: .Some(SwInterference { complete: true, pairs: [] })
+    }
+}
+
+priv fn sw_call(text: str, data: str, expected: u8) -> str
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { std.sys.IoError, std.Malformed }
+{
+    std.sys.write_text("box.step", text)?
+    std.sys.write_text("input.si.json", data)?
+    std.sys.Stdio.Capture.clear_stdout()
+    let code = sw_convert(["box.step", "input.si.json"])
+    let result = std.sys.Stdio.Capture.stdout_text()?
+    if code != expected { std.test.fail_msg("expected sw-observations exit $expected, got $code") }
+    assert result.is_empty() == (expected != 0)
+    result
+}
+
+priv fn sw_test_replay(text: str, data: SwObservations, expected: u8) -> StepOracleReport
+    needs { std.tasks.Tasks, std.test.Asserts, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    std.sys.write_text("box.synthetic.json", sw_call(text, std.json.encode(data), 0)?)?
+    let (code, result) = replay_call(["--step", "box.step", "--replay", "box.synthetic.json"])?
+    if code != expected { std.test.fail_msg("expected replay exit $expected, got $code\n$result") }
+    std.json.decode<StepOracleReport>(result)?
+}
+
+test "sw observations convert SI fields without promoting synthetic evidence or healing a failed import" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        let input = sw_fixture(text)
+        let good = sw_test_replay(text, input, 0)?
+        assert good.passed && good.measurements is .Some(sample) && sample.kernel == "synthetic" && sample.version == "boxes 1"
+        std.sys.write_text("request.json", batch_call(["request", "box.step"], 0)?)?
+        let guarded = batch_call(["check", "request.json", "--suffix", ".synthetic.json", "--kernel", "SOLIDWORKS"], 3)?
+        assert guarded.contains("KERNEL_MISMATCH")
+        input.warnings = .None
+        let gap = sw_test_replay(text, input, 3)?
+        assert gap.verdict == "INCOMPLETE" && gap.checks.any({ c => c.check == "diagnostics" && c.status == "UNAVAILABLE" })
+        input.imported = false
+        input.errors = .Some(["import failed"])
+        let failed = sw_test_replay(text, input, 1)?
+        assert failed.measurements is .Some(m) && !m.imported && m.warnings.is_none() && m.errors == .Some(["import failed"])
+        assert failed.checks.any({ c => c.check == "import" && c.status == "FAILED" })
+    }
+}
+
+test "sw observations transpose a quarter turn, convert the origin and keep root extrema in the root frame" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        let input = sw_fixture(text)
+        let items = input.components.clone() ?? []
+        items[0].step_to_root = .Some([0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.01, -0.02, 0.03, 1.0, 0.0, 0.0, 0.0])
+        input.components = .Some(items)
+        let moved = sw_test_replay(text, input, 1)?
+        let want: Vec<f64> = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        assert moved.measurements is .Some(m) && m.components is .Some(parts) && parts[0].rotation == .Some(want) &&
+            parts[0].translation_mm == .Some([10.0, -20.0, 30.0]) && parts[0].bounds_mm == .Some([4.0, 0.0, 0.0, 8.0, 3.0, 3.0])
+        assert moved.checks.any({ c => c.check == "rotation" && c.status == "FAILED" })
+        assert moved.checks.any({ c => c.check == "translation_mm" && c.status == "FAILED" })
+        assert !moved.checks.any({ c => c.check == "bounds_mm" && c.status == "FAILED" })
+    }
+}
+
+test "sw observations leave missing counts, poses and partial support queries unavailable" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        let input = sw_fixture(text)
+        input.body_count = .None
+        input.component_count = .None
+        input.faulty_faces = .None
+        input.interference = .None
+        let items = input.components.clone() ?? []
+        items[0].step_to_root = .None
+        items[0].volume_m3 = .None
+        items[0].bodies = .None
+        let points = items[1].root_extrema_m.clone() ?? Map.new()
+        let _ = points.remove("max_z")
+        items[1].root_extrema_m = .Some(points)
+        input.components = .Some(items)
+        let gap = sw_test_replay(text, input, 3)?
+        assert gap.verdict == "INCOMPLETE" && gap.measurements is .Some(m) && m.components is .Some(parts) &&
+            parts[0].bounds_mm.is_some() && parts[0].rotation.is_none() && parts[1].bounds_mm.is_none()
+        for key in ["component_count", "body_count", "faulty_faces", "interference", "rotation", "translation_mm", "volume_mm3", "bodies", "bounds_mm"] {
+            assert gap.checks.any({ c => c.check == key && c.status == "UNAVAILABLE" })
+        }
+    }
+}
+
+test "sw observations keep positive overlap from a partial search and reject duplicate or ambiguous pairs" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        let input = sw_fixture(text)
+        let pair = SwOverlap { first: "A", second: "B", volume_m3: 2.5e-10 }
+        input.interference = .Some(SwInterference { complete: false, pairs: [pair.clone()] })
+        let r = sw_test_replay(text, input, 1)?
+        assert r.measurements is .Some(m) && m.interference is .Some(search) && !search.complete && search.pairs[0].volume_mm3 == 0.25
+        assert r.checks.any({ c => c.check == "interference" && c.status == "FAILED" })
+        for extra in [
+            SwOverlap { first: "B", second: "A", volume_m3: 1e-9 },
+            SwOverlap { first: "A", second: "A", volume_m3: 1e-9 },
+            SwOverlap { first: "A", second: "missing", volume_m3: 1e-9 }
+        ] {
+            input.interference = .Some(SwInterference { complete: true, pairs: [pair.clone(), extra.clone()] })
+            let _ = sw_call(text, std.json.encode(input), 4)?
+        }
+        input.interference = .Some(SwInterference { complete: true, pairs: [SwOverlap { first: "A", second: "B", volume_m3: 0.0 }] })
+        let _ = sw_call(text, std.json.encode(input), 4)?
+    }
+}
+
+test "sw observations refuse stale bytes, mixed units, duplicate fields and invalid provenance" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        let raw = std.json.encode(sw_fixture(text))
+        let _ = sw_call("$text\n", raw, 1)?
+        let _ = sw_call("not STEP", raw, 4)?
+        for invalid in [
+            "{}", "$raw$raw", raw.replace("bw.solidworks.si.v1", MEASUREMENT_SCHEMA),
+            raw.replace("synthetic", "unknown"), raw.replace("boxes 1", " "), raw.replace("\"SI\"", "\"mm\""),
+            raw.replace("\"step_sha256\":", "\"sha256\":"), raw.replace("\"bodies\":", "\"volume_mm3\":0,\"bodies\":"),
+            raw.replace("\"kernel\":", "\"k\\u0065rnel\":\"synthetic\",\"kernel\":"),
+            raw.replace("\"min_z\":", "\"min_\\u007a\":[0,0,0],\"min_z\":"),
+            raw.replace("\"max_z\":", "\"max_z_mm\":"), raw.replace("\"name\":\"A\"", "\"name\":\"B\""),
+            raw.replace("\"step_to_root\":", "\"rotation\":[],\"step_to_root\":")
+        ] {
+            let _ = sw_call(text, invalid, 4)?
+        }
+        assert sw_convert(["box.step"]) == 2
+        assert sw_convert(["box.step", "absent"]) == 4
+    }
+}
+
+test "sw observations reject nonrigid or overflowing poses, invalid volumes and inconsistent support points" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        let input = sw_fixture(text)
+        let initial = input.components.clone() ?? []
+        for issue in ["short", "scale", "mirror", "shear", "translation", "overflow", "negative", "shape", "contradiction", "flat"] {
+            let parts = initial.clone()
+            let t = parts[0].step_to_root.clone() ?? []
+            let p = parts[0].root_extrema_m.clone() ?? Map.new()
+            match issue {
+                "short" => { t = [1.0, 1.0] }
+                "scale" => { t[12] = 1.01 }
+                "mirror" => { t[0] = -1.0 }
+                "shear" => { t[1] = 0.01 }
+                "translation" => { t[9] = 1e307 }
+                "overflow" => { parts[0].volume_m3 = .Some(1e307) }
+                "negative" => { parts[0].volume_m3 = .Some(-0.1) }
+                "shape" => { p.insert("min_y", [0.0, 1.0]) }
+                "contradiction" => { p.insert("min_y", [1.0, 0.0, 0.0]) }
+                _ => { p.insert("min_y", [0.004, 0.003, 0.0]) }
+            }
+            parts[0].step_to_root = .Some(t)
+            parts[0].root_extrema_m = .Some(p)
+            input.components = .Some(parts)
+            let _ = sw_call(text, std.json.encode(input), 4)?
+        }
+    }
+}
