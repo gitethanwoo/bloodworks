@@ -1,0 +1,202 @@
+/// Incremental frictionless contact under the output flange side load.
+/// For m>0, q is the integral of pressure times cos(mθ) over the strip.
+namespace actuator
+
+/// On each ring OD apply inward pressure proportional to max(±cos θ,0)
+/// across the whole straight width. Integrate against cos(mθ) exactly.
+fn race_load(force: f64, m: u64) -> f64 {
+    if m == 1 { return force }
+    if m % 2 == 1 { return 0.0 }
+    let k = m.to_f64()
+    let sign = if m % 4 == 0 { 1.0f64 } else { -1.0 }
+    4.0 * force.abs() * sign / (PI * (1.0 - k * k))
+}
+
+test "seat lateral half cosine on each ring gives the expected load harmonics" {
+    let load = side_load()?
+    let n = 16384u64
+    let h = 2.0 * PI / n.to_f64()
+    for force in [load.rear, load.front] {
+        for m in 0u64..=24 {
+            let q = 0.0f64
+            for i in 0..n {
+                let theta = (i.to_f64() + 0.5) * h
+                q += (force * theta.cos()).max(0.0) * (m.to_f64() * theta).cos() * 2.0 * h / PI
+            }
+            assert (q - race_load(force, m)).abs() < 1e-5
+        }
+    }
+}
+
+/// Axisymmetric change in effective fit from uniform external pressure.
+/// The free steel bore contracts by Lamé's open-ended cylinder solution.
+fn SeatControl.contraction(s: SeatControl, force: f64) -> f64 {
+    let p = race_load(force, 0) / (2.0 * PI * s.rim * s.width)
+    let b = s.rim * s.rim
+    2.0 * s.radius * b * p / (steel().youngs_modulus_mpa * (b - s.radius * s.radius))
+}
+
+/// Same force and first moment with a uniform axial spread or concentrated
+/// at mid-width. A circular line is an idealized limit, not a raceway model.
+fn outer_force(force: f64, last: u64, pitch: u64, dofs: u64, line: bool) -> Vec<f64> {
+    let load = Vec.filled<f64>((last + 1) * pitch, 0.0)
+    if line { load[(last / 2 + 1) * pitch - dofs] = -force; return load }
+    for i in 0..=last {
+        load[(i + 1) * pitch - dofs] = -force * end_weight(i, last) / last.to_f64()
+    }
+    load
+}
+
+/// The ring side of the interface may separate by a prescribed radial gap.
+/// Merge only the opposed radial DOFs. Leave the overhang and tangential
+/// and axial displacements independent on all three bodies.
+struct Meridian { hub: Vec<u64>, rear: Vec<u64>, front: Vec<u64>, dofs: u64 }
+
+fn SeatPair.meridian(g: SeatPair, hub: Harmonic, ring: Harmonic) -> Meridian {
+    let layout = Meridian { hub: [], rear: [], front: [], dofs: 0 }
+    for j in 0..g.front_start + g.ring.nodes {
+        if j <= hub.last {
+            // Count the hub backwards within the layer so the surfaces meet.
+            for i in 0..hub.pitch { layout.hub.push(layout.dofs + (hub.pitch - 1 - i)) }
+            layout.dofs += hub.pitch
+        }
+        let rear = j >= g.rear_start && j < g.rear_start + g.ring.nodes
+        if !rear && j < g.front_start { continue }
+        for i in 0..ring.pitch {
+            let shared = i == 0 && j <= hub.last
+            let row = if shared { layout.dofs - 1 } else { layout.dofs }
+            if rear { layout.rear.push(row) } else { layout.front.push(row) }
+            if !shared { layout.dofs += 1 }
+        }
+    }
+    layout
+}
+
+fn AnnulusBand.insert(a: AnnulusBand, map: Vec<u64>, mut k: AnnulusBand) needs { std.test.Asserts } {
+    assert map.len() == a.n
+    for i in 0..a.n {
+        for j in i..std.num.min(i + a.width, a.n) {
+            let value = a.k[i * a.width + (j - i)]
+            if value == 0.0 { continue }
+            let lo = std.num.min(map[i], map[j])
+            let hi = std.num.max(map[i], map[j])
+            assert hi - lo < k.width
+            k.k[lo * k.width + (hi - lo)] += value
+        }
+    }
+}
+
+fn AnnulusBand.value(a: AnnulusBand, i: u64, j: u64) -> f64 {
+    let lo = std.num.min(i, j)
+    let d = std.num.max(i, j) - lo
+    if d >= a.width { 0.0 } else { a.k[lo * a.width + d] }
+}
+
+/// Recover the bore force from K u. At a prescribed gap, add the unit
+/// offset to the radial displacement on the ring before taking the product.
+fn Harmonic.bore(r: Harmonic, map: Vec<u64>, u: Vec<f64>, i: u64, opened: u64) -> f64 {
+    let row = i * r.pitch
+    let start = if row >= r.band.width { row - r.band.width + 1 } else { 0u64 }
+    let q = 0.0f64
+    for j in start..std.num.min(row + r.band.width, r.band.n) {
+        let x = if j == opened { u[map[j]] + 1.0 } else { u[map[j]] }
+        q += r.band.value(row, j) * x
+    }
+    q
+}
+
+/// q is the signed closed trial. Each column gives Δq per mm gap at one
+/// candidate axial location, with the original external forces held fixed.
+struct SeatMode { q: Vec<f64>, columns: Vec<Vec<f64>>, profile: Vec<f64> = [] }
+
+fn SeatPair.perturb(g: SeatPair, s: SeatControl, load: SideLoad, m: u64, scale: u64, stations: Vec<u64>, line: bool = false) -> SeatMode
+    needs { std.test.Asserts }
+    fails { bw.math.LinearError }
+{
+    let (n, w) = (g.both.nodes, g.ring.nodes)
+    assert w == 32 * scale + 1
+    let hub = s.harmonic(m, false, scale, g.hub.nodes - 1)?
+    let ring = s.harmonic(m, true, scale, w - 1)?
+    let rows = g.meridian(hub, ring)
+    let width = hub.pitch + ring.pitch + 6
+    let k = AnnulusBand { n: rows.dofs, width, k: Vec.filled<f64>(rows.dofs * width, 0.0) }
+    hub.band.insert(rows.hub, mut k)
+    ring.band.insert(rows.rear, mut k)
+    ring.band.insert(rows.front, mut k)
+    k.factor()?
+    let flange = Vec.filled<f64>(hub.band.n, 0.0)
+    let rear = outer_force(race_load(load.rear, m), ring.last, ring.pitch, 3, line)
+    let front = outer_force(race_load(load.front, m), ring.last, ring.pitch, 3, line)
+    if m == 1 {
+        hub.end_load(mut flange, hub.last, load.force, load.couple)
+        let (f, t) = hub.resultants(flange)
+        assert (f - load.force).abs() < 1e-9
+        assert (t - (hub.last.to_f64() * hub.dz * f + load.couple)).abs() < 1e-8
+        let (a, u) = ring.resultants(rear)
+        let (b, v) = ring.resultants(front)
+        assert (a + load.rear).abs() < 1e-9 && (b + load.front).abs() < 1e-9
+        assert (u - 0.5 * s.width * a).abs() < 1e-8 && (v - 0.5 * s.width * b).abs() < 1e-8
+        assert (f + a + b).abs() < 1e-9
+        assert (t + u + v + (g.rear_start.to_f64() * a + g.front_start.to_f64() * b) * hub.dz).abs() < 1e-8
+        for at in hub.fixed { flange[at] = 0.0 }
+    }
+    let mode = SeatMode { q: [], columns: [] }
+    for b in 0..=stations.len() {
+        let rhs = Vec.filled<f64>(rows.dofs, 0.0)
+        let (left, right) = (ring.band.n, ring.band.n)
+        if b == 0 {
+            for i in 0..flange.len() { rhs[rows.hub[i]] += flange[i] }
+            for i in 0..rear.len() {
+                rhs[rows.rear[i]] += rear[i]
+                rhs[rows.front[i]] += front[i]
+            }
+        } else {
+            let i = stations[b - 1]
+            let at = (i % w) * ring.pitch
+            if i < w { left = at } else { right = at }
+            // Differentiate K u = f with the prescribed displacement offset.
+            for j in 0..ring.band.n {
+                let row = if i < w { rows.rear[j] } else { rows.front[j] }
+                rhs[row] -= ring.band.value(j, at)
+            }
+        }
+        let u = k.solve_load(rhs, 0)
+        if b == 0 && m == 1 {
+            for i in 0..n {
+                let j = (i % w) * ring.pitch
+                let row = if i < w { rows.rear[j] } else { rows.front[j] }
+                mode.profile.push(u[row])
+            }
+        }
+        let q = [ring.bore(rows.rear, u, i, left) for i in 0..w]
+        for i in 0..n - w { q.push(ring.bore(rows.front, u, i, right)) }
+        if b == 0 { mode.q = q } else { mode.columns.push(q) }
+    }
+    mode
+}
+
+fn SeatPair.base(g: SeatPair, s: SeatControl, load: SideLoad, fit: f64, stations: Vec<u64>, line: bool) -> SeatMode
+    needs { std.test.Asserts }
+    fails { bw.math.LinearError }
+{
+    let n = g.both.nodes
+    let w = g.ring.nodes
+    let ring = s.axisymmetric(true, (w - 1) / 32, w - 1)?
+    let pitch = ring.n / w
+    let bore = ring.solve_load(outer_force(1.0, w - 1, pitch, 2, line), 0)
+    let r = race_load(load.rear, 0)
+    let f = race_load(load.front, 0)
+    let motion = [bore[i * pitch] for i in 0..w]
+    // Reciprocal work against a uniform test pressure fixes this mean
+    // even when all the external pressure is at the centre.
+    assert (g.ring.mean(motion) * f / s.contraction(load.front) + 1.0).abs() < 0.0001
+    let rhs = [fit - (if i < w { r } else { f }) * motion[i % w] for i in 0..n]
+    let q = bw.math.solve_dense(n, g.both.compliance.view_of(), rhs.view_of())?
+    let columns: Vec<Vec<f64>> = []
+    for at in stations {
+        let gap = Vec.filled<f64>(n, 0.0)
+        gap[at] = 1.0
+        columns.push(bw.math.solve_dense(n, g.both.compliance.view_of(), gap.view_of())?)
+    }
+    SeatMode { q, columns }
+}
