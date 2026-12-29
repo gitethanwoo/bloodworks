@@ -1,0 +1,131 @@
+/// Measure the two straight contact strips on each bearing, independent
+/// of the annulus grid. No pressure or preload follows from overlap alone.
+namespace actuator
+
+fn paired_walls(a: Wall, b: Wall) -> Span needs { std.test.Asserts } {
+    assert a.aligned(b) && a.centre.length() < SAME_END
+    let strip = Span { low: a.span.low.max(b.span.low), high: a.span.high.min(b.span.high) }
+    assert strip.length() > 0.0 && strip.length() == a.span.shared(b.span)
+    strip
+}
+
+test "seat 6807 refuses a pocket interrupting the annulus and an absent front strip" {
+    let l = ring_design("6807", 4).layout()?
+    let s = seat_dimensions(l)?
+    l.z.rear_bearing = l.small_seat() + l.small_bearing.width + 3.0
+    assert (try seat_dimensions(l)) is .Err(_)
+    s.loaded = 0.0
+    assert (try s.journal(8, 96, 8)) is .Err(.DimensionMismatch)
+}
+
+/// Contrast the centred, one-sided bearing loads of the body study
+/// with the wider surfaces available to the contact calculation.
+fn centred_strips(p: Params, q: SideLoad)
+    needs { std.test.Asserts }
+    fails { bw.solid.Error }
+{
+    let s = load_case(p)?
+    let c = p.loads(s.layout)?
+    let (carrier, housing) = (s.output_study(c), s.housing_study(c)?)
+    let x = bw.solid.V3.X
+    let front = band(carrier, "carrier front seat")?
+    check_band(front, x.scale(-q.front), 50.6, 56.6)
+    check_band(band(carrier, "carrier rear seat")?, x.scale(-q.rear), 39.4, 45.8)
+    check_band(band(housing, "housing front seat")?, x.scale(q.front), 50.4, 56.8)
+    check_band(band(housing, "housing rear seat")?, x.scale(q.rear), 39.45, 45.75)
+    assert housing.supports.len() == FIX_SCREWS
+    // Ideal continuous counterpart, before finite mesh quadrature.
+    let end = -front.0.x * 0.1 / (front.2 - front.1)
+    assert (end - 7.575757576).abs() < 1e-9
+}
+
+fn bearing_strips(p: Params, l: Layout, s: SeatControl, load: SideLoad)
+    needs { std.test.Asserts, std.tasks.Tasks, std.sys.Stdio }
+    fails { bw.solid.Error }
+{
+    let small = p.output_bearing == "6807"
+    let z = l.z
+    let up = bw.solid.V3.Z
+    let carrier = p.second_carrier(l)?
+    let housing = p.front_housing(l)?
+    let flange = p.output_flange(l)?
+    let .Some(hollow) = axial_wall(carrier, "carrier hollow", up) else { fail refusal("carrier hollow") }
+    let .Some(step) = axial_wall(flange, "flange step", up) else { fail refusal("flange step") }
+    let .Some(press) = end_plane(flange, "flange press face", up) else { fail refusal("flange press face") }
+    assert hollow.radius == s.hollow && hollow.span.low < z.rear_bearing
+    assert (hollow.span.high - l.hub_end()).abs() < SAME_END
+    assert (press - z.lip).abs() < SAME_END
+    assert p.housing == .PetgCf && p.motor == .Nema17 && FIX_SCREWS == 6
+    for k in 1u64..=7 {
+        assert face_of(housing, "screw hole $k wall").is_some() == (k <= p.housing_screws)
+        assert face_of(housing, "fixing thread $k wall").is_some() == (k <= FIX_SCREWS)
+    }
+    let rows: Vec<(Span, Span)> = []
+    let b = l.output_bearing
+    for (name, start, force) in [("rear", z.rear_bearing, load.rear), ("front", z.front_bearing, load.front)] {
+        let rear = name == "rear"
+        let bearing = b.body(at: on_axis(start), into: up, name: "bearing")?
+        let .Some(bore) = axial_wall(bearing, "bearing bore", up) else { fail refusal("bore") }
+        let .Some(od) = axial_wall(bearing, "bearing outside", up) else { fail refusal("outside") }
+        let .Some(hub) = axial_wall(carrier, "carrier $name seat", up) else { fail refusal("hub") }
+        let .Some(wall) = axial_wall(housing, "housing $name seat", up) else { fail refusal("seat") }
+        let inside = paired_walls(bore, hub)
+        let outside = paired_walls(od, wall)
+        assert bore.radius == s.radius && od.radius == b.outside / 2.0
+        assert (hub.radius - bore.radius - s.interference).abs() < SAME_END
+        assert (wall.radius - l.seat()?).abs() < SAME_END
+        assert (inside.low - z.rear_bearing - (if rear { s.rear } else { s.front })).abs() < SAME_END
+        assert (inside.length() - (if rear { s.width } else { s.loaded })).abs() < SAME_END
+        assert (outside.low - (if rear { 39.45 } else { 50.4 })).abs() < SAME_END
+        assert (outside.high - (if rear { 45.8 } else { 56.8 })).abs() < SAME_END
+        rows.push((inside, outside))
+        // Assume each radial load passes through its ring midplane,
+        // entirely by normal pressure over the available straight wall.
+        let at = start + b.width / 2.0
+        let pin = seat_peak_floor(force, bore.radius, inside.length(), at - (inside.low + inside.high) / 2.0)
+        let pout = seat_peak_floor(force, od.radius, outside.length(), at - (outside.low + outside.high) / 2.0)
+        let expected = if rear { (1.136363636f64, 0.859633574f64) } else { (2.163339381f64, 1.511121857f64) }
+        assert (pin * bore.radius / 17.5 - expected.0).abs() < 1e-9
+        assert (pout * od.radius / 23.5 - expected.1).abs() < 1e-9
+        std.sys.Stdio.eprintln("${b.name} $name peak floors $pin / $pout MPa")
+    }
+    let (a, r) = (s.radius + b.corner, step.radius)
+    let (area, moment) = shoulder_integrals(a, r)
+    assert (area - (if small { 126.826095 } else { 144.104855 })).abs() < 1e-6
+    let couple = load.force * (z.flange_top - press)
+    let linear = couple * r * area / moment
+    assert (linear - (if small { 235.531489 } else { 206.608816 })).abs() < 1e-6
+    std.sys.Stdio.eprintln("${b.name} inner shoulder $area mm², conditional limits ${couple / r} / $linear N")
+    let inner = pair_pressure(rows[0].0, rows[1].0, s.radius, z.flange_top, load.force)
+    let outer = pair_pressure(rows[0].1, rows[1].1, b.outside / 2.0, z.flange_top, load.force)
+    assert (inner - (if small { 1.897734094 } else { 1.660517332 })).abs() < 1e-9
+    assert (outer - (if small { 1.369357882 } else { 1.237688855 })).abs() < 1e-9
+    housing_limits(l, rows[0].1, rows[1].1)?
+}
+
+test "seat 6807 and 6808 with four or six screws use the same levers and straight widths" {
+    provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+        for (name, hollow, radius, rim) in [("6807", 7.5f64, 17.5f64, 19.0f64), ("6808", 10.0, 20.0, 21.5)] {
+            let baseline = ring_design(name, 4)
+            let l0 = baseline.layout()?
+            let s0 = seat_dimensions(l0)?
+            let q0 = seat_reactions(baseline, l0)?
+            assert s0.hollow == hollow && s0.radius == radius && s0.rim == rim
+            assert (s0.width - 6.4).abs() < SAME_END && (s0.loaded - 6.2).abs() < SAME_END
+            // The 12 mm default translates the whole support problem.
+            // Reuse its 6808 solutions only if every input is identical.
+            if name == "6808" { assert s0 == seat_control()? && q0 == side_load()? }
+            for k in [4u64, 6u64] {
+                let p = ring_design(name, k)
+                let l = p.layout()?
+                let (s, q) = (seat_dimensions(l)?, seat_reactions(p, l)?)
+                assert p.first_width == 8.0 && p.second_width == 8.0
+                assert s == s0 && q == q0
+                assert (l.z.rear_bearing - 39.1).abs() < SAME_END && (l.z.front_bearing - 50.1).abs() < SAME_END
+                assert (l.z.flange_top - 67.6).abs() < SAME_END && (l.hub_end() - 56.6).abs() < SAME_END
+                bearing_strips(p, l, s, q)?
+                centred_strips(p, q)?
+            }
+        }
+    }
+}
