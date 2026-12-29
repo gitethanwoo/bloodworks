@@ -232,6 +232,108 @@ priv fn trim_attach(mut out: Solid, s: TrimSheet, flip: bool) fails { Error } {
     }
 }
 
+// A plane is useful as a barrier only when the entire projected region
+// is retained. Here the four corners of the knot domain must be joined
+// by straight sides. A notch or a hole rules this test out.
+priv fn trim_complete_plane(f: Trimmed) -> bool {
+    let s = f.surface
+    if !trim_affine(s) || f.loops.len() != 1 || f.loops[0].len() != 4 { return false }
+    for i in 0..4 {
+        let e = f.loops[0][i]
+        let next = f.loops[0][(i+1)%4].a
+        if e.b.x != next.x || e.b.y != next.y { return false }
+        if e.kind != .Line || (e.a.x != e.b.x && e.a.y != e.b.y) { return false }
+        if e.a.x != s.u.low() && e.a.x != s.u.high() { return false }
+        if e.a.y != s.v.low() && e.a.y != s.v.high() { return false }
+    }
+    true
+}
+
+priv fn trim_drop(p: V3, axis: u64) -> bw.math.Vec2 {
+    bw.math.Vec2.new(p.along((axis+1)%3),p.along((axis+2)%3))
+}
+
+// Strict polygon membership for an interior witness. A trim is one
+// connected region, possibly with holes. Ignore points on its boundary.
+priv fn trim_interior(f: Trimmed, u: f64, v: f64) -> bool {
+    let p = bw.math.Vec2.new(u,v)
+    let inside = false
+    for loop_ in f.loops { for e in loop_ {
+        if e.kind != .Line { return false }
+        if v < e.a.y.min(e.b.y) || v > e.a.y.max(e.b.y) { continue }
+        let side = bw.math.orient2d(trim_drop(e.a,2),trim_drop(e.b,2),p)
+        if side == 0.0 { return false }
+        if (e.a.y > v) != (e.b.y > v) && (side > 0.0) == (e.b.y > e.a.y) { inside = !inside }
+    } }
+    inside
+}
+
+// Sample the original polynomial at interior Bernstein grid points and
+// halfway between them. This search can miss a narrow dip. A sample is
+// evidence only in conjunction with the full projection test below.
+priv fn trim_probes(f: Trimmed) -> Vec<V3> {
+    let s = f.surface
+    if !s.weights.is_empty() || s.u.degree > 3 || s.v.degree > 3 || trim_affine(s) { return [] }
+    if s.u.count() != s.u.degree+1 || s.v.count() != s.v.degree+1 { return [] }
+    let pts: Vec<V3> = []
+    for i in 1..2*s.u.degree { for j in 1..2*s.v.degree {
+        let u = s.u.low()+(s.u.high()-s.u.low())*i.to_f64()/(2*s.u.degree).to_f64()
+        let v = s.v.low()+(s.v.high()-s.v.low())*j.to_f64()/(2*s.v.degree).to_f64()
+        if !trim_interior(f,u,v) { continue }
+        if (try s.at(u,v)) is .Ok(q) { pts.push(q.p) }
+    } }
+    pts
+}
+
+// Orthographic projection along a principal axis is one-to-one on
+// the affine plane. If the entire Bézier hull projects inside its rim,
+// any change of side along a retained path proves a face crossing.
+priv fn trim_crosses_plane(net: Vec<V3>, pts: Vec<V3>, plane: Vec<V3>) -> bool {
+    let n = plane[2].sub(plane[0]).cross(plane[1].sub(plane[0]))
+    let axis: u64 = 0
+    for i in 1..3 { if n.along(i).abs() > n.along(axis).abs() { axis = i } }
+    let span = n.length()
+    if !(span > 0.0) { return false }
+    let base = [bw.math.Vec3.new(p.x,p.y,p.z) for p in plane]
+    let (above,below) = (false,false)
+    for p in pts {
+        let signed = bw.math.orient3d(base[0],base[2],base[1],bw.math.Vec3.new(p.x,p.y,p.z))
+        if signed < -TRIM_GAP*span { above = true }
+        if signed > TRIM_GAP*span { below = true }
+    }
+    if !above || !below { return false }
+    let rim = [trim_drop(plane[i],axis) for i in [0u64,2,3,1]]
+    for i in 0..4 {
+        let (a,b) = (rim[i],rim[(i+1)%4])
+        let sign = bw.math.orient2d(a,b,rim[(i+2)%4])
+        if sign == 0.0 { return false }
+        let interior = false
+        for p in net {
+            let side = bw.math.orient2d(a,b,trim_drop(p,axis))
+            if side == 0.0 { continue }
+            if (side > 0.0) != (sign > 0.0) { return false }
+            interior = true
+        }
+        // All Bernstein weights are positive in the open knot domain.
+        if !interior { return false }
+    }
+    true
+}
+
+priv fn trim_plane_crossings(faces: Vec<(str,Trimmed)>) fails { Error } {
+    let planes = [i for i in 0..faces.len() if trim_complete_plane(faces[i].1)]
+    if planes.is_empty() { return }
+    for (name,f) in faces {
+        let pts = trim_probes(f)
+        if pts.len() < 2 { continue }
+        for i in planes {
+            if trim_crosses_plane(f.surface.net,pts,faces[i].1.surface.net) {
+                fail seam_error("trim sew: crossing between $name and ${faces[i].0}")
+            }
+        }
+    }
+}
+
 /// Sew named trimmed NURBS faces into one closed, connected solid. Every edge must
 /// have exactly two distinct incident faces. Both complete boundaries must agree
 /// within 0.00001 mm, independently of the mesh tolerance. Split folded surfaces first.
@@ -246,6 +348,7 @@ pub fn sew_trimmed(faces: Vec<(str,Trimmed)>, tolerance: f64 = 0.02) -> Solid ne
         sheets.push(trim_sheet(sheets.len(),name,s,tolerance-1e-5,mut runs)?)
     }
     let (verts,flip) = trim_pair(mut sheets,runs)?
+    trim_plane_crossings(faces)?
     let out = Solid { verts,tris: [],face: [],faces: [] }
     for i in 0..sheets.len() { trim_attach(mut out,sheets[i],flip[i])? }
     if out.mesh().volume() < 0.0 { for t in mut out.tris { t = Tri { a: t.a,b: t.c,c: t.b } } }
