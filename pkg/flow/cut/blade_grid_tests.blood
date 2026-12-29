@@ -1,0 +1,267 @@
+/// Construct a face graph for one clockwise wall in a periodic box.
+/// Only touched squares need a list of directed boundary segments.
+namespace bw.flow
+
+@derive(Copy)
+priv enum BladePort { Wall, From, To }
+
+@derive(Copy)
+priv struct BladeEdge {
+    start: bw.math.Vec2, end: bw.math.Vec2
+    port: BladePort, index: u64
+    next: u64 = std.u64.MAX
+    used: bool = false
+}
+
+@derive(Copy)
+priv struct BladeHit { line: u64, at: f64, opens: bool }
+
+priv struct BladeGraph {
+    grid: OpenGrid
+    edges: Vec<BladeEdge> = []
+    head: Vec<u64>
+    full: Vec<u64>
+}
+
+priv fn blade_same(a: bw.math.Vec2, b: bw.math.Vec2) -> bool { a.x == b.x && a.y == b.y }
+
+// A strict separating line proves that two non-neighboring chords
+// cannot intersect. Ambiguous near-contacts invalidate this polygon.
+priv fn blade_separate(a: bw.math.Vec2, b: bw.math.Vec2, c: bw.math.Vec2, d: bw.math.Vec2) -> bool {
+    let v = b.sub(a)
+    let u = v.cross(c.sub(a))
+    let w = v.cross(d.sub(a))
+    let eps = BLADE_EPS*v.norm()
+    u.min(w) > eps || u.max(w) < -eps
+}
+
+priv fn blade_disjoint(a: bw.math.Vec2, b: bw.math.Vec2, c: bw.math.Vec2, d: bw.math.Vec2) -> bool {
+    if blade_same(b,c) || blade_same(a,d) {
+        let p = b.sub(a)
+        let q = d.sub(c)
+        return p.dot(q) >= 0.0 || p.cross(q).abs() > BLADE_EPS*p.norm()*q.norm()
+    }
+    if blade_same(a,c) || blade_same(b,d) { return false }
+    a.x.min(b.x) > c.x.max(d.x)+BLADE_EPS || c.x.min(d.x) > a.x.max(b.x)+BLADE_EPS ||
+    a.y.min(b.y) > c.y.max(d.y)+BLADE_EPS || c.y.min(d.y) > a.y.max(b.y)+BLADE_EPS ||
+    blade_separate(a,b,c,d) || blade_separate(c,d,a,b)
+}
+
+priv fn blade_insert(mut mesh: BladeGraph, cell: u64, edge: BladeEdge) {
+    let e = edge
+    e.next = mesh.head[cell]
+    mesh.head[cell] = mesh.edges.len()
+    mesh.edges.push(e)
+}
+
+// Every chord lies in one closed square with its interior strictly
+// inside. A line crossing is a single shared vertex of successive cells.
+priv fn blade_walls(mut mesh: BladeGraph, wall: [bw.math.Vec2],
+                    mut vertical: Vec<BladeHit>, mut horizontal: Vec<BladeHit>) fails { Error } {
+    let n = mesh.grid.n
+    let cells: Vec<u64> = []
+    for i in 0..wall.len() {
+        let a = wall[i]
+        let b = wall[(i+1)%wall.len()]
+        let j = (0.5*(a.x+b.x)).floor()
+        let k = (0.5*(a.y+b.y)).floor()
+        if !(j >= 1.0 && j+1.0 < n.to_f64() && k >= 1.0 && k+1.0 < (2*n).to_f64() &&
+             a.x.min(b.x) >= j && a.x.max(b.x) <= j+1.0 && a.y.min(b.y) >= k &&
+             a.y.max(b.y) <= k+1.0 && b.sub(a).norm() > BLADE_EPS) { fail .InvalidMask }
+        let cell = j.to_u64()+n*k.to_u64()
+        cells.push(cell)
+        let t = mesh.head[cell]
+        while t != std.u64.MAX {
+            let e = mesh.edges[t]
+            if !blade_disjoint(e.start,e.end,a,b) { fail .InvalidMask }
+            t = e.next
+        }
+        blade_insert(mut mesh,cell,BladeEdge { start: a, end: b, port: .Wall, index: i })
+        let start = mesh.grid.origin.add(a.scale(mesh.grid.h))
+        let end = mesh.grid.origin.add(b.scale(mesh.grid.h))
+        if blade_same(start,end) { fail .InvalidMask }
+        mesh.grid.wall.push(ClosedSide { piece: std.u64.MAX, start, end })
+    }
+    for i in 0..wall.len() {
+        let p = wall[i]
+        let before = cells[if i == 0 { cells.len()-1 } else { i-1 }]
+        let after = cells[i]
+        let x = p.x == p.x.floor()
+        let z = p.y == p.y.floor()
+        if x && z { fail .InvalidMask }
+        if before == after {
+            if x || z { fail .InvalidMask }
+            continue
+        }
+        // Sweeping a vertical line upward, dx > 0 puts fluid above
+        // the hit. Sweeping right on a horizontal line, dz < 0 does.
+        if x && before/n == after/n {
+            vertical.push(BladeHit { line: p.x.to_u64(), at: p.y, opens: after > before })
+        } else if z && before%n == after%n {
+            horizontal.push(BladeHit { line: p.y.to_u64(), at: p.x, opens: after < before })
+        } else { fail .InvalidMask }
+    }
+}
+
+priv fn blade_opening(mut mesh: BladeGraph, axial: bool, line: u64, j: u64,
+                      low: f64, high: f64) fails { Error } {
+    let n = mesh.grid.n
+    let a = if axial { j+n*(line-1) } else { line-1+n*j }
+    let b = if axial { j+n*(line%(2*n)) } else { line%n+n*j }
+    let level = line.to_f64()
+    let p = if axial { bw.math.Vec2.new(high,level) } else { bw.math.Vec2.new(level,low) }
+    let q = if axial { bw.math.Vec2.new(low,level) } else { bw.math.Vec2.new(level,high) }
+    let width = high-low
+    if !(width > BLADE_EPS && width <= 1.0) { fail .InvalidMask }
+    let index = mesh.grid.links.len()
+    // A left turn around fluid runs upward on the right edge and to
+    // the left on the top edge. Its neighbor sees the opposite edge.
+    if mesh.head[a] == std.u64.MAX {
+        if width != 1.0 { fail .InvalidMask }
+        mesh.full[a] += 1
+    } else {
+        blade_insert(mut mesh,a,BladeEdge { start: p, end: q, port: .From, index })
+    }
+    if mesh.head[b] == std.u64.MAX {
+        if width != 1.0 { fail .InvalidMask }
+        mesh.full[b] += 1
+    } else {
+        blade_insert(mut mesh,b,BladeEdge { start: q, end: p, port: .To, index })
+    }
+    // Cell numbers are temporary. Replace both with piece numbers
+    // after the shared openings have closed all boundary cycles.
+    mesh.grid.links.push(OpenLink {
+        a, b, axial, length: width*mesh.grid.h
+        centre: mesh.grid.origin.add(p.add(q).scale(0.5*mesh.grid.h))
+    })
+}
+
+priv fn blade_sweep(mut mesh: BladeGraph, axial: bool, mut hits: Vec<BladeHit>) fails { Error } {
+    hits.sort_by { a,b =>
+        if a.line < b.line || (a.line == b.line && a.at < b.at) { .Less }
+        else if a.line == b.line && a.at == b.at { .Equal } else { .Greater }
+    }
+    let n = mesh.grid.n
+    let count = if axial { 2*n } else { n }
+    let span = if axial { n } else { 2*n }
+    let i: u64 = 0
+    for line in 1..=count {
+        let open = true
+        for j in 0..span {
+            let low = j.to_f64()
+            let high = low+1.0
+            while i < hits.len() && hits[i].line == line && hits[i].at < high {
+                let hit = hits[i]
+                if hit.opens == open || hit.at-low <= BLADE_EPS || high-hit.at <= BLADE_EPS { fail .InvalidMask }
+                if open { blade_opening(mut mesh,axial,line,j,low,hit.at)? }
+                low = hit.at
+                open = hit.opens
+                i += 1
+            }
+            if open { blade_opening(mut mesh,axial,line,j,low,high)? }
+        }
+        if !open { fail .InvalidMask }
+    }
+    if i != hits.len() { fail .InvalidMask }
+}
+
+// Clear the temporary identifiers for cut cells before assigning
+// fragments. A cell without wall edges has either four full links or none.
+priv fn blade_full(mut m: BladeGraph) fails { Error } {
+    let n = m.grid.n
+    let h = m.grid.h
+    for i in 0..m.head.len() {
+        if m.head[i] != std.u64.MAX || m.full[i] == 0 {
+            m.full[i] = std.u64.MAX
+            continue
+        }
+        if m.full[i] != 4 { fail .InvalidMask }
+        let c = bw.math.Vec2.new((i%n).to_f64()+0.5,(i/n).to_f64()+0.5)
+        m.full[i] = m.grid.pieces.len()
+        m.grid.pieces.push(OpenPiece { cell: i, area: h*h, centroid: m.grid.origin.add(c.scale(h)) })
+    }
+    for face in mut m.grid.links {
+        face.a = m.full[face.a]
+        face.b = m.full[face.b]
+    }
+}
+
+// Walk one closed polygon with fluid on the left. Local coordinates
+// keep small triangles accurate even far from the global origin.
+priv fn blade_cycle(mut m: BladeGraph, cell: u64, first: u64) -> f64 fails { Error } {
+    let anchor = m.edges[first].start
+    let id = m.grid.pieces.len()
+    let twice: f64 = 0.0
+    let moment = bw.math.Vec2.zero()
+    let wall = false
+    let link = false
+    let i = first
+    loop {
+        let e = m.edges[i]
+        if e.used { fail .InvalidMask }
+        m.edges[i].used = true
+        match e.port {
+            .Wall => { m.grid.wall[e.index].piece = id; wall = true }
+            .From => { m.grid.links[e.index].a = id; link = true }
+            .To => { m.grid.links[e.index].b = id; link = true }
+        }
+        let a = e.start.sub(anchor)
+        let b = e.end.sub(anchor)
+        let cross = a.cross(b)
+        twice += cross
+        moment = moment.add(a.add(b).scale(cross))
+        let next = std.u64.MAX
+        let candidate = m.head[cell]
+        while candidate != std.u64.MAX {
+            let other = m.edges[candidate]
+            if blade_same(e.end,other.start) {
+                if next != std.u64.MAX { fail .InvalidMask }
+                next = candidate
+            }
+            candidate = other.next
+        }
+        if next == std.u64.MAX { fail .InvalidMask }
+        if next == first { break }
+        i = next
+    }
+    if !wall || !link || !(twice > 0.0) { fail .InvalidMask }
+    let p = anchor.add(moment.scale(1.0/(3.0*twice)))
+    let x = (cell%m.grid.n).to_f64()
+    let z = (cell/m.grid.n).to_f64()
+    if !(p.x > x && p.x < x+1.0 && p.y > z && p.y < z+1.0) { fail .InvalidMask }
+    let h = m.grid.h
+    m.grid.pieces.push(OpenPiece {
+        cell, area: 0.5*twice*h*h, centroid: m.grid.origin.add(p.scale(h))
+    })
+    0.5*twice
+}
+
+priv fn blade_graph(n: u64, h: f64, origin: bw.math.Vec2, wall: [bw.math.Vec2]) -> OpenGrid fails { Error } {
+    if wall.len() < 3 { fail .InvalidMask }
+    let mesh = BladeGraph {
+        grid: OpenGrid {
+            n, h, origin, wall: []
+            pieces: Vec.with_capacity(2*n*n), links: Vec.with_capacity(4*n*n)
+        }
+        head: Vec.filled(2*n*n,std.u64.MAX), full: Vec.filled(2*n*n,0u64)
+    }
+    let vertical: Vec<BladeHit> = []
+    let horizontal: Vec<BladeHit> = []
+    blade_walls(mut mesh,wall,mut vertical,mut horizontal)?
+    blade_sweep(mut mesh,false,mut vertical)?
+    blade_sweep(mut mesh,true,mut horizontal)?
+    blade_full(mut mesh)?
+    for cell in 0..mesh.head.len() {
+        let i = mesh.head[cell]
+        let occupied: f64 = 0.0
+        while i != std.u64.MAX {
+            if !mesh.edges[i].used { occupied += blade_cycle(mut mesh,cell,i)? }
+            i = mesh.edges[i].next
+        }
+        if occupied > 1.0+BLADE_EPS { fail .InvalidMask }
+    }
+    for f in mesh.grid.links {
+        if f.a >= mesh.grid.pieces.len() || f.b >= mesh.grid.pieces.len() { fail .InvalidMask }
+    }
+    move mesh.grid
+}

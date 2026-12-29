@@ -1,0 +1,185 @@
+/// Cubic wall geometry for the cut-grid trial. Work in dimensionless
+/// cell coordinates until a shared vertex has been located on each face.
+namespace bw.flow
+
+// Reject unresolved separations in grid units. Never merge distinct
+// crossings or discard a sliver to get a simpler pressure graph.
+priv const BLADE_EPS: f64 = 1e-11
+
+@derive(Copy)
+priv struct BladeArc {
+    start: bw.math.Vec2
+    end: bw.math.Vec2
+    linear: bw.math.Vec2
+    quadratic: bw.math.Vec2
+    cubic: bw.math.Vec2
+}
+
+priv fn BladeArc.at(a: BladeArc, t: f64) -> bw.math.Vec2 {
+    if t == 1.0 { return a.end }
+    a.cubic.scale(t).add(a.quadratic).scale(t).add(a.linear).scale(t).add(a.start)
+}
+
+priv fn BladeArc.tangent(a: BladeArc, t: f64) -> bw.math.Vec2 {
+    a.cubic.scale(3.0*t).add(a.quadratic.scale(2.0)).scale(t).add(a.linear)
+}
+
+// The parameter on each segment runs from zero to one. The tangents are
+// the same centred secants in cumulative chord length as skin_point.
+priv fn blade_arc(p: [bw.math.Vec2], distance: [f64], i: u64) -> BladeArc {
+    if i+1 == p.len() {
+        return BladeArc { start: p[i], end: p[0], linear: p[0].sub(p[i])
+                          quadratic: bw.math.Vec2.zero(), cubic: bw.math.Vec2.zero() }
+    }
+    let l = if i == 0 { i } else { i-1 }
+    let r = std.num.min(i+2,p.len()-1)
+    let span = distance[i+1]-distance[i]
+    let a = p[i+1].sub(p[l]).scale(span/(distance[i+1]-distance[l]))
+    let b = p[r].sub(p[i]).scale(span/(distance[r]-distance[i]))
+    let d = p[i+1].sub(p[i])
+    BladeArc {
+        start: p[i], end: p[i+1], linear: a
+        quadratic: d.scale(3.0).sub(a.scale(2.0)).sub(b)
+        cubic: a.add(b).sub(d.scale(2.0))
+    }
+}
+
+priv fn blade_root(t: f64, mut cuts: Vec<f64>) {
+    if t > 0.0 && t < 1.0 { cuts.push(t) }
+}
+
+// Split at extrema before finding line intersections. A short dip across
+// a face and back cannot disappear between two uniform samples.
+priv fn blade_extrema(a: f64, b: f64, c: f64, mut cuts: Vec<f64>) {
+    if a == 0.0 {
+        if b != 0.0 { blade_root(-c/b,mut cuts) }
+        return
+    }
+    let d = b*b-4.0*a*c
+    if d < 0.0 { return }
+    let q = -0.5*(b+(if b < 0.0 { -d.sqrt() } else { d.sqrt() }))
+    blade_root(q/a,mut cuts)
+    if q != 0.0 { blade_root(c/q,mut cuts) }
+}
+
+priv fn blade_component(p: bw.math.Vec2, axial: bool) -> f64 {
+    if axial { p.y } else { p.x }
+}
+
+priv fn blade_check_point(p: bw.math.Vec2, tangent: bw.math.Vec2, n: u64) fails { Error } {
+    if !(p.x > 1.0 && p.y > 1.0 && p.x < n.to_f64()-1.0 && p.y < (2*n).to_f64()-1.0) {
+        fail .InvalidMask
+    }
+    let face = false
+    for (v,t) in [(p.x,tangent.x),(p.y,tangent.y)] {
+        let d = (v-v.floor()).min(v.ceil()-v)
+        if d < BLADE_EPS {
+            // A transverse crossing at a knot is valid. Reject unresolved
+            // contacts, corners and tangencies.
+            if face || d != 0.0 || t.abs() < BLADE_EPS { fail .InvalidMask }
+            face = true
+        }
+    }
+}
+
+@derive(Copy)
+priv struct BladeMark { t: f64, p: bw.math.Vec2 }
+
+// Strictly interior intersections only. Endpoints are supplied once by
+// the following interval, including the join to the finite straight base.
+priv fn blade_crossings(a: BladeArc, lo: f64, hi: f64, axial: bool,
+                        mut marks: Vec<BladeMark>) {
+    let u = blade_component(a.at(lo),axial)
+    let v = blade_component(a.at(hi),axial)
+    let level = u.min(v).floor()+1.0
+    while level < u.max(v) {
+        let left = lo
+        let right = hi
+        for _ in 0..56u64 {
+            let t = 0.5*(left+right)
+            let value = blade_component(a.at(t),axial)
+            if (value < level) == (v > u) { left = t } else { right = t }
+        }
+        let t = 0.5*(left+right)
+        let p = a.at(t)
+        if axial { p.y = level } else { p.x = level }
+        marks.push(BladeMark { t, p })
+        level += 1.0
+    }
+}
+
+priv fn blade_split(a: BladeArc, n: u64, parts: u64,
+                    mut wall: Vec<bw.math.Vec2>) fails { Error } {
+    let cuts: Vec<f64> = [0.0f64,1.0]
+    blade_extrema(3.0*a.cubic.x,2.0*a.quadratic.x,a.linear.x,mut cuts)
+    blade_extrema(3.0*a.cubic.y,2.0*a.quadratic.y,a.linear.y,mut cuts)
+    for j in 1..parts { cuts.push(j.to_f64()/parts.to_f64()) }
+    cuts.sort_by { u,v => if u < v { .Less } else if u > v { .Greater } else { .Equal } }
+    let marks: Vec<BladeMark> = []
+    for j in 1..cuts.len() {
+        let lo = cuts[j-1]
+        let hi = cuts[j]
+        if hi == lo { continue }
+        let p = a.at(lo)
+        blade_check_point(p,a.tangent(lo),n)?
+        blade_check_point(a.at(hi),a.tangent(hi),n)?
+        wall.push(p)
+        marks.clear()
+        blade_crossings(a,lo,hi,false,mut marks)
+        blade_crossings(a,lo,hi,true,mut marks)
+        marks.sort_by { u,v => if u.t < v.t { .Less } else if u.t > v.t { .Greater } else { .Equal } }
+        for m in marks {
+            blade_check_point(m.p,a.tangent(m.t),n)?
+            wall.push(m.p)
+        }
+    }
+}
+
+// Pressure squares use a zero shift. Add half a cell in x for v-duals or
+// in z for w-duals. A positive cascade phase moves the grid to the left.
+fn open_blade_offset(s: CascadeStudy, parts: u64, shift: bw.math.Vec2) -> OpenGrid fails { Error } {
+    let n = s.cells
+    let pitch = s.pitch_mm*0.001
+    if n < 16 || n > 512 || !(pitch > 0.0 && (pitch*pitch).is_finite()) { fail .InvalidGrid }
+    if !(s.phase >= 0.0 && s.phase <= 0.5 && shift.x >= 0.0 && shift.x <= 0.5 &&
+         shift.y >= 0.0 && shift.y <= 0.5) || parts < 1 || parts > 128 { fail .InvalidLimit }
+    let length = s.section.arc_mm.len()
+    if length < 5 || length > 129 || length != s.section.axial_mm.len() { fail .InvalidMask }
+    let x = [-0.001*u for u in s.section.arc_mm]
+    let z = [0.001*u for u in s.section.axial_mm]
+    let left = x[0]
+    let right = x[0]
+    let nose = z[0]
+    for i in 0..length {
+        if !(x[i]+z[i]).is_finite() { fail .InvalidMask }
+        left = left.min(x[i])
+        right = right.max(x[i])
+        nose = nose.min(z[i])
+    }
+    let h = pitch/n.to_f64()
+    if !(h*h > 0.0) { fail .InvalidGrid }
+    let mid = 0.5*(left+right)
+    let origin = bw.math.Vec2.new(-(0.5*pitch-mid+s.phase*h)+shift.x*h,nose-0.75*pitch+shift.y*h)
+    let p: Vec<bw.math.Vec2> = []
+    let distance: Vec<f64> = [0.0f64]
+    for i in 0..length {
+        // Keep the known minimum-z knot exactly on its grid line.
+        let u = (x[i]-mid)/h+0.5*n.to_f64()+s.phase-shift.x
+        let v = (z[i]-nose)/h+0.75*n.to_f64()-shift.y
+        p.push(bw.math.Vec2.new(u,v))
+        if i > 0 {
+            let step = bw.math.Vec2.new(x[i]-x[i-1],z[i]-z[i-1]).norm()
+            if !(step > h*BLADE_EPS && step.is_finite()) { fail .InvalidMask }
+            distance.push(distance[i-1]+step)
+        }
+    }
+    let wall: Vec<bw.math.Vec2> = []
+    for i in 0..length {
+        blade_split(blade_arc(p,distance,i),n,if i+1 == length { 1 } else { parts },mut wall)?
+    }
+    blade_graph(n,h,origin,wall)?
+}
+
+fn open_blade(s: CascadeStudy) -> OpenGrid fails { Error } {
+    open_blade_offset(s,32,bw.math.Vec2.zero())?
+}
