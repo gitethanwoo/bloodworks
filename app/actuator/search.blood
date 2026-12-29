@@ -1,6 +1,7 @@
-/// Finds the lightest design that passes the calculation.
+/// Looks for a light design that passes the calculation.
 ///
-/// The choices that have no order (motor, housing, module, tooth numbers, bearing, number of screws) are gone through one by one: each set of
+/// On a tiny grid the shortlist can hold every passing design. For larger grids the choices that have no order
+/// (motor, housing, module, tooth numbers, bearing, number of screws) are gone through one by one. Each set of
 /// them is a `Root`. The other parameters start at their least values, where the design is as light as it gets and most checks fail. Every
 /// failed check names the parameters that mend it, and one of those has to go up, so those steps are taken, the lightest design first. The
 /// first one that passes is the lightest of its root, as long as no parameter makes a design much lighter when it goes up and the checks name
@@ -41,7 +42,7 @@ pub struct Judged { pub params: Params, pub at: Vec<u64>, pub mass: f64, pub fau
 pub struct Dropped { pub why: str, pub count: u64 }
 
 /// What a search by formula found, the lightest first, and what became of the others.
-pub struct Found { pub best: Vec<Judged>, pub roots: u64, pub tried: u64, pub cut_short: u64, pub dropped: Vec<Dropped>, pub closest: Option<Judged> }
+pub struct Found { pub best: Vec<Judged>, pub roots: u64, pub tried: u64, pub cut_short: u64, pub dropped: Vec<Dropped>, pub closest: Option<Judged>, pub all_by_formula: bool = false }
 
 fn count_reason(mut all: Vec<Dropped>, why: str, count: u64) {
     if all.find_index({ d => d.why == why }) is .Some(i) { all[i].count += count } else { all.push(Dropped { why: why.clone(), count }) }
@@ -321,10 +322,67 @@ fn Space.climb(s: Space, depth: Depth, root: Root, bound: f64) -> Climb {
 /// How many roots are climbed between two looks at the best so far. The number is fixed, so that every run does the same.
 const BATCH: u64 = 128
 
-/// The `keep` lightest designs that pass the calculation, no two from one root.
+/// An unhelpful failure of a built design can leave the search with no other design of its root.
+/// Limit the remedy to four designs in total, at most one batch of quick checks.
+const TINY_GRID: u64 = 4
+
+/// How many positions per root fit, or none. Never form the product of an unrestricted grid.
+fn Space.tiny_grid(s: Space, roots: u64, keep: u64) -> Option<u64> {
+    if roots == 0 { return .None }
+    let room = std.num.min(keep, std.num.min(TINY_GRID, AT_ONCE)) / roots
+    let each = 1u64
+    for a in s.axes {
+        if a.values.is_empty() || a.values.len() > room / each { return .None }
+        each *= a.values.len()
+    }
+    if each <= room { .Some(each) } else { .None }
+}
+
+/// One position in the Cartesian product of the ordered axes.
+fn Space.position(s: Space, n: u64) -> Vec<u64> {
+    let (rest, at) = (n, Vec.new<u64>())
+    for a in s.axes {
+        at.push(rest % a.values.len())
+        rest = rest / a.values.len()
+    }
+    at
+}
+
+/// Identify each failed point by the settings that vary across the tiny grid.
+fn Space.rejection(s: Space, all: Vec<Root>, d: Judged) -> str {
+    let settings: Vec<str> = []
+    if all.len() > 1 {
+        for key in ["motor", "housing", "module", "ring_teeth", "ratio", "output_bearing", "housing_screws"] {
+            let value = d.params.text_of(key)
+            if all.any({ r => r.params.text_of(key) != value }) { settings.push("$key=$value") }
+        }
+    }
+    for a in s.axes { if a.values.len() > 1 { settings.push("${a.key}=${d.params.text_of(a.key)}") } }
+    let lines: Vec<str> = if settings.is_empty() { [] } else { [std.text.join(settings, ", ")] }
+    if !d.fault.is_empty() { lines.push(d.fault.clone()) }
+    for failure in told(d.failed) { lines.push(failure.clone()) }
+    std.text.join(lines, "\n          ")
+}
+
+/// Up to `keep` passing designs, lightest by formula first. Outside the tiny grid take at most one per root.
 pub fn Space.search(s: Space, keep: u64) -> Found needs { std.tasks.Tasks } {
     let all = s.roots()
     let out = Found { best: [], roots: all.len(), tried: 0, cut_short: 0, dropped: [], closest: .None }
+    if keep == 0 { return out }
+    if s.tiny_grid(all.len(), keep) is .Some(each) {
+        out.all_by_formula = true
+        for root in all { for n in 0..each {
+            let d = s.judge(root.params, s.position(n), 0.0)
+            out.tried += 1
+            if d.fault.is_empty() && d.failed.is_empty() { out.best.push(d) }
+            else {
+                count_reason(mut out.dropped, s.rejection(all, d), 1)
+                if d.fault.is_empty() { closer(mut out.closest, d) }
+            }
+        } }
+        out.best.sort_by { a, b => lighter(a.mass, b.mass) }
+        return out
+    }
     let begin = 0u64
     while begin < all.len() {
         let end = if all.len() < begin + BATCH { all.len() } else { begin + BATCH }
@@ -366,12 +424,7 @@ pub fn Space.exhaust(s: Space) -> (u64, u64, Option<Judged>) needs { std.tasks.T
     let parts = std.tasks.par_map_dynamic(jobs, 1) { j =>
         let (passed, best) = (0u64, Option.None<Judged>)
         for n in j.1..(if each < j.1 + part { each } else { j.1 + part }) {
-            let (rest, at) = (n, Vec.new<u64>())
-            for a in s.axes {
-                at.push(rest % a.values.len())
-                rest = rest / a.values.len()
-            }
-            let d = s.judge(roots[j.0].params, at, 0.0)
+            let d = s.judge(roots[j.0].params, s.position(n), 0.0)
             if !d.fault.is_empty() || !d.failed.is_empty() { continue }
             passed += 1
             let better = if best is .Some(b) { d.mass < b.mass } else { true }
