@@ -86,14 +86,16 @@ blood run sconce.main --release -- target/sconce
 
 The sconce exporter writes the STEP file even when its separate photo comparison is incomplete. Run the pick after checking that `target/sconce/step/arm.step` was written.
 
+Both arm tables use the export with SHA-256 `72dcc96e54740ac1d584f0484d87c19442933eed866ba8dfb2b44c3a9e058c9b`. The earlier export recorded in `e07ca9b` gave 86,995 tetrahedra at 12 mm. The same nominal size on this file gives 87,245. Keep the file fixed when comparing meshes. See the [arm load study](arm-load-study.md) for signed stresses on the native and reimported solids.
+
 | Mesh mm | Tetrahedra | Point σzz MPa | Point von Mises MPa | Point uy mm | Clear peak MPa | Full peak MPa |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 25 | 38,686 | −0.584938 | 0.628092 | −0.00085442 | 0.745986 | 2.05876 |
-| 20 | 50,587 | −0.584368 | 0.628362 | −0.00085559 | 0.738045 | 2.25286 |
-| 16 | 64,920 | −0.587983 | 0.629682 | −0.00085637 | 0.739291 | 3.42204 |
-| 12 | 86,995 | −0.586328 | 0.629830 | −0.00085659 | 0.767163 | 3.48061 |
+| 25 | 38,927 | −0.586069 | 0.628404 | −0.00085429 | 0.744162 | 1.93488 |
+| 20 | 50,647 | −0.586474 | 0.629758 | −0.00085531 | 0.747344 | 2.05008 |
+| 16 | 64,706 | −0.583022 | 0.627001 | −0.00085585 | 0.742565 | 3.29616 |
+| 12 | 87,245 | −0.585740 | 0.629144 | −0.00085668 | 0.770266 | 3.67205 |
 
-From 16 to 12 mm the arm probe changes by 0.023% in von Mises stress. The peak beyond 15 mm changes by 3.77%. The full peak remains at the edge of the fixed bore. Neither maximum is established by the stability of one point.
+From 16 to 12 mm the arm probe changes by 0.34% in von Mises stress. The peak beyond 15 mm changes by 3.73%. The full peak rises by 11.4% at the edge of the fixed bore. Neither maximum is established by the stability of one point.
 
 ## Try a specific cast brass
 
@@ -116,8 +118,8 @@ arm=target/sconce/step/arm.step
 
 | Mesh mm | Tetrahedra | Point σzz MPa | Point von Mises MPa | Point uy mm | Clear peak MPa | Full peak MPa |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 | 64,920 | −0.587983 | 0.629682 | −0.00056301 | 0.739291 | 3.42204 |
-| 12 | 86,995 | −0.586328 | 0.629830 | −0.00056316 | 0.767163 | 3.48061 |
+| 16 | 64,706 | −0.583022 | 0.627001 | −0.00056267 | 0.742565 | 3.29616 |
+| 12 | 87,245 | −0.585740 | 0.629144 | −0.00056321 | 0.770266 | 3.67205 |
 
 Both materials have Poisson's ratio 0.33. For this homogeneous linear model with prescribed forces and zero support motion, stress stays the same and displacement scales inversely with Young's modulus. On both meshes the brass displacement is 65.74% of the aluminum value, as predicted by 68.9 / 104.8.
 
