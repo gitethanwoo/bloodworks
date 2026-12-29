@@ -1,0 +1,96 @@
+/// Bundle files contain data only. The caller supplies the expected design and manifest digest.
+namespace view.bundle
+
+const NOTICE: str = "Geometry review only. No assembly engineering checks. All release holds remain in force."
+
+fn notice(design: str) -> str {
+    if design == "turntable.show" { "Turntable HOLD. Do not buy or machine. $NOTICE" } else { NOTICE.clone() }
+}
+
+@derive(std.Json)
+struct Occurrence { name: str, onto: str, face: str, nth: u64, step_sha256: str }
+
+@derive(std.Json)
+struct Manifest {
+    schema: str = "bw.assembly-review.v1"
+    scope: str
+    design: str, source_sha256: str, model_sha256: str, placed_sha256: str, parameters_sha256: str
+    added: Vec<Occurrence>
+    @std.Json(omit_empty)
+    step_sha256: Option<str> = .None
+}
+
+struct Capture {
+    model: Vec<u8>, placed: Vec<u8>, parameters: bw.show.Parameters, details: Manifest
+}
+
+fn Manifest.bytes(m: Manifest) -> Vec<u8> { std.bytes.of_str(std.json.encode(m)) }
+
+fn captured(design: str, source: str, move model: Vec<u8>, move placed: Vec<u8>) -> Capture needs { std.tasks.Tasks } fails { bw.solid.Error, std.json.Bad } {
+    view.review.check_model(model)?
+    let parameters = bw.show.parameters_in(model, design)?
+    let json = std.json.encode(parameters)
+    if json.len() > bw.show.PREVIEW_LIMIT || parameters.sizes.is_empty() || parameters.sizes.any({ s => s.source_sha256.is_some() }) {
+        fail fail_input("expected dimensions from a direct design")
+    }
+    let list = bw.show.placements_in(model, placed)?
+    let added: Vec<Occurrence> = []
+    for p in list {
+        added.push(Occurrence {
+            name: p.name.clone(), onto: p.onto.clone(), face: p.face.clone(), nth: p.nth
+            step_sha256: digest(std.bytes.of_str(p.step))
+        })
+    }
+    let details = Manifest {
+        design: design.clone(), scope: notice(design), source_sha256: source.clone(), model_sha256: digest(model), placed_sha256: digest(placed)
+        parameters_sha256: digest(std.bytes.of_str(json)), added
+    }
+    if details.bytes().len() > MANIFEST_LIMIT { fail fail_input("too much placement metadata") }
+    Capture { model, placed, parameters, details }
+}
+
+/// Authenticate nothing implicitly. The expected pin comes from outside the bundle.
+fn open_bundle(design: str, root: str, parent: str, pin: str, source: str) -> Capture needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, bw.solid.Error } {
+    if std.sys.Fs.lstat(root)?.kind != .Dir { fail fail_input("expected a local bundle directory") }
+    let bytes = read_file("$root/manifest.json", MANIFEST_LIMIT)?
+    if digest(bytes) != pin { fail fail_input("manifest does not match the supplied SHA-256") }
+    let m = std.json.decode_bytes<Manifest>(bytes)?
+    if m.bytes() != bytes || m.design != design || m.source_sha256 != source {
+        fail fail_input("wrong design, changed source or noncanonical manifest. Use the original source revision.")
+    }
+    check_directory(root, parent, m.step_sha256.is_some())?
+    let model = read_file("$root/assembly.model", MODEL_LIMIT)?
+    let placed = read_file("$root/assembly.placed", PLACED_LIMIT)?
+    let parameters = read_file("$root/parameters.json", bw.show.PREVIEW_LIMIT)?
+    if digest(model) != m.model_sha256 || digest(placed) != m.placed_sha256 || digest(parameters) != m.parameters_sha256 {
+        fail fail_input("the model, dimensions or library parts have changed")
+    }
+    if m.step_sha256 is .Some(hash) {
+        if !offers_step(design) || digest(read_file("$root/assembly.step", STEP_LIMIT)?) != hash { fail fail_input("missing, unsupported or changed STEP export") }
+    }
+    let capture = captured(design, source, move model, move placed)?
+    capture.details.step_sha256 = m.step_sha256.clone()
+    if capture.details.bytes() != bytes || std.bytes.of_str(std.json.encode(capture.parameters)) != parameters {
+        fail fail_input("manifest or parameters disagree with the assembly")
+    }
+    capture
+}
+
+/// The completion record comes last. Never replace a previous handoff.
+fn Capture.publish(c: Capture, out: str, step: Option<Vec<u8>>) -> str needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error } {
+    let manifest = c.details.clone()
+    if step is .Some(assembly) {
+        let hash = digest(assembly)
+        if manifest.step_sha256 is .Some(expected) && expected != hash { fail fail_input("the rebuilt STEP differs from the captured export") }
+        manifest.step_sha256 = .Some(hash)
+    } else if manifest.step_sha256.is_some() { fail fail_input("missing rebuilt STEP") }
+    let record = manifest.bytes()
+    if record.len() > MANIFEST_LIMIT { fail fail_input("too much placement metadata") }
+    std.sys.Fs.create_dir(out)?
+    std.sys.Fs.write_atomic("$out/assembly.placed", c.placed)?
+    std.sys.Fs.write_atomic("$out/assembly.model", c.model)?
+    std.sys.Fs.write_atomic("$out/parameters.json", std.bytes.of_str(std.json.encode(c.parameters)))?
+    if step is .Some(assembly) { std.sys.Fs.write_atomic("$out/assembly.step", assembly)? }
+    std.sys.Fs.write_atomic("$out/manifest.json", record)?
+    digest(record)
+}

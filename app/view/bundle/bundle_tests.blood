@@ -1,0 +1,120 @@
+/// Small solids and a memory filesystem exercise the archive without a viewer or catalogue.
+namespace view.bundle
+
+fn slab() -> bw.show.Piece fails { bw.solid.Error } {
+    bw.show.Piece {
+        name: "lid", colour: (0.6, 0.8, 0.4)
+        solid: bw.solid.Solid.block(width: 30.0, depth: 18.0, height: 3.5, name: "lid")?
+    }
+}
+
+fn captured_pair(source: str) -> (Capture, Vec<u8>) needs { std.tasks.Tasks } fails { bw.solid.Error, std.json.Bad } {
+    let pad = bw.show.Piece { name: "pad", colour: (0.4, 0.5, 0.6), solid: bw.solid.Solid.block(width: 2.0, depth: 4.0, height: 1.0)? }
+    let step = bw.show.step_of("pad", [pad], .Some("pad"))?
+    let first = bw.show.Placed {
+        name: "pad <1>", step, colour: [0.4, 0.5, 0.6], finish: "plastic"
+        onto: "lid", face: "lid top", nth: 0, at: [5.0, 0.0, 2.5], out: [0.0, 0.0, 1.0]
+    }
+    let second = bw.show.Placed { name: "pad <2>", at: [-5.0, 0.0, 2.5], ..first.clone() }
+    let recipe = std.json.encode<Vec<bw.show.Placed>>([first, second])
+    let filled = bw.show.filled([slab()?], recipe)?
+    let sizes: Vec<bw.show.Size> = [bw.show.dimension("Box", "Lid", "lid", 3.5, 2.5, 2.5, 4.0, 0.5)]
+    let model = filled.model("Fixture", sizes)?
+    let direct = std.bytes.of_str(bw.show.step_of("Fixture", filled.pieces)?)
+    (captured("enclosure.show", source, move model, std.bytes.of_str(recipe))?, direct)
+}
+
+test "placement bundle keeps both copies, exact inputs and direct STEP bytes in a new directory" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let src = digest([1, 2, 3])
+        let (c, step) = captured_pair(src)?
+        assert c.parameters.placed_count == .Some(2)
+        let args = arguments(c.parameters, "model", "list", true)
+        assert args == ["model", "--with", "list", "--step", "--set", "lid=3.5"]
+        assert c.details.added[1].name == "pad <2>" && c.details.added[0].step_sha256 == c.details.added[1].step_sha256
+        std.sys.Fs.make_dir_all("target")?
+        let pin = c.publish("target/in", .Some(step.clone()))?
+        let recovered = open_bundle("enclosure.show", "target/in", "target", pin, src)?
+        assert recovered.publish("target/out", .Some(step.clone()))? == pin
+        for name in ["assembly.step", "assembly.model", "assembly.placed", "manifest.json", "parameters.json"] {
+            assert std.sys.Fs.read("target/in/$name")? == std.sys.Fs.read("target/out/$name")?
+        }
+        let modified: Option<str> = try recovered.publish("target/altered", .Some([0, 1, 2]))
+        let omitted: Option<str> = try recovered.publish("target/lost", .None)
+        let repeated: Option<str> = try recovered.publish("target/out", .Some(step.clone()))
+        assert modified.is_none() && omitted.is_none() && repeated.is_none()
+        assert !std.sys.Fs.exists("target/altered")? && !std.sys.Fs.exists("target/lost")?
+        let small = c.publish("target/only", .None)?
+        assert open_bundle("enclosure.show", "target/only", "target", small, src)?.details.step_sha256.is_none()
+    }
+}
+
+test "placement bundle refuses changed, missing and extraneous files, substituted manifests and mismatched sources" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let src = digest([3, 2, 1])
+        let (c, step) = captured_pair(src)?
+        std.sys.Fs.make_dir_all("target")?
+        let dir = "target/bundle"
+        let pin = c.publish(dir, .Some(step))?
+        for (design, hash, from) in [
+            ("fan.show", pin.clone(), src.clone())
+            ("enclosure.show", src.clone(), src.clone())
+            ("enclosure.show", pin.clone(), pin.clone())
+        ] {
+            let refused: Option<Capture> = try open_bundle(design, dir, "target", hash, from)
+            assert refused.is_none()
+        }
+        for file in ["assembly.model", "assembly.placed", "parameters.json", "assembly.step", "manifest.json"] {
+            let path = "$dir/$file"
+            let bytes = std.sys.Fs.read(path)?
+            std.sys.Fs.remove(path)?
+            let missing: Option<Capture> = try open_bundle("enclosure.show", dir, "target", pin, src)
+            assert missing.is_none()
+            let changed = bytes.clone()
+            changed[0] = changed[0] ^ 1
+            std.sys.Fs.write_atomic(path, changed)?
+            let changed: Option<Capture> = try open_bundle("enclosure.show", dir, "target", pin, src)
+            assert changed.is_none()
+            std.sys.Fs.write_atomic(path, bytes)?
+        }
+        let text = std.sys.Fs.read_text("$dir/manifest.json")?
+        let forged = text.replace("\"design\":", "\"program\":\"../builder\",\"design\":")
+        std.sys.write_text("$dir/manifest.json", forged)?
+        let injected: Option<Capture> = try open_bundle("enclosure.show", dir, "target", digest(std.bytes.of_str(forged)), src)
+        assert forged != text && injected.is_none()
+        std.sys.write_text("$dir/manifest.json", text)?
+        std.sys.write_text("$dir/builder", "unexpected")?
+        let extra: Option<Capture> = try open_bundle("enclosure.show", dir, "target", pin, src)
+        assert extra.is_none()
+    }
+}
+
+test "placement bundle requires local source, fixed design names, new output and an independent pin" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture } {
+        for dir in ["target/view", "app/enclosure", "app/pages", "pkg/show"] { std.sys.Fs.make_dir_all(dir)? }
+        for name in ["workspace.blood", "package.lock", "pkg/show/show.blood", "app/enclosure/box.blood"] {
+            std.sys.write_text(name, "original")?
+        }
+        let source = source_digest("enclosure.show")?
+        std.sys.write_text("app/enclosure/box_tests.blood", "unrelated")?
+        assert source_digest("enclosure.show")? == source
+        std.sys.write_text("app/enclosure/box.blood", "changed!")?
+        assert source_digest("enclosure.show")? != source
+        for bad in ["target/view/new", "target/../out", "target/./one", "out", "target/absent/out", "target//one", "target/"] {
+            let refused: Option<str> = try output_parent(bad)
+            assert refused.is_none()
+        }
+        let cases: Vec<Vec<str>> = [
+            ["save", "../../design.show", "a", "b", "target/out"]
+            ["save", "sconce.best.show", "a", "b", "target/out"]
+            ["save", "planetary.show", "a", "b", "target/out", "--step"]
+            ["save", "fan.show", "a", "b", "target/out", "--pages"]
+            ["replay", "fan.show", "in", "target/out", "--sha256", "../a"]
+            ["replay", "turntable.show", "in", "target/out", "--sha256"]
+        ]
+        for args in cases {
+            let rejected: Option<str> = try handoff(args, "unused")
+            assert rejected.is_none() && !std.sys.Fs.exists("target/out")?
+        }
+    }
+}

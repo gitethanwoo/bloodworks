@@ -1,0 +1,72 @@
+/// Only the CLI selects a local file. The bundle has a fixed layout and contains no paths to follow.
+namespace view.bundle
+
+const MODEL_LIMIT: u64 = 67108864
+const PLACED_LIMIT: u64 = 16777216
+const STEP_LIMIT: u64 = 134217728
+const MANIFEST_LIMIT: u64 = 1048576
+
+fn fail_input(why: str) -> bw.solid.Error { bw.solid.Error.BadInput { message: why.clone() } }
+
+fn digest(data: [u8]) -> str { std.text.to_hex(std.crypto.sha256(data).to_vec()) }
+
+fn read_file(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error } {
+    let stat = std.sys.Fs.lstat(path)?
+    if stat.kind != .File || stat.len == 0 || stat.len > limit { fail fail_input("expected a nonempty regular file of at most $limit bytes at $path") }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+    if bytes.len() != stat.len || stat != std.sys.Fs.lstat(path)? { fail fail_input("file changed during capture") }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Permit an explicit input outside the repository. Only write below an existing target directory.
+fn safe_name(path: str) -> bool {
+    if path.trim().is_empty() || path.starts_with("-") || path.contains("\\") { return false }
+    for ch in path.chars() { if ch < 32 || ch == 127 { return false } }
+    for part in path.split("/") { if part == ".." { return false } }
+    true
+}
+
+fn output_parent(out: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error } {
+    let bad = fail_input("choose a new directory under target with an existing parent outside target/view")
+    if !out.starts_with("target/") || !safe_name(out) { fail bad }
+    let parts = out.split("/")
+    if parts.len() < 2 || parts[1].lower() == "view" || parts.any({ word => word.is_empty() || word == "." }) { fail bad }
+    let parent = "target"
+    for i in 1..parts.len() {
+        if std.sys.Fs.lstat(parent)?.kind != .Dir { fail bad }
+        if i + 1 < parts.len() { parent = "$parent/${parts[i]}" }
+    }
+    let leaf = parts[parts.len() - 1]
+    if std.sys.Fs.exists(out)? || std.sys.Fs.list(parent)?.any({ e => e.name == leaf || e.name == "$leaf.building" }) { fail bad }
+    parent
+}
+
+/// Hash relative names and bytes in sorted order. Ignore file times and tests. A changed source
+/// that happens to produce identical packed triangles must still be disclosed before replay.
+fn source_digest(design: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error } {
+    let names: Vec<str> = ["workspace.blood", "package.lock"]
+    let folders: Vec<str> = ["pkg", "app/pages", "app/${design.split(".")[0]}"]
+    while (try folders.pop()) is .Ok(folder) {
+        if std.sys.Fs.lstat(folder)?.kind != .Dir { fail fail_input("expected a local source directory at $folder") }
+        for entry in std.sys.Fs.list(folder)? {
+            let path = "$folder/${entry.name}"
+            if entry.kind == .Dir { folders.push(path) }
+            else if entry.name.ends_with(".blood") && !entry.name.ends_with("_tests.blood") { names.push(path) }
+        }
+    }
+    names.sort()
+    let rows: Vec<str> = []
+    for name in names { rows.push("${digest(read_file(name, 2097152)?)}$name") }
+    digest(std.bytes.of_str(std.json.encode(rows)))
+}
+
+fn check_directory(dir: str, parent: str, step: bool) needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error } {
+    let bad = fail_input("expected a separate directory containing only the original bundle files")
+    let source = std.sys.Fs.lstat(dir)?
+    if source.kind != .Dir || std.path.resolve(dir)? == std.path.resolve(parent)? { fail bad }
+    if source.file_id() is .Some(id) && std.sys.Fs.lstat(parent)?.file_id() == .Some(id) { fail bad }
+    let names: Vec<str> = ["assembly.model", "assembly.placed", "parameters.json", "manifest.json"]
+    if step { names.push("assembly.step") }
+    let entries = std.sys.Fs.list(dir)?
+    if entries.len() != names.len() || !entries.all({ e => e.kind == .File && names.contains(e.name) }) { fail bad }
+}

@@ -1,0 +1,61 @@
+/// A packed review can be handed on with the complete placement list used to build it.
+namespace bw.show
+
+fn placement_digest(bytes: [u8]) -> str { std.text.to_hex(std.crypto.sha256(bytes).to_vec()) }
+
+fn recipe_error(why: str) -> bw.solid.Error { bw.solid.Error.BadInput { message: why.clone() } }
+
+fn valid_vector(xs: Vec<f64>) -> bool { xs.len() == 3 && xs.all({ v => v.is_finite() }) }
+
+fn valid_pose(p: Placed) -> bool {
+    if !valid_vector(p.at) || !valid_vector(p.out) || !valid_vector(p.colour) || p.colour.any({ c => c < 0.0 || c > 1.0 }) { return false }
+    let n = bw.solid.v3(p.out[0], p.out[1], p.out[2]).length()
+    if !n.is_finite() || n < 1e-9 { return false }
+    if p.turn_deg is .Some(turn) && !(turn >= 0.0 && turn <= 360.0) { return false }
+    let f = p.fit
+    for x in [f.least, f.tap, f.wide, f.bore] { if !x.is_finite() || x < 0.0 { return false } }
+    f.low.is_finite() && f.high.is_finite() && f.low <= f.high
+}
+
+/// Require this model's original library list, with one unambiguous occurrence per addition.
+/// The original design must still rebuild the complete model before its poses can be relied on.
+pub fn placements_in(model: Vec<u8>, bytes: [u8]) -> Vec<Placed> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let params = parameters_in(model, "")?
+    let .Some(count) = params.placed_count else { fail recipe_error("the model has no library additions") }
+    if count > 128 || bytes.len() > 16777216 { fail recipe_error("placement handoff exceeds 128 parts or 16 MiB") }
+    let end = 4 + std.bytes.load_u32_le(model, 0).to_u64()
+    let data = model.view_of()[4..end]
+    let malformed = recipe_error("expected a current packed model and its original library list")
+    let head = std.json.decode_bytes<Heading>(data) catch { _ => fail malformed }
+    if head.placed_sha256 != .Some(placement_digest(bytes)) {
+        fail recipe_error("the .placed bytes do not match this model. Recapture both files from the same successful build.")
+    }
+    if !head.astray.is_empty() { fail recipe_error("a library part lost its seat. Reattach it and rebuild the model.") }
+    let current = std.json.encode(head)
+    while current.len() % 4 != 0 { current.push(" ") }
+    if data != std.bytes.of_str(current) { fail malformed }
+    let list = std.json.decode_bytes<Vec<Placed>>(bytes) catch { _ => fail malformed }
+    if list.len() != count || bytes != std.bytes.of_str(std.json.encode(list)) { fail malformed }
+    let seen: Set<str> = Set.new()
+    for part in head.parts {
+        if part.name.trim().is_empty() || !seen.insert(part.name.clone()) { fail recipe_error("model part names must be unique") }
+    }
+    let shapes: Set<str> = Set.new()
+    for i in 0..list.len() {
+        let p = list[i]
+        let index = head.parts.len() - count + i
+        if p.name != head.added[i] || head.parts[index].name != p.name || !valid_pose(p) {
+            fail recipe_error("the order, name or placement data of a library part is invalid")
+        }
+        let .Some(j) = head.parts.find_index({ e => e.name == p.onto }) else { fail recipe_error("missing seat part") }
+        if j >= index || p.nth >= head.parts[j].faces.filter({ f => f.name == p.face }).len() {
+            fail recipe_error("the mating face must belong to an earlier part")
+        }
+        if shapes.insert(p.step.clone()) {
+            let single = recipe_error("each library shape must be a readable STEP file with one part")
+            let read = bw.step.read(p.step) catch { _ => fail single }
+            if read.parts.len() != 1 { fail single }
+        }
+    }
+    list
+}
