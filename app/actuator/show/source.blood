@@ -2,17 +2,37 @@
 namespace actuator.show
 
 const RESULTS: str = "target/actuator-search"
+const BEST: str = "actuator.best.show"
+const SOURCE_LIMIT: u64 = 2097152
 
-struct Start { params: actuator.Params, winner_g: Option<f64> = .None }
+struct Start {
+    params: actuator.Params
+    winner_g: Option<f64> = .None
+    source_sha256: Option<str> = .None
+    solids: Vec<actuator.Finding> = []
+}
 
-fn saved() -> Start needs { std.sys.Fs } fails { bw.solid.Error, std.sys.IoError, std.json.Bad } {
-    let search = std.json.decode_bytes<actuator.Search>(std.sys.Fs.read("$RESULTS/search.json")?)?
-    let report = std.json.decode_bytes<actuator.Report>(std.sys.Fs.read("$RESULTS/report.json")?)?
-    winner(search, report)?
+fn sha256(bytes: [u8]) -> str { std.text.to_hex(std.crypto.sha256(bytes).to_vec()) }
+
+/// Bind the two original files in order. The domain and two fixed-width hashes include even
+/// task settings, hardware and checks that do not appear as rows in the viewer.
+fn saved(root: str = RESULTS) -> Start needs { std.sys.Fs } fails { bw.solid.Error, std.sys.IoError } {
+    let record = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded("$root/search.json", SOURCE_LIMIT)?)
+    let inspection = std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded("$root/report.json", SOURCE_LIMIT)?)
+    let bad = bw.solid.Error.BadInput { message: "use the original actuator search.json and report.json in $root" }
+    let search = std.json.decode_bytes<actuator.Search>(record) catch { _ => fail bad }
+    let report = std.json.decode_bytes<actuator.Report>(inspection) catch { _ => fail bad }
+    // Refuse duplicate keys, missing fields with defaults and extras skipped by the typed decoder.
+    let a = std.json.format_pretty(std.json.encode(search)) catch { _ => fail bad }
+    let b = std.json.format_pretty(std.json.encode(report)) catch { _ => fail bad }
+    if record != std.bytes.of_str(a) || inspection != std.bytes.of_str(b) { fail bad }
+    let start = winner(search, report)?
+    start.source_sha256 = .Some(sha256(std.bytes.of_str("actuator.best.show.v1\n${sha256(record)}${sha256(inspection)}")))
+    start
 }
 
 fn winner(search: actuator.Search, report: actuator.Report) -> Start fails { bw.solid.Error } {
-    if !search.met || search.fully_checked == 0 || search.designs.is_empty() {
+    if !search.met || search.fully_checked == 0 || search.designs.is_empty() || search.fully_checked > search.built || search.roots == 0 || search.by_formula == 0 {
         fail bw.solid.Error.BadInput { message: "the actuator search found no fully checked winner" }
     }
     let first = search.designs[0]
@@ -20,7 +40,9 @@ fn winner(search: actuator.Search, report: actuator.Report) -> Start fails { bw.
         fail bw.solid.Error.BadInput { message: "the first design is missing a successful check or a mass" }
     }
     // Re-read the findings. A partial or failed report must never look like a successful search.
-    if !report.complete || !report.passed || !report.left_out.is_empty() || report.failures() != 0 || !actuator.CHECKS.all({ c => report.check_passed(c) }) {
+    if !report.complete || !report.passed || !report.left_out.is_empty() || !actuator.CHECKS.all({ c => report.check_passed(c) }) ||
+        !report.findings.all({ f => actuator.CHECKS.any({ c => c == f.check }) && !f.what.is_empty() && !f.measured.is_empty() &&
+            !f.limit.is_empty() && f.short == 0.0 && f.advice.is_empty() }) {
         fail bw.solid.Error.BadInput { message: "the actuator report is incomplete or failed" }
     }
     if first.parameters.len() != actuator.KEYS.len() || report.parameters.len() != actuator.KEYS.len() {
@@ -39,11 +61,37 @@ fn winner(search: actuator.Search, report: actuator.Report) -> Start fails { bw.
     }
     let l = p.layout()?
     let (a, b) = (l.first.teeth, l.second.teeth)
-    if first.teeth != "${a.sun}/${a.planet} and ${b.sun}/${b.planet} in ${p.ring_teeth}" || first.ratio != (a.ratio() * b.ratio() * 100.0).round() / 100.0 {
+    if p.ratio != a.ratio() * b.ratio() || first.teeth != "${a.sun}/${a.planet} and ${b.sun}/${b.planet} in ${p.ring_teeth}" || first.ratio != (p.ratio * 100.0).round() / 100.0 {
         fail bw.solid.Error.BadInput { message: "the current tooth counts or reduction differ from the actuator search" }
+    }
+    if !matches_goal(search, p)? || report.to_buy != p.buyers_list() {
+        fail bw.solid.Error.BadInput { message: "the saved actuator disagrees with the task or parts list" }
     }
     let r = actuator.Report {}
     r.check_calculation(p, l)?
-    if !r.check_passed("calculation") { fail bw.solid.Error.BadInput { message: "the saved actuator no longer passes the calculation" } }
-    Start { params: p, winner_g: .Some(first.mass) }
+    if !r.check_passed("calculation") || std.json.encode(r.findings) != std.json.encode(report.findings.filter({ f => f.check == "calculation" })) {
+        fail bw.solid.Error.BadInput { message: "the saved actuator calculation failed or changed" }
+    }
+    Start { params: p, winner_g: .Some(first.mass), solids: report.findings.filter({ f => f.check == "solids" }) }
+}
+
+/// The winning machine must meet the saved task. Edits may move beyond the original search.
+fn matches_goal(search: actuator.Search, p: actuator.Params) -> bool fails { bw.solid.Error } {
+    if search.goal.trim().is_empty() || search.ratio_between.len() != 2 { return false }
+    let (low, high) = (search.ratio_between[0], search.ratio_between[1])
+    if p.ratio < low || p.ratio > high { return false }
+    // The search stores the achieved ratio in the winner. An implicit target is the middle of the requested interval.
+    let base = actuator.Params { ratio: (low + high) * 0.5, ..p.clone() }
+    let s = actuator.read_goal(search.goal, base)?.space
+    if s.ratio != (low, high) || !s.modules.contains(p.module) || !s.rings.contains(p.ring_teeth) ||
+        !s.bearings.contains(p.output_bearing) || !s.screws.contains(p.housing_screws) || !s.axes.all({ a => a.values.contains(p.number_of(a.key)) }) {
+        return false
+    }
+    let requested = actuator.Params { ratio: p.ratio, ..s.base.clone() }
+    if requested.texts() != p.texts() { return false }
+    for (name, value) in p.texts() {
+        if name == "motor" && !s.motors.contains(value) || name == "housing" && !s.housings.contains(value) { return false }
+        if !search.designs[0].parameters.any({ t => t.name == name && t.text == value }) { return false }
+    }
+    true
 }

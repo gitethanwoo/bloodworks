@@ -1,0 +1,117 @@
+/// Exercise the CLI handoff with true calculation and solid findings. A representative row stands
+/// in for each later check in these memory-only records. No slow engineering job runs here.
+namespace actuator
+
+fn preview_records(p: Params) -> (Search, Report) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let s = p.build()?
+    let d = p.as_design(s.mass(), "all checks", [])
+    let search = Search {
+        goal: "ratio=64..64, first_width=8, second_width=8, rear_wall=4, lost_motion=${p.lost_motion}"
+        ratio_between: [64.0, 64.0], met: true, roots: 1, by_formula: 1, built: 1, fully_checked: 1, designs: [d.clone()]
+    }
+    let r = Report { parameters: d.parameters.clone(), to_buy: p.buyers_list() }
+    r.check_calculation(p, s.layout)?
+    r.check_solids(s)
+    for c in CHECKS {
+        if c == "calculation" || c == "solids" { continue }
+        r.yes(c, "reader fixture", true, "ok", "ok")
+    }
+    r.close()
+    (search, r)
+}
+
+fn put_preview_records(s: Search, r: Report) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all("archive")?
+    std.sys.write_text("archive/search.json", std.json.format_pretty(std.json.encode(s))?)?
+    std.sys.write_text("archive/report.json", std.json.format_pretty(std.json.encode(r))?)?
+}
+
+fn preview_seed() -> Params { Params { first_width: 8.0, second_width: 8.0, output_bearing: "6807", housing_screws: 4, lost_motion: 31.0 } }
+
+test "saved actuator preview retains unlisted settings and reproduces manual calculation bytes after three edits" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (s, r) = preview_records(preview_seed())?
+        put_preview_records(s, r)?
+        let saved = std.sys.Fs.read_text("archive/report.json")?
+        let args: Vec<str> = ["--params", "--search-dir", "archive", "--set", "first_width=7", "--set", "second_width=8.5", "--set", "rear_wall=3.9"]
+        assert actuator.show.preview(true, args) == 0
+        let file = std.json.decode<bw.show.Parameters>(std.sys.Stdio.Capture.stdout_text()?)?
+        file.version = .Some(9)
+        assert file.design == "actuator.best.show" && file.sizes.filter({ row => row.source_sha256.is_some() }).len() == 1
+        std.sys.write_text("in.json", std.json.encode(file))?
+        let expected = Params { first_width: 7.0, second_width: 8.5, rear_wall: 3.9, ..preview_seed() }
+        let job = read_job(["check", "--search-dir", "archive", "--from-preview", "in.json", "--calculation"])?
+        assert run(job)? == 0
+        let actual = std.json.decode_bytes<Report>(std.sys.Fs.read("check/report.json")?)?
+        assert [(k.name.clone(), k.text.clone()) for k in actual.parameters] == expected.texts()
+        assert std.sys.Fs.read("check/preview.json")? == std.sys.Fs.read("in.json")? && !std.sys.Fs.exists("check/search.json")?
+        assert run(Job { params: expected, ..read_job(["manual", "--calculation"])? })? == 0
+        for f in ["report.txt", "report.json"] { assert std.sys.Fs.read("check/$f")? == std.sys.Fs.read("manual/$f")? }
+        assert std.sys.Fs.read_text("archive/report.json")? == saved
+        assert std.sys.Fs.read_text("archive/search.json")? == std.json.format_pretty(std.json.encode(s))?
+    }
+}
+
+test "saved actuator preview reserves a fresh output directory outside the search" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("archive")?
+        std.sys.write_text("archive/report.json", "original")?
+        std.sys.Fs.make_dir_all("check")?
+        std.sys.write_text("check/preview.json", "retained")?
+        for path in ["archive", "archive/output", "check"] {
+            let job = read_job([path.clone(), "--search-dir", "archive", "--from-preview", "in.json", "--quick"])?
+            let refused: Option<()> = try job.begin_review("archive", std.bytes.of_str("new"))
+            assert refused.is_none()
+        }
+        assert std.sys.Fs.read_text("archive/report.json")? == "original" && !std.sys.Fs.exists("archive/output")?
+        assert std.sys.Fs.read_text("check/preview.json")? == "retained"
+    }
+}
+
+test "saved actuator preview refuses stale, mixed and incomplete sources before writing" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (s, r) = preview_records(preview_seed())?
+        put_preview_records(s, r)?
+        assert actuator.show.preview(true, ["--params", "--search-dir", "archive", "--set", "second_width=8.5"]) == 0
+        let file = std.json.decode<bw.show.Parameters>(std.sys.Stdio.Capture.stdout_text()?)?
+        let job = read_job(["out", "--from-preview", "in.json", "--search-dir", "archive", "--calculation"])?
+        let old = file.clone()
+        let i = file.sizes.len() - 1
+        old.sizes[i].source_sha256 = .None
+        let added = bw.show.Parameters { placed_count: .Some(1), ..file.clone() }
+        let wrong = bw.show.Parameters { design: "actuator.show", ..file.clone() }
+        let stale = file.clone()
+        stale.sizes[i].value += 1.0
+        let edited = file.clone()
+        edited.sizes[0].value = 17.0
+        for bad in [old, added, wrong, stale, edited, drive_preview(8.0, 12.0, 4.0)?] {
+            std.sys.write_text("in.json", std.json.encode(bad))?
+            let refused: Option<u8> = try run(job)
+            assert refused.is_none() && !std.sys.Fs.exists("out")?
+        }
+        std.sys.write_text("in.json", std.json.encode(file))?
+        let absent: Option<u8> = try run(Job { search_dir: .None, ..job.clone() })
+        assert absent.is_none() && !std.sys.Fs.exists("out")?
+        // Same visible rows and mass, but a different task, different report or different search.
+        let (other, report) = preview_records(Params { lost_motion: 32.0, ..preview_seed() })?
+        assert other.designs[0].mass == s.designs[0].mass
+        let changed = Report { notes: ["different inspection"], ..r.clone() }
+        let changed_goal = Search { goal: "ratio=64..64, first_width=8", ..s.clone() }
+        for (search, check) in [(other.clone(), report), (other, r.clone()), (s.clone(), changed), (changed_goal, r.clone())] {
+            put_preview_records(search, check)?
+            let refused: Option<u8> = try run(job)
+            assert refused.is_none() && !std.sys.Fs.exists("out")?
+        }
+    }
+}
+
+test "saved actuator preview needs one explicit search directory and one snapshot" {
+    let invalid: Vec<Vec<str>> = [
+        ["--params", "--search-dir", "a"], ["out", "--search-dir", "a", "--set", "rear_wall=4"]
+        ["out", "--from-preview", "in", "--search-dir"], ["out", "--search-dir", "--from-preview", "in"]
+        ["out", "--from-preview", "in", "--search-dir", "a", "--search-dir", "b"]
+        ["out", "--search-dir", "a", "--from-preview", "in", "--set", "first_width=8"]
+        ["out", "--goal", "lightest", "--search-dir", "a", "--from-preview", "in"]
+    ]
+    for args in invalid { assert (try read_job(args)).is_err() }
+}
