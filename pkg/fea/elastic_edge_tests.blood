@@ -1,0 +1,81 @@
+/// Tangential spring terminations, including a uniform Robin foundation with no interior edge.
+namespace bw.fea
+
+test "elastic edge warns on the partly supported insert bore and keeps the full-height twist control clean" {
+    provide { std.tasks.PoolTasks } {
+        let b = 43.5f64 - 37.95
+        let tube = bw.solid.Solid.cylinder(radius: b, height: 10.0, name: "sleeve")?
+        let core = bw.solid.Solid.cylinder(radius: 2.8, height: 10.0, name: "bore")?
+        let mesh = bw.tet.TetMesh.fill(tube.cut(core)?, size: 0.9, turn: 14.0)?
+        let material = Material.petg_cf()
+        let k = 2.0 / (6.3 - 5.6)
+        let e = material.youngs_modulus_mpa
+        let g = e / (2.0 * (1.0 + material.poisson_ratio))
+        for length in [8.1f64, 10.0] {
+            // An average of 1 MPa tangential traction on the band in both cases.
+            let torque = 2.0 * std.f64.PI * 2.8 * 2.8 * length
+            let band: Spot = .Box { centre: Z.scale(0.5 * (10.0 + (10.0 - length))), size: bw.solid.v3(2.0 * b, 2.0 * b, length) }
+            let r = solve_stress_parallel(mesh, StressStudy {
+                material: material.clone(), supports: [.Soft { face: "bore side", press: k * e, shear: k * g, within: .Some(band) }]
+                loads: [.Torque { face: "sleeve side", total: Z.scale(torque) }], clear_of: .Some(0.01)
+            })?
+            let p = r.most_stressed
+            assert r.von_mises[p.node] == p.value && r.von_mises.all({ v => v <= p.value })
+            assert off(r.safety_factor ?? 0.0, material.yield_strength_mpa / p.value) < 1e-12
+            assert r.grips[0].torque.add(Z.scale(torque)).length() < 1e-5
+            let .Some(c) = r.clear else { fail StressError.BadLoad { message: "missing retained peak" } }
+            if length == 10.0 {
+                // The exact full-bore radial shear is (a/r)^2 MPa. The maximum von Mises stress is sqrt(3).
+                assert off(p.value, 3.0f64.sqrt()) < 0.01
+                assert r.suspect is .None && c.suspect is .None
+            } else {
+                assert r.suspect == .Some(.HeldEdge { face: "bore side" }) && (p.place.z - 1.9).abs() < 0.25
+                // This small exclusion still leaves nodes next to the termination. Report them and keep the warning.
+                assert c.skipped > 0 && c.most_stressed.value < p.value && (c.most_stressed.place.z - 1.9).abs() < 0.25
+                assert c.suspect == r.suspect && off(c.safety_factor ?? 0.0, material.yield_strength_mpa / c.most_stressed.value) < 1e-12
+            }
+        }
+    }
+}
+
+priv fn spring_band(left: f64, right: f64, shear: f64) -> Support {
+    let patch: Spot = .Box { centre: bw.solid.v3(0.5 * (left + right), 2.0, 0.0), size: bw.solid.v3(right - left, 8.0, 2.0) }
+    .Soft { face: "base", press: 0.0, shear, within: .Some(patch) }
+}
+
+test "elastic edge distinguishes a stiffness step from equal adjoining springs across or along triangles" {
+    let mesh = bw.tet.TetMesh.block(bw.solid.v3(12.0, 4.0, 3.0), (6, 2, 2))
+    for order in [Order.Linear, Order.Quadratic] {
+        for end in [6.0f64, 6.7] {
+            for other in [5.0f64, 20.0] {
+                let study = StressStudy {
+                    order, material: metal()
+                    supports: [.Soft { face: "base", press: 50.0, shear: 0.0 }, spring_band(0.0, end, 5.0), spring_band(end, 12.0, other)]
+                    loads: [.Force { face: "right", total: X.scale(40.0) }]
+                }
+                let model = laid_out(mesh, study)?
+                let raw = solve_tied(model)?
+                let marks = edges_of(model, study.loads, study.bonds, raw)?
+                assert marks.why.any({ w => w.is_some() }) == (other != 5.0)
+                for i in 0..raw.nodes.len() {
+                    if marks.why[i] is .Some(_) { assert raw.nodes[i].z == 0.0 && (raw.nodes[i].x - end).abs() < 2.0 }
+                }
+            }
+        }
+    }
+}
+
+test "elastic edge leaves an unloaded tangential patch unmarked under pure compression" {
+    let mesh = bw.tet.TetMesh.block(bw.solid.v3(12.0, 4.0, 3.0), (6, 2, 2))
+    let study = StressStudy {
+        material: Material { poisson_ratio: 0.0, ..metal() }
+        supports: [.Soft { face: "base", press: 50.0, shear: 0.0 }, spring_band(0.0, 6.7, 5.0)]
+        loads: [.Pressure { face: "top", mpa: 2.0 }]
+    }
+    let model = laid_out(mesh, study)?
+    let r = solve_tied(model)?
+    assert r.von_mises.all({ v => (v - 2.0).abs() < 1e-8 })
+    assert r.moved.all({ u => u.cross(Z).length() < 1e-10 })
+    let marks = edges_of(model, study.loads, study.bonds, r)?
+    assert !marks.why.any({ w => w.is_some() })
+}
