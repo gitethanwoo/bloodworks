@@ -71,7 +71,7 @@ The last refinement changes lift by 0.045%. The 512-panel relative mass imbalanc
 
 ## Numerical choices
 
-- `transport=limited` reuses the annular solver's limited flux and one Euler update. `transport=upwind` uses third-order upwind reconstruction of the transported variable with staggered face speeds and a two-stage Heun update. Both share a flux between neighboring cells. The centered diffusion term uses molecular viscosity. The projected transport test has second-order accuracy on smooth data. The fringe still uses split relaxation.
+- `transport=limited` reuses the annular solver's limited flux and one Euler update. `transport=upwind` uses third-order upwind reconstruction of the transported variable with staggered face speeds and a two-stage Heun update. `transport=dissipative` bounds the sign of the spatial advection loss. All share fluxes between neighboring cells. The centered diffusion term uses molecular viscosity. The projected transport test has second-order accuracy on smooth data. The [stage calculation](cascade-method.md) evaluates the fringe at each velocity face and checks both Heun stage inputs.
 - `wall=volume` applies two fractional no-slip corrections per stage to the polygon. It retains the original time-step-dependent penalty for comparison. `wall=contour` interpolates both skins smoothly, dedicates panels to the blunt base and solves for the integrated normal flux on each panel. The final flux of a closed curve follows from all the others. `wall=sheet` collapses both sides onto their mean and drops the closing edge.
 - The [wall kernel](../pkg/flow/cascade_wall.blood) uses [composite B-splines](https://arxiv.org/abs/2408.08280). Cubic interpolation along each velocity and quadratic interpolation transverse to it make the interpolated divergence equal to an interpolation of discrete MAC divergence. Integrated flux then depends only on endpoints. Two Gauss samples on each polynomial interval integrate the corresponding axis-aligned path. `wall=sharp` applies the same symmetric inverse-filter approximation `[−1, 8, −1]/6` in each direction to both components. This cancels the leading cubic smoothing moment while preserving the divergence identity.
 - Factor `J P Jᵀ` once per geometry. Here J measures panel flux per length, its transpose spreads a normal impulse, and P removes the pressure gradient and mean axial impulse. Project at each stage with the imposed discharge, solve for all constraints together, spread the impulse and project again. Opposite skins interact in the same solve. There is no pressure iteration count to tune.
@@ -95,7 +95,35 @@ The last refinement changes lift by 0.045%. The 512-panel relative mass imbalanc
 
 Changes use the absolute fine baseline as denominator, or the later window for drift. L/D is reported when drag is positive and has no pass threshold. A short window, an incorrect force direction, or two canceling errors can all produce an attractive ratio.
 
-## Transient results
+## Full-duration refinement
+
+**Hold the 3D port.** The corrected time integration passes the time-step test even at 512 cells. Drag still falls from 0.033709 at 256 cells to 0.016477 at 512. That is a 51.12% reduction relative to the coarser answer. The study divides by the finer answer, giving a 104.58% discrepancy against a 5% limit. The normal constraints and energy budget can close while the forces remain wrong.
+
+Use the [individual runs](cascade-studies.csv) and [every acceptance check](cascade-checks.csv) together. Join on `revision`, `transport` and `study_grid`. The corrected runs at `e37d8d6` use the contour wall, zero explicit tangential traction, upwind transport and the design inlet. Each study uses 16 passages, discards eight and compares two four-passage windows. All four rows below have exit status 1.
+
+| Revision | N/2 → N | Fine CL | Fine CD | Mesh CL / CD | Half-CFL CD | Checks passed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier `49869cb` | 256 → 512 | 1.243841 | 0.016597 | 9.44% / 103.03% | 3.1951% | 38/43 |
+| Corrected | 128 → 256 | 1.126360 | 0.033709 | 12.96% / 185.27% | 0.0050% | 39/43 |
+| Corrected | 192 → 384 | 1.197369 | 0.021685 | 9.44% / 140.75% | 0.0044% | 38/43 |
+| Corrected | 256 → 512 | 1.244247 | 0.016477 | 9.47% / 104.58% | 0.0430% | 40/43 |
+
+The 256 and 384 rows have different starting grids. At 256 neither absolute increment shrinks. At 384 the drag increment grows, and translating the blade or changing the spacing changes drag by 5.05% or 7.23%. At 512 both increments shrink. The only other failed check there is the **4.31% change in lift** when marker spacing goes from 1.25 cells to 1.0. The 0.305 mm blunt base spans just 1.18 cells, so this change also introduces a second base panel. See the [controls for base and skin resolution](cascade-method.md#the-blunt-trailing-edge).
+
+The 512-cell baseline removes 5.11 W/m in spatial advection and 3.33 W/m in molecular diffusion. The first figure includes 2.49 W/m near the blade. Energy residuals for all six cases in the 512 study are below 6 × 10⁻¹¹ W/m. The later change to arc-length weighting affects the between-point diagnostic and nonzero skin traction. The table preserves each revision's native diagnostics. All coefficients above use `cf=0`.
+
+```sh
+for n in 256 384 512
+do
+    ./target/bw cascade --study --set grid="$n" --set pitches=16 --set transport=upwind --json > "target/upwind-$n.json" || test "$?" = 1 || exit 1
+done
+```
+
+The [field measurements](cascade-field.md) compare pressure, momentum and wake profiles. The [body-fitted solver](cascade-reference.md) provides an independent discretization at matching incidence and solidity. Its no-slip wall differs from the Cartesian wall. The [fitted slip control](cascade-slip.md) isolates part of that difference. Neither discretization has established mesh-independent drag. Use matched probe coordinates, pressure gauge, operating point and averaging window before comparing local data.
+
+## Earlier transient results
+
+The remaining tables preserve the original [64 runs](cascade-results.csv) for comparison. They predate the stage corrections and use different time integration. Commands run on the current tree exercise the same settings with the new solver.
 
 ### Separating wall and transport effects
 
@@ -176,8 +204,8 @@ do
 done
 ```
 
-The last two grids differ by 2.71% in lift and 14.36% in drag, using the finer value as denominator. At 512 cells, shifting the blade changes drag by 1.39% and closer spacing changes it by 0.86%. The closer spacing also changes **lift by 4.24%**. Baseline drag still drifts 7.36% between the two averaging windows. The eight-passage data do not establish an asymptotic order or a physical L/D. No half-CFL case at 512 or full-duration refinement beyond 256 has passed a study.
+The last two grids differ by 2.71% in lift and 14.36% in drag, using the finer value as denominator. At 512 cells, shifting the blade changes drag by 1.39% and closer spacing changes it by 0.86%. The closer spacing also changes **lift by 4.24%**. Baseline drag still drifts 7.36% between the two averaging windows. The eight-passage data do not establish an asymptotic order or a physical L/D.
 
 ## Decision
 
-Keep the planar wall and transport experimental. A matched viscous reference is still missing. The next discriminating test is a body-fitted calculation of this section with the same incidence and solidity, resolving the nose, shear layers and finite trailing edge. Compare surface pressure, wake momentum deficit and integrated force over equal, adequately long windows. Require the numerical checks on the intended operating point and resolve the remaining model differences before porting the wall to the 3D solver.
+Keep the planar wall and transport experimental. Resolve the nose, shear layers and finite trailing edge, vary the wall treatment separately from the mesh and compare the pressure distribution, integrated force and wake deficit at fixed physical stations. Require the numerical checks on the intended operating point and resolve the remaining model differences before porting the wall to the [3D solver](moving-blades.md). The [equal-breeze desk fan trial](fan-bench.md) needs measured electrical and acoustic data.
