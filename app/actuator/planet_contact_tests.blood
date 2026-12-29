@@ -1,0 +1,103 @@
+/// A seated bush and two engaged flanks at a single output position.
+namespace actuator
+
+@derive(Copy)
+struct PlanetPath {
+    beta: f64, gap: f64, outside: f64, inside: f64, window: f64
+    sun_pair: f64, ring_pair: f64, flex: f64, count: u64
+}
+
+fn check_planet_point(g: bw.parts.Gear, p: bw.solid.V3, phase: f64, sign: f64)
+    needs { std.test.Asserts } fails { bw.solid.Error } {
+    let .Some(half) = g.involute_half_tooth(p.length(), 0.01)? else { fail refusal("not on an active involute") }
+    let arc = 0.5 * g.pitch_diameter()? * p.y.atan2(p.x) - phase
+    assert tooth_remainder(arc - sign * half, PI * g.module).abs() < 1e-10
+}
+
+fn MatchedProfile.tip_unroll(m: MatchedProfile) -> f64 { (m.tip * m.tip - m.base * m.base).sqrt() }
+
+@derive(Copy)
+struct FlankSet { first: f64, window: f64, count: u64, flex: f64 }
+
+/// Contacts on one line of action are separated by the common base
+/// pitch. Add stiffnesses of pairs in parallel when two are present.
+fn loaded_flanks(left: bw.parts.Gear, planet: bw.parts.Gear, axis: MatchedProfile, p: MatchedProfile,
+    turn: f64, spin: f64, d: f64, n: u64) -> FlankSet needs { std.test.Asserts } fails { bw.solid.Error } {
+    let a = axis.angle
+    let (c, s) = (a.cos(), a.sin())
+    let sense = if axis.ring { -1.0f64 } else { 1.0 }
+    let lo = p.pitch * s - p.tip_unroll()
+    let hi = sense * (axis.tip_unroll() - axis.pitch * s)
+    let step = 2.0 * p.half_step * c
+    let t = lo + ((turn + axis.tooth(axis.pitch)) * c - lo).rem_euclid(step)
+    let count = if t + step < hi { 2u64 } else { 1u64 }
+    let last = t + (count - 1).to_f64() * step
+    let window = (t - lo).min(hi - last).min(last + step - hi).min(lo + step - t)
+    assert window > 0.0
+    let k = 0.0f64
+    for i in 0..count {
+        let z = t + step * i.to_f64()
+        let at = point(axis.pitch + sense * z * s, z * c, 0.0)
+        let other = at.sub(point(d,0.0,0.0))
+        check_planet_point(left, at, turn, 1.0)?
+        check_planet_point(planet, other, spin, sense)?
+        let flex = axis.beam(at.length(), planet.width, n) + p.beam(other.length(), planet.width, n)
+        k += 1.0 / flex
+    }
+    FlankSet { first: t, window, count, flex: 1.0 / k }
+}
+
+/// Positive lead moves a pin backward and increases its planet's tooth
+/// thickness. The sun and ring stay as drawn. The output is held at zero.
+fn planet_path(g: GearSet, lead: f64, n: u64) -> PlanetPath
+    needs { std.test.Asserts } fails { bw.solid.Error } {
+    seated_planet(g, lead, (0.005 / g.reach).atan() - 0.00399 * lead / g.reach, 0.0, n)?
+}
+
+fn seated_planet(g: GearSet, lead: f64, beta: f64, carrier: f64, n: u64) -> PlanetPath
+    needs { std.test.Asserts } fails { bw.solid.Error } {
+    let f = ReversalFit {}
+    let planet = bw.parts.Gear { backlash: g.planet.backlash - lead * f.tooth, ..g.planet.clone() }
+    let (s, p, r) = (matched_profile(g.sun)?, matched_profile(planet)?, matched_profile(g.ring)?)
+    let (d, b, a) = (g.reach, 0.005f64, s.angle)
+    let wheel = witness_point(d, beta)
+    let pin = wheel.sub(witness_point(b, beta + PI / 2.0))
+    assert lead.abs() <= 1.0 && b <= f.bush && pin.sub(point(d,0.0,0.0)).length() <= f.pin
+    assert (pin.sub(wheel).length() - b).abs() < 1e-12
+    let outer = g.sun.meshing(planet, .Some(d))?
+    let inner = planet.meshing(g.ring, .Some(d))?
+    assert outer.runs() && inner.runs()
+    // At first contact in both pairs, the planet rotation cancels between
+    // their two half-plays. Resolve it again to verify all four flanks.
+    let gap = d * beta + 0.25 * (outer.backlash + inner.backlash)
+    let turn = carrier + beta
+    let sun = 2.0 * gap + 2.0 * d * carrier - s.pitch * turn
+    let ring = 0.0 - r.pitch * turn
+    let spin = ring + p.half_step - 0.5 * inner.backlash
+    let x = loaded_flanks(g.sun, planet, s, p, sun, spin, d, n)?
+    let y = loaded_flanks(g.ring, planet, r, p, ring, spin, d, n)?
+    let shaft = planet_pin_flex(planet.width)
+    let flex = shaft.bend + shaft.shear + (x.flex + y.flex) / (4.0 * a.cos() * a.cos())
+    PlanetPath { beta, gap, outside: x.first, inside: y.first, window: x.window.min(y.window),
+        sun_pair: x.flex, ring_pair: y.flex, flex, count: x.count + y.count }
+}
+
+test "planet loading contacts four actual flanks before loading the other planets" {
+    provide { std.sys.SystemStdio } {
+        let g = reversal_params().layout()?.second
+        let (a, b) = (planet_path(g, 1.0, 128)?, planet_path(g, -1.0, 128)?)
+        let pin = planet_pin_flex(g.planet.width)
+        std.sys.Stdio.eprintln("pin bending=${pin.bend} shear=${pin.shear} slope=${pin.slope}")
+        for (lead, f) in [(1.0f64, a), (-1.0, b)] {
+            let coarse = planet_path(g, lead, 32)?
+            let fine = planet_path(g, lead, 64)?
+            std.sys.Stdio.eprintln("lead=$lead beta=${f.beta} gap=${f.gap} lines=${f.outside},${f.inside} window=${f.window} pairs=${f.sun_pair},${f.ring_pair} flex=${coarse.flex},${fine.flex},${f.flex}")
+            assert f.count == 2 && f.window > 0.04 && f.flex > 0.0
+            for (old, new) in [(fine.sun_pair, f.sun_pair), (fine.ring_pair, f.ring_pair)] {
+                assert (old / new - 1.0).abs() < 0.001
+            }
+            assert (coarse.flex - f.flex).abs() > (fine.flex - f.flex).abs()
+        }
+        assert (b.gap - a.gap - 0.01198).abs() < 1e-11
+    }
+}
