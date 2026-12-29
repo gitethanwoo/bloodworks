@@ -1,0 +1,223 @@
+// Validate the geometry of the written boundaries independently of the
+// internal reader, which can import some files with ambiguous periodic cuts.
+namespace bw.step
+
+fn frames_in(text: str, kind: str) -> Vec<Axes> fails { ReadError } {
+    let l = listing(text)?
+    let out: Vec<Axes> = []
+    for e in l.entries { if l.is(e.id, kind) { out.push(l.axes(l.ref_(e.id, 1)?, MM)?.1) } }
+    out
+}
+
+test "STEP contact on a sphere keeps both corners off the poles and seam" {
+    provide { std.tasks.PoolTasks } {
+        let block = bw.solid.Solid.block(width: 10.0, depth: 8.0, height: 7.0, at: v(0.0, 0.0, -3.0), name: "box")?
+        let shift = v(10.0, -7.0, 1.0)
+        for f in EVERY {
+            let ball = ball_at(5.0, 0.0, f, 0.01)?
+            let clip = ball.common(block)?
+            for (axis, angle) in [(bw.solid.V3.Z, 0.0f64), (bw.solid.V3.Z, 90.0), (v(0.3, 0.7, 0.1), 71.0)] {
+                let s = clip.rotated(axis: axis, degrees: angle)?.moved(shift)?
+                let b = trace(s)?
+                let text = b.step("clipped ball")
+                let surfaces = frames_in(text, "SPHERICAL_SURFACE")?
+                assert surfaces.len() == 1 && b.faces.len() == 5 && text.split("EDGE_LOOP(").len() == 9
+                let frame = surfaces[0]
+                let contacts = [p.sub(shift).unit() for p in b.corners if ends_at(b, p) == .Some(4)]
+                assert contacts.len() == 2
+                for p in contacts {
+                    assert frame.z.dot(p).abs() < 1e-9
+                    assert frame.x.dot(p) < 0.8
+                }
+                // A ball of radius 5 less three caps of height 1 and one of height 2.
+                let parts = parts_of(text, 0.01)?
+                assert parts.len() == 1 && (parts[0].solid.mesh().volume() - 406.0 * std.f64.PI / 3.0).abs() < 2.0
+            }
+        }
+    }
+}
+
+test "STEP contact on the outside of a ring has two different one-sided tangents" {
+    provide { std.tasks.PoolTasks } {
+        // Near (7,0,0) the sphere and torus give x = 7 - (y² + z²)/(2s)
+        // and x = 7 - y²/14 - z²/4 to second order. Thus (dz/dy)² is
+        // 8/7 for s = 3 and 2/63 for s = 6.5, with both signs required.
+        for (k, square) in [(2u64, 8.0f64 / 7.0), (3, 2.0 / 63.0)] {
+            for faceting in EVERY {
+                let b = trace(pinched(k, faceting, 0.01)?)?
+                assert b.edges.len() == 2 && b.corners.len() == 1
+                let p = b.corners[0]
+                assert p.sub(v(7.0, 0.0, 0.0)).length() < 1e-9
+                for e in b.edges {
+                    let start = e.spot(p, p, 0.0).1
+                    let end = e.spot(p, p, 1.0).1
+                    assert start.z * end.z * start.y * end.y < 0.0
+                    for t in [start, end] {
+                        assert t.x.abs() < 1e-9 && (t.z * t.z - square * t.y * t.y).abs() < 1e-9
+                    }
+                    for q in e.curve.samples() {
+                        for face in b.faces { assert reading(face.surface, q).off.abs() <= 1e-7 }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "STEP contact along a ring replaces arbitrary mesh starts with the true crossing" {
+    provide { std.tasks.PoolTasks } {
+        for f in EVERY {
+            let band = pinched(3, f, 0.01)?
+            for (axis, angle) in [(bw.solid.V3.Y, 90.0f64), (v(0.3, 0.7, 0.1), 71.0), (v(-4.0, 2.0, 7.0), 113.0)] {
+                let b = trace(band.rotated(axis: axis, degrees: angle)?.moved(v(10.0, -7.0, 1.0))?)?
+                assert b.edges.len() == 2 && b.corners.len() == 1 && b.faces.len() == 2
+                assert ends_at(b, b.corners[0]) == .Some(4)
+                let text = b.step("long band")
+                assert text.split("EDGE_LOOP(").len() == 5
+                let ball = frames_in(text, "SPHERICAL_SURFACE")?
+                let ring = frames_in(text, "TOROIDAL_SURFACE")?
+                assert ball.len() == 1 && ring.len() == 1
+                assert ball[0].z.dot(ring[0].z) > 1.0 - 1e-10 && ball[0].x.dot(ring[0].x) > 1.0 - 1e-10
+                assert parts_of(text, 0.01)?.len() == 1
+            }
+        }
+    }
+}
+
+test "STEP contact distinguishes loops around a tube from holes on a second ring" {
+    provide { std.tasks.PoolTasks } {
+        for k in [22u64, 27, 28] {
+            let b = trace(Case.of(k).solid(0.01)?)?
+            let text = b.step("oblique band")
+            let joined: u64 = 0
+            for f in b.faces {
+                if f.surface.kind is .Torus { .. } && f.loops.len() == 2 {
+                    let written = b.bounds(f)
+                    if written.len() == 1 {
+                        assert written[0].len() == f.loops[0].len() + f.loops[1].len()
+                        joined += 1
+                    }
+                }
+            }
+            assert joined == (if k == 28 { 0 } else { 1 })
+            assert text.split("EDGE_LOOP(").len() == loops_in(b) + 1 - joined
+            assert parts_of(text, 0.01)?.len() == 1
+        }
+    }
+}
+
+test "STEP contact between a spline hole and a rim divides the flat and preserves the exact rim" {
+    provide { std.tasks.PoolTasks } {
+        let part = Case.found(3396).solid(0.01)?
+        for (axis, angle) in [(bw.solid.V3.Z, 0.0f64), (v(0.3, 0.7, 0.1), 71.0)] {
+            let b = trace(part.rotated(axis: axis, degrees: angle)?)?
+            let cuts = b.plane_cuts()?
+            assert cuts.len() == 1 && b.faces.len() == 5 && b.edges.len() == 6
+            let cut = cuts[0]
+            let split = b.clone()
+            split.divide_flat(cut)
+            check_brep("flat and hole", split, 6, 0)
+            let old = b.edges[cut.hole.edge]
+            let a = split.edges[cut.hole.edge]
+            let c = split.edges[b.edges.len()]
+            assert a.from == old.from && a.to == c.from && c.to == old.to
+            let .Spline { at, net } = old.curve else { std.test.fail_msg("missing spline"); continue }
+            let f = at[cut.joint] / at[at.len() - 1]
+            for x in [0.0f64, 0.07, 0.31, 0.52, 0.8, 1.0] {
+                let edge = split.edges[if x <= f { cut.hole.edge } else { b.edges.len() }]
+                let local = if x <= f { x / f } else { (x - f) / (1.0 - f) }
+                let p = edge.spot(split.corners[edge.from], split.corners[edge.to], local).0
+                assert p.sub(old.spot(net[0], net[0], x).0).length() < 1e-10
+            }
+            let text = b.step("oblique cut")
+            check_references(text)
+            assert text.split("ADVANCED_FACE(").len() == 7 && text.split("EDGE_CURVE(").len() == 9
+            assert text.split("EDGE_CURVE('split',").len() == 2 && text.split("EDGE_CURVE('split rim',").len() == 2
+            let both = assembly("pair", [Item { name: "a", solid: b.clone() }, Item { name: "b", solid: b.clone() }])
+            assert both.split("EDGE_CURVE('split',").len() == 3
+            assert b.faces.len() == 5 && b.edges.len() == 6 && b.corners.len() == 4
+            let parts = parts_of(text, 0.01)?
+            assert parts.len() == 1 && parts[0].solid.faces.len() == 6
+            assert (parts[0].solid.mesh().volume() - 683.57427510531).abs() < 1.0
+        }
+    }
+}
+
+test "STEP contact with no safe connector reports the affected flat" {
+    provide { std.tasks.PoolTasks } {
+        let b = trace(Case.found(3396).solid(0.01)?)?
+        let cuts = b.plane_cuts()?
+        let cut = cuts[0]
+        // Keep the spline hole but give the outer loop no second vertex.
+        let contact = b.start(cut.hole)
+        let outside = cut.rim[0]
+        let corner = b.corners[contact]
+        b.edges[outside.edge] = Edge { from: contact, to: contact, curve: .Circle { centre: corner.sub(bw.solid.V3.X), axis: bw.solid.V3.Z, radius: 1.0 } }
+        b.faces[cut.face].loops = [[cut.hole], [outside]]
+        match try b.plane_cuts() {
+            .Ok(_) => std.test.fail_msg("accepted a split without a target")
+            .Err(e) => assert "$e".contains("saw base") && "$e".contains("no clear line")
+        }
+        assert !b.step("blocked").contains("MANIFOLD_SOLID_BREP")
+        assert assembly("failed", [Item { name: "unsafe", solid: b }]).contains("no clear line")
+    }
+}
+
+test "STEP contact at a pocket preserves the exact circular rims" {
+    provide { std.tasks.PoolTasks } {
+        for f in EVERY {
+            let pocket = bw.solid.Solid.cylinder(radius: 5.0, height: 4.0, at: v(0.0, 0.0, 3.0), facets: f)?
+            let hole = bw.solid.Solid.cylinder(radius: 2.0, height: 9.0, at: v(1.8, 2.4, -1.0), facets: f)?
+            let b = trace(box(20.0, 20.0, 5.0)?.cut(pocket.join(hole)?)?)?
+            let p = v(3.0, 4.0, 3.0)
+            assert ends_at(b, p) == .Some(4)
+            let text = b.step("pocket")
+            assert !text.contains("B_SPLINE_CURVE") && !text.contains("EDGE_CURVE('split")
+            assert text.split("CIRCLE(").len() == 5
+        }
+    }
+}
+
+test "STEP contact on an oblique ring distinguishes a pinch from a gap" {
+    provide { std.tasks.PoolTasks } {
+        let hoop = bw.solid.Sketch.circle(radius: 2.0, at: (5.0, 0.0)).revolve(name: "hoop", facets: .Under, tolerance: 0.01)?
+        let s = 2.0 + 4.5f64.hypot(0.5)
+        let ball = ball_at(s, 0.5, .Under, 0.01)?.moved(v(0.0, 0.0, 0.5))?
+        let met = trace(hoop.common(ball)?.rotated(axis: v(0.9, -0.2, 0.5), degrees: 63.0)?)?
+        assert met.corners.len() == 1 && met.edges.len() == 2 && met.band_flaw() is .None
+        let clear = trace(hoop.common(ball_at(6.45, 0.5, .Under, 0.01)?)?)?
+        assert clear.corners.len() == 2 && clear.edges.len() == 2 && clear.band_flaw() is .None
+        // A copy of the same point is not a shared topological vertex.
+        met.corners.push(met.corners[0])
+        met.edges[0].from = 1
+        met.edges[0].to = 1
+        assert met.band_flaw() is .Some(_)
+        assert met.step("apart").contains("must meet on the ball")
+    }
+}
+
+test "STEP contact on a clipped sphere writes the largest circle as a latitude" {
+    provide { std.tasks.PoolTasks } {
+        let solid = Case.of(21).solid(0.01)?
+        for (axis, angle) in [(bw.solid.V3.Y, 90.0f64), (v(-4.0, 2.0, 7.0), 113.0)] {
+            let b = trace(solid.rotated(axis: axis, degrees: angle)?.moved(v(12.0, -5.0, 7.0))?)?
+            let text = b.step("crossed cuts")
+            let frames = frames_in(text, "SPHERICAL_SURFACE")?
+            assert frames.len() == 1 && b.edges.len() == 3 && b.corners.len() == 2
+            let wide = false
+            for e in b.edges {
+                if e.curve is .Circle { axis: pole, radius, centre } && radius > 4.0 {
+                    let frame = frames[0]
+                    assert frame.z.dot(pole).abs() > 1.0 - 1e-10
+                    let a = b.corners[e.from].sub(centre).unit()
+                    let d = b.corners[e.to].sub(centre).unit()
+                    assert frame.x.dot(a).max(frame.x.dot(d)) > 1.0 - 1e-10
+                    wide = true
+                }
+            }
+            assert wide
+            let parts = parts_of(text, 0.01)?
+            assert parts.len() == 1 && (parts[0].solid.mesh().volume() - 140.04080365952).abs() < 1.0
+        }
+    }
+}
