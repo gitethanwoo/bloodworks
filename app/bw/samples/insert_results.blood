@@ -1,0 +1,81 @@
+/// Independent before and after snapshots of one physical IC1. This program never changes the kit or the observations.
+namespace bw.samples.insert_coupon
+
+@derive(std.Json)
+struct TrialReport {
+    schema: str = "bw.insert.results.v1"
+    coupon: str = COUPON, run_id: str, source_revision: str, step_sha256: str
+    status: str = "RECORDED"
+    release: str = HOLD
+    limit_scope: str = "Drawing minima apply to blind depth and radial wall. Bore, backing and installation differences have no specified acceptance tolerance."
+    design_issue: str = "F4 is 0.10 mm smaller than the candidate bore in CAD. Trial readings cannot resolve the model discrepancy."
+    run: Readings
+    @std.Json(omit_empty) below_minimum: Vec<str> = []
+    @std.Json(omit_empty) incomplete: Vec<str> = []
+    @std.Json(omit_empty) review: Vec<str> = []
+    @std.Json(omit_empty) d4_minus_f4_mm: Map<str, f64> = Map.new()
+    sites: Vec<SiteResult> = []
+}
+
+fn TrialReport.code(r: TrialReport) -> u8 {
+    match r.status { "RECORDED" => 0, "INCOMPLETE" => 3, _ => 1 }
+}
+
+fn Trial.compare(t: Trial, run: Readings, before: str, after: str) -> TrialReport fails { bw.solid.Error } {
+    if run.notes.lookup("run_id") != .Some(t.run_id.clone()) || run.notes.lookup("source_revision") != .Some(t.source_revision.clone()) {
+        fail invalid("Trial specimen or source revision disagrees with run.csv")
+    }
+    let first = t.read_stage(true, before)?
+    let last = t.read_stage(false, after)?
+    let report = TrialReport { run_id: t.run_id.clone(), source_revision: t.source_revision.clone(), step_sha256: t.step_sha256.clone(), run: run.clone() }
+    if !run.missing.is_empty() { report.incomplete.push("run") }
+    if run.values.lookup("scale_pct") is .Some(scale) { if scale != 100.0 { report.review.push("run") } }
+    for h in t.coupon.sites {
+        let a = first.lookup(h.id) ?? Readings { missing: ["row"] }
+        let b = last.lookup(h.id) ?? Readings { missing: ["row"] }
+        let check = compare_site(h, a, b, run.values.lookup("uncertainty_mm"))?
+        if !check.below_minimum.is_empty() { report.below_minimum.push(h.id.clone()) }
+        if !a.missing.is_empty() || !b.missing.is_empty() { report.incomplete.push(h.id.clone()) }
+        if !check.review.is_empty() { report.review.push(h.id.clone()) }
+        report.sites.push(check)
+    }
+    if first.lookup("D4") is .Some(control) {
+        if first.lookup("F4") is .Some(model) {
+            for key in PILOTS {
+                let .Some(a) = control.values.lookup(key) else { continue }
+                let .Some(b) = model.values.lookup(key) else { continue }
+                report.d4_minus_f4_mm.insert(key[7..key.len() - 3].clone(), delta(a, b)?)
+            }
+        }
+    }
+    if !report.below_minimum.is_empty() { report.status = "BELOW_MINIMUM" }
+    else if !report.review.is_empty() { report.status = "REVIEW" }
+    else if !report.incomplete.is_empty() { report.status = "INCOMPLETE" }
+    report
+}
+
+fn snapshot(path: str, before: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if path == "-" { csv_line(stage_header(before)) } else { std.sys.Fs.read_text(path)? }
+}
+
+pub fn intake(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, bw.solid.Error }
+{
+    if args.len() == 5 && args[0] == "--forms" {
+        let t = trial(args[1], args[2], args[3])?
+        t.forms(args[4])?
+        std.sys.Stdio.write_out("Blank IC1 forms for ${t.run_id} in ${args[4]}\n$HOLD\n")?
+        return 0
+    }
+    let short = !args.is_empty() && args[0] == "--summary"
+    let i = if short { 1u64 } else { 0u64 }
+    if args.len() != i + 4 || args[i].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: bw.samples.insert_results.main --forms KIT RUN_ID SOURCE_REVISION NEW_DIR\n       bw.samples.insert_results.main [--summary] KIT RUN.csv BEFORE.csv AFTER.csv\nUse - for a missing stage.")
+        return 2
+    }
+    let run = run_data(std.sys.Fs.read_text(args[i + 1])?)?
+    let t = trial(args[i], run.notes.lookup("run_id") ?? "", run.notes.lookup("source_revision") ?? "")?
+    let result = t.compare(run, snapshot(args[i + 2], true)?, snapshot(args[i + 3], false)?)?
+    std.sys.Stdio.write_out(if short { result.summary() } else { "${std.json.encode(result)}\n" })?
+    result.code()
+}

@@ -1,0 +1,116 @@
+namespace bw.samples.insert_coupon
+
+const PILOTS: [str; 4] = ["before_entry_x_mm", "before_entry_y_mm", "before_deep_x_mm", "before_deep_y_mm"]
+
+@derive(std.Json)
+struct SiteResult {
+    id: str, part: str, feature: str, side: str, candidate: str
+    x_mm: f64, y_mm: f64, z_mm: f64, model_bore_mm: f64, drawing_bore_mm: f64
+    min_depth_mm: f64, min_wall_mm: f64, nominal_floor_mm: f64
+    before: Readings, after: Readings
+    @std.Json(omit_empty) derived_mm: Map<str, f64> = Map.new()
+    @std.Json(omit_empty) below_minimum: Vec<str> = []
+    @std.Json(omit_empty) review: Vec<str> = []
+}
+
+// Subtract at a common decimal scale only when it reproduces both input values exactly.
+// Limits are always tested against the original observation, never a formatted difference.
+fn delta(a: f64, b: f64) -> f64 fails { bw.solid.Error } {
+    let scale = 1.0f64
+    for _ in 0..16 {
+        let (x, y) = ((a * scale).round(), (b * scale).round())
+        if x.abs() + y.abs() > 9007199254740991.0 { break }
+        if x / scale == a && y / scale == b { return (x - y) / scale }
+        scale *= 10.0
+    }
+    if !(a - b).is_finite() { fail invalid("Nonfinite difference between readings") }
+    a - b
+}
+
+fn SiteResult.minimum(mut s: SiteResult, key: str, label: str, minimum: f64, uncertainty: Option<f64>) fails { bw.solid.Error } {
+    let .Some(n) = s.before.values.lookup(key) else { return }
+    let margin = delta(n, minimum)?
+    s.derived_mm.insert("${label}_margin", margin)
+    if n < minimum { s.below_minimum.push(key.clone()) }
+    else if uncertainty is .Some(u) { if u > margin { s.review.push("Reported uncertainty extends below the $label minimum.") } }
+}
+
+fn SiteResult.pilots(mut s: SiteResult) fails { bw.solid.Error } {
+    let off = false
+    for key in PILOTS {
+        let .Some(x) = s.before.values.lookup(key) else { continue }
+        let axis = key[7..key.len() - 3]
+        let (model, drawing) = (delta(x, s.model_bore_mm)?, delta(x, s.drawing_bore_mm)?)
+        s.derived_mm.insert("${axis}_minus_model", model)
+        s.derived_mm.insert("${axis}_minus_drawing", drawing)
+        if x != s.drawing_bore_mm { off = true }
+    }
+    if off { s.review.push("Compare the pilot deviations with the supplier. No bore tolerance is specified.") }
+    if s.before.values.lookup("before_floor_mm") is .Some(floor) {
+        let backing = delta(floor, s.nominal_floor_mm)?
+        s.derived_mm.insert("backing_minus_model", backing)
+        if floor == 0.0 { s.review.push("No backing remains under this blind bore.") }
+    }
+}
+
+fn SiteResult.installed(mut s: SiteResult, h: Site) fails { bw.solid.Error } {
+    let (a, b) = (s.before.values.clone(), s.after.values.clone())
+    for axis in ["x", "y"] {
+        let .Some(start) = a.lookup("before_outer_${axis}_mm") else { continue }
+        let .Some(end) = b.lookup("after_outer_${axis}_mm") else { continue }
+        let change = delta(end, start)?
+        s.derived_mm.insert("outer_${axis}_change", change)
+    }
+    let d = h.comparison.drawing.dimensions
+    let same_insert = s.before.notes.contains("insert_sku_and_lot") && s.after.notes.contains("insert_sku_and_lot")
+    if a.lookup("insert_knurl_od_mm") is .Some(od) {
+        let deviation = delta(od, d.outside_mm)?
+        s.derived_mm.insert("insert_od_minus_drawing", deviation)
+    }
+    if a.lookup("insert_length_mm") is .Some(length) {
+        let deviation = delta(length, d.length_mm)?
+        s.derived_mm.insert("insert_length_minus_drawing", deviation)
+        if a.lookup("before_depth_mm") is .Some(depth) {
+            let space = delta(depth, length)?
+            s.derived_mm.insert("clearance_if_flush", space)
+            if space < delta(s.min_depth_mm, d.length_mm)? { s.review.push("Measured length leaves less than the drawing allowance at flush seating.") }
+            if b.lookup("after_seat_offset_mm") is .Some(offset) {
+                if same_insert && b.lookup("after_tilt_deg") == .Some(0.0) {
+                    let gap = delta(space, -offset)?
+                    s.derived_mm.insert("estimated_axial_clearance", gap)
+                    if gap <= 0.0 || offset >= length { s.review.push("Recheck seating, length and depth. No axial space or insertion remains.") }
+                }
+            }
+        }
+        if b.lookup("after_screw_engagement_mm") is .Some(grip) {
+            if same_insert && grip > length { s.review.push("Reported thread engagement exceeds insert length.") }
+        }
+    }
+    if b.lookup("after_screw_engagement_mm") == .Some(0.0) { s.review.push("No screw engagement recorded.") }
+    if b.lookup("after_tilt_deg") is .Some(angle) { if angle > 0.0 { s.review.push("Review the observed tilt. Axial clearance was not inferred.") } }
+    if b.lookup("after_seat_offset_mm") is .Some(offset) { if offset != 0.0 { s.review.push("Review seating against the flush reference.") } }
+    if s.after.notes.lookup("after_cracks_bulge_spin") is .Some(note) { if note.lower() != "none" { s.review.push("Review the reported installation condition.") } }
+    if s.before.notes.contains("before_observations") || s.after.notes.contains("after_observations") || s.after.notes.contains("disposition") {
+        s.review.push("Read the operator observations or disposition before interpreting these measurements.")
+    }
+}
+
+fn compare_site(h: Site, a: Readings, b: Readings, uncertainty: Option<f64>) -> SiteResult fails { bw.solid.Error } {
+    if a.notes.lookup("insert_sku_and_lot") is .Some(one) {
+        if b.notes.lookup("insert_sku_and_lot") is .Some(two) {
+            if one != two { fail invalid("${h.id} insert lot changed between stages") }
+        }
+    }
+    let d = h.comparison.drawing
+    let s = SiteResult {
+        id: h.id.clone(), part: h.part.clone(), feature: h.feature.clone(), side: h.side(), candidate: d.sku.clone()
+        x_mm: h.x_mm, y_mm: h.y_mm, z_mm: h.z_mm, model_bore_mm: h.bore_mm, drawing_bore_mm: d.dimensions.bore_mm
+        min_depth_mm: d.min_blind_depth_mm, min_wall_mm: d.dimensions.min_wall_mm, nominal_floor_mm: h.floor_mm
+        before: a.clone(), after: b.clone()
+    }
+    s.minimum("before_depth_mm", "depth", s.min_depth_mm, uncertainty)?
+    s.minimum("before_min_wall_mm", "wall", s.min_wall_mm, uncertainty)?
+    s.pilots()?
+    s.installed(h)?
+    s
+}

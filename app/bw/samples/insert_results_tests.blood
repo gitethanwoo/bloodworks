@@ -1,0 +1,179 @@
+namespace bw.samples.insert_coupon
+
+fn test_trial() -> Trial fails { bw.solid.Error } {
+    Trial { coupon: layout()?, run_id: "sample-04", source_revision: "rev-A", step_sha256: "synthetic" }
+}
+
+test "insert results carry site identity, units and blank fields across the two snapshots" {
+    let t = test_trial()?
+    let run = run_data(t.run_sheet())?
+    assert run.notes.lookup("run_id") == .Some("sample-04") && run.notes.lookup("source_revision") == .Some("rev-A")
+    for before in [true, false] {
+        let form = t.sheet(before)
+        let empty = t.read_stage(before, form)?
+        assert empty.len() == 6
+        for h in t.coupon.sites {
+            let .Some(data) = empty.lookup(h.id) else { assert false; return }
+            assert data.values.len() == 0 && data.missing.contains("insert_sku_and_lot")
+        }
+        assert (try t.read_stage(!before, form)) is .Err(_)
+        for (was, bad) in [("sample-04", "other"), ("rev-A", "rev-B"), ("synthetic", "stale"), ("x_mm", "x_in"), ("IC1", "IC2"), ("F4", "unknown")] {
+            assert (try t.read_stage(before, form.replace(was, bad))) is .Err(_)
+        }
+    }
+}
+
+test "insert results honor CSV notes and reject malformed quotes" {
+    let cells: Vec<str> = ["São", "12,34", "lot \"K\"\nsecond line", "", ""]
+    let rows = csv_rows(csv_line(cells), "test")?
+    assert rows.len() == 1 && rows[0] == cells
+    for bad in ["A,\"open", "A,B\"C", "A,\"done\"x"] { assert (try csv_rows(bad, "test")) is .Err(_) }
+}
+
+// Parser fixtures only. The installation fields are arbitrary test inputs, never instructions or observed evidence.
+fn synthetic_run(t: Trial) -> Readings fails { bw.solid.Error } {
+    let rows = csv_rows(t.run_sheet(), "run")?
+    for i in 0..rows[0].len() {
+        if !rows[1][i].is_empty() { continue }
+        rows[1][i] = match rows[0][i] {
+            "scale_pct" => "100"
+            "perimeters" => "3"
+            "nozzle_mm" | "layer_mm" | "resolution_mm" | "uncertainty_mm" | "hole_compensation_mm" => "0.01"
+            _ => "synthetic"
+        }
+    }
+    run_data("${csv_line(rows[0])}${csv_line(rows[1])}")?
+}
+
+fn synthetic(t: Trial, before: bool, id: str = "", key: str = "", value: str = "") -> str {
+    let header = stage_header(before)
+    let out = csv_line(header)
+    for h in t.coupon.sites {
+        let row = t.label(h, before)
+        let d = h.comparison.drawing
+        for i in row.len()..header.len() {
+            let cell = match header[i] {
+                "insert_sku_and_lot" => "${d.sku}/synthetic"
+                "insert_length_mm" => mm(d.dimensions.length_mm)
+                "insert_knurl_od_mm" => mm(d.dimensions.outside_mm)
+                "before_entry_x_mm" | "before_entry_y_mm" | "before_deep_x_mm" | "before_deep_y_mm" => mm(d.dimensions.bore_mm)
+                "before_depth_mm" => mm(h.depth_mm + 0.1)
+                "before_min_wall_mm" => mm(h.wall_mm)
+                "before_floor_mm" | "after_screw_engagement_mm" | "deep_probe_position_mm" => "3"
+                "before_outer_x_mm" | "before_outer_y_mm" | "after_outer_y_mm" => "8"
+                "after_outer_x_mm" => "8.01"
+                "after_seat_offset_mm" | "after_tilt_deg" => "0"
+                "actual_setting_C" | "actual_time_s" | "cool_time_s" => "1"
+                "after_cracks_bulge_spin" => "none"
+                "before_observations" | "after_observations" | "disposition" => ""
+                _ => "synthetic"
+            }
+            row.push(if h.id == id && key == header[i] { value.clone() } else { cell.clone() })
+        }
+        out.push(csv_line(row))
+    }
+    out
+}
+
+test "insert results distinguish a complete synthetic record from any engineering approval" {
+    let t = test_trial()?
+    let before = synthetic(t, true)
+    let rows = csv_rows(synthetic(t, false), "after")?
+    let after = csv_line(rows[0])
+    for i in 0..6 { after.push(csv_line(rows[6 - i])) }
+    let report = t.compare(synthetic_run(t)?, before, after)?
+    assert report.code() == 0 && report.status == "RECORDED" && report.release == HOLD
+    assert report.sites.len() == 6 && report.design_issue.contains("F4")
+    let h = report.sites[4]
+    assert h.id == "F4" && h.x_mm == 66.0 && h.z_mm == 0.0 && h.side == "bed"
+    assert h.derived_mm.lookup("entry_x_minus_drawing") == .Some(0.0)
+    assert h.derived_mm.lookup("entry_x_minus_model") == .Some(0.1)
+    assert h.derived_mm.lookup("estimated_axial_clearance") == .Some(2.0)
+    assert h.derived_mm.lookup("outer_x_change") == .Some(0.01)
+    assert report.d4_minus_f4_mm.lookup("entry_x") == .Some(0.0)
+}
+
+test "insert results keep missing and out of limit observations distinct" {
+    let t = test_trial()?
+    let run = synthetic_run(t)?
+    let before = synthetic(t, true, "F4", "before_min_wall_mm", "2.0999999")
+    let after = synthetic(t, false, "D3", "after_seat_offset_mm", "")
+    let report = t.compare(run, before, after)?
+    assert report.code() == 1 && report.below_minimum == ["F4"] && report.incomplete == ["D3"]
+    assert report.summary().contains("wall 2.0999999 (min 2.1)") && report.summary().contains("BELOW MINIMUM")
+    assert report.sites[4].below_minimum == ["before_min_wall_mm"]
+    assert report.sites[0].after.missing == ["after_seat_offset_mm"]
+    assert !report.sites[0].derived_mm.contains("estimated_axial_clearance")
+    let shallow = t.compare(run, synthetic(t, true, "R3", "before_depth_mm", "6.6999"), after)?
+    assert shallow.below_minimum == ["R3"]
+    let absent = t.compare(run, synthetic(t, true), csv_line(stage_header(false)))?
+    assert absent.code() == 3 && absent.incomplete.len() == 6 && absent.sites[0].after.missing == ["row"]
+    let changed = t.compare(run, synthetic(t, true, "F4", "before_entry_x_mm", "5.6"), synthetic(t, false))?
+    assert changed.d4_minus_f4_mm.lookup("entry_x") == .Some(0.1)
+    assert changed.status == "REVIEW" && changed.below_minimum.is_empty()
+}
+
+test "insert results reject impossible and nonfinite numbers, not a signed seating offset" {
+    let t = test_trial()?
+    for bad in ["nan", "NaN", "-inf", "Infinity", "1e999", "5mm", "2.1/4", "-0.1", "0", "1,5"] {
+        assert (try t.read_stage(true, synthetic(t, true, "R3", "before_entry_y_mm", bad))) is .Err(_)
+    }
+    for (key, value) in [("actual_time_s", "-1"), ("actual_setting_C", "-300"), ("after_tilt_deg", "91"), ("after_seat_offset_mm", "inf")] {
+        assert (try t.read_stage(false, synthetic(t, false, "C3", key, value))) is .Err(_)
+    }
+    for (key, value) in [("deep_probe_position_mm", "10"), ("insert_sku_and_lot", "TC-M4x8.1/wrong"), ("before_min_wall_mm", "-0.01")] {
+        assert (try t.read_stage(true, synthetic(t, true, "C3", key, value))) is .Err(_)
+    }
+    let a = synthetic(t, true)
+    let run = synthetic_run(t)?
+    let close = t.compare(run, a, synthetic(t, false, "B3", "after_seat_offset_mm", "-0.2"))?
+    assert close.sites[3].derived_mm.lookup("estimated_axial_clearance") == .Some(2.2) && close.review == ["B3"]
+    let tilted = t.compare(run, a, synthetic(t, false, "C3", "after_tilt_deg", "1"))?
+    assert tilted.review == ["C3"] && !tilted.sites[2].derived_mm.contains("estimated_axial_clearance")
+}
+
+test "insert results highlight physical concerns and preserve specimen boundaries" {
+    let t = test_trial()?
+    let run = synthetic_run(t)?
+    let a = synthetic(t, true)
+    let b = synthetic(t, false)
+    let defect = t.compare(run, synthetic(t, true, "D3", "before_floor_mm", "0"), synthetic(t, false, "F4", "after_cracks_bulge_spin", "cracks"))?
+    assert defect.review == ["D3", "F4"] && defect.code() == 1
+    let uncertain = t.compare(run, synthetic(t, true, "C3", "before_min_wall_mm", "1.6"), b)?
+    assert uncertain.review == ["C3"] && uncertain.below_minimum.is_empty()
+    let missing = t.compare(run, synthetic(t, true, "F4", "before_entry_x_mm", "unknown"), synthetic(t, false, "D3", "disposition", "Rejected"))?
+    assert missing.incomplete == ["F4"] && missing.review == ["D3"] && !missing.d4_minus_f4_mm.contains("entry_x")
+    assert (try t.compare(run, a, synthetic(t, false, "F4", "insert_sku_and_lot", "TC-M4x8.1/new"))) is .Err(_)
+    let unidentified = t.compare(run, a, synthetic(t, false, "F4", "insert_sku_and_lot", ""))?
+    assert unidentified.incomplete == ["F4"] && !unidentified.sites[4].derived_mm.contains("estimated_axial_clearance")
+    assert (try identity("pending", "run_id")) is .Err(_)
+    let duplicated = a.clone()
+    duplicated.push(a.split("\r\n")[1])
+    assert (try t.compare(run, duplicated, b)) is .Err(_)
+    let one = t.compare(run, a, b.replace("${b.split("\r\n")[4]}\r\n", ""))?
+    assert one.incomplete == ["B3"] && one.sites[3].after.missing == ["row"]
+}
+
+test "insert results verify the original kit and preserve the blank IC1 files" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert write_coupon("kit")? == 0
+        let t = trial("kit", "test-1", "r1")?
+        let forms: Vec<str> = ["--forms", "kit", "test-1", "r1", "blank"]
+        assert intake(forms)? == 0
+        let repeated: Option<u8> = try intake(forms)
+        assert repeated is .None
+        assert intake(["kit", "blank/run.csv", "blank/before.csv", "blank/after.csv"])? == 3
+        assert intake(["--summary", "kit", "blank/run.csv", "blank/before.csv", "blank/after.csv"])? == 3
+        assert intake(["kit", "blank/run.csv", "-", "blank/after.csv"])? == 3
+        assert std.sys.Fs.read_text("kit/measurements.csv")? == records(t.coupon)
+        assert std.sys.Fs.read_text("kit/run.csv")? == run_record()
+        for suffix in ["step", "stl", "3mf", "json"] {
+            let path = "kit/IC1.$suffix"
+            let original = std.sys.Fs.read(path)?
+            std.sys.Fs.write_atomic(path, std.bytes.of_str("edited"))?
+            let changed: Option<Trial> = try trial("kit", "test-1", "r1")
+            assert changed is .None
+            std.sys.Fs.write_atomic(path, original)?
+        }
+    }
+}
