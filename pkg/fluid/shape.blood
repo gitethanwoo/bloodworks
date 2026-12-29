@@ -16,6 +16,12 @@ struct Slope { x: bw.math.Vec3, y: bw.math.Vec3, z: bw.math.Vec3 }
     bw.math.Vec3 { x: s.z.y-s.y.z, y: s.x.z-s.z.x, z: s.y.x-s.x.y }.norm()
 }
 
+/// The part of the slope that shears: root of twice the sum of its squared parts.
+@inline fn Slope.shear_rate(s: Slope) -> f64 {
+    let turned = bw.math.Vec3 { x: s.z.y+s.y.z, y: s.x.z+s.z.x, z: s.y.x+s.x.y }.norm_sq()
+    (2.0*(s.x.x*s.x.x+s.y.y*s.y.y+s.z.z*s.z.z)+turned).sqrt()
+}
+
 struct Seat {
     area: bw.math.Vec3
     /// From each cell's centre to the face, each as its own cell sees it.
@@ -34,8 +40,9 @@ struct Seat {
 
 /// The slope at a wall, from its own cell and one behind it: `near` times the first difference less `far` times the
 /// second, exact for a curved profile. `shift` takes the cell behind onto the line straight out of the wall.
+/// `gap` is how far the cell's centre stands off the wall.
 @derive(Copy)
-struct Brace { cell: u32, near: f64, far: f64, shift: bw.math.Vec3 }
+struct Brace { cell: u32, gap: f64, near: f64, far: f64, shift: bw.math.Vec3 }
 
 struct Shape {
     seat: Vec<Seat>
@@ -115,19 +122,20 @@ fn Shape.of(m: Mesh, rims: [Rim]) -> Shape needs { std.tasks.Tasks } fails { Err
         start[i+1] = col.len().to_u32()
     }
     let brace = [m.brace(f) for f in m.inner..m.own.len()]
+    let thick = [m.half_thick(f) for f in m.inner..m.own.len()]
     let s = Shape { seat, brace, speed_slope: [], press_slope: [], start, col, turn, wall: [] }
-    s.speed_slope = slope_weights(m, s.seat, speed_use)
-    s.press_slope = slope_weights(m, s.seat, press_use)
+    s.speed_slope = slope_weights(m, s.seat, speed_use, thick)
+    s.press_slope = slope_weights(m, s.seat, press_use, thick)
     s
 }
 
-priv fn slope_weights(m: Mesh, seat: [Seat], count: [f64]) -> Vec<bw.math.Vec3> needs { std.tasks.Tasks } {
+priv fn slope_weights(m: Mesh, seat: [Seat], count: [f64], thick: [f64]) -> Vec<bw.math.Vec3> needs { std.tasks.Tasks } {
     let n = m.volume.len()
     let rows = [i for i in 0..n]
     let parts = std.tasks.par_map_dynamic(rows, CHUNK, { i =>
         let a = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0]
         for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
-            let (d, w) = lean(m, seat, count, i, m.face[e].to_u64())
+            let (d, w) = lean(m, seat, count, thick, i, m.face[e].to_u64())
             a[0] += w*d.x*d.x; a[1] += w*d.x*d.y; a[2] += w*d.x*d.z
             a[3] += w*d.y*d.y; a[4] += w*d.y*d.z; a[5] += w*d.z*d.z
         }
@@ -136,7 +144,7 @@ priv fn slope_weights(m: Mesh, seat: [Seat], count: [f64]) -> Vec<bw.math.Vec3> 
     let out = Vec.with_capacity<bw.math.Vec3>(m.face.len())
     for i in 0..n {
         for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
-            let (d, w) = lean(m, seat, count, i, m.face[e].to_u64())
+            let (d, w) = lean(m, seat, count, thick, i, m.face[e].to_u64())
             out.push(solve_small(parts[i], d.scale(w)))
         }
     }
@@ -144,19 +152,29 @@ priv fn slope_weights(m: Mesh, seat: [Seat], count: [f64]) -> Vec<bw.math.Vec3> 
 }
 
 /// Direction from cell i across face f, and the weight of the difference along it.
-@inline priv fn lean(m: Mesh, seat: [Seat], count: [f64], i: u64, f: u64) -> (bw.math.Vec3, f64) {
+@inline priv fn lean(m: Mesh, seat: [Seat], count: [f64], thick: [f64], i: u64, f: u64) -> (bw.math.Vec3, f64) {
     let s: view Seat = seat[f]
     let d = s.span
     if f < m.inner && m.own[f].to_u64() != i { d = (if f >= m.join_from { m.join.back(d) } else { d }).neg() }
-    let size = d.norm_sq()
-    (d, count[f]/(size*size.sqrt()))
+    // A wall that nearly touches the cell's centre must not decide the slope of the whole cell.
+    let size = d.norm().max(if f < m.inner { 0.0 } else { thick[f-m.inner] })
+    (d, count[f]/(size*size*size))
+}
+
+/// Half the thickness of the cell at a rim face, straight out of it.
+priv fn Mesh.half_thick(m: Mesh, f: u64) -> f64 {
+    let i = m.own[f].to_u64()
+    let shadow: f64 = 0.0
+    for e in m.start[i].to_u64()..m.start[i+1].to_u64() { shadow += m.area[m.face[e].to_u64()].dot(m.area[f]).abs() }
+    m.volume[i]*m.area[f].norm()/shadow
 }
 
 priv fn Mesh.brace(m: Mesh, f: u64) -> Brace {
     let i = m.own[f].to_u64()
     let out = m.area[f].scale(-1.0/m.area[f].norm())
-    let gap = m.centre[i].sub(m.at[f]).dot(out).max(1e-300)
-    let best = Brace { cell: RIM, near: 1.0/gap, far: 0.0, shift: bw.math.Vec3.zero() }
+    // Round a sharp edge a cell's centre can lie behind one of its walls.
+    let gap = m.centre[i].sub(m.at[f]).dot(out).max(0.4*m.half_thick(f))
+    let best = Brace { cell: RIM, gap, near: 1.0/gap, far: 0.0, shift: bw.math.Vec3.zero() }
     let least: f64 = 0.7
     for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
         let g = m.face[e].to_u64()
@@ -168,7 +186,7 @@ priv fn Mesh.brace(m: Mesh, f: u64) -> Brace {
         if straight <= least || rise < 0.3*gap { continue }
         least = straight
         let high = gap+rise
-        best = Brace { cell: j, near: high/(gap*rise), far: gap/(high*rise), shift: m.at[f].add(out.scale(high)).sub(m.centre[j.to_u64()]) }
+        best = Brace { cell: j, gap, near: high/(gap*rise), far: gap/(high*rise), shift: m.at[f].add(out.scale(high)).sub(m.centre[j.to_u64()]) }
     }
     best
 }

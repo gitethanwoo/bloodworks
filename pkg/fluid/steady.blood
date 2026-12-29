@@ -35,6 +35,8 @@ struct Solver {
     /// Viscosity with turbulence in it.
     thick: Vec<f64>
     slope: Vec<Slope>
+    /// Share of the slope that velocity is carried with, for each of its parts.
+    hold: Vec<bw.math.Vec3>
     press: Vec<bw.math.Vec3>
     pass: Vec<Pass>
     cell: Vec<Cell>
@@ -125,7 +127,7 @@ fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error }
         eddy_slope: Vec.filled(n, zero), old_eddy: Vec.filled(n, 0.0f64)
         grid: Multigrid.build(a), nu, u: Vec.filled(n, c.start), p: Vec.filled(n, 0.0f64), flux
         eddy: Vec.filled(n, first*nu), thick: Vec.filled(n, thick)
-        slope: Vec.filled(n, blank), press: Vec.filled(n, zero)
+        slope: Vec.filled(n, blank), hold: Vec.filled(n, bw.math.Vec3.new(1.0, 1.0, 1.0)), press: Vec.filled(n, zero)
         pass: Vec.filled(nf, Pass { push: zero, near: 0.0, far: 0.0, nu: 0.0 }), cell: Vec.filled(n, Cell { rest: zero, rate: 0.0, links: 0.0, drag: 0.0 })
         move_u: Vec.filled(n, zero), old_u: Vec.filled(n, zero), link: Vec.filled(links, 0.0f64), diag: Vec.filled(n, 0.0f64)
         lead: Vec.filled(nf, Lead { flow: 0.0, give: 0.0 }), fix: Vec.filled(n, 0.0f64), rest: Vec.filled(n, 0.0f64), face_p: Vec.filled(nf, 0.0f64), pace: c.pace()
@@ -154,6 +156,17 @@ fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error }
     a.scale((s.flux[f]+swirl(s.case.spin, s.case.mesh.at[f]).dot(a))/a.norm_sq())
 }
 
+/// Velocity at a rim face for the slope of its cell. Where the cell is too thick to see the sublayer, the wall's own speed
+/// would give a slope that belongs to the sublayer alone.
+@inline fn Solver.rim_speed(s: Solver, f: u64, inside: bw.math.Vec3) -> bw.math.Vec3 {
+    let r = s.case.rims[s.case.mesh.patch_of(f)]
+    let v = r.speed(s.case.mesh.at[f], inside, s.case.mesh.area[f])
+    if s.case.model is .Laminar { return v }
+    if !(r is .Wall { .. }) { return v }
+    let slip = along_wall(s.case.mesh.area[f], inside.sub(v))
+    v.add(slip.scale(1.0-slope_share(slip.norm()*s.shape.brace[f-s.case.mesh.inner].gap/s.nu)))
+}
+
 /// Slopes of velocity and pressure in every cell.
 fn Solver.slopes(mut s: Solver) needs { std.tasks.Tasks } {
     let slope = std.mem.take(mut s.slope)
@@ -170,7 +183,7 @@ fn Solver.slopes(mut s: Solver) needs { std.tasks.Tasks } {
                     let near = m.own[f].to_u64() == i
                     v = s.u[(if near { m.far[f] } else { m.own[f] }).to_u64()]
                     if f >= m.join_from { v = if near { m.join.turn(v) } else { m.join.back(v) } }
-                } else { v = s.case.rims[m.patch_of(f)].speed(m.at[f], u, m.area[f]) }
+                } else { v = s.rim_speed(f, u) }
                 let (d, w) = (v.sub(u), s.shape.speed_slope[e])
                 x = x.add(w.scale(d.x)); y = y.add(w.scale(d.y)); z = z.add(w.scale(d.z))
             }
@@ -178,6 +191,7 @@ fn Solver.slopes(mut s: Solver) needs { std.tasks.Tasks } {
         }
     })
     s.slope = slope
+    s.bound()
     let press = std.mem.take(mut s.press)
     let face_p = std.mem.take(mut s.face_p)
     s.press_faces(s.p, true, mut press, mut face_p)
@@ -185,6 +199,44 @@ fn Solver.slopes(mut s: Solver) needs { std.tasks.Tasks } {
     s.press = press
     s.face_p = face_p
 }
+
+/// Keep what a cell passes on within the speeds around it, give or take half their range. A smooth flow never gets
+/// there. A cell that wraps a sharp edge can: its slope is drawn from one side and reaches far to the other.
+fn Solver.bound(mut s: Solver) needs { std.tasks.Tasks } {
+    let hold = std.mem.take(mut s.hold)
+    std.tasks.par_for_chunks_mut(mut hold, CHUNK, { k, mut part =>
+        let m: view Mesh = s.case.mesh
+        for q in 0..part.len() {
+            let i = k*CHUNK+q
+            let u = s.u[i]
+            let g: view Slope = s.slope[i]
+            let (low, high) = (u, u)
+            let (down, up) = (bw.math.Vec3.zero(), bw.math.Vec3.zero())
+            for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+                let f = m.face[e].to_u64()
+                let near = m.own[f].to_u64() == i
+                let v = u
+                if f < m.inner {
+                    v = s.u[(if near { m.far[f] } else { m.own[f] }).to_u64()]
+                    if f >= m.join_from { v = if near { m.join.turn(v) } else { m.join.back(v) } }
+                } else { v = s.rim_speed(f, u) }
+                low = low.min_components(v)
+                high = high.max_components(v)
+                let d = g.along(if near { s.shape.seat[f].near } else { s.shape.seat[f].far })
+                down = down.min_components(d)
+                up = up.max_components(d)
+            }
+            let room = high.sub(low).scale(0.5)
+            let (above, below) = (high.sub(u).add(room), u.sub(low).add(room))
+            part[q] = bw.math.Vec3 { x: share_of(above.x, up.x).min(share_of(below.x, -down.x)), y: share_of(above.y, up.y).min(share_of(below.y, -down.y)), z: share_of(above.z, up.z).min(share_of(below.z, -down.z)) }
+        }
+    })
+    s.hold = hold
+}
+
+@inline fn share_of(room: f64, need: f64) -> f64 { if need > room { room/need } else { 1.0 } }
+
+@inline fn each(a: bw.math.Vec3, b: bw.math.Vec3) -> bw.math.Vec3 { bw.math.Vec3 { x: a.x*b.x, y: a.y*b.y, z: a.z*b.z } }
 
 /// Pressure at every face, from the cells. Not `whole` when it is this round's change of pressure.
 /// `slope` is overwritten with plain slopes on the way.
@@ -258,7 +310,7 @@ fn Solver.carry(mut s: Solver) needs { std.tasks.Tasks } {
                 let h: view Slope = s.slope[j]
                 let skew = t.skew
                 let joined = f >= m.join_from
-                let carried = if flow >= 0.0 { u.add(g.along(t.near)) } else { v.add(h.along(t.far)) }
+                let carried = if flow >= 0.0 { u.add(each(g.along(t.near), s.hold[i])) } else { v.add(each(h.along(t.far), s.hold[j])) }
                 let bend = if joined {
                     v = m.join.turn(v)
                     if flow < 0.0 { carried = m.join.turn(carried) }
@@ -273,7 +325,7 @@ fn Solver.carry(mut s: Solver) needs { std.tasks.Tasks } {
             }
             part[q] = match s.case.rims[m.patch_of(f)] {
                 .Slip => Pass { push: bw.math.Vec3.zero(), near: 0.0, far: 0.0, nu: s.thick[i] }
-                .Outlet { .. } => Pass { push: (if flow > 0.0 { u.add(g.along(t.near)) } else { s.entry(f) }).scale(flow), near: 2.0*(-flow).max(0.0), far: 0.0, nu: s.thick[i] }
+                .Outlet { .. } => Pass { push: (if flow > 0.0 { u.add(each(g.along(t.near), s.hold[i])) } else { s.entry(f) }).scale(flow), near: 2.0*(-flow).max(0.0), far: 0.0, nu: s.thick[i] }
                 .Inlet { velocity, .. } => {
                     let c = s.thick[i]*t.straight
                     Pass { push: velocity.scale(flow).sub(velocity.sub(u).scale(c)), near: c+(-flow).max(0.0), far: 0.0, nu: s.thick[i] }
@@ -296,12 +348,12 @@ fn Solver.carry(mut s: Solver) needs { std.tasks.Tasks } {
     let t: view Seat = s.shape.seat[f]
     let i = m.own[f].to_u64()
     let size = t.area.norm()
-    let gap = (t.near.dot(t.area)/size).max(1e-300)
+    let b = s.shape.brace[f-m.inner]
+    let gap = b.gap
     let wall = s.case.rims[m.patch_of(f)].speed(m.at[f], s.u[i], t.area)
     // Only the part along the wall drags: what runs at the wall is turned by pressure.
     let slip = along_wall(t.area, wall.sub(s.u[i]))
     if s.case.model is .Laminar {
-        let b = s.shape.brace[f-m.inner]
         let c = s.nu*size
         let pull = slip.scale(c*b.near)
         if b.far > 0.0 { let j = b.cell.to_u64(); pull = pull.sub(along_wall(t.area, wall.sub(s.u[j]).sub(s.slope[j].along(b.shift))).scale(c*b.far)) }
@@ -328,18 +380,21 @@ fn Solver.balance(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } {
             let rest = s.case.body.sub(s.press[i]).sub(swirl(s.case.spin, u)).scale(v)
             let (links, drag, out, skin): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
             let lift = bw.math.Vec3.zero()
+            let walled = false
             for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
                 let f = m.face[e].to_u64()
                 let p = s.pass[f]
                 skin += m.area[f].norm()
-                if m.own[f].to_u64() == i { rest = rest.sub(p.push); lift = lift.add(m.area[f].scale(p.nu)); links += p.near; out += s.flux[f]; if f >= m.inner { drag += p.near } }
+                if m.own[f].to_u64() == i { rest = rest.sub(p.push); lift = lift.add(m.area[f].scale(p.nu)); links += p.near; out += s.flux[f]; if f >= m.inner { drag += p.near; walled = walled || s.case.rims[m.patch_of(f)] is .Wall { .. } } }
                 else {
                     let (push, area) = if f >= m.join_from { (m.join.back(p.push), m.join.back(m.area[f])) } else { (p.push, m.area[f]) }
                     rest = rest.add(push); lift = lift.sub(area.scale(p.nu)); links += p.far; out -= s.flux[f]
                 }
             }
-            // The rest of the stress acts only where viscosity changes from place to place.
-            rest = rest.add(u.scale(out)).add(s.slope[i].across(lift))
+            rest = rest.add(u.scale(out))
+            // The turned part of the stress acts only where viscosity changes from place to place. It dies out at a wall,
+            // and the slope of a cell cut by a sharp edge is too rough for it: there it would feed itself.
+            if !walled { rest = rest.add(s.slope[i].across(lift)) }
             part[q] = Cell { rest, rate: links.max(floor*skin)/(v*cfl)+1e-30, links: links/v, drag: drag/v }
         }
     })
@@ -578,19 +633,30 @@ pub fn Case.settle(move c: Case, e: Effort) -> Flow needs { std.tasks.Tasks } fa
 
 /// Rounds until the flow is settled. Returns how many it took.
 fn Solver.march(mut s: Solver, e: Effort) -> u64 needs { std.tasks.Tasks } fails { Error } {
-    let cfl = e.cfl.min(1.0)
+    let p = Pacer.start(mut s, e)
+    for k in 0..e.rounds {
+        p.step(mut s)?
+        if k >= 5 && s.imbalance < e.goal { return k+1 }
+    }
+    fail .Unconverged
+}
+
+/// Takes the rounds of a run one by one: how long their steps are, and which are mixed.
+struct Pacer { cfl: f64, most: f64, keep: u64, turn: u64, haste: Haste }
+
+fn Pacer.start(mut s: Solver, e: Effort) -> Pacer {
     let keep = if s.case.model is .Laminar { e.keep } else { 0 }
     // The flow settles in as many rounds with 0.3 as with 0.005, but rounds that are mixed must not carry that much noise.
     s.loose = if keep > 0 { 0.05 } else { 0.3 }
-    let h = Haste.new(keep)
-    for k in 0..e.rounds {
-        s.round(cfl)?
-        cfl = (GAIN*cfl).min(e.cfl)
-        if k >= 5 && s.imbalance < e.goal { return k+1 }
-        if keep > 0 && k == EASE { h.start(s) }
-        if keep > 0 && k > EASE { h.mix(mut s) }
-    }
-    fail .Unconverged
+    Pacer { cfl: e.cfl.min(1.0), most: e.cfl, keep, turn: 0, haste: Haste.new(keep) }
+}
+
+fn Pacer.step(mut p: Pacer, mut s: Solver) needs { std.tasks.Tasks } fails { Error } {
+    s.round(p.cfl)?
+    p.cfl = (GAIN*p.cfl).min(p.most)
+    if p.keep > 0 && p.turn == EASE { p.haste.start(s) }
+    if p.keep > 0 && p.turn > EASE { p.haste.mix(mut s) }
+    p.turn += 1
 }
 
 /// How steps grow over the first rounds, and how many rounds run before they are mixed.

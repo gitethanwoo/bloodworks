@@ -1,0 +1,178 @@
+/// A wind tunnel for any solid: air along x, a room and cells to suit its size, and the forces on it.
+///
+///     let r = Tunnel { speed: 40.0 }.blow([car])?
+///     r.drag_n
+namespace bw.fluid
+
+pub struct Tunnel {
+    /// Of the air far off, m/s along x.
+    pub speed: f64
+    /// Air at 20 °C.
+    pub density: f64 = 1.204
+    /// Pa s.
+    pub viscosity: f64 = 1.81e-5
+    pub model: Model = .Spalart
+    /// Cells along the longest side of the solids, at their surface: this doubled again and again from 4. 6 gives 256.
+    pub detail: u64 = 5
+    /// Height of a road under the solids, in mm. Without it they hang in free air.
+    pub road: Option<f64> = .None
+    /// The road runs along with the air, as under a car that drives.
+    pub rolling: bool = false
+    /// The solids and the air mirror each other across y = 0. Only the half with y > 0 is worked out; forces are for both.
+    pub mirrored: bool = false
+    pub effort: Effort = Effort { goal: 1e-6, rounds: 1000 }
+}
+
+pub struct Gale {
+    /// Along the air, to the side (y) and up (z), in newtons.
+    pub drag_n: f64
+    pub side_n: f64
+    pub lift_n: f64
+    /// The parts of the drag from pressure and from friction.
+    pub push_n: f64
+    pub rub_n: f64
+    /// Shadow of the solids along the air, m².
+    pub shadow_m2: f64
+    pub drag_coefficient: f64
+    pub lift_coefficient: f64
+    /// Drag of each named face.
+    pub faces: Vec<(str, f64)>
+    /// Distance of the cells at the surface in wall units: the middle one by area.
+    pub wall_units: f64
+    pub cells: u64
+    /// On the finest grid.
+    pub rounds: u64
+    /// False when the rounds ran out before the forces held still. Do not trust such numbers.
+    pub settled: bool
+    /// How far the force still swings about its mean, N.
+    pub swing_n: f64
+    /// Force on the solids after every fifth round, N. Half of it where the air is mirrored.
+    pub trail: Vec<bw.math.Vec3>
+    pub mesh: Mesh
+    pub flow: Flow
+}
+
+fn Tunnel.case(t: Tunnel, solids: [bw.solid.Solid], detail: u64) -> Case needs { std.tasks.Tasks } fails { Error } {
+    if !(t.speed > 0.0) || t.detail > 9 { fail .BadInput }
+    let (low, high) = (bw.math.Vec3.new(1e300, 1e300, 1e300), bw.math.Vec3.new(-1e300, -1e300, -1e300))
+    for s in solids { for v in s.verts { let p = metres(v); low = low.min_components(p); high = high.max_components(p) } }
+    let size = high.sub(low)
+    let long = size.x.max(size.y).max(size.z)
+    if !(long > 0.0) { fail .BadInput }
+    let cell = 0.25*long
+    let mid = low.add(high).scale(0.5)
+    let a = bw.math.Vec3 { x: low.x-12.0*cell, y: mid.y-10.0*cell, z: mid.z-10.0*cell }
+    let b = bw.math.Vec3 { x: a.x+(24.0+(size.x/cell).ceil()+4.0)*cell, y: a.y+20.0*cell, z: a.z+20.0*cell }
+    if t.mirrored { a.y = 0.0; b.y = 10.0*cell }
+    if t.road is .Some(z) { a.z = MM*z; b.z = a.z+12.0*cell }
+    // Finer air close by, and behind where the wake runs.
+    let boxes: Vec<(bw.math.Vec3, bw.math.Vec3, u64)> = []
+    for k in 1..detail {
+        let m = 1.2*cell/(1u64 << (k-1)).to_f64()
+        let tail = if k+1 < detail { 2.5*m } else { m }
+        boxes.push((low.sub(bw.math.Vec3.new(m, m, m)), high.add(bw.math.Vec3.new(tail, m, m)), k))
+    }
+    let mesh = Room { low: a, high: b, cell, fineness: Fineness { surface: detail, most: detail, boxes } }.fill(solids)?
+    let air = bw.math.Vec3.new(t.speed, 0.0, 0.0)
+    let ground: Rim = if t.road is .Some(_) { Rim.Wall { slide: if t.rolling { air } else { bw.math.Vec3.zero() }, spin: 0.0 } } else { .Slip }
+    let rims: Vec<Rim> = [Rim.Inlet { velocity: air, eddy: 3.0 }, .Outlet { pressure: 0.0 }, .Slip, .Slip, ground, .Slip]
+    while rims.len() < mesh.patches.len() { rims.push(Rim.still()) }
+    Case { mesh, density: t.density, viscosity: t.viscosity, rims, model: t.model, start: air }
+}
+
+/// Coarser grids come first and hand their flow on. The finest runs until it is at rest, or until its forces are: a wake
+/// may swing for ever, and then the answer is their mean.
+pub fn Tunnel.blow(t: Tunnel, solids: [bw.solid.Solid]) -> Gale needs { std.tasks.Tasks } fails { Error } {
+    let level = if t.detail < COARSEST { t.detail } else { COARSEST }
+    let s = Solver.open(t.case(solids, level)?)?
+    while level < t.detail {
+        s.trek(Effort { goal: t.effort.goal.max(1e-5), rounds: if t.effort.rounds < 200 { t.effort.rounds } else { 200 } }, t.mirrored)?
+        level += 1
+        let next = Solver.open(t.case(solids, level)?)?
+        next.seed(s)
+        s = next
+    }
+    let trek = s.trek(t.effort, t.mirrored)?
+    s.gale(t, trek)
+}
+
+/// Cells of the first grid along the longest side of the solids: 4 doubled this often.
+priv const COARSEST: u64 = 5
+
+/// Looks at the forces that are averaged, and how far two such means may differ, as a share of the whole force.
+priv const LOOKS: u64 = 10
+priv const HOLD: f64 = 0.005
+
+struct Trek { rounds: u64, settled: bool, trail: Vec<bw.math.Vec3> }
+
+fn Solver.trek(mut s: Solver, e: Effort, mirrored: bool) -> Trek needs { std.tasks.Tasks } fails { Error } {
+    let pacer = Pacer.start(mut s, e)
+    let trail: Vec<bw.math.Vec3> = []
+    for k in 0..e.rounds {
+        pacer.step(mut s)?
+        if k%EVERY == EVERY-1 {
+            trail.push(s.pull(mirrored))
+            let n = trail.len()
+            if n >= 2*LOOKS {
+                let (now, before) = (mean_of(trail, n-LOOKS, n), mean_of(trail, n-2*LOOKS, n-LOOKS))
+                if now.sub(before).norm() < HOLD*now.norm() { return Trek { rounds: k+1, settled: true, trail } }
+            }
+        }
+        if k >= 5 && s.imbalance < e.goal { return Trek { rounds: k+1, settled: true, trail } }
+    }
+    Trek { rounds: e.rounds, settled: false, trail }
+}
+
+fn mean_of(v: [bw.math.Vec3], from: u64, to: u64) -> bw.math.Vec3 {
+    let sum = bw.math.Vec3.zero()
+    for k in from..to { sum = sum.add(v[k]) }
+    sum.scale(1.0/(to-from).to_f64())
+}
+
+/// Rounds between two looks at the forces.
+priv const EVERY: u64 = 5
+
+/// Force on all the solids. What pushes one half sideways cancels against its mirror image.
+fn Solver.pull(s: Solver, mirrored: bool) -> bw.math.Vec3 {
+    let sum = bw.math.Vec3.zero()
+    for k in 6..s.case.mesh.patches.len() { let l = s.load(k); sum = sum.add(l.pressure).add(l.friction) }
+    if mirrored { sum.y = 0.0 }
+    sum
+}
+
+fn Solver.gale(move s: Solver, t: Tunnel, move trek: Trek) -> Gale {
+    let zero = bw.math.Vec3.zero()
+    let (push, rub, shadow) = (zero, zero, 0.0f64)
+    let faces: Vec<(str, f64)> = []
+    let heights: Vec<(f64, f64)> = []
+    let whole: f64 = if t.mirrored { 2.0 } else { 1.0 }
+    for k in 6..s.case.mesh.patches.len() {
+        let l = s.load(k)
+        push = push.add(l.pressure); rub = rub.add(l.friction)
+        faces.push((s.case.mesh.patches[k].name.clone(), whole*(l.pressure.x+l.friction.x)))
+        for f in s.case.mesh.patches[k].from..s.case.mesh.patches[k].to {
+            shadow += 0.5*s.case.mesh.area[f].x.abs()
+            heights.push((s.rub(f).1, s.case.mesh.area[f].norm()))
+        }
+    }
+    let (push, rub, shadow) = (push.scale(whole), rub.scale(whole), shadow*whole)
+    if t.mirrored { push.y = 0.0; rub.y = 0.0 }
+    heights.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let all: f64 = 0.0
+    for h in heights { all += h.1 }
+    let (seen, units): (f64, f64) = (0.0, 0.0)
+    for h in heights { seen += h.1; units = h.0; if seen >= 0.5*all { break } }
+    let head = 0.5*t.density*t.speed*t.speed*shadow
+    let (force, swing) = (push.add(rub), 0.0f64)
+    let n = trek.trail.len()
+    if n >= LOOKS {
+        force = mean_of(trek.trail, n-LOOKS, n).scale(whole)
+        for k in n-LOOKS..n { swing = swing.max(trek.trail[k].scale(whole).sub(force).norm()) }
+    }
+    let mesh = std.mem.replace(mut s.case.mesh, Mesh.empty())
+    let cells = mesh.volume.len()
+    Gale {
+        drag_n: force.x, side_n: force.y, lift_n: force.z, push_n: push.x, rub_n: rub.x, shadow_m2: shadow, drag_coefficient: force.x/head,
+        lift_coefficient: force.z/head, faces, wall_units: units, cells, rounds: trek.rounds, settled: trek.settled, swing_n: swing, trail: trek.trail, mesh, flow: s.result(trek.rounds)
+    }
+}
