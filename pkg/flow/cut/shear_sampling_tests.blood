@@ -1,0 +1,185 @@
+// Isolate the midpoint approximation in piece_mean from the viscous law.
+// Supply exact shared opening means. Their first moments also need the
+// slope of normal speed along each aperture.
+namespace bw.flow
+
+priv fn shear_sampled(c: ShearChannel, corrected: bool, pressure: bool = false) -> ShearError fails { Error } {
+    let g = c.grid
+    let s = c.strip
+    let w = if pressure { shear_ends(c) } else {
+        [s.tangent.scale(s.level(e.start.add(e.end).scale(0.5))) for e in g.wall]
+    }
+    let flux = if pressure { shear_ends(c,true) } else { w.clone() }
+    let speed: Vec<f64> = []
+    for e in g.links {
+        let value = s.level(e.centre)
+        if pressure {
+            let dy = e.length*(if e.axial { s.normal.x } else { s.normal.y })/s.gap
+            value = 4.0*value*(1.0-value)-dy*dy/3.0
+        }
+        speed.push(value*(if e.axial { s.tangent.y } else { s.tangent.x }))
+    }
+    let u = piece_mean(g,speed)?
+    for k in 0..g.wall.len() {
+        let e = g.wall[k]
+        let d = e.end.sub(e.start)
+        let m = bw.math.Vec2.new(d.y,-d.x)
+        let p = g.pieces[e.piece]
+        let arm = e.start.add(e.end).scale(0.5).sub(p.centroid)
+        // Only the ends carry normal flow. Supply their missing flux
+        // explicitly since piece_mean assumes impermeable walls.
+        u[e.piece] = u[e.piece].add(arm.scale(m.dot(flux[k])/p.area))
+        let slope = s.tangent.dot(m)*d.dot(s.normal)/s.gap
+        if pressure { slope *= 4.0*(1.0-2.0*s.level(e.start.add(e.end).scale(0.5))) }
+        u[e.piece] = u[e.piece].add(d.scale(slope/(12.0*p.area)))
+    }
+    if corrected { u = shear_transfer(g)?.means(speed,u)? }
+    shear_report(c,u,w,pressure,0.03125)?
+}
+
+test "cut wall shear recovers oblique Couette traction from normal aperture means" {
+    for slope in [0.5f64,-0.5,1.0] {
+        for phase in [0.0f64,0.5,0.375,1.0/1048576.0] {
+            let c = shear_channel(32,slope,phase)?
+            let raw = shear_sampled(c,false)?
+            let r = shear_sampled(c,true)?
+            assert r.traction+r.ends+r.speed+r.power+r.balance < 1e-11
+            assert r.traction <= raw.traction+1e-12
+            shear_bound(shear_transfer(c.grid)?)
+        }
+    }
+}
+
+// Bound both corrections by triangle inequalities, including the mass
+// division on a tiny retained opening. These are bounds for unit face
+// speeds and unit group accelerations on the specific tested stencils.
+priv fn shear_bound(op: ShearTransfer) {
+    let p = op.plan
+    let cells = Vec.filled(p.area.len(),0.0f64)
+    let links = Vec.filled(p.links,0.0f64)
+    for k in 0..p.links {
+        let s = p.sides[2*k]
+        for j in op.first[k]..op.first[k+1] {
+            let term = op.terms[j]
+            let bound = 2.0*term.value.abs()
+            cells[s.i] += bound
+            cells[s.j] += bound
+            links[k] += bound
+            links[term.face] += bound
+        }
+    }
+    for i in 0..cells.len() { assert cells[i] < 2.0*p.area[i] }
+    for k in 0..links.len() { assert links[k] < 4.0*p.sides[2*k].width }
+}
+
+test "cut wall shear builds shared moment stencils for both blade placements" {
+    for n in [16u64,32,64] {
+        for phase in [0.0f64,0.5] {
+            let g = open_blade(station_case(n,phase))?
+            let groups = piece_groups(g)?
+            let op = shear_transfer(groups.grid)?
+            assert op.first.len() == groups.grid.links.len()+1
+            shear_bound(op)
+        }
+    }
+}
+
+test "cut wall shear refuses to borrow transverse samples from across a sheet" {
+    let g = piece_groups(group_bands(0.25))?.grid
+    assert shear_plan(g)?.links == 2
+    assert (try shear_transfer(g)) is .Err(.InvalidMask)
+    let op = shear_transfer(open_domain(8,0.25))?
+    assert (try op.means([],[])) is .Err(.InvalidGrid)
+    assert (try op.kick([])) is .Err(.InvalidGrid)
+}
+
+// Force and energy are evaluated on different variables. Differentiate
+// the complete cell-and-wall functional in an independent direction,
+// then pair the link increment with the pressure graph's original masses.
+priv fn shear_adjoint(g: OpenGrid) fails { Error } {
+    let op = shear_transfer(g)?
+    let q = [(k.to_f64()*0.318).sin() for k in 0..g.links.len()]
+    let d = [(k.to_f64()*0.825).cos() for k in 0..g.links.len()]
+    let w = [e.start.add(e.end).scale(0.5) for e in g.wall]
+    let z = [bw.math.Vec2.new(-p.y,p.x+0.25) for p in w]
+    let mean = op.means(q,piece_mean(g,q)?)?
+    let delta = op.means(d,piece_mean(g,d)?)?
+    let nu = 0.125f64
+    let (f,extra) = op.stage(q,piece_mean(g,q)?,w,nu)?
+    shear_balance(g,mean,w,f)
+    let kick = piece_kick(g,[f.force[i].scale(1.0/g.pieces[i].area) for i in 0..mean.len()])?
+    let work = 0.0f64
+    let impulse = bw.math.Vec2.zero()
+    for k in 0..q.len() {
+        let e = g.links[k]
+        let m = e.length*g.h
+        work += d[k]*m*(kick[k]+extra[k])
+        if e.axial { impulse.y += m*extra[k] } else { impulse.x += m*extra[k] }
+    }
+    for i in 0..z.len() { work -= z[i].dot(f.wall[i]) }
+    let plus = [mean[i].add(delta[i]) for i in 0..mean.len()]
+    let minus = [mean[i].sub(delta[i]) for i in 0..mean.len()]
+    let a = op.plan.stage(plus,[w[i].add(z[i]) for i in 0..w.len()],nu)?
+    let b = op.plan.stage(minus,[w[i].sub(z[i]) for i in 0..w.len()],nu)?
+    let derivative = 0.25*(a.strain+a.penalty-b.strain-b.penalty)
+    let scale = 1.0+f.strain+f.penalty
+    assert impulse.norm() < 1e-13*scale
+    assert (work+derivative).abs() < 1e-13*scale
+}
+
+test "cut wall shear differentiates all opening and wall terms including tiny apertures" {
+    shear_adjoint(shear_channel(32,0.5,1.0/1048576.0)?.grid)?
+    shear_adjoint(piece_groups(open_blade(station_case(32,0.5))?)?.grid)?
+    shear_adjoint(open_domain(8,0.25))?
+}
+
+// One isolated viscous stage. Retain all original pressure rows and
+// include both the pressure reaction and the direct viscous wall load.
+test "cut wall shear closes the staggered blade impulse and work after projection" {
+    for phase in [0.0f64,0.5] {
+        let s = station_case(32,phase)
+        let g = open_blade(s)?
+        let nu = s.fluid.viscosity_pa_s/s.fluid.density_kg_m3
+        let goal = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+        let m = open_motion(g,goal,nu,true)?
+        let u = open_start(m)?
+        let r = m.groups
+        let d = r.grid
+        let speed = [u[k] for k in r.links]
+        let wall = Vec.filled(d.wall.len(),bw.math.Vec2.zero())
+        let op = shear_transfer(d)?
+        let (f,extra) = op.stage(speed,piece_mean(d,speed)?,wall,nu)?
+        let dt = 0.005*g.h*g.h/nu
+        let push = [f.force[j].scale(dt/d.pieces[j].area) for j in r.group]
+        let du = piece_kick(g,push)?
+        for i in 0..r.links.len() { du[r.links[i]] += dt*extra[i] }
+        let p = m.plan.project([u[i]+du[i] for i in 0..u.len()],.Some(goal.y))?
+        // Sending only a grouped impulse is equivalent after projection.
+        // Check the actual retained-link map, including internal openings.
+        let accel = [f.force[i].scale(dt/d.pieces[i].area) for i in 0..d.pieces.len()]
+        let coarse = piece_kick(d,accel)?
+        let other = u.clone()
+        for i in 0..r.links.len() { other[r.links[i]] += coarse[i]+dt*extra[i] }
+        let projected = m.plan.project(other,.Some(goal.y))?
+        for i in 0..u.len() { assert (projected.velocity[i]-p.velocity[i]).abs() < 1e-9 }
+        let b = cut_impulse(g,u,p.velocity,push,p.pressure,p.drive)?
+        let blade = b.wall
+        for load in f.wall { blade = blade.sub(load.scale(dt)) }
+        let pitch = g.h*g.n.to_f64()
+        let force = bw.math.Vec2.new(0.0,(2.0*pitch*pitch-m.ramp_area)*p.drive)
+        assert force.sub(blade).sub(b.fluid_change).norm() < 1e-12
+        let visc = 0.0f64
+        let work = 0.0f64
+        let pressure = 0.0f64
+        for k in 0..u.len() {
+            let e = g.links[k]
+            let q = e.length*u[k]
+            visc += g.h*q*du[k]
+            work += g.h*q*(p.velocity[k]-u[k])
+            pressure += q*(p.pressure[e.a]-p.pressure[e.b])
+        }
+        let drive = 2.0*pitch*pitch*goal.y*p.drive
+        assert visc < 0.0 && (visc+dt*(f.strain+f.penalty)).abs() < 1e-12
+        assert pressure.abs() < 1e-12 && (work-drive-pressure-visc).abs() < 1e-12
+    }
+}

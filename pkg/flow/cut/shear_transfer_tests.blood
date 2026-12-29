@@ -1,0 +1,164 @@
+// The tangential first moment of normal velocity is missing from a
+// midpoint rule. Recover it from aperture means without reaching across
+// closed sides. The reverse map uses the original h times length masses.
+namespace bw.flow
+
+@derive(Copy)
+priv struct ShearSample {
+    face: u64
+    at: bw.math.Vec2 // displacement of sample from target, divided by h
+    weight: f64
+}
+
+@derive(Copy)
+priv struct ShearWeight { face: u64, value: f64 }
+
+struct ShearTransfer {
+    plan: ShearPlan
+    h: f64
+    first: Vec<u64>
+    terms: Vec<ShearWeight>
+}
+
+priv fn shear_along(s: ShearSide) -> bw.math.Vec2 {
+    if s.normal.x == 0.0 { bw.math.Vec2.new(-1.0,0.0) } else { bw.math.Vec2.new(0.0,1.0) }
+}
+
+// Traverse just the two incident groups and their direct open neighbors.
+// Sum offsets along each path to use the correct periodic image. Weight
+// a second observation by both the path width and the observed width.
+priv fn shear_samples(sides: [ShearSide], head: [u64], next: [u64], target: ShearSide,
+                      mut samples: Vec<ShearSample>) {
+    let axial = target.normal.x == 0.0
+    let j = head[target.i]
+    while j != std.u64.MAX {
+        let through = sides[j]
+        let back = if j%2 == 0 { j+1 } else { j-1 }
+        j = next[j]
+        if through.face == target.face { continue }
+        let at = through.arm.sub(target.arm)
+        if (through.normal.x == 0.0) == axial {
+            samples.push(ShearSample { face: through.face, at, weight: through.width })
+        }
+        let other = at.sub(sides[back].arm)
+        let r = head[through.j]
+        while r != std.u64.MAX {
+            let s = sides[r]
+            r = next[r]
+            if s.face == through.face || s.face == target.face || (s.normal.x == 0.0) != axial { continue }
+            samples.push(ShearSample {
+                face: s.face, at: other.add(s.arm), weight: through.width*s.width
+            })
+        }
+    }
+}
+
+// Fit a plane of normal-speed differences from the target. Store the
+// transverse derivative times width³/12, already in grid coordinates.
+priv fn shear_row(target: ShearSide, samples: [ShearSample], mut terms: Vec<ShearWeight>) fails { Error } {
+    let xx = 0.0f64
+    let xz = 0.0f64
+    let zz = 0.0f64
+    for s in samples {
+        xx += s.weight*s.at.x*s.at.x
+        xz += s.weight*s.at.x*s.at.y
+        zz += s.weight*s.at.y*s.at.y
+    }
+    let det = xx*zz-xz*xz
+    let trace = xx+zz
+    if !(det > 1e-8*trace*trace && det.is_finite()) { fail .InvalidMask }
+    let t = shear_along(target)
+    let v = bw.math.Vec2.new(zz*t.x-xz*t.y,xx*t.y-xz*t.x)
+    let w = target.width
+    let row = v.scale(w*w*w/(12.0*det))
+    let first = terms.len()
+    for s in samples {
+        let value = row.dot(s.at)*s.weight
+        if !value.is_finite() { fail .InvalidMask }
+        if value == 0.0 { continue }
+        let i = first
+        while i < terms.len() && terms[i].face != s.face { i += 1 }
+        if i == terms.len() { terms.push(ShearWeight { face: s.face, value }) }
+        else { terms[i].value += value }
+    }
+}
+
+priv fn shear_transfer(g: OpenGrid) -> ShearTransfer fails { Error } {
+    let p = shear_plan(g)?
+    let head = Vec.filled(g.pieces.len(),std.u64.MAX)
+    let next = Vec.filled(2*p.links,std.u64.MAX)
+    for j in 0..next.len() {
+        let i = p.sides[j].i
+        next[j] = head[i]
+        head[i] = j
+    }
+    let first: Vec<u64> = [0]
+    let terms: Vec<ShearWeight> = []
+    let samples: Vec<ShearSample> = []
+    for k in 0..p.links {
+        samples.clear()
+        let a = p.sides[2*k]
+        shear_samples(p.sides,head,next,a,mut samples)
+        shear_samples(p.sides,head,next,p.sides[2*k+1],mut samples)
+        shear_row(a,samples,mut terms)?
+        first.push(terms.len())
+    }
+    ShearTransfer { plan: move p, h: g.h, first: move first, terms: move terms }
+}
+
+// Start from the usual group means. One shared signed correction is
+// applied to the two volume integrals of velocity at every opening.
+fn ShearTransfer.means(op: ShearTransfer, speed: [f64], base: [bw.math.Vec2]) -> Vec<bw.math.Vec2> fails { Error } {
+    let p = op.plan
+    if speed.len() != p.links || base.len() != p.area.len() { fail .InvalidGrid }
+    let mean = base.to_vec()
+    for k in 0..p.links {
+        if !speed[k].is_finite() { fail .InvalidDrive }
+        let delta = 0.0f64
+        for j in op.first[k]..op.first[k+1] {
+            let term = op.terms[j]
+            delta += term.value*(speed[term.face]-speed[k])
+        }
+        let s = p.sides[2*k]
+        let amount = shear_along(s).scale(delta)
+        mean[s.i] = mean[s.i].add(amount.scale(1.0/p.area[s.i]))
+        mean[s.j] = mean[s.j].sub(amount.scale(1.0/p.area[s.j]))
+    }
+    for v in mean { if !v.norm_sq().is_finite() { fail .Unstable } }
+    mean
+}
+
+// Mass adjoint of the correction alone. Every difference uses two
+// openings of the same axis, so its reaction has zero total impulse.
+fn ShearTransfer.kick(op: ShearTransfer, force: [bw.math.Vec2]) -> Vec<f64> fails { Error } {
+    let p = op.plan
+    if force.len() != p.area.len() { fail .InvalidGrid }
+    let out = Vec.filled(p.links,0.0f64)
+    for k in 0..p.links {
+        let s = p.sides[2*k]
+        let a = force[s.i].scale(1.0/p.area[s.i])
+        let b = force[s.j].scale(1.0/p.area[s.j])
+        let rate = shear_along(s).dot(a.sub(b))/(op.h*op.h)
+        for j in op.first[k]..op.first[k+1] {
+            let term = op.terms[j]
+            let amount = rate*term.value
+            out[term.face] += amount
+            out[k] -= amount
+        }
+    }
+    for k in 0..p.links {
+        out[k] /= p.sides[2*k].width
+        if !out[k].is_finite() { fail .Unstable }
+    }
+    out
+}
+
+// Supply speed and piece_mean on the same grouped graph. Add dt times
+// the second output to the retained links, in addition to the ordinary
+// mass-adjoint kick from the forces returned in the first output.
+fn ShearTransfer.stage(op: ShearTransfer, speed: [f64], mean: [bw.math.Vec2], wall: [bw.math.Vec2],
+                       nu: f64) -> (ShearStage,Vec<f64>) fails { Error } {
+    let f = op.plan.stage(op.means(speed,mean)?,wall,nu)?
+    let extra = op.kick(f.force)?
+    (f,extra)
+}

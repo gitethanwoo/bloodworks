@@ -1,0 +1,148 @@
+namespace bw.flow
+
+// Work computed in two ways. A positive boundary reaction here is a
+// force on the fluid. The opposite is required for loads on the blade.
+priv fn shear_balance(g: OpenGrid, u: [bw.math.Vec2], w: [bw.math.Vec2], f: ShearStage) {
+    let momentum = bw.math.Vec2.zero()
+    let power = 0.0f64
+    let pair_loss = 0.0f64
+    let scale = 1.0f64
+    assert f.link.len() == g.links.len() && f.wall.len() == g.wall.len() && f.force.len() == u.len()
+    for i in 0..u.len() {
+        momentum = momentum.add(f.force[i])
+        power += u[i].dot(f.force[i])
+        scale += f.force[i].norm()*(u[i].norm()+1.0)
+    }
+    for i in 0..w.len() {
+        momentum = momentum.sub(f.wall[i])
+        power -= w[i].dot(f.wall[i])
+        pair_loss += w[i].sub(u[g.wall[i].piece]).dot(f.wall[i])
+        scale += f.wall[i].norm()*(w[i].norm()+1.0)
+    }
+    for k in 0..g.links.len() {
+        let e = g.links[k]
+        pair_loss += u[e.b].sub(u[e.a]).dot(f.link[k])
+    }
+    assert f.strain >= 0.0 && f.penalty >= 0.0
+    assert momentum.norm() <= 2e-13*scale
+    assert (power+f.strain+f.penalty).abs() <= 2e-13*scale
+    assert (pair_loss+power).abs() <= 2e-13*scale
+}
+
+priv fn shear_affine(c: ShearChannel, grad: ShearTensor) fails { Error } {
+    let g = c.grid
+    let shift = bw.math.Vec2.new(0.3125,-0.625)
+    let u = [grad.apply(p.centroid).add(shift) for p in g.pieces]
+    let w = [grad.apply(b.start.add(b.end).scale(0.5)).add(shift) for b in g.wall]
+    let nu = 0.03125f64
+    let f = shear_stage(g,u,w,nu)?
+    shear_balance(g,u,w,f)
+    let off = grad.x.y+grad.z.x
+    let stress = ShearTensor {
+        x: bw.math.Vec2.new(2.0*grad.x.x,off).scale(nu)
+        z: bw.math.Vec2.new(off,2.0*grad.z.y).scale(nu)
+    }
+    let diss = 0.375*(stress.x.dot(grad.x)+stress.z.dot(grad.z))
+    assert (f.strain-diss).abs() < 2e-13 && f.penalty < 1e-22
+    for force in f.force { assert force.norm() < 2e-13 }
+    for k in 0..g.links.len() {
+        let e = g.links[k]
+        let n = if e.axial { bw.math.Vec2.new(0.0,1.0) } else { bw.math.Vec2.new(1.0,0.0) }
+        assert f.link[k].scale(1.0/e.length).sub(stress.apply(n)).norm() < 2e-11
+    }
+    for k in 0..g.wall.len() {
+        let d = g.wall[k].end.sub(g.wall[k].start)
+        let n = bw.math.Vec2.new(d.y,-d.x)
+        assert f.wall[k].sub(stress.apply(n)).norm()/d.norm() < 2e-11
+    }
+}
+
+test "cut wall shear passes the affine, translation and rigid rotation checks on oblique groups" {
+    for slope in [1.0f64,0.5,-0.5] {
+        for phase in [0.0f64,0.375,0.5,1.0/1048576.0] {
+            let c = shear_channel(32,slope,phase)?
+            shear_affine(c,ShearTensor {})?
+            shear_affine(c,ShearTensor { x: bw.math.Vec2.new(0.0,-2.0), z: bw.math.Vec2.new(2.0,0.0) })?
+            shear_affine(c,ShearTensor { x: bw.math.Vec2.new(0.75,-2.0), z: bw.math.Vec2.new(1.5,-0.5) })?
+        }
+    }
+}
+
+test "cut wall shear retains periodic translation and damps alternating velocities" {
+    let g = open_domain(8,0.125)
+    let v = bw.math.Vec2.new(-1.5,0.25)
+    let uniform = Vec.filled(g.pieces.len(),v)
+    let a = shear_stage(g,uniform,[],0.25)?
+    assert a.strain == 0.0 && a.penalty == 0.0
+    for f in a.link { assert f.norm_sq() == 0.0 }
+    let u = [if (p.cell%g.n+p.cell/g.n)%2 == 0 { v } else { v.scale(-1.0) } for p in g.pieces]
+    let b = shear_stage(g,u,[],0.25)?
+    assert b.strain == 0.0 && b.penalty == 2.0*v.norm_sq()*u.len().to_f64()
+    for i in 0..u.len() { assert b.force[i].add(u[i].scale(2.0)).norm() == 0.0 }
+}
+
+test "cut wall shear checks field lengths, finite values and local geometry" {
+    let g = open_domain(4,0.25)
+    let u = Vec.filled(g.pieces.len(),bw.math.Vec2.zero())
+    assert (try shear_stage(g,[],[],1.0)) is .Err(.InvalidGrid)
+    assert (try shear_stage(g,u,[u[0]],1.0)) is .Err(.InvalidGrid)
+    assert (try shear_stage(g,u,[],-1.0)) is .Err(.InvalidFluid)
+    assert (try shear_stage(g,u,[],std.f64.NAN)) is .Err(.InvalidFluid)
+    u[0].x = std.f64.INFINITY
+    assert (try shear_stage(g,u,[],0.0)) is .Err(.InvalidDrive)
+    g.links[0].length *= 0.75
+    assert (try shear_plan(g)) is .Err(.InvalidMask)
+    g.links[0].a = g.pieces.len()
+    assert (try shear_plan(g)) is .Err(.InvalidGrid)
+    assert (try shear_plan(group_bands(0.25))) is .Err(.InvalidGrid)
+}
+
+// Rotation is a null direction of the energy, even when added to an
+// arbitrary state. In a finite strip this gives an independent torque
+// check. Rigid rotation would be incompatible with a periodic seam.
+test "cut wall shear balances arbitrary prescribed forces and torques" {
+    let g = shear_channel(32,0.5,0.375)?.grid
+    let u = [bw.math.Vec2.new(p.centroid.x.sin(),p.centroid.y.cos()) for p in g.pieces]
+    let w = [bw.math.Vec2.new(e.start.y,-e.start.x) for e in g.wall]
+    let f = shear_stage(g,u,w,0.125)?
+    shear_balance(g,u,w,f)
+    let torque = 0.0f64
+    for k in 0..u.len() { torque += g.pieces[k].centroid.cross(f.force[k]) }
+    for k in 0..w.len() {
+        let e = g.wall[k]
+        torque -= e.start.add(e.end).scale(0.5).cross(f.wall[k])
+    }
+    assert torque.abs() < 1e-12
+    w[0].y = std.f64.NAN
+    assert (try shear_stage(g,u,w,0.0)) is .Err(.InvalidDrive)
+}
+
+// Frozen graph penalty from the open momentum experiment. It does work
+// even in rigid rotation and offers no wall reaction to balance Couette
+// dissipation. Each cell receives a nonzero residual near a moving wall.
+test "cut wall shear distinguishes strain from a two-point graph penalty" {
+    let c = shear_channel(32,0.5,0.375)?
+    let g = c.grid
+    let s = c.strip
+    let nu = 0.03125f64
+    let u = [s.tangent.scale(s.level(p.centroid)) for p in g.pieces]
+    let w = [s.tangent.scale(s.level(e.start.add(e.end).scale(0.5))) for e in g.wall]
+    let f = shear_stage(g,u,w,nu)?
+    let spin = 0.0f64
+    let graph = Vec.filled(u.len(),bw.math.Vec2.zero())
+    for e in g.links {
+        let k = nu*e.length/g.h
+        let pair = u[e.b].sub(u[e.a]).scale(k)
+        graph[e.a] = graph[e.a].add(pair)
+        graph[e.b] = graph[e.b].sub(pair)
+        // A quarter turn preserves the norm of the difference.
+        spin += k*g.pieces[e.b].centroid.sub(g.pieces[e.a].centroid).norm_sq()
+    }
+    let err = 0.0f64
+    let work = 0.0f64
+    for i in 0..u.len() {
+        err += graph[i].sub(f.force[i]).norm()
+        work += u[i].dot(graph[i])
+    }
+    assert spin > 0.01 && err > f.strain && work < -0.5*f.strain
+}

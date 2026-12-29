@@ -1,0 +1,215 @@
+// Stationary geometry, Dirichlet traces and unit density and span.
+// Forces on the fluid are minus the derivatives of half the dissipation
+// with respect to cell velocities. See docs/cascade-wall-shear.md.
+namespace bw.flow
+
+@derive(Copy)
+struct ShearTensor {
+    x: bw.math.Vec2 = bw.math.Vec2.zero()
+    z: bw.math.Vec2 = bw.math.Vec2.zero()
+}
+
+priv fn ShearTensor.plus(t: ShearTensor, a: bw.math.Vec2, b: bw.math.Vec2) -> ShearTensor {
+    ShearTensor { x: t.x.add(b.scale(a.x)), z: t.z.add(b.scale(a.y)) }
+}
+
+fn ShearTensor.apply(t: ShearTensor, p: bw.math.Vec2) -> bw.math.Vec2 {
+    bw.math.Vec2.new(t.x.dot(p),t.z.dot(p))
+}
+
+// All lengths in units of h. For an opening store both outward sides
+// consecutively. For a prescribed trace store one side after the openings.
+@derive(Copy)
+priv struct ShearSide {
+    i: u64, j: u64, face: u64
+    normal: bw.math.Vec2 // outward unit normal times width
+    width: f64
+    arm: bw.math.Vec2 // from i's centroid to the midpoint
+    fit: bw.math.Vec2 // displacement to j, replaced by its least squares weight
+}
+
+struct ShearPlan {
+    links: u64, walls: u64
+    area: Vec<f64>
+    sides: Vec<ShearSide>
+}
+
+priv struct ShearStage {
+    link: Vec<bw.math.Vec2> // on a, opposite on b
+    wall: Vec<bw.math.Vec2> // on fluid
+    force: Vec<bw.math.Vec2> // sum on each group
+    strain: f64 = 0.0
+    penalty: f64 = 0.0
+}
+
+// Local first moments are needed for affine consistency. Do not rely on
+// the group centroid lying inside a star-shaped cell. Fit only differences
+// through actual openings and to wall midpoints on this same piece.
+priv fn shear_weights(mut p: ShearPlan) fails { Error } {
+    let moment = Vec.filled(p.area.len(),ShearTensor {})
+    let sum = Vec.filled(p.area.len(),bw.math.Vec2.zero())
+    let fit = Vec.filled(p.area.len(),ShearTensor {})
+    for s in p.sides {
+        if !(s.width > 0.0 && s.width.is_finite()) { fail .InvalidGrid }
+        let i = s.i
+        moment[i] = moment[i].plus(s.arm,s.normal)
+        sum[i] = sum[i].add(s.normal)
+        fit[i] = fit[i].plus(s.fit,s.fit.scale(s.width))
+    }
+    for i in 0..p.area.len() {
+        let a = p.area[i]
+        let m = moment[i]
+        let err = sum[i].norm()+(m.x.x-a).abs()+m.x.y.abs()+m.z.x.abs()+(m.z.y-a).abs()
+        if !(err <= 1e-10) { fail .InvalidMask }
+        let t = fit[i]
+        let trace = t.x.x+t.z.y
+        let det = t.x.cross(t.z)
+        if !(det > 1e-10*trace*trace && det.is_finite()) { fail .InvalidMask }
+        fit[i] = ShearTensor {
+            x: bw.math.Vec2.new(t.z.y,-t.x.y).scale(1.0/det)
+            z: bw.math.Vec2.new(-t.z.x,t.x.x).scale(1.0/det)
+        }
+    }
+    for s in mut p.sides {
+        s.fit = fit[s.i].apply(s.fit).scale(s.width)
+        if !s.fit.norm_sq().is_finite() { fail .InvalidMask }
+    }
+}
+
+// Pass a validated transport grid. The clipping and grouping steps own
+// topology. Reject unmerged slivers and non-closing local geometry here.
+priv fn shear_plan(g: OpenGrid) -> ShearPlan fails { Error } {
+    let minimum = group_minimum(g,0.5)?
+    let p = ShearPlan {
+        links: g.links.len(), walls: g.wall.len(), area: []
+        sides: Vec.with_capacity(2*g.links.len()+g.wall.len())
+    }
+    let n = g.pieces.len()
+    for cell in g.pieces {
+        if !(cell.area >= minimum && cell.cell < 2*g.n*g.n) { fail .InvalidGrid }
+        p.area.push(cell.area/(g.h*g.h))
+    }
+    for k in 0..p.links {
+        let e = g.links[k]
+        if e.a >= n || e.b >= n || e.a == e.b { fail .InvalidGrid }
+        let w = e.length/g.h
+        let q = if e.axial { bw.math.Vec2.new(0.0,w) } else { bw.math.Vec2.new(w,0.0) }
+        let r = link_lever(g,e)
+        let a = r.a.scale(1.0/g.h)
+        let b = r.b.scale(1.0/g.h)
+        p.sides.push(ShearSide { i: e.a, j: e.b, face: k, normal: q, width: w, arm: a, fit: a.sub(b) })
+        p.sides.push(ShearSide { i: e.b, j: e.a, face: k, normal: q.scale(-1.0), width: w, arm: b, fit: b.sub(a) })
+    }
+    for k in 0..p.walls {
+        let s = g.wall[k]
+        if s.piece >= n { fail .InvalidGrid }
+        let v = s.end.sub(s.start).scale(1.0/g.h)
+        let arm = s.start.add(s.end).scale(0.5).sub(g.pieces[s.piece].centroid).scale(1.0/g.h)
+        p.sides.push(ShearSide {
+            i: s.piece, j: n+k, face: p.links+k
+            normal: bw.math.Vec2.new(v.y,-v.x), width: v.norm(), arm, fit: arm
+        })
+    }
+    shear_weights(mut p)?
+    p
+}
+
+// Centre averages are exact on regular faces. Offset their evaluation
+// point to the actual aperture midpoint with the mean of the two fits.
+priv fn shear_traces(p: ShearPlan, u: [bw.math.Vec2], wall: [bw.math.Vec2]) -> Vec<bw.math.Vec2> {
+    let fit = Vec.filled(u.len(),ShearTensor {})
+    for s in p.sides {
+        let v = if s.j < u.len() { u[s.j] } else { wall[s.j-u.len()] }
+        fit[s.i] = fit[s.i].plus(v.sub(u[s.i]),s.fit)
+    }
+    let y: Vec<bw.math.Vec2> = Vec.with_capacity(p.links+p.walls)
+    for k in 0..p.links {
+        let a = p.sides[2*k]
+        let b = p.sides[2*k+1]
+        let skew = a.arm.add(b.arm).scale(0.25)
+        y.push(u[a.i].add(u[b.i]).scale(0.5).add(fit[a.i].apply(skew)).add(fit[b.i].apply(skew)))
+    }
+    for v in wall { y.push(v) }
+    y
+}
+
+// Differentiate first with respect to the shared traces, treating them
+// as independent. The derivative with respect to u_i at fixed traces is
+// minus the sum over its sides. The penalty uses the half-grid length.
+priv fn shear_partials(p: ShearPlan, u: [bw.math.Vec2], y: [bw.math.Vec2], nu: f64,
+                        mut out: ShearStage) -> Vec<bw.math.Vec2> {
+    let grad = Vec.filled(u.len(),ShearTensor {})
+    for s in p.sides {
+        let d = y[s.face].sub(u[s.i])
+        grad[s.i] = grad[s.i].plus(d,s.normal.scale(1.0/p.area[s.i]))
+    }
+    let stress: Vec<ShearTensor> = Vec.with_capacity(u.len())
+    for i in 0..u.len() {
+        let t = grad[i]
+        let shear = t.x.y+t.z.x
+        stress.push(ShearTensor {
+            x: bw.math.Vec2.new(2.0*t.x.x,shear)
+            z: bw.math.Vec2.new(shear,2.0*t.z.y)
+        })
+        out.strain += nu*p.area[i]*(2.0*t.x.x*t.x.x+2.0*t.z.y*t.z.y+shear*shear)
+    }
+    let force: Vec<bw.math.Vec2> = Vec.with_capacity(p.sides.len())
+    for s in p.sides {
+        let r = y[s.face].sub(u[s.i]).sub(grad[s.i].apply(s.arm))
+        let f = r.scale(2.0*s.width)
+        out.penalty += nu*2.0*s.width*r.norm_sq()
+        stress[s.i] = stress[s.i].plus(f,s.arm.scale(-1.0/p.area[s.i]))
+        force.push(f)
+    }
+    for k in 0..p.sides.len() {
+        let s = p.sides[k]
+        force[k] = force[k].add(stress[s.i].apply(s.normal)).scale(nu)
+    }
+    force
+}
+
+// Differentiate through the common trace, including both fits. The part
+// multiplying a neighbor difference is an equal and opposite force pair.
+fn ShearPlan.stage(p: ShearPlan, mean: [bw.math.Vec2], wall: [bw.math.Vec2], nu: f64) -> ShearStage fails { Error } {
+    if mean.len() != p.area.len() || wall.len() != p.walls { fail .InvalidGrid }
+    if !(nu >= 0.0 && nu.is_finite()) { fail .InvalidFluid }
+    for v in mean { if !v.norm_sq().is_finite() { fail .InvalidDrive } }
+    for v in wall { if !v.norm_sq().is_finite() { fail .InvalidDrive } }
+    let out = ShearStage {
+        link: Vec.with_capacity(p.links), wall: Vec.with_capacity(p.walls)
+        force: Vec.filled(mean.len(),bw.math.Vec2.zero())
+    }
+    let y = shear_traces(p,mean,wall)
+    let t = shear_partials(p,mean,y,nu,mut out)
+    let pull = Vec.filled(mean.len(),ShearTensor {})
+    for k in 0..p.links {
+        let a = p.sides[2*k]
+        let b = p.sides[2*k+1]
+        let sum = t[2*k].add(t[2*k+1])
+        let skew = a.arm.add(b.arm).scale(0.25)
+        pull[a.i] = pull[a.i].plus(sum,skew)
+        pull[b.i] = pull[b.i].plus(sum,skew)
+    }
+    for k in 0..p.links {
+        let a = p.sides[2*k]
+        let b = p.sides[2*k+1]
+        let pair = t[2*k].sub(t[2*k+1]).scale(0.5)
+        let f = pair.add(pull[a.i].apply(a.fit)).sub(pull[b.i].apply(b.fit))
+        out.link.push(f)
+        out.force[a.i] = out.force[a.i].add(f)
+        out.force[b.i] = out.force[b.i].sub(f)
+    }
+    for k in 0..p.walls {
+        let s = p.sides[2*p.links+k]
+        let f = t[2*p.links+k].add(pull[s.i].apply(s.fit))
+        out.wall.push(f)
+        out.force[s.i] = out.force[s.i].add(f)
+    }
+    if !(out.strain+out.penalty).is_finite() { fail .Unstable }
+    for f in out.force { if !f.norm_sq().is_finite() { fail .Unstable } }
+    out
+}
+
+priv fn shear_stage(g: OpenGrid, mean: [bw.math.Vec2], wall: [bw.math.Vec2], nu: f64) -> ShearStage fails { Error } {
+    shear_plan(g)?.stage(mean,wall,nu)?
+}
