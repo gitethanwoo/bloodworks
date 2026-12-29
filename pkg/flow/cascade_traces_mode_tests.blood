@@ -1,0 +1,162 @@
+namespace bw.flow
+
+// Tangential velocity and exact inviscid and viscous accelerations before
+// pressure. Sample the smooth continuation of this side at the MAC site.
+@derive(Copy)
+priv struct TraceExact { speed: f64, adv: f64, visc: f64 }
+
+priv fn trace_exact(g: RowGrid, c: TraceCut, u: TraceMode, i: u64, nu: f64) -> TraceExact {
+    let x = (i%g.n).to_f64()+(if c.pitch { 1.0 } else { 0.5 })
+    let z = (i/g.n).to_f64()+(if c.pitch { 0.5 } else { 1.0 })
+    let k = std.f64.TAU*(1.0+c.slope*c.slope).sqrt()
+    let along = std.f64.TAU*g.h*(x+c.slope*z)
+    let across = 2.0*std.f64.TAU*g.h*(z-c.slope*x-c.phase)
+    let wave = u.wave*along.sin()*across.cos()
+    let adv = -k*u.wave*along.cos()*(u.uniform*across.cos()+u.wave*along.sin())
+    TraceExact { speed: u.uniform+wave, adv, visc: -5.0*nu*k*k*wave }
+}
+
+priv fn trace_modes() -> Vec<TraceMode> {
+    [TraceMode { uniform: 0.5, wave: 1.0 },TraceMode { uniform: -0.25, wave: 0.5 }]
+}
+
+@derive(Copy)
+priv struct TraceError { power: f64 = 1.0, adv: f64 = 1.0, visc: f64 = 1.0 }
+
+// Compare the actual integrated rates with independently differentiated
+// velocities. The manufactured vortex varies in both directions, at
+// different wavelengths to avoid a separable grid-aligned special case.
+test "cascade traces converge on both sides of a translating slip vortex" {
+    let modes = trace_modes()
+    let nu = 1.0f64/128.0
+    for slope in [0.0f64,1.0,2.0] {
+        let k = std.f64.TAU*(1.0+slope*slope).sqrt()
+        for (pitch,phase) in [(true,0.0f64),(true,0.25),(true,0.5),(true,0.515625),
+                              (false,0.0),(false,0.25),(false,0.5),(false,0.515625)] {
+            let cut = TraceCut { slope, phase, pitch }
+            let prior = Vec.filled(2,TraceError {})
+            for n in [16u64,32,64,128] {
+                let g = row_grid(n,1.0,0.0,0.0)
+                let mesh = trace_mesh(g,cut,modes)
+                let mass = trace_masses(mesh)
+                let exact = [trace_exact(g,cut,modes[i/g.size],i%g.size,nu) for i in 0..mass.len()]
+                let q = [p.speed for p in exact]
+                let rate = trace_transport(mesh,q,nu)
+                let flux = Vec.filled(mass.len(),0.0f64)
+                for e in mesh.edges {
+                    assert e.i/g.size == e.j/g.size && e.opening > 0.0 && e.opening <= 1.0
+                    assert mesh.area[e.i] > 0.0 && mesh.area[e.j] > 0.0
+                    flux[e.i] -= e.flow
+                    flux[e.j] += e.flow
+                }
+                for side in 0..2u64 {
+                    let area = 0.0f64
+                    let aa = 0.0f64
+                    let vv = 0.0f64
+                    let loss = 0.0f64
+                    for i in side*g.size..(side+1)*g.size {
+                        assert flux[i].abs() < 1e-13
+                        if mass[i] == 0.0 { continue }
+                        let a = rate.adv[i]-mass[i]*exact[i].adv
+                        let v = rate.visc[i]-mass[i]*exact[i].visc
+                        aa += a*a/mass[i]
+                        vv += v*v/mass[i]
+                        area += mass[i]
+                        loss -= q[i]*rate.visc[i]
+                    }
+                    let b = modes[side].wave
+                    let u = modes[side].uniform
+                    let adv = aa.sqrt()/(k*b*(0.25*u*u+0.125*b*b).sqrt())
+                    let visc = vv.sqrt()/(2.5*nu*k*k*b)
+                    let power = (loss/(1.25*nu*k*k*b*b)-1.0).abs()
+                    assert (area-1.0).abs() < 1e-12 && loss > 0.0
+                    assert adv < prior[side].adv && visc < prior[side].visc && power < prior[side].power
+                    prior[side] = TraceError { power, adv, visc }
+                }
+            }
+        }
+    }
+}
+
+test "cascade traces conserve momentum per band and close both work balances at midpoint" {
+    let g = row_grid(24,1.0,0.0,0.0)
+    let modes = trace_modes()
+    for slope in [1.0f64,2.0] {
+        let cut = TraceCut { slope, phase: 0.484375, pitch: true }
+        let mesh = trace_mesh(g,cut,modes)
+        let mass = trace_masses(mesh)
+        let q = [trace_exact(g,cut,modes[i/g.size],i%g.size,0.0).speed for i in 0..mass.len()]
+        let other = q.clone()
+        for j in g.size..mass.len() { other[j] = ((37*j)%29).to_f64()-12.0 }
+        for (donor,nu) in [(false,0.0f64),(false,0.0078125),(true,0.0),(true,0.0078125)] {
+            let initial = trace_transport(mesh,q,nu,donor)
+            let changed = trace_transport(mesh,other,nu,donor)
+            let different = false
+            for i in 0..g.size {
+                assert initial.adv[i] == changed.adv[i] && initial.visc[i] == changed.visc[i]
+                let j = i+g.size
+                if changed.adv[j] != initial.adv[j] { different = true }
+            }
+            assert different
+            // The midpoint fixed-point map contracts by at most 1/5.
+            let dt = 1.0f64
+            for i in 0..mass.len() {
+                if initial.bound[i] > 0.0 { dt = dt.min(0.2*mass[i]/initial.bound[i]) }
+            }
+            let mid = q.clone()
+            for pass in 0..24u64 {
+                let r = trace_transport(mesh,mid,nu,donor)
+                for i in 0..mass.len() {
+                    if mass[i] > 0.0 { mid[i] = q[i]+0.5*dt*(r.adv[i]+r.visc[i])/mass[i] }
+                }
+            }
+            let rate = trace_transport(mesh,mid,nu,donor)
+            let lifted = mid.clone()
+            trace_lift(mesh,mut lifted)
+            for side in 0..2u64 {
+                let loss = 0.0f64
+                let upwind = 0.0f64
+                for e in mesh.edges {
+                    if e.i/g.size != side { continue }
+                    let jump = lifted[e.i]-lifted[e.j]
+                    loss += nu*e.opening*jump*jump
+                    if donor { upwind += 0.5*e.flow.abs()*jump*jump }
+                }
+                let momentum = 0.0f64
+                let energy = 0.0f64
+                let work = 0.0f64
+                let change = 0.0f64
+                let adv = 0.0f64
+                let visc = 0.0f64
+                let defect = 0.0f64
+                for i in side*g.size..(side+1)*g.size {
+                    defect += mass[i]*mid[i]*mid[i]-mesh.area[i]*lifted[i]*lifted[i]
+                    adv += rate.adv[i]
+                    visc += rate.visc[i]
+                    if mass[i] == 0.0 { continue }
+                    let next = 2.0*mid[i]-q[i]
+                    let delta = next-q[i]
+                    assert (delta-dt*(rate.adv[i]+rate.visc[i])/mass[i]).abs() < 1e-13
+                    momentum += mass[i]*delta
+                    energy += 0.5*mass[i]*(next*next-q[i]*q[i])
+                    work += mid[i]*rate.adv[i]
+                    change += mass[i]*delta.abs()
+                }
+                // The diagonal mass assigns kinetic energy by the same
+                // weights as momentum, before averaging the velocities.
+                let variance = 0.0f64
+                for l in mesh.links {
+                    if l.i/g.size != side { continue }
+                    let d = mid[l.x]-mid[l.z]
+                    variance += mesh.area[l.i]*l.weight*(1.0-l.weight)*d*d
+                }
+                assert variance > 0.0 && (defect-variance).abs() < 1e-13
+                assert adv.abs() < 1e-13 && visc.abs() < 1e-13
+                assert momentum.abs() < 1e-13 && (work+upwind).abs() < 1e-13
+                assert change > 1e-6 && (energy+dt*(loss+upwind)).abs() < 1e-13
+                if nu > 0.0 { assert loss > 0.0 && energy < 0.0 }
+                if donor { assert upwind > 0.0 && energy < 0.0 }
+            }
+        }
+    }
+}
