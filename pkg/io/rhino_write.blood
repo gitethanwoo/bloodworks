@@ -1,0 +1,154 @@
+/// Version 3 openNURBS B-rep records. Array CRCs include presence flags but exclude child classes.
+namespace bw.io
+
+priv const BREP_ARRAY: u32 = 0x40008000
+
+priv fn array_header(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0x10)
+    b.push_u32_le(n.to_u32())
+    b
+}
+
+priv fn put_indices(mut b: std.bytes.Bytes, indices: Vec<u64>) {
+    b.push_u32_le(indices.len().to_u32())
+    for i in indices { b.push_u32_le(i.to_u32()) }
+}
+
+priv fn put_point(mut b: std.bytes.Bytes, p: bw.solid.V3) {
+    for x in [p.x,-p.z,p.y] { b.push_u64_le(x.to_bits()) }
+}
+
+priv fn put_unit_interval(mut b: std.bytes.Bytes) {
+    b.push_u64_le(0)
+    b.push_u64_le(1.0f64.to_bits())
+}
+
+priv fn put_uv_line(mut b: std.bytes.Bytes, trim: RhinoTrim) {
+    let d = std.bytes.Bytes.new()
+    d.push_byte(0x10)
+    for p in [trim.a,trim.b] {
+        d.push_u64_le(p.0.to_bits())
+        d.push_u64_le(p.1.to_bits())
+        d.push_u64_le(0)
+    }
+    put_unit_interval(mut d)
+    d.push_u32_le(2)
+    let uuid: Vec<u8> = [0xdb,0xd4,0xd7,0x4e,0x47,0xe9,0xd3,0x11,0xbf,0xe5,0,0x10,0x83,1,0x22,0xf0]
+    put_class(mut b,uuid,d)
+}
+
+priv fn put_geometry(mut b: std.bytes.Bytes, shell: RhinoShell, faces: Vec<RhinoFace>) fails { bw.solid.Error } {
+    for (kind,n) in [(0u64,shell.trims.len()), (1u64,shell.edges.len()), (2u64,faces.len())] {
+        let array = array_header(n)
+        let direct = array_header(n)
+        for i in 0..n {
+            array.push_u32_le(1)
+            direct.push_u32_le(1)
+            if kind == 0 { put_uv_line(mut array,shell.trims[i]) }
+            else if kind == 1 {
+                let c = shell.edges[i].curve
+                spline_class(mut array,c.knots,.None,c.points,c.weights)?
+            } else {
+                let s = faces[i].surface
+                spline_class(mut array,s.u,.Some(s.v.clone()),s.net,s.weights)?
+            }
+        }
+        block3(mut b,BREP_ARRAY,array.view_of(),.Some(std.hash.crc32(direct.view_of())))
+    }
+}
+
+priv fn put_vertices(mut b: std.bytes.Bytes, shell: RhinoShell) {
+    let vertices = array_header(shell.vertices.len())
+    for i in 0..shell.vertices.len() {
+        vertices.push_u32_le(i.to_u32())
+        put_point(mut vertices,shell.vertices[i].point)
+        put_indices(mut vertices,shell.vertices[i].edges)
+        vertices.push_u64_le(BREP_GAP.to_bits())
+    }
+    block3(mut b,BREP_ARRAY,vertices.view_of())
+}
+
+priv fn put_edges(mut b: std.bytes.Bytes, shell: RhinoShell) {
+    let edges = array_header(shell.edges.len())
+    for i in 0..shell.edges.len() {
+        let e = shell.edges[i]
+        edges.push_u32_le(i.to_u32())
+        edges.push_u32_le(i.to_u32())
+        edges.push_u32_le(0)
+        put_unit_interval(mut edges)
+        edges.push_u32_le(e.first.to_u32())
+        edges.push_u32_le(e.last.to_u32())
+        put_indices(mut edges,e.trims)
+        edges.push_u64_le(BREP_GAP.to_bits())
+        put_unit_interval(mut edges)
+    }
+    block3(mut b,BREP_ARRAY,edges.view_of())
+}
+
+priv fn put_trims(mut b: std.bytes.Bytes, shell: RhinoShell) {
+    let trims = array_header(shell.trims.len())
+    for i in 0..shell.trims.len() {
+        let t = shell.trims[i]
+        let e = shell.edges[t.edge]
+        trims.push_u32_le(i.to_u32())
+        trims.push_u32_le(i.to_u32())
+        put_unit_interval(mut trims)
+        trims.push_u32_le(t.edge.to_u32())
+        trims.push_u32_le((if t.back { e.last } else { e.first }).to_u32())
+        trims.push_u32_le((if t.back { e.first } else { e.last }).to_u32())
+        trims.push_u32_le(if t.back { 1u32 } else { 0u32 })
+        trims.push_u32_le(e.trims.len().to_u32())
+        trims.push_u32_le(t.iso.to_u32())
+        trims.push_u32_le(t.ring.to_u32())
+        // UV tolerances, proxy interval, forward proxy flag, reserved bytes and two obsolete tolerances.
+        trims.push_u64_le(0)
+        trims.push_u64_le(0)
+        put_unit_interval(mut trims)
+        for _ in 0..6 { trims.push_u64_le(0) }
+    }
+    block3(mut b,BREP_ARRAY,trims.view_of())
+}
+
+priv fn put_loops(mut b: std.bytes.Bytes, shell: RhinoShell, faces: Vec<RhinoFace>) {
+    let loops = array_header(shell.loops.len())
+    for i in 0..shell.loops.len() {
+        let l = shell.loops[i]
+        loops.push_u32_le(i.to_u32())
+        put_indices(mut loops,l.trims)
+        loops.push_u32_le(if l.outer { 1u32 } else { 2u32 })
+        loops.push_u32_le(l.face.to_u32())
+    }
+    block3(mut b,BREP_ARRAY,loops.view_of())
+    let fs = array_header(faces.len())
+    for i in 0..faces.len() {
+        fs.push_u32_le(i.to_u32())
+        put_indices(mut fs,shell.boundaries[i])
+        fs.push_u32_le(i.to_u32())
+        fs.push_u32_le(if faces[i].reversed { 1u32 } else { 0u32 })
+        fs.push_u32_le(0)
+    }
+    block3(mut b,BREP_ARRAY,fs.view_of())
+}
+
+priv fn put_brep(mut into: std.bytes.Bytes, faces: Vec<RhinoFace>) fails { bw.solid.Error } {
+    let shell = rhino_shell(faces)?
+    let b = std.bytes.Bytes.new()
+    // Serialization 3.0 contains no cached meshes or solid classification.
+    b.push_byte(0x30)
+    put_geometry(mut b,shell,faces)?
+    put_vertices(mut b,shell)
+    put_edges(mut b,shell)
+    put_trims(mut b,shell)
+    put_loops(mut b,shell,faces)
+    let direct = std.bytes.Bytes.new()
+    direct.push_byte(0x30)
+    let low = shell.vertices[0].point
+    let high = low
+    for f in faces { for p in f.surface.net { low = low.low(p); high = high.high(p) } }
+    put_point(mut direct,bw.solid.v3(low.x,low.y,high.z))
+    put_point(mut direct,bw.solid.v3(high.x,high.y,low.z))
+    b.push_bytes(direct.view_of()[1..49])
+    let uuid: Vec<u8> = [0xc5,0xdb,0xb5,0x60,0x60,0xe6,0xd3,0x11,0xbf,0xe4,0,0x10,0x83,1,0x22,0xf0]
+    put_class(mut into,uuid,b,.Some(std.hash.crc32(direct.view_of())))
+}

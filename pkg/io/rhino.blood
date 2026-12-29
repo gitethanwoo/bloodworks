@@ -1,11 +1,12 @@
-/// Native Rhino 3DM exchange for standalone NURBS curves and surfaces. Geometry uses Bloodworks Y-up mm.
+/// Native Rhino 3DM exchange for NURBS curves, surfaces and trimmed B-reps. Geometry uses Bloodworks Y-up mm.
 /// Read an archive with read_3dm and inspect every item before using or exporting it. See docs/rhino.md.
 namespace bw.io
 
-/// Object table in file order. Other geometry, including trimmed B-reps, is explicitly reported by its class UUID.
+/// Object table in file order. Unsupported geometry is explicitly reported by its class UUID.
 pub enum RhinoItem {
     Curve { curve: bw.solid.Spline }
     Surface { surface: bw.solid.Nurbs }
+    Brep { faces: Vec<RhinoFace> }
     Unsupported { class_id: str }
 }
 
@@ -122,21 +123,21 @@ priv fn knots_at(data: [u8], pos: u64, end: u64, order: u64, count: u64) -> (bw.
     (bw.solid.Knots { degree: order-1, values }, pos+4+n*8)
 }
 
-priv fn spline_record(data: [u8], c: Span, surface: bool, scale: f64) -> RhinoItem fails { bw.solid.Error } {
+priv fn spline_record(data: [u8], c: Span, surface: bool, scale: f64, uv: bool = false) -> RhinoItem fails { bw.solid.Error } {
     let end = payload(data, c)?
     let h = c.start
     let p = h + (if surface { 81u64 } else { 73u64 })
     if p > end || !(data[h] == 16 || (!surface && data[h] == 17)) { fail damaged("unsupported spline record at byte $h") }
     let dim = word_at(data, h+1)
     let rational = word_at(data, h+5)
-    if dim != 3 || rational > 1 { fail damaged("expected a three-dimensional spline at byte $h") }
+    if dim != (if uv { 2u32 } else { 3u32 }) || rational > 1 { fail damaged("unexpected NURBS dimension at byte $h") }
     let nu = word_at(data, if surface { h+17 } else { h+13 }).to_u64()
     let nv = if surface { word_at(data, h+21).to_u64() } else { 1u64 }
     let (u, next) = knots_at(data, p, end, word_at(data, h+9).to_u64(), nu)?
     let v = bw.solid.Knots { degree: 1, values: [] }
     if surface { let (axis, after) = knots_at(data, next, end, word_at(data, h+13).to_u64(), nv)?; v = axis; next = after }
     let count = length_at(data, next, end)?
-    let stride = 24 + 8 * rational.to_u64()
+    let stride = 8 * (dim+rational).to_u64()
     let stop = next+4+stride*count
     if count != nu*nv || count > 1000000 || stop + (if data[h] == 17 { 1u64 } else { 0u64 }) != end {
         fail damaged("invalid control net size at byte $next")
@@ -145,11 +146,12 @@ priv fn spline_record(data: [u8], c: Span, surface: bool, scale: f64) -> RhinoIt
     let weights: Vec<f64> = []
     for i in 0..count {
         let at = next+4+stride*i
-        let (x,y,z) = (std.f64.from_bits(long_at(data, at)), std.f64.from_bits(long_at(data, at+8)), std.f64.from_bits(long_at(data, at+16)))
-        let w = if rational == 1 { std.f64.from_bits(long_at(data, at+24)) } else { 1.0f64 }
+        let (x,y) = (std.f64.from_bits(long_at(data, at)), std.f64.from_bits(long_at(data, at+8)))
+        let w = if rational == 1 { std.f64.from_bits(long_at(data, at+stride-8)) } else { 1.0f64 }
         if !(w > 0.0 && w.is_finite()) { fail damaged("invalid rational weight at byte $at") }
         if rational == 1 { weights.push(w) }
-        net.push(bw.solid.v3(x, z, -y).scale(scale / w))
+        if uv { net.push(bw.solid.v3(x,y,0.0).scale(1.0/w)) }
+        else { net.push(bw.solid.v3(x,std.f64.from_bits(long_at(data,at+16)),-y).scale(scale/w)) }
     }
     clamp_record(u,v,net,weights)?
 }
@@ -254,16 +256,11 @@ priv fn simple_curve(data: [u8], block: Span, arc: bool, scale: f64) -> RhinoIte
     .Curve { curve }
 }
 
-priv fn read_item(data: [u8], record: Span, wide: bool, scale: f64) -> RhinoItem fails { bw.solid.Error } {
-    if record.tag != 0x20008070 || record.value < 4 { fail damaged("invalid object record") }
-    let end = record.end-4
-    let kind = chunk(data, record.start, end, wide)?
-    let body = chunk(data, kind.end, end, wide)?
-    if kind.tag != 0x82000071 || body.tag != 0x27ffa { fail damaged("missing geometry class at byte ${record.start}") }
+priv fn class_data(data: [u8], body: Span, wide: bool) -> (Span, Span) fails { bw.solid.Error } {
+    if body.tag != 0x27ffa { fail damaged("missing geometry class at byte ${body.start}") }
     let id = chunk(data, body.start, body.end, wide)?
     if id.tag != 0x2fffb || id.value != 20 { fail damaged("missing object identifier") }
-    let id_end = payload(data, id)?
-    let raw = std.text.to_hex(data[id.start..id_end].to_vec())
+    let _ = payload(data, id)?
     let block = chunk(data, id.end, body.end, wide)?
     if block.tag != 0x2fffc { fail damaged("missing class data") }
     let at = block.end
@@ -274,7 +271,23 @@ priv fn read_item(data: [u8], record: Span, wide: bool, scale: f64) -> RhinoItem
         if c.tag == 0x80027fff { done = true; break }
     }
     if !done || at != body.end { fail damaged("missing class terminator") }
-    done = false
+    (id, block)
+}
+
+priv fn raw_id(data: [u8], id: Span) -> str {
+    std.text.to_hex(data[id.start..id.end-4].to_vec()).lower()
+}
+
+priv fn read_item(data: [u8], record: Span, version: u64, scale: f64) -> RhinoItem fails { bw.solid.Error } {
+    let wide = version >= 50
+    if record.tag != 0x20008070 || record.value < 4 { fail damaged("invalid object record") }
+    let end = record.end-4
+    let kind = chunk(data, record.start, end, wide)?
+    let body = chunk(data, kind.end, end, wide)?
+    if kind.tag != 0x82000071 { fail damaged("missing object type") }
+    let (id, block) = class_data(data, body, wide)?
+    let at = body.end
+    let done = false
     while at < end {
         let c = chunk(data, at, end, wide)?
         at = c.end
@@ -283,16 +296,20 @@ priv fn read_item(data: [u8], record: Span, wide: bool, scale: f64) -> RhinoItem
     if !done || at != end { fail damaged("missing object terminator") }
     let h = std.text.to_hex([data[id.start+i] for i in [3u64,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15]])
     let uuid = "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
-    match raw.lower() {
+    match raw_id(data, id) {
         "dbd4d74e47e9d311bfe50010830122f0" => simple_curve(data, block, false, scale)?
         "2abe33cfb409d411bffb0010830122f0" => simple_curve(data, block, true, scale)?
         "ddd4d74e47e9d311bfe50010830122f0" => spline_record(data, block, false, scale)?
         "ded4d74e47e9d311bfe50010830122f0" => spline_record(data, block, true, scale)?
+        "c5dbb56060e6d311bfe40010830122f0" => {
+            if read_brep(data, block, version, scale)? is .Some(faces) { .Brep { faces: faces.clone() } }
+            else { .Unsupported { class_id: uuid } }
+        }
         _ => .Unsupported { class_id: uuid }
     }
 }
 
-/// Read standalone 3D NURBS objects from a Rhino 3DM archive. Converts (x,y,z) to (x,z,-y) in mm.
+/// Read 3D NURBS and trimmed B-reps from a Rhino 3DM archive. Converts (x,y,z) to (x,z,-y) in mm.
 /// Lines and arcs become splines. Other classes are listed as Unsupported. Does not flatten block instances or strip trims from B-reps.
 pub fn read_3dm(data: [u8]) -> Rhino fails { bw.solid.Error } {
     if data.len() < 32 || std.text.from_utf8_lossy(data[0..24]) != "3D Geometry File Format " { fail damaged("not a Rhino archive") }
@@ -309,22 +326,22 @@ pub fn read_3dm(data: [u8]) -> Rhino fails { bw.solid.Error } {
         let record = chunk(data, pos, table.end, wide)?
         pos = record.end
         if record.tag == 0xffffffff && pos == table.end { return Rhino { version, mm_per_unit, items } }
-        items.push(read_item(data, record, wide, mm_per_unit)?)
+        items.push(read_item(data, record, version, mm_per_unit)?)
     }
     fail damaged("missing object table terminator")
 }
 
-/// Version 3 uses 32-bit lengths. All geometry lives in leaf chunks with their own CRC.
+/// Version 3 uses 32-bit lengths. Each CRC covers direct bytes only, excluding nested chunks.
 priv fn header3(mut b: std.bytes.Bytes, tag: u32, value: u32) {
     b.push_u32_le(tag)
     b.push_u32_le(value)
 }
 
-priv fn block3(mut b: std.bytes.Bytes, tag: u32, bytes: [u8]) {
+priv fn block3(mut b: std.bytes.Bytes, tag: u32, bytes: [u8], direct: Option<u32> = .None) {
     let crc = (tag & 0x8000) != 0
     header3(mut b, tag, bytes.len().to_u32() + (if crc { 4u32 } else { 0u32 }))
     b.push_bytes(bytes)
-    if crc { b.push_u32_le(if tag == 0x20008070 { 0u32 } else { std.hash.crc32(bytes) }) }
+    if crc { b.push_u32_le(direct ?? std.hash.crc32(bytes)) }
 }
 
 priv fn table3(mut b: std.bytes.Bytes, tag: u32, content: std.bytes.Bytes) {
@@ -338,7 +355,15 @@ priv fn put_knots(mut b: std.bytes.Bytes, k: bw.solid.Knots) {
     for i in 1..k.values.len()-1 { b.push_u64_le(k.values[i].to_bits()) }
 }
 
-priv fn put_spline(mut objects: std.bytes.Bytes, u: bw.solid.Knots, v: Option<bw.solid.Knots>, points: Vec<bw.solid.V3>, weights: Vec<f64>) fails { bw.solid.Error } {
+priv fn put_class(mut into: std.bytes.Bytes, uuid: [u8], data: std.bytes.Bytes, direct: Option<u32> = .None) {
+    let body = std.bytes.Bytes.new()
+    block3(mut body, 0x2fffb, uuid)
+    block3(mut body, 0x2fffc, data.view_of(), direct)
+    header3(mut body, 0x80027fff, 0)
+    block3(mut into, 0x27ffa, body.view_of())
+}
+
+priv fn spline_class(mut into: std.bytes.Bytes, u: bw.solid.Knots, v: Option<bw.solid.Knots>, points: Vec<bw.solid.V3>, weights: Vec<f64>) fails { bw.solid.Error } {
     let face = v is .Some(_)
     if u.count() > 100000 || points.len() > 1000000 { fail damaged("control net exceeds archive limits") }
     let b = std.bytes.Bytes.new()
@@ -369,34 +394,35 @@ priv fn put_spline(mut objects: std.bytes.Bytes, u: bw.solid.Knots, v: Option<bw
     }
     let uuid: Vec<u8> = [0xdd,0xd4,0xd7,0x4e,0x47,0xe9,0xd3,0x11,0xbf,0xe5,0,0x10,0x83,1,0x22,0xf0]
     if face { uuid[0] = 0xde }
-    let body = std.bytes.Bytes.new()
-    block3(mut body, 0x2fffb, uuid)
-    block3(mut body, 0x2fffc, b.view_of())
-    header3(mut body, 0x80027fff, 0)
-    let record = std.bytes.Bytes.new()
-    header3(mut record, 0x82000071, if face { 8u32 } else { 4u32 })
-    block3(mut record, 0x27ffa, body.view_of())
-    header3(mut record, 0x8200007f, 0)
-    block3(mut objects, 0x20008070, record.view_of())
+    put_class(mut into, uuid, b)
 }
 
-/// Export standalone NURBS as geometry only, in Rhino Z-up millimetres. Refuses unsupported objects.
+/// Export NURBS and trimmed B-reps as geometry only, in Rhino Z-up millimetres. Refuses unsupported objects.
 /// Preserve the original file separately for layers, appearance, history and other document data.
 pub fn encode_3dm(items: Vec<RhinoItem>) -> Vec<u8> fails { bw.solid.Error } {
     let objects = std.bytes.Bytes.new()
     for item in items {
+        let record = std.bytes.Bytes.new()
         match item {
             .Unsupported { class_id } => fail damaged("cannot export unsupported object $class_id")
             .Curve { curve } => {
                 if curve.knots.values.is_empty() { fail damaged("empty curve knot vector") }
                 let _ = curve.at(curve.knots.low())?
-                put_spline(mut objects, curve.knots, .None, curve.points, curve.weights)?
+                header3(mut record, 0x82000071, 4)
+                spline_class(mut record, curve.knots, .None, curve.points, curve.weights)?
             }
             .Surface { surface } => {
                 surface.check()?
-                put_spline(mut objects, surface.u, .Some(surface.v.clone()), surface.net, surface.weights)?
+                header3(mut record, 0x82000071, 8)
+                spline_class(mut record, surface.u, .Some(surface.v.clone()), surface.net, surface.weights)?
+            }
+            .Brep { faces } => {
+                header3(mut record, 0x82000071, 16)
+                put_brep(mut record, faces)?
             }
         }
+        header3(mut record, 0x8200007f, 0)
+        block3(mut objects, 0x20008070, record.view_of(), .Some(0))
         if objects.view_of().len() > 2000000000 { fail damaged("archive too large for version 3") }
     }
     let file = std.bytes.Bytes.new()

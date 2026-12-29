@@ -1,0 +1,159 @@
+/// Lift a straight parameter trim onto the rational surface in homogeneous coordinates.
+namespace bw.io
+
+priv fn unit_curve(c: bw.solid.Spline, backwards: bool) -> bw.solid.Spline fails { bw.solid.Error } {
+    let a = c.knots.low()
+    let b = c.knots.high()
+    let knots = bw.solid.Knots { degree: c.knots.degree, values: [] }
+    for i in 0..c.knots.values.len() {
+        let t = if backwards { b-c.knots.values[c.knots.values.len()-1-i] } else { c.knots.values[i]-a }
+        knots.values.push(t/(b-a))
+    }
+    let out = bw.solid.Spline { knots, points: [] }
+    for i in 0..c.points.len() {
+        let j = if backwards { c.points.len()-1-i } else { i }
+        out.points.push(c.points[j])
+        if !c.weights.is_empty() { out.weights.push(c.weights[j]) }
+    }
+    let _ = out.at(0.0)?
+    out
+}
+
+priv fn partial_iso(s: bw.solid.Nurbs, fixed: bw.solid.Param, x: f64, a: f64, b: f64) -> bw.solid.Spline fails { bw.solid.Error } {
+    let c = s.isocurve(fixed, x)?
+    if a.min(b) > c.knots.low() { c = c.split(a.min(b))?.1 }
+    if a.max(b) < c.knots.high() { c = c.split(a.max(b))?.0 }
+    unit_curve(c, a > b)?
+}
+
+/// Metadata only. McNeel validates the flag against ON_NurbsSurface::GetParameterTolerance.
+/// Its window uses the first or last span near an end, and the entire domain elsewhere.
+/// The UV endpoints and their exact 3D lift are never snapped to that window.
+priv fn iso_window(k: bw.solid.Knots, t: f64, low: f64, high: f64, vertical: bool) -> bool {
+    let (a,b) = (k.low(),k.high())
+    if t < k.values[k.degree+1] { b = k.values[k.degree+1] }
+    else if t > k.values[k.count()-1] { a = k.values[k.count()-1] }
+    let radius = (b-a)*8.0*1.490116119385e-8 + (a.abs()+b.abs())*2.220446049250313e-16
+    if radius >= b-a { radius = (b-a)*0.5 }
+    high <= t+radius && (if vertical { low >= t-radius } else { low > t-radius })
+}
+
+priv fn iso_flag(s: bw.solid.Nurbs, a: (f64, f64), b: (f64, f64)) -> u64 {
+    let du = (a.0-b.0).abs()
+    let dv = (a.1-b.1).abs()
+    let (w,h) = (s.u.high()-s.u.low(),s.v.high()-s.v.low())
+    if du > w/32.0 && dv > h/32.0 { return 0 }
+    let vertical = du*h <= dv*w
+    let (p,q) = if vertical { (a.0,b.0) } else { (a.1,b.1) }
+    let (low,high) = (p.min(q),p.max(q))
+    let k = if vertical { s.u } else { s.v }
+    let band = (k.high()-k.low())/32.0
+    if high <= k.low()+band && iso_window(k,k.low(),low,high,vertical) { return if vertical { 3 } else { 4 } }
+    if low >= k.high()-band && iso_window(k,k.high(),low,high,vertical) { return if vertical { 5 } else { 6 } }
+    if iso_window(k,0.5*(low+high),low,high,vertical) { return if vertical { 1 } else { 2 } }
+    0
+}
+
+priv fn choose_term(n: u64, k: u64) -> f64 {
+    let a = 1.0
+    for i in 0..k { a *= (n-i).to_f64()/(i+1).to_f64() }
+    a
+}
+
+/// Restrict one Bezier rectangle to its diagonal. Products B_i^p(t) B_j^q(t)
+/// contribute to control i+j of degree p+q. Reverse the corresponding axis first
+/// when the start of the trim is at the high end of the parameter range.
+priv fn diagonal_patch(s: bw.solid.Nurbs, reverse_u: bool, reverse_v: bool) -> bw.solid.Spline fails { bw.solid.Error } {
+    let (p, q) = (s.u.degree, s.v.degree)
+    let n = p+q
+    if s.u.count() != p+1 || s.v.count() != q+1 { fail damaged("trim crosses unresolved knot spans") }
+    let out = bw.solid.Spline { knots: bw.solid.Knots.uniform(n,n+1)?, points: [] }
+    for k in 0..n+1 {
+        let sum = bw.solid.ORIGIN
+        let weight = 0.0
+        for i in 0..p+1 {
+            if i > k || k-i > q { continue }
+            let j = k-i
+            let index = (if reverse_u { p-i } else { i })*(q+1)+(if reverse_v { q-j } else { j })
+            let w = if s.weights.is_empty() { 1.0f64 } else { s.weights[index] }
+            let factor = w * choose_term(p,i) * choose_term(q,j) / choose_term(n,k)
+            sum = sum.add(s.net[index].scale(factor))
+            weight += factor
+        }
+        out.points.push(sum.scale(1.0/weight))
+        if !s.weights.is_empty() { out.weights.push(weight) }
+    }
+    out
+}
+
+priv fn trim_breaks(k: bw.solid.Knots, a: f64, b: f64, mut cuts: Vec<(f64, f64, bool)>, u: bool) {
+    for i in k.degree+1..k.count() {
+        let x = k.values[i]
+        if x > a.min(b) && x < a.max(b) && x != k.values[i-1] { cuts.push(((x-a)/(b-a),x,u)) }
+    }
+}
+
+/// Evaluate only the crossed spans. At a knot use its exact value instead of
+/// reconstructing it from a rounded fraction, including simultaneous u,v breaks.
+priv fn diagonal_curve(s: bw.solid.Nurbs, a: (f64, f64), b: (f64, f64)) -> bw.solid.Spline fails { bw.solid.Error } {
+    let degree = s.u.degree+s.v.degree
+    if degree > 11 { fail damaged("non-isoparametric trim needs degree $degree, maximum 11") }
+    let cuts: Vec<(f64, f64, bool)> = []
+    trim_breaks(s.u,a.0,b.0,mut cuts,true)
+    trim_breaks(s.v,a.1,b.1,mut cuts,false)
+    cuts.sort_by { x,y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+    cuts.push((1.0,b.0,true))
+    if cuts.len() * s.net.len() > 100000 { fail damaged("split the surface before trimming across many knot spans") }
+    let out = bw.solid.Spline { knots: bw.solid.Knots { degree, values: Vec.filled(degree+1,0.0) }, points: [] }
+    let prev = a
+    let k: u64 = 0
+    while k < cuts.len() {
+        let t = cuts[k].0
+        let end = if t == 1.0 { b } else { (a.0+(b.0-a.0)*t,a.1+(b.1-a.1)*t) }
+        while k < cuts.len() && cuts[k].0 == t {
+            if cuts[k].2 { end.0 = cuts[k].1 } else { end.1 = cuts[k].1 }
+            k += 1
+        }
+        if prev.0 == end.0 || prev.1 == end.1 { fail damaged("unresolved diagonal trim interval") }
+        let part = s.clone()
+        if prev.0.min(end.0) > s.u.low() { part = part.split(.U,prev.0.min(end.0))?.1 }
+        if prev.0.max(end.0) < s.u.high() { part = part.split(.U,prev.0.max(end.0))?.0 }
+        if prev.1.min(end.1) > s.v.low() { part = part.split(.V,prev.1.min(end.1))?.1 }
+        if prev.1.max(end.1) < s.v.high() { part = part.split(.V,prev.1.max(end.1))?.0 }
+        let span = diagonal_patch(part, a.0 > b.0, a.1 > b.1)?
+        for i in 0..degree+1 {
+            if i == 0 && !out.points.is_empty() { continue }
+            out.points.push(span.points[i])
+            if !span.weights.is_empty() { out.weights.push(span.weights[i]) }
+        }
+        for _ in 0..degree { out.knots.values.push(t) }
+        prev = end
+    }
+    out.knots.values.push(1.0)
+    let _ = out.at(0.0)?
+    out
+}
+
+priv fn lifted_edge(s: bw.solid.Nurbs, a: (f64, f64), b: (f64, f64)) -> bw.solid.Spline fails { bw.solid.Error } {
+    if a.0 == b.0 { return partial_iso(s, .U, a.0, a.1, b.1)? }
+    if a.1 == b.1 { return partial_iso(s, .V, a.1, a.0, b.0)? }
+    diagonal_curve(s, a, b)?
+}
+
+/// Compare complete control polygons, including nonuniform knots and rational weights.
+/// Degree elevation lets a diagonal on a plane mate with a degree-one neighbour.
+priv fn same_edge(a: bw.solid.Spline, b: bw.solid.Spline, reverse: bool) -> bool fails { bw.solid.Error } {
+    let degree = std.num.max(a.knots.degree, b.knots.degree)
+    let c = if a.knots.degree == degree { a.clone() } else { a.elevated(degree)? }
+    let d = unit_curve(b,reverse)?
+    if d.knots.degree < degree { d = d.elevated(degree)? }
+    if c.points.len() != d.points.len() { return false }
+    for i in 0..c.knots.values.len() { if (c.knots.values[i]-d.knots.values[i]).abs() > 1e-14 { return false } }
+    for i in 0..c.points.len() {
+        if c.points[i].sub(d.points[i]).length() > BREP_GAP { return false }
+        let w = if c.weights.is_empty() { 1.0f64 } else { c.weights[i]/c.weights[0] }
+        let v = if d.weights.is_empty() { 1.0f64 } else { d.weights[i]/d.weights[0] }
+        if !((w-v).abs() <= w.min(v)*1e-13) { return false }
+    }
+    true
+}

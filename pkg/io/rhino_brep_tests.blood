@@ -1,0 +1,247 @@
+namespace bw.io
+
+priv fn panel3() -> RhinoFace {
+    let net: Vec<bw.solid.V3> = [bw.solid.v3(0.0,0.0,3.0),bw.solid.v3(0.0,8.0,3.0),
+        bw.solid.v3(10.0,0.0,3.0),bw.solid.v3(10.0,8.0,3.0)]
+    let surface = bw.solid.Nurbs { u: linear_axis(0.0,10.0), v: linear_axis(0.0,8.0), net }
+    RhinoFace { surface, loops: [
+        [(0.0,0.0),(10.0,0.0),(10.0,8.0),(0.0,8.0)]
+        [(3.0,3.0),(3.0,5.0),(7.0,5.0),(7.0,3.0)]
+    ] }
+}
+
+priv fn perforated3() -> bw.solid.Solid fails { bw.solid.Error } {
+    let sketch = bw.solid.Sketch.rect(width: 10.0, depth: 8.0, at: (5.0,4.0))
+        .hole(bw.solid.Sketch.rect(width: 4.0, depth: 2.0, at: (5.0,4.0)))
+    sketch.extrude(height: 2.0, at: bw.solid.v3(0.0,0.0,3.0), across: bw.solid.V3.X)?
+}
+
+test "3DM trimmed face with a hole has a second, clockwise loop" {
+    let face = panel3()
+    let data = encode_3dm([.Brep { faces: [face.clone()] }])?
+    let .Brep { faces } = read_3dm(data)?.items[0] else { assert false; return }
+    assert faces.len() == 1 && faces[0].loops == face.loops
+    let shell = rhino_shell(faces)?
+    assert shell.vertices.len() == 8 && shell.loops.len() == 2 && shell.edges.len() == 8
+    assert shell.loops[0].outer && !shell.loops[1].outer
+    assert faces[0].trimmed()?.contains(5.0,3.0)
+    assert !faces[0].trimmed()?.contains(5.0,4.0)
+}
+
+test "3DM trimmed shell through a planar part shares complete edges" {
+    let part = perforated3()?
+    let item = provide { std.tasks.PoolTasks } { RhinoItem.from_solid(part)? }
+    let data = encode_3dm([item.clone()])?
+    let .Brep { faces } = read_3dm(data)?.items[0] else { assert false; return }
+    let shell = rhino_shell(faces)?
+    assert faces.len() == 10 && shell.loops.len() == 12
+    assert shell.vertices.len() == 16 && shell.edges.len() == 24
+    for e in shell.edges { assert e.trims.len() == 2 }
+    // Independently integrate the signed fans of the returned polygon loops.
+    let volume = 0.0
+    for f in faces { for ring in f.loops {
+        let ps = [f.surface.at(p.0,p.1)?.p for p in ring]
+        for i in 1..ps.len()-1 {
+            let v = ps[0].dot(ps[i].cross(ps[i+1]))/6.0
+            volume += if f.reversed { -v } else { v }
+        }
+    } }
+    assert (volume-144.0).abs() < 1e-12
+}
+
+priv fn warped3() -> RhinoFace fails { bw.solid.Error } {
+    let face = panel3()
+    face.surface.net[3].z = 5.0
+    face.surface.weights = [1.0,1.0,1.0,2.0]
+    face.surface = face.surface.insert(.U,4.0)?.insert(.V,4.0)?
+    face.loops = [[(0.0,0.0),(10.0,0.0),(0.0,8.0)],[(2.0,2.0),(2.0,3.0),(3.0,2.0)]]
+    face.reversed = true
+    face
+}
+
+test "3DM trimmed rational diagonal crosses two knot lines without a chord fit" {
+    let face = warped3()?
+    let data = encode_3dm([.Brep { faces: [face.clone()] }])?
+    let file = read_3dm(data)?
+    let .Brep { faces } = file.items[0] else { assert false; return }
+    assert faces.len() == 1 && faces[0].reversed && faces[0].loops == face.loops
+    let retained = faces[0].trimmed()?
+    assert retained.contains(1.0,1.0) && !retained.contains(2.1,2.1) && !retained.contains(8.0,7.0)
+    let shell = rhino_shell(faces)?
+    assert shell.edges[1].curve.knots.degree == 2 && shell.edges[1].curve.points.len() == 7
+    for t in shell.trims {
+        for i in 0..101 {
+            let f = i.to_f64()/100.0
+            let u = (t.a.0+(t.b.0-t.a.0)*f)/10.0
+            let v = (t.a.1+(t.b.1-t.a.1)*f)/8.0
+            let expected = bw.solid.v3(10.0*u*(1.0+v),8.0*v*(1.0+u),3.0+7.0*u*v).scale(1.0/(1.0+u*v))
+            assert shell.edges[t.edge].curve.at(f)?.sub(expected).length() < 1e-12
+        }
+    }
+}
+
+test "3DM trimmed import scales the geometry and leaves its parameter loops alone" {
+    let face = panel3()
+    let data = encode_3dm([.Brep { faces: [face.clone()] }])?
+    let units = fixture_start(data,[0x31,0x80,0,0x20])
+    assert units > 0
+    data[units+4] = 8
+    fixture_crc(mut data,units,32)
+    let file = read_3dm(data)?
+    assert file.mm_per_unit == 25.4
+    let .Brep { faces } = file.items[0] else { assert false; return }
+    assert faces[0].loops == face.loops
+    let retained = faces[0].trimmed()?
+    assert retained.at(5.0,4.0)?.is_none()
+    let .Some(p) = retained.at(2.0,2.0)? else { assert false; return }
+    assert p.p.sub(bw.solid.v3(50.8,50.8,76.2)).length() < 1e-12
+    assert read_3dm(encode_3dm(file.items)?)?.mm_per_unit == 1.0
+}
+
+test "3DM trimmed writer refuses reversed holes, repeated corners, crossings, singular corners and open shells" {
+    let face = panel3()
+    let wrong = face.clone()
+    wrong.loops[1] = [(3.0,3.0),(7.0,3.0),(7.0,5.0),(3.0,5.0)]
+    assert (try encode_3dm([.Brep { faces: [wrong.clone()] }])).is_err()
+    wrong = face.clone()
+    wrong.loops[0].push((0.0,0.0))
+    assert (try wrong.trimmed()).is_err()
+    wrong = face.clone()
+    wrong.loops[0][1] = (10.1,0.0)
+    assert (try wrong.trimmed()).is_err()
+    wrong = face.clone()
+    wrong.loops[1] = [(3.0,3.0),(3.0,5.0),(7.0,3.0),(7.0,5.0)]
+    assert (try wrong.trimmed()).is_err()
+    wrong = face.clone()
+    wrong.surface.net[0] = wrong.surface.net[1]
+    assert (try encode_3dm([.Brep { faces: [wrong] }])).is_err()
+    let item = provide { std.tasks.PoolTasks } { RhinoItem.from_solid(perforated3()?)? }
+    let .Brep { faces } = item else { assert false; return }
+    let bad = faces.clone()
+    bad[0].reversed = true
+    assert (try encode_3dm([.Brep { faces: bad.clone() }])).is_err()
+    bad = faces.clone()
+    bad.push(faces[0].clone())
+    assert (try encode_3dm([.Brep { faces: bad.clone() }])).is_err()
+    bad = faces.clone()
+    let _ = bad.try_pop()
+    assert (try encode_3dm([.Brep { faces: bad }])).is_err()
+}
+
+priv fn panel_arrays(data: Vec<u8>) -> Vec<Span> fails { bw.solid.Error } {
+    let pos = fixture_start(data,[0xfc,0xff,2,0])+1
+    let out: Vec<Span> = []
+    for _ in 0..8 {
+        let a = array3(data,pos,data.len(),false)?
+        out.push(a)
+        pos = a.end
+    }
+    out
+}
+
+test "3DM trimmed import rejects bogus references even with valid CRCs" {
+    let data = encode_3dm([.Brep { faces: [panel3()] }])?
+    let arrays = panel_arrays(data)?
+    // First vertex x coordinate, first edge's initial vertex, first trim's direction and iso,
+    // repeated trim on the outer loop and one face referencing the wrong loop.
+    for (i,offset,value) in [(3u64,11u64,0x40u8),(4,28,2),(5,36,1),(5,44,0),(6,12,0),(7,8,1)] {
+        let a = arrays[i]
+        let bad = data.clone()
+        bad[a.start+5+offset] = value
+        fixture_crc(mut bad,a.start,a.value-4)
+        assert (try read_3dm(bad)).is_err()
+    }
+    for a in arrays {
+        let bad = data.clone()
+        bad[a.end-1] = bad[a.end-1] ^ 1
+        assert (try read_3dm(bad)).is_err()
+    }
+    let bad = data.clone()
+    bad[arrays[0].start+9+4] = 255
+    assert (try read_3dm(bad)).is_err()
+}
+
+test "3DM trimmed import refuses a different 3D edge even when UV topology is untouched" {
+    let data = encode_3dm([.Brep { faces: [panel3()] }])?
+    let a = panel_arrays(data)?[1]
+    let body = chunk(data,a.start+9,a.end-4,false)?
+    let (_,c) = class_data(data,body,false)?
+    // First degree-one 3D curve, second point x. Change 10.0 to 20.0.
+    data[c.start+73+4+16+4+24+6] = 0x34
+    fixture_crc(mut data,c.start,c.value-4)
+    assert (try read_3dm(data)).is_err()
+}
+
+test "3DM trimmed unknown parameter curve keeps the whole B-rep unsupported" {
+    let data = encode_3dm([.Brep { faces: [panel3()] },.Surface { surface: panel3().surface }])?
+    let a = panel_arrays(data)?[0]
+    let body = chunk(data,a.start+9,a.end-4,false)?
+    let (id,_) = class_data(data,body,false)?
+    data[id.start] = 0
+    fixture_crc(mut data,id.start,16)
+    let file = read_3dm(data)?
+    assert file.items.len() == 2 && file.items[0] is .Unsupported { .. } && file.items[1] is .Surface { .. }
+    assert (try encode_3dm(file.items)).is_err()
+}
+
+test "3DM extruded rational trims preserve shared cap and ruled wall curves in both directions" {
+    let face = warped3()?
+    for dz in [2.0f64,-2.0] {
+        let data = encode_3dm([face.extruded(bw.solid.V3.Z.scale(dz))?])?
+        let file = read_3dm(data)?
+        let .Brep { faces } = file.items[0] else { assert false; return }
+        assert faces.len() == 8 && faces[0].reversed == (dz > 0.0) && faces[1].reversed == (dz < 0.0)
+        let shell = rhino_shell(faces)?
+        assert shell.edges.len() == 18 && shell.vertices.len() == 12 && shell.loops.len() == 10
+        let wall = faces[3].surface
+        assert wall.u.degree == 2 && !wall.weights.is_empty()
+        for i in 0..21 {
+            let t = i.to_f64()/20.0
+            let start = face.surface.at(10.0*(1.0-t),8.0*t)?.p
+            let q = wall.at(t,0.75)?.p
+            assert q.sub(start.add(bw.solid.V3.Z.scale(0.75*dz))).length() < 1e-12
+        }
+    }
+    assert (try panel3().extruded(bw.solid.V3.Y)).is_err()
+}
+
+test "3DM oblique planar prism keeps tilted trims and shared diagonal edges" {
+    let s = bw.solid.Sketch.start(0.0,0.0).line(10.0,0.0).line(2.0,7.0)
+        .extrude(height: 3.0)?.rotated(degrees: 35.0,axis: bw.solid.v3(2.0,1.0,-1.0))?
+    let item = provide { std.tasks.PoolTasks } { RhinoItem.from_solid(s)? }
+    let data = encode_3dm([item])?
+    let file = read_3dm(data)?
+    let .Brep { faces } = file.items[0] else { assert false; return }
+    assert faces.len() == 5 && rhino_shell(faces)?.edges.len() == 9
+}
+
+test "3DM isoparametric flags use McNeel parameter windows without moving diagonal trims" {
+    let f = panel3()
+    f.surface.u = linear_axis(0.0,1.0)
+    f.surface.v = linear_axis(0.0,1.0)
+    f.loops = [[(0.0,0.24999999999999994),(1.0,0.25),(1.0,0.76),(0.0,0.74)]]
+    let shell = rhino_shell([f.clone()])?
+    assert shell.trims[0].iso == 2 && shell.edges[0].curve.knots.degree == 2
+    assert shell.trims[1].iso == 5 && shell.trims[2].iso == 0 && shell.trims[3].iso == 3
+    let data = encode_3dm([.Brep { faces: [f.clone()] }])?
+    let .Brep { faces } = read_3dm(data)?.items[0] else { assert false; return }
+    assert faces[0].loops == f.loops
+    let s = f.surface.insert(.U,0.01)?.insert(.V,0.99)?
+    assert iso_flag(s,(1e-10,0.0),(2e-10,1.0)) == 3
+    assert iso_flag(s,(1e-8,0.0),(1e-8,1.0)) == 1
+    assert iso_flag(s,(1e-8,0.0),(2e-8,1.0)) == 0
+    assert iso_flag(s,(0.0,1.0),(1.0,1.0-1e-10)) == 6
+    assert iso_flag(s,(0.0,1.0),(1.0,1.0-1e-8)) == 0
+}
+
+test "3DM normalized UV extrusion keeps the opening and both cap normals" {
+    let f = panel3()
+    f.surface.u = linear_axis(0.0,1.0)
+    f.surface.v = linear_axis(0.0,1.0)
+    f.loops = [[(0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0)],
+        [(0.3,0.375),(0.3,0.625),(0.7,0.625),(0.7,0.375)]]
+    let model = read_3dm(encode_3dm([f.extruded(bw.solid.V3.Z.scale(2.0))?])?)?
+    let .Brep { faces } = model.items[0] else { assert false; return }
+    assert faces.len() == 10 && faces[0].reversed && !faces[1].reversed
+    for i in 0..2 { assert !faces[i].trimmed()?.contains(0.5,0.5) }
+}
