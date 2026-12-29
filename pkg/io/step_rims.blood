@@ -1,10 +1,15 @@
-// A retraced cylinder can have two analytic elliptical mouths. Follow
-// both paths through the same wall's auxiliary 2D definitions. These are
+// Follow an elliptical cylinder opening to the opposite end, either
+// another ellipse or a closed cubic on two crossing cylinders. These are
 // structural checks. The writer checks the numerical interpolation error.
 namespace bw.io
 
 struct RimAudit {
     points: Set<u64> = Set.new()
+    xyz: Set<u64> = Set.new()
+    cubics: Map<u64, str> = Map.new()
+    angular: Map<u64, (str, bool)> = Map.new()
+    crossings: Map<u64, (u64, u64)> = Map.new()
+    used: Set<u64> = Set.new()
     splines: Set<u64> = Set.new()
     spaces: Set<u64> = Set.new()
     definitions: Map<u64, u64> = Map.new()
@@ -13,29 +18,77 @@ struct RimAudit {
     edges: Set<u64> = Set.new()
 }
 
+// A closed spatial cubic on two cylinders. Match its exact written
+// knots to a degree-six path on each wall. The UV path must close on
+// the host and stay open on the smaller bore, where it advances 2π.
+priv fn RimAudit.cross_row(mut r: RimAudit, id: u64, body: str, refs: [u64]) {
+    let spatial = body.starts_with("B_SPLINE_CURVE_WITH_KNOTS('',3,(")
+    let closed = body.contains("),.UNSPECIFIED.,.T.,.F.,(")
+    let tail = "),.UNSPECIFIED.);"
+    if !body.ends_with(tail) || !closed && spatial { return }
+    let flag = if closed { ".T." } else { ".F." }
+    let fields = body[0..body.len() - tail.len()].clone().split("),.UNSPECIFIED.,$flag,.F.,(")
+    if fields.len() != 2 { return }
+    let row = fields[1].split("),(")
+    if row.len() != 2 { return }
+    if spatial {
+        let .Some(at) = sweep_axis(row[0], row[1]) else { return }
+        if at.len() > 257 || refs.len() != 2 * at.len() { return }
+        for p in refs { if !r.xyz.contains(p) { return } }
+        r.cubics.insert(id, row[1].clone())
+    } else {
+        let counts = row[0].split(",")
+        if counts.len() < 2 || counts.len() > 257 || refs.len() != 6 * (counts.len() - 1) + 1 || row[1].split(",").len() != counts.len() { return }
+        for i in 0..counts.len() {
+            if counts[i] != (if i == 0 || i + 1 == counts.len() { "7" } else { "6" }) { return }
+        }
+        for p in refs { if !r.points.contains(p) { return } }
+        r.angular.insert(id, (row[1].clone(), closed))
+    }
+}
+
+priv fn RimAudit.cross_pair(mut r: RimAudit, id: u64, master: u64, a: u64, z: u64) {
+    let .Some(knots) = r.cubics.lookup(master) else { return }
+    let .Some((bore, left)) = r.basis.lookup(a) else { return }
+    let .Some((host, right)) = r.basis.lookup(z) else { return }
+    let .Some((x, false)) = r.angular.lookup(left) else { return }
+    let .Some((y, true)) = r.angular.lookup(right) else { return }
+    if bore == host || x != knots || y != knots { return }
+    for path in [master, left, right] { if !r.used.insert(path) { return } }
+    r.crossings.insert(id, (bore, host))
+}
+
 // The writer defines each item before use.
 fn RimAudit.record(mut r: RimAudit, id: u64, body: str, refs: [u64]) {
     let point = "CARTESIAN_POINT('',("
     if body.starts_with(point) && body.ends_with("));") && body.len() > point.len() + 3 {
         let xy = body[point.len()..body.len() - 3].clone().split(",")
-        if xy.len() != 2 { return }
+        if xy.len() != 2 && xy.len() != 3 { return }
         for number in xy {
             let value = std.num.parse_f64(number) catch { std.Malformed { .. } => return }
             if !value.is_finite() { return }
         }
-        let _ = r.points.insert(id)
+        if xy.len() == 2 { let _ = r.points.insert(id) }
+        else { let _ = r.xyz.insert(id) }
+    } else if body.starts_with("B_SPLINE_CURVE_WITH_KNOTS('',3,(") || body.starts_with("B_SPLINE_CURVE_WITH_KNOTS('',6,(") {
+        r.cross_row(id, body, refs)
     } else if body.starts_with("B_SPLINE_CURVE_WITH_KNOTS('',7,") && refs.len() == 169 && body.contains(",.UNSPECIFIED.,.F.,.F.,(8,7,") {
         for p in refs { if !r.points.contains(p) { return } }
         let _ = r.splines.insert(id)
     } else if body.starts_with("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()") {
         let _ = r.spaces.insert(id)
-    } else if body.starts_with("DEFINITIONAL_REPRESENTATION('',(#") && refs.len() == 2 && r.splines.contains(refs[0]) && r.spaces.contains(refs[1]) {
+    } else if body.starts_with("DEFINITIONAL_REPRESENTATION('',(#") && refs.len() == 2 && (r.splines.contains(refs[0]) || r.angular.contains(refs[0])) && r.spaces.contains(refs[1]) {
         r.definitions.insert(id, refs[0])
     } else if body.starts_with("PCURVE('',#") && refs.len() == 2 {
         if r.definitions.lookup(refs[1]) is .Some(path) { r.basis.insert(id, (refs[0], path)) }
-    } else if body.starts_with("SURFACE_CURVE('',#") && body.ends_with("),.CURVE_3D.);") && refs.len() == 2 && r.basis.contains(refs[1]) {
-        r.paths.insert(id, (refs[0], refs[1]))
-    } else if body.starts_with("EDGE_CURVE('',#") && body.ends_with(",.T.);") && refs.len() == 3 && r.paths.contains(refs[2]) {
+    } else if body.starts_with("SURFACE_CURVE('',#") && body.ends_with("),.CURVE_3D.);") {
+        if refs.len() == 2 && r.basis.lookup(refs[1]) is .Some((_, path)) && r.splines.contains(path) {
+            r.paths.insert(id, (refs[0], refs[1]))
+        } else if refs.len() == 3 && body == "SURFACE_CURVE('',#${refs[0]},(#${refs[1]},#${refs[2]}),.CURVE_3D.);" {
+            r.cross_pair(id, refs[0], refs[1], refs[2])
+        }
+    } else if body.starts_with("EDGE_CURVE('',#") && body.ends_with(",.T.);") && refs.len() == 3 &&
+        (r.paths.contains(refs[2]) || r.crossings.contains(refs[2])) {
         let _ = r.edges.insert(id)
     }
 }
@@ -56,4 +109,21 @@ fn CrossAudit.oval_pair(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing
         if !at.alone.contains((id, !forward)) || !s.planes.contains(s.faces[other].surface) || !planes.insert(other) { return false }
     }
     true
+}
+
+fn CrossAudit.drill_mouth(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing, face: u64, ring: Vec<u64>) -> bool {
+    if ring.len() != 4 || s.faces[face].forward { return false }
+    let .Some((first, sense)) = a.uses.lookup(ring[0]) else { return false }
+    let .Some((last, forward)) = a.uses.lookup(ring[2]) else { return false }
+    let .Some((p, _, left)) = a.ends.lookup(first) else { return false }
+    let .Some((q, end, right)) = a.ends.lookup(last) else { return false }
+    let .Some((master, uv)) = c.rims.paths.lookup(left) else { return false }
+    let .Some((wall, _)) = c.rims.basis.lookup(uv) else { return false }
+    let .Some(flat) = at.owner.lookup((first, !sense)) else { return false }
+    let .Some(other) = at.owner.lookup((last, !forward)) else { return false }
+    let host = s.faces[other].surface
+    wall == s.faces[face].surface && s.planes.contains(s.faces[flat].surface) && c.cylinders.contains(host) &&
+        c.ellipses.contains(master) && c.rims.crossings.lookup(right) == .Some((wall, host)) &&
+        c.rims.edges.contains(first) && c.rims.edges.contains(last) && at.alone.contains((first, !sense)) &&
+        at.alone.contains((last, !forward)) && q == end && at.degree.lookup(p) == .Some(3) && at.degree.lookup(q) == .Some(3)
 }
