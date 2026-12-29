@@ -1,0 +1,139 @@
+/// Independent torque balance on an r,z grid. One unknown angle per node, no cosine expansion or 3D elements.
+namespace actuator
+
+/// Conductances per radian of circumference. Angular nodes lie on both walls and halfway up each axial cell.
+struct CollarCells { radial: Vec<f64>, axial: Vec<f64>, bore: Vec<f64>, dz: f64 }
+
+fn TransferLaw.cells(b: TransferLaw, rings: u64, rows: u64) -> CollarCells fails { bw.math.LinearError } {
+    if !b.valid() || b.pieces != 0 || rings < 2 || rows < 2 { fail .DimensionMismatch }
+    let c = b.c
+    let dz = c.h / rows.to_f64()
+    let g = CollarCells { radial: [], axial: [], bore: [], dz }
+    // Grade r toward the bore. Integrate 1/r³ between nodes and r³ across the dual cells.
+    let r: Vec<f64> = []
+    for i in 0..=rings {
+        let x = i.to_f64() / rings.to_f64()
+        r.push(c.a + (c.b - c.a) * x * (0.15 + 0.85 * x))
+    }
+    for i in 0..=rings {
+        let lo = if i == 0 { c.a } else { 0.5 * (r[i - 1] + r[i]) }
+        let hi = if i == rings { c.b } else { 0.5 * (r[i] + r[i + 1]) }
+        g.axial.push(0.25 * c.g * (hi * hi * hi * hi - lo * lo * lo * lo) / dz)
+        if i < rings {
+            g.radial.push(2.0 * c.g * dz / (1.0 / (r[i] * r[i]) - 1.0 / (r[i + 1] * r[i + 1])))
+        }
+    }
+    for j in 0..rows {
+        let from = (j.to_f64() + 0.5) * dz - c.start
+        let active = if from <= 0.0 { 0.0 } else if from < b.rise { 0.5 * (1.0 - (PI * from / b.rise).cos()) } else { 1.0 }
+        g.bore.push(c.shear * c.a * c.a * c.a * dz * active)
+    }
+    g
+}
+
+fn CollarCells.solve_angles(g: CollarCells, torque: f64) -> bw.math.PcgResult fails { bw.math.LinearError } {
+    let (width, height) = (g.axial.len(), g.bore.len())
+    let links: Vec<u64> = []
+    let conductance: Vec<f64> = []
+    for j in 0..height { for i in 0..width {
+        let k = j * width + i
+        if i + 1 < width {
+            links.push(k)
+            links.push(k + 1)
+            conductance.push(g.radial[i])
+        }
+        if j + 1 < height {
+            links.push(k)
+            links.push(k + width)
+            conductance.push(g.axial[i])
+        }
+    } }
+    let matrix = bw.math.Sparse.linking(width * height, 1, links, 2)?
+    for i in 0..conductance.len() {
+        let k = conductance[i]
+        matrix.add_group(links[2 * i..2 * i + 2], [k, -k, -k, k])?
+    }
+    let rhs = Vec.filled(width * height, 0.0f64)
+    for j in 0..height {
+        matrix.add_group([j * width], [g.bore[j]])?
+        rhs[(j + 1) * width - 1] = torque / (2.0 * PI * height.to_f64())
+    }
+    matrix.solve_pcg(rhs, bw.math.PcgOptions { tol: 1e-11, max_steps: 3000 })?
+}
+
+/// All cuts run between axial cells. Refuse to silently move a gauge to a nearby grid line.
+fn collar_cut(z: f64, dz: f64) -> u64 fails { bw.math.LinearError } {
+    let k = (z / dz).round()
+    if !(k >= 0.0 && (k * dz - z).abs() < 1e-12) { fail .DimensionMismatch }
+    k.to_u64()
+}
+
+fn TransferLaw.fluxes(b: TransferLaw, gauge: f64, scale: u64) -> (BoreTorques, f64)
+        needs { std.test.Asserts, std.sys.Stdio } fails { bw.math.LinearError } {
+    let c = b.c
+    let g = b.cells(10 * scale, 200 * scale)?
+    let (width, rows) = (g.axial.len(), g.bore.len())
+    let start = collar_cut(c.start, g.dz)?
+    let first = collar_cut(c.start + gauge, g.dz)?
+    let second = collar_cut(c.start + 1.0, g.dz)?
+    if !(start < first && first < second && second < rows) { fail .DimensionMismatch }
+    let p = g.solve_angles(c.torque())?
+    assert p.residual < 1e-9
+    let carried: Vec<f64> = [0.0]
+    let (worst, edge) = (0.0f64, 0.0f64)
+    for j in 1..=rows {
+        let at = j * width
+        carried.push(carried[j - 1] + 2.0 * PI * g.bore[j - 1] * p.x[at - width])
+        // Section torque from the axial angular gradient, independent of the running spring sum.
+        let section = 0.0f64
+        if j < rows {
+            for i in 0..width { section += 2.0 * PI * g.axial[i] * (p.x[at + i] - p.x[at + i - width]) }
+            if j == start { edge = c.g * c.a * (p.x[at] - p.x[at - width]) / g.dz }
+        }
+        let applied = c.torque() * j.to_f64() / rows.to_f64()
+        worst = worst.max((section + applied - carried[j]).abs())
+    }
+    let t = BoreTorques { first: carried[first], second: carried[second], total: carried[rows] }
+    std.sys.Stdio.eprintln("cells=${p.x.len()} dz=${g.dz} rise=${b.rise} first=${t.first} second=${t.second} edge=$edge imbalance=$worst residual=${p.residual} iterations=${p.steps}")
+    assert worst < 1e-7 && carried[start] == 0.0
+    (t, edge)
+}
+
+test "collar transfer by finite volumes converges at fixed gauges for abrupt and smooth onset" {
+    provide { std.sys.SystemStdio } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        let c = collar_of(s.layout, 1.0)?
+        let gauge = melted(.M4)?
+        let full = TransferLaw { c: Collar { start: 0.0, ..c }, rise: 0.0 }
+        let (uniform, _) = full.fluxes(gauge, 1)?
+        let line = 2.0 * PI * c.a * c.a
+        assert (uniform.first - line * gauge).abs() < 1e-7 && (uniform.second - line).abs() < 1e-7
+        assert (try full.fluxes(0.37, 1)).is_err() && (try full.cells(0, 100)).is_err()
+        for rise in [0.0f64, gauge] {
+            let b = TransferLaw { c, rise }
+            let modes = b.modes(512)?
+            let reference = b.readings(gauge, modes)?
+            let end = c.sample(modes, c.a, c.start)
+            std.sys.Stdio.eprintln("rise=$rise edge from 512 modes=${end.axial}")
+            let (previous_short, previous_long, edge) = (1.0f64, 1.0f64, 0.0f64)
+            for scale in [1u64, 2, 4] {
+                let (t, at) = b.fluxes(gauge, scale)?
+                let first = (t.first / reference.first - 1.0).abs()
+                let second = (t.second / reference.second - 1.0).abs()
+                assert first < 0.4 * previous_short && second < 0.4 * previous_long && (t.total - c.torque()).abs() < 1e-7
+                if scale == 4 {
+                    assert first < 0.0005 && second < 0.0005
+                    if rise == 0.0 {
+                        let prediction = end.movement * c.shear * 2.0f64.ln() / PI
+                        assert ((edge - at) / prediction - 1.0).abs() < 0.2
+                    } else {
+                        assert (edge - at).abs() < 0.005 && (at - end.axial).abs() < 0.005
+                    }
+                }
+                previous_short = first
+                previous_long = second
+                edge = at
+            }
+        }
+    }
+}
