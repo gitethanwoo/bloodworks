@@ -27,6 +27,11 @@ One dimensional example pairs Ø6.010 pins with installed Ø6.020 bushes and Ø5
 
 ## Checks and remaining margin
 
+The [two-stage fit calculation](matched-gears.md) checks whether the
+proposed gear limits can work together at one set of unloaded carrier
+phases. The full-profile bounds in that calculation matter. Checking
+only tooth thickness at pitch cannot establish simultaneous fit.
+
 [9,216 mesh evaluations](../app/actuator/reversal_mesh_tests.blood) combine both extremes of thickness, tip, root depth and rounding on each wheel with nine signed centre positions per pair. Each angle also agrees with the involute change at the working pressure angle. All four pairs stay inside the existing play windows.
 
 | Pair | Backlash | Minimum contact ratio |

@@ -90,6 +90,10 @@ tooth penetration depth nor a prescribed extra clearance. The same
 record appears in `report.json` and `search.json`. The only other
 report change clarifies what the pairwise estimate means.
 
+For a separate [matched-cut design](matched-gears.md), all six
+planets can roll together under tighter placement and profile limits.
+Those limits do not apply to the automatic search winner.
+
 Use the [independent gear checks](gear-witness.md) to examine flank
 contacts and the [reversal study](motor-reversal.md) to assess lost
 motion. Record the actual axes, bush fits and ring freedom before
