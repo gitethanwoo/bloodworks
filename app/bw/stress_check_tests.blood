@@ -1,0 +1,82 @@
+/// Stress in the complete default bracket, measured halfway along the top,
+/// away from both the re-entrant corner and the loaded edge.
+namespace bw
+
+struct FlangeReading { normal: f64, mises: f64, dz: f64 }
+
+/// Barycentric interpolation on a planar six-node triangle. Find its three
+/// midsides by position, so the check has no dependence on element numbering.
+fn read_flange(mesh: bw.tet.TetMesh, r: bw.fea.StressResult, p: bw.solid.V3) -> FlangeReading fails { bw.solid.Error } {
+    for t in mesh.skin {
+        if mesh.faces[t.face] != "bracket flange_top" { continue }
+        let (a, b, c) = (mesh.nodes[t.a].sub(p), mesh.nodes[t.b].sub(p), mesh.nodes[t.c].sub(p))
+        if a.z != 0.0 || b.z != 0.0 || c.z != 0.0 { continue }
+        let w = [b.cross(c).z, c.cross(a).z, a.cross(b).z]
+        if w[0] < 0.0 || w[1] < 0.0 || w[2] < 0.0 { continue }
+        let area = w[0] + w[1] + w[2]
+        let ids = [t.a, t.b, t.c]
+        let stress = r.stress[t.a].scale(0.0)
+        let dz: f64 = 0.0
+        for i in 0u64..3 {
+            let j = (i + 1) % 3
+            let mid = r.nodes[ids[i]].add(r.nodes[ids[j]]).scale(0.5)
+            let edge: Option<u64> = for k in mesh.nodes.len()..r.nodes.len() {
+                let q = r.nodes[k]
+                if q.x == mid.x && q.y == mid.y && q.z == mid.z { break .Some(k) }
+            } else { .None }
+            let .Some(k) = edge else { fail bw.solid.Error.BadInput { message: "non-planar element on bracket" } }
+            let u = w[i] / area
+            for (node, weight) in [(ids[i], u * (2.0 * u - 1.0)), (k, 4.0 * u * w[j] / area)] {
+                stress = stress.add(r.stress[node].scale(weight))
+                dz += r.moved[node].z * weight
+            }
+        }
+        return FlangeReading { normal: stress.yy, mises: stress.von_mises(), dz }
+    }
+    fail bw.solid.Error.BadInput { message: "probe missed flange" }
+}
+
+test "stress check bracket TET10 against the independent plane stress solution" {
+    provide { std.tasks.PoolTasks } {
+        let p = BracketParams.default()
+        let shape = p.spec.build()?
+        let point = bw.solid.v3(25.0, 40.0, 8.0)
+        let force = bw.solid.v3(0.0, 0.0, -p.load_n)
+        let study = bw.fea.StressStudy {
+            material: p.material.clone()
+            supports: [.Fixed { face: "bracket web_back" }]
+            loads: [.Force { face: "bracket flange_tip", total: force }]
+        }
+        let (normal, dz) = plane_bracket(p, 0.5)?
+        let readings: Vec<FlangeReading> = []
+        let previous: u64 = 0
+        for size in [8.0f64, 6.0, 4.0, 3.0, 2.0] {
+            let mesh = bw.tet.TetMesh.fill(shape, size: size)?
+            assert mesh.tets.len() > previous
+            previous = mesh.tets.len()
+            let result = bw.fea.solve_stress_parallel(mesh, study)?
+            let hit = read_flange(mesh, result, point)?
+            let grip = result.grips[0]
+            let moment = grip.at.cross(grip.force).add(grip.torque)
+            assert result.load.sub(force).length() < 1e-8 && result.reaction.add(force).length() < 1e-6
+            assert moment.add(bw.solid.v3(25.0, 80.0, 4.0).cross(force)).length() < 1e-4
+            assert (hit.normal / normal - 1.0).abs() < 0.02
+            if size == 8.0 {
+                // A query beside the flange or a millimetre below the skin is not a surface reading.
+                assert (try read_flange(mesh, result, bw.solid.v3(-1.0, 40.0, 8.0))) is .Err(_)
+                assert (try read_flange(mesh, result, bw.solid.v3(25.0, 40.0, 7.0))) is .Err(_)
+            }
+            readings.push(hit)
+        }
+        let last = readings[4]
+        // Compare the three finest meshes at the same place. The whole-part peak
+        // can keep growing even once the readings here have settled.
+        for i in 2..4 {
+            assert (readings[i].normal / last.normal - 1.0).abs() < 0.003
+            assert (readings[i].mises / last.mises - 1.0).abs() < 0.001
+        }
+        assert (readings[3].dz / last.dz - 1.0).abs() < 0.01
+        assert (last.dz / dz - 1.0).abs() < 0.05
+        assert (last.mises / 35.3192 - 1.0).abs() < 0.001
+    }
+}

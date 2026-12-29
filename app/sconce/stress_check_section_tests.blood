@@ -1,0 +1,96 @@
+/// Independent section calculation in the world frame. All lengths are in mm.
+namespace sconce
+
+/// The resultant of a uniform vertical pull acts through the centroid of the seat.
+fn seat_centre(s: bw.solid.Solid) -> bw.solid.V3 fails { bw.solid.Error } {
+    let sum = bw.solid.ORIGIN
+    let area: f64 = 0.0
+    for i in 0..s.tris.len() {
+        if s.faces[s.face[i]].name != "arm seat" { continue }
+        let t = s.tris[i]
+        let (a, b, c) = (s.verts[t.a], s.verts[t.b], s.verts[t.c])
+        let weight = b.sub(a).cross(c.sub(a)).length() / 2.0
+        sum = sum.add(a.add(b).add(c).scale(weight / 3.0))
+        area += weight
+    }
+    if !(area > 0.0) { fail bw.solid.Error.BadInput { message: "missing arm seat" } }
+    sum.scale(1.0 / area)
+}
+
+/// For longitudinal strain e + y k, integrate the two stiffness columns of a free section.
+/// Green's theorem replaces the area integral of y^n with the contour integral of x y^n dy.
+/// Two Gauss points per straight edge integrate through n = 2. Holes run the other way.
+struct ArmSection { area: f64, first: f64, second: f64 }
+
+fn arm_section(s: bw.solid.Solid, z: f64) -> ArmSection fails { bw.solid.Error } {
+    let cut = bw.solid.section([s], bw.solid.v3(0.0, 0.0, z), bw.solid.V3.Z)?
+    let a = ArmSection { area: 0.0, first: 0.0, second: 0.0 }
+    for ring in cut.loops {
+        for i in 0..ring.points.len() {
+            let (p, q) = (ring.points[i], ring.points[(i + 1) % ring.points.len()])
+            for sign in [-1.0f64, 1.0] {
+                let t = 0.5 * (1.0 + sign / 3.0f64.sqrt())
+                let x = p.a + t * (q.a - p.a)
+                let y = p.b + t * (q.b - p.b)
+                let da = x * (q.b - p.b) / 2.0
+                a.area += da
+                a.first += da * y
+                a.second += da * y * y
+            }
+        }
+    }
+    if !(a.area > 0.0 && a.area * a.second > a.first * a.first) {
+        fail bw.solid.Error.BadInput { message: "empty or singular section" }
+    }
+    a
+}
+
+/// Normal force vanishes and the bending moment is carried by longitudinal stress.
+/// Solve the coupled extension and curvature equations for E e and E k.
+fn ArmSection.normal(a: ArmSection, y: f64, moment: f64) -> f64 {
+    let det = a.area * a.second - a.first * a.first
+    let stretch = -a.first * moment / det
+    let bend = a.area * moment / det
+    stretch + y * bend
+}
+
+/// A chain of beam segments. With no axial load or distributed
+/// loads in this interval each midpoint moment follows from the seat load.
+/// Integrate longitudinal strain along a straight gauge at y = 4 mm.
+fn shortening(s: bw.solid.Solid, z_load: f64, down: f64, e: f64, intervals: u64) -> f64 fails { bw.solid.Error } {
+    if intervals == 0 || !(e > 0.0) { fail bw.solid.Error.BadInput { message: "no intervals or no stiffness" } }
+    let dz = 10.0 / intervals.to_f64()
+    let change: f64 = 0.0
+    for i in 0..intervals {
+        let z = 80.0 + dz * (i.to_f64() + 0.5)
+        change += arm_section(s, z)?.normal(4.0, down * (z_load - z)) * dz / e
+    }
+    change
+}
+
+test "stress check hollow section against closed rectangular moments, including a shifted neutral axis" {
+    let blank = bw.solid.Solid.block(width: 12.0, depth: 8.0, height: 100.0, at: bw.solid.v3(0.0, 10.0, 0.0))?
+    let hole = bw.solid.Solid.block(width: 8.0, depth: 4.0, height: 102.0, at: bw.solid.v3(0.0, 10.0, -1.0))?
+    let tube = blank.cut(hole)?
+    let a = arm_section(tube, 90.0)?
+    let inertia: f64 = (12.0 * 512.0 - 8.0 * 64.0) / 12.0
+    assert (a.area - 64.0).abs() < 1e-10
+    assert (a.first / a.area - 10.0).abs() < 1e-10
+    assert (a.normal(7.0, 100.0) + 300.0 / inertia).abs() < 1e-10
+    assert (a.normal(13.0, -100.0) + 300.0 / inertia).abs() < 1e-10
+    assert (try arm_section(tube, 110.0)) is .Err(_)
+    assert (try seat_centre(tube)) is .Err(_)
+}
+
+test "stress check arm gauge settles on refinement" {
+    let s = oriented(arm(Params {})?, true)?
+    let seat = seat_centre(s)?
+    assert seat.x.abs() < 1e-9 && (seat.y - 57.0).abs() < 1e-9 && (seat.z - 162.5523).abs() < 1e-4
+    let e = bw.fea.Material.al_6061_t6().youngs_modulus_mpa
+    let a = shortening(s, seat.z, 100.0, e, 2)?
+    let b = shortening(s, seat.z, 100.0, e, 4)?
+    let c = shortening(s, seat.z, 100.0, e, 8)?
+    assert a < b && b < c && c < 0.0
+    assert (c - b).abs() < 0.26 * (b - a).abs() && (c / b - 1.0).abs() < 3e-5
+    assert (try shortening(s, seat.z, 100.0, e, 0)) is .Err(_)
+}
