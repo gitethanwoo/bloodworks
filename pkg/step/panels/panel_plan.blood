@@ -1,0 +1,156 @@
+// Open a wall at its common end row and an interior U knot. Divide the
+// base and two upper splines only at existing knots of their own.
+namespace bw.step
+
+struct PanelPlan {
+    base: PatchRim, end: PatchRim, path: PatchEdge, index: u64
+    column: u64, other: u64
+    low: bw.solid.Patch, high: bw.solid.Patch, hole: Option<(Use, bool)>
+}
+
+// Both sides keep their original parameter values. The inserted row was
+// reconstructed at the double knot by smooth_wall, using the STEP decimals.
+priv fn panel_child(p: bw.solid.Patch, original: bw.solid.Patch, i: u64, j: u64) -> bw.solid.Patch {
+    bw.solid.Patch {
+        us: original.us[i..j + 1].to_vec(), vs: original.vs.clone()
+        net: p.net[3 * i * p.row()..(3 * j + 1) * p.row()].to_vec()
+    }
+}
+
+priv fn panel_lip(p: bw.solid.Patch, k: u64, net: Vec<bw.solid.V3>, j: u64, direct: bool) -> bool {
+    for h in 0..7 {
+        let a = if direct { 3 * k - 3 + h } else { 3 * k + 3 - h }
+        let q = p.net[(a + 1) * p.row() - 1]
+        if !(net[3 * j - 3 + h].sub(q).length() < SWEEP_EPS) { return false }
+    }
+    true
+}
+
+// An upper trim that belongs to one side must clear the opposite side.
+// Try its full box first. A long arc can need a box per cubic. Cap the
+// total number of cell comparisons across all edges of the chain.
+priv fn clear_panel(p: bw.solid.Patch, net: Vec<bw.solid.V3>, first: u64, end: u64, mut budget: u64) -> bool {
+    if first >= end { return true }
+    let cells = (p.us.len() - 1) * (p.vs.len() - 1)
+    if cells > budget { return false }
+    budget -= cells
+    if panel_misses(p, net[3 * first..3 * end + 1].to_vec()) { return true }
+    if (end - first) * cells > budget { return false }
+    budget -= (end - first) * cells
+    for j in first..end {
+        if !panel_misses(p, net[3 * j..3 * j + 4].to_vec()) { return false }
+    }
+    true
+}
+
+// The aperture must lie on this open child, clear of all cells of the
+// other. Its mate is the cylinder carrying the opposite closed rim.
+priv fn Brep.panel_hole(b: Brep, other: u64, u: Use, net: Vec<bw.solid.V3>,
+    low: bw.solid.Patch, high: bw.solid.Patch) -> Option<bool> {
+    if !b.isolated_rim(u.edge) { return .None }
+    let .Cylinder { origin, axis, radius } = b.faces[other].surface.kind else { return .None }
+    let lower = panel_misses(high, net)
+    if lower == panel_misses(low, net) { return .None }
+    let .Spline { net: controls, at } = b.edges[u.edge].curve else { return .None }
+    let drill = Bore { origin, axis, radius }
+    if !drill.fits_opening(if lower { low } else { high }, controls, at) { return .None }
+    .Some(lower)
+}
+
+// Keep the three inserted vertices distinct from one another, every
+// existing marker and both endpoints of any planned bore turn.
+priv fn separate_joints(joints: Vec<bw.solid.V3>, corners: Vec<bw.solid.V3>, crossings: Vec<Option<CrossSeam>>) -> bool {
+    for i in 0..joints.len() {
+        let p = joints[i]
+        for j in 0..i { if !(p.sub(joints[j]).length() > FIT) { return false } }
+        for q in corners { if !(p.sub(q).length() > FIT) { return false } }
+        for cut in crossings {
+            if cut is .Some(c) && c.turn is .Some(t) && !(p.sub(t.start).length() > FIT && p.sub(t.end).length() > FIT) { return false }
+        }
+    }
+    true
+}
+
+// The single seam has already certified all cubic layouts, joints, senses
+// and marker ownership. Check the second path against every trim span.
+// Only the two spans on each side of its two new endpoints may meet it.
+fn Brep.panel_plan(b: Brep, c: PatchSeam, p: bw.solid.Patch, corners: Vec<bw.solid.V3>,
+    beside: Vec<Vec<u64>>, seams: Vec<Option<Seam>>, crossings: Vec<Option<CrossSeam>>) -> Option<PanelPlan> {
+    let f = b.faces[c.face]
+    let label = f.surface.name
+    if f.loops.len() > 3 || label == "" || label == "NONE" || label.trim() != label { return .None }
+    if !sweep_joints(p.us, p.net, 0, p.row()) || !sweep_joints(p.vs, p.net, 0, 1) { return .None }
+    let n = p.us.len() - 1
+    let mid = (p.us[0] + p.us[n]) / 2.0
+    let k = 1u64
+    for i in 2..n { if (p.us[i] - mid).abs() < (p.us[k] - mid).abs() { k = i } }
+    if k < 2 || k + 2 > n { return .None }
+    let path = patch_path(p, k)?
+    let original_wall = f.surface.patch?
+    let low = panel_child(p, original_wall, 0, k)
+    let high = panel_child(p, original_wall, k, n)
+    if is_closed(low) != (false, false) || is_closed(high) != (false, false) { return .None }
+    let row = 3 * k * p.row()
+    let divide = p.net[row..row + p.row()].to_vec()
+    let point = divide[divide.len() - 1]
+    let pair = beside[f.loops[c.base][0].edge]
+    let column = if pair[0] == c.face { pair[1] } else { pair[0] }
+    if crossings[column].is_some() && b.faces[column].loops.len() != 3 { return .None }
+    let base: Option<PatchRim> = .None
+    let top: Option<PatchRim> = .None
+    let hole: Option<(Use, bool)> = .None
+    let (index, mate, budget) = (0u64, 0u64, 16 * PIECES)
+    for l in 0..f.loops.len() { for t in 0..f.loops[l].len() {
+        // Walk the chain starting on the existing seam. The two new
+        // components meet it in opposite directions.
+        let i = if l == c.top { (c.index + t) % f.loops[l].len() } else { t }
+        let u = f.loops[l][i]
+        let .Spline { net: original, at: knots } = b.edges[u.edge].curve else { return .None }
+        let at = wall_knots(knots)?
+        let net = original.clone()
+        for j in 1..at.len() - 1 { net[3 * j] = cross_joint(original, at, j) }
+        let split = 0u64
+        if l == c.base {
+            split = if u.forward != f.flipped { k } else { n - k }
+            if !(net[3 * split].sub(path.start).length() < SWEEP_EPS) { return .None }
+            base = .Some(patch_rim(u.edge, knots, net, split))
+        } else if l == c.top {
+            for j in 1..at.len() - 1 {
+                if !(net[3 * j].sub(point).length() < SWEEP_EPS) { continue }
+                if i == c.index || top.is_some() || !panel_lip(p, k, net, j, u.forward == f.flipped) { return .None }
+                let other = b.patch_neighbor(beside, c.face, u, net, false)?
+                if other == c.other || seams[other].is_some() || crossings[other].is_some() { return .None }
+                index = i
+                mate = other
+                split = j
+                top = .Some(patch_rim(u.edge, knots, net, split))
+            }
+            // The two incident spans match the patch lip directly.
+            // The remainder must stay away from the other child.
+            let start = i == c.index
+            if start || split != 0 {
+                let pivot = if start { c.rim.before.at.len() - 1 } else { split }
+                let first_low = (u.forward != f.flipped) == start
+                if !clear_panel(if first_low { high } else { low }, net, 0, pivot - 1, mut budget) { return .None }
+                if !clear_panel(if first_low { low } else { high }, net, pivot + 1, at.len() - 1, mut budget) { return .None }
+            } else {
+                let lower = top.is_none() == f.flipped
+                if !clear_panel(if lower { high } else { low }, net, 0, at.len() - 1, mut budget) { return .None }
+            }
+        } else {
+            let other = b.patch_neighbor(beside, c.face, u, net, true)?
+            if other == column || seams[other].is_some() { return .None }
+            if crossings[other].is_some() && b.faces[other].loops.len() != 2 { return .None }
+            let lower = b.panel_hole(other, u, net, low, high)?
+            hole = .Some((u, lower))
+        }
+        for j in 0..at.len() - 1 {
+            if split != 0 && (j == split || j + 1 == split) { continue }
+            if !path.misses(net, 3 * j) { return .None }
+        }
+    } }
+    let a = base?
+    let z = top?
+    if !separate_joints([a.joint, c.rim.joint, z.joint], corners, crossings) { return .None }
+    .Some(PanelPlan { base: a, end: z, index, column, other: mate, low, high, hole, path: PatchEdge { at: original_wall.vs.clone(), net: divide } })
+}

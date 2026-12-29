@@ -19,9 +19,26 @@ priv fn reverse_patch_edge(mut b: bw.step.Brep, id: u64) {
     } }
 }
 
-test "STEP patch seam preserves the neck, cable opening and opposite uses in either direction" {
+// Drill a blind pocket across the proposed second cut at the upper lip.
+// The original common row and its single seam remain sound.
+priv fn blocked_panel() -> bw.step.Brep needs { std.tasks.Tasks, bw.reuse.Memory, bw.reuse.Shelf } fails { bw.solid.Error } {
+    let stand = Params {}.stand()?
+    let original = bw.step.trace(stand)?
+    let wall = [f.clone() for f in original.faces if f.surface.name.starts_with("neck ")][0]
+    let .Some(p) = wall.surface.patch else { fail bw.solid.Error.Stuck { message: "missing neck patch" } }
+    let n = p.us.len() - 1
+    let mid = (p.us[0] + p.us[n]) * 0.5
+    let k = 1u64
+    for i in 2..n { if (p.us[i] - mid).abs() < (p.us[k] - mid).abs() { k = i } }
+    let spot = p.at(p.us[k], p.vs[0] * 0.05 + p.vs[p.vs.len() - 1] * 0.95)
+    let drill = bw.solid.Solid.cylinder(radius: 0.6, height: 2.5, centred: true,
+        axis: spot.du.cross(spot.dv), at: spot.p, facets: .Over, name: "pocket")?
+    bw.step.trace(stand.cut(drill)?)?
+}
+
+test "STEP patch seam stops at one cut when a blind pocket obstructs the second" {
     provide { std.tasks.PoolTasks, bw.reuse.Memory.Empty, bw.reuse.Shelf.Empty } {
-        let b = bw.step.trace(Params {}.stand()?)?
+        let b = blocked_panel()?
         let neck = [f.clone() for f in b.faces if f.surface.name.starts_with("neck ")][0]
         let .Some(p) = neck.surface.patch else { assert false; return }
         let ids: Vec<u64> = []
@@ -34,9 +51,11 @@ test "STEP patch seam preserves the neck, cable opening and opposite uses in eit
         } }
         assert ids.len() == 2
         let text = b.step("stand")
-        assert text.split("EDGE_CURVE('patch seam',").len() == 2
+        assert text.split("EDGE_CURVE('patch seam',").len() == 2 && !text.contains("EDGE_CURVE('panel ")
         let audit = bw.io.audit_step_text(text, b.faces.len(), b.edges.len())
         assert audit.ok && audit.advanced_face_count == b.faces.len()
+        let open = text.replace(",.UNSPECIFIED.,.T.,.F.,.F.,(", ",.UNSPECIFIED.,.F.,.F.,.F.,(")
+        assert open != text && !bw.io.audit_step_text(open, b.faces.len(), b.edges.len()).ok
         let back = bw.step.read(text)?
         assert back.notes.is_empty() && back.parts.len() == 1
         let again = bw.step.trace(back.parts[0].solid)?
@@ -53,33 +72,45 @@ test "STEP patch seam preserves the neck, cable opening and opposite uses in eit
     }
 }
 
+// Exchange the two handles beside each cut or reverse the edge's sense.
+// All entity references and both oriented uses remain intact.
+priv fn alter_rims(lines: Vec<str>, tags: Vec<str>) -> Vec<(str, str)> {
+    let changes: Vec<(str, str)> = []
+    for tag in tags {
+        let edge = [l.clone() for l in lines if l.contains("=EDGE_CURVE('$tag',")][0]
+        let id = edge.split("#")[4].split(",")[0]
+        let row = [l.clone() for l in lines if l.starts_with("#$id=B_SPLINE_CURVE_WITH_KNOTS(")][0]
+        let refs = row.split("#")
+        let k = if tag.ends_with("before") { refs.len() - 3 } else { 3u64 }
+        let x = refs[k].split(",")[0]
+        let y = refs[k + 1].split(",")[0]
+        changes.push((row.clone(), row.replace("#$x,#$y,", "#$y,#$x,")))
+        changes.push((edge.clone(), edge.replace(",.T.);", ",.F.);")))
+    }
+    changes
+}
+
+priv fn rejects_edit(b: bw.step.Brep, file: str, bad: str) {
+    let audit = bw.io.audit_step_text(bad, b.faces.len(), b.edges.len())
+    assert bad != file && !audit.ok && audit.non_manifold_edges == 0 && audit.dangling_refs == 0 && audit.duplicate_ids == 0
+}
+
+priv fn rejects_changes(b: bw.step.Brep, file: str, changes: Vec<(str, str)>) {
+    for (old, new) in changes { rejects_edit(b, file, file.replace(old, new)) }
+}
+
 test "STEP patch seam audit rejects changed handles, a counterfeit split and a displaced joint" {
     provide { std.tasks.PoolTasks, bw.reuse.Memory.Empty, bw.reuse.Shelf.Empty } {
-        let b = bw.step.trace(Params {}.stand()?)?
+        let b = blocked_panel()?
         let file = b.step("stand")
         let lines = file.lines()
-        let changes: Vec<(str, str)> = []
-        for tag in ["seam", "before", "after"] {
-            let edge = [l.clone() for l in lines if l.contains("=EDGE_CURVE('patch $tag',")][0]
-            let id = edge.split("#")[4].split(",")[0]
-            let row = [l.clone() for l in lines if l.starts_with("#$id=B_SPLINE_CURVE_WITH_KNOTS(")][0]
-            let refs = row.split("#")
-            let index = if tag == "before" { refs.len() - 3 } else { 3u64 }
-            let x = refs[index].split(",")[0]
-            let y = refs[index + 1].split(",")[0]
-            changes.push((row.clone(), row.replace("#$x,#$y,", "#$y,#$x,")))
-            changes.push((edge.clone(), edge.replace(",.T.);", ",.F.);")))
-        }
+        let changes = alter_rims(lines, ["patch seam", "patch before", "patch after"])
         let joint = [l.clone() for l in lines if l.contains("=VERTEX_POINT('patch joint',")][0]
         let first = [l.clone() for l in lines if l.contains("=VERTEX_POINT('',")][0]
         changes.push((joint.clone(), joint.replace(joint.split("#")[2], first.split("#")[2])))
         changes.push(("'patch before'", "'patch after'"))
         changes.push(("'patch joint'", "''"))
-        for (old, new) in changes {
-            let bad = file.replace(old, new)
-            let audit = bw.io.audit_step_text(bad, b.faces.len(), b.edges.len())
-            assert bad != file && !audit.ok && audit.non_manifold_edges == 0 && audit.dangling_refs == 0 && audit.duplicate_ids == 0
-        }
+        rejects_changes(b, file, changes)
     }
 }
 
@@ -110,7 +141,74 @@ test "STEP patch seam declines an almost closed wall or a hole in the way" {
                 bad.faces[k].surface.patch = .Some(wall)
             }
             let file = bad.step("declined")
-            assert file.starts_with("ISO-10303-21;") && !file.contains("EDGE_CURVE('patch ")
+            assert file.starts_with("ISO-10303-21;") && !file.contains("EDGE_CURVE('patch ") && !file.contains("EDGE_CURVE('panel ")
         }
+    }
+}
+
+test "STEP patch panels retain the wall and aperture after reflection and reversed edge parameters" {
+    provide { std.tasks.PoolTasks, bw.reuse.Memory.Empty, bw.reuse.Shelf.Empty } {
+        let stand = Params {}.stand()?
+        let reflected = stand.mirrored(normal: bw.solid.V3.X, through: bw.solid.v3(-100.0, 0.0, 0.0))?
+        let bodies = [stand, reflected]
+        let items: Vec<bw.step.Item> = []
+        let (nf, ne) = (0u64, 0u64)
+        for which in 0..bodies.len() {
+            let b = bw.step.trace(bodies[which])?
+            let neck = [f.clone() for f in b.faces if f.surface.name.starts_with("neck ")][0]
+            let .Some(p) = neck.surface.patch else { assert false; return }
+            if which == 1 {
+                for ring in neck.loops { for u in ring {
+                    if ring.len() > 1 || b.corners[b.edges[u.edge].from].sub(p.net[0]).length() < 1e-9 {
+                        reverse_patch_edge(mut b, u.edge)
+                    }
+                } }
+            }
+            let file = b.step("wall $which")
+            assert file.split("EDGE_CURVE('panel ").len() == 9 && file.split("VERTEX_POINT('panel ").len() == 4
+            let audit = bw.io.audit_step_text(file, b.faces.len(), b.edges.len())
+            assert audit.ok && audit.advanced_face_count == b.faces.len() + 1
+            let back = bw.step.read(file)?
+            assert back.notes.is_empty() && back.parts.len() == 1 && back.parts[0].solid.inspect().sound
+            let again = bw.step.trace(back.parts[0].solid)?
+            assert again.faces.len() == b.faces.len() && again.edges.len() == b.edges.len() && again.corners.len() == b.corners.len()
+            let next = again.step("round trip")
+            assert next.contains("EDGE_CURVE('panel seam',") && bw.io.audit_step_text(next, again.faces.len(), again.edges.len()).ok
+            let wall = [f.clone() for f in again.faces if f.surface.name == neck.surface.name][0]
+            assert wall.loops.len() == neck.loops.len() && wall.flipped == neck.flipped
+            let .Some(q) = wall.surface.patch else { assert false; return }
+            assert p.us.len() == q.us.len() && p.vs.len() == q.vs.len() && p.net.len() == q.net.len()
+            for i in 0..p.us.len() { assert (p.us[i] - q.us[i]).abs() < 1e-10 }
+            for i in 0..p.vs.len() { assert (p.vs[i] - q.vs[i]).abs() < 1e-10 }
+            for i in 0..p.net.len() { assert p.net[i].sub(q.net[i]).length() < 1e-9 }
+            nf += b.faces.len()
+            ne += b.edges.len()
+            items.push(bw.step.Item { name: "stand $which", solid: b })
+        }
+        let assembly = bw.step.assembly("opposite", items)
+        let check = bw.io.audit_step_text(assembly, nf, ne)
+        assert check.ok && check.advanced_face_count == nf + 2
+    }
+}
+
+test "STEP patch panels reject counterfeit names and misplaced controls without dangling references" {
+    provide { std.tasks.PoolTasks, bw.reuse.Memory.Empty, bw.reuse.Shelf.Empty } {
+        let b = bw.step.trace(Params {}.stand()?)?
+        let text = b.step("stand")
+        let changes = alter_rims(text.lines(), ["panel seam", "panel divide", "panel base after", "panel start before", "panel end after"])
+        changes.push(("'panel seam'", "'panel divide'"))
+        changes.push(("'panel base before'", "'panel base after'"))
+        changes.push(("'panel end'", "'panel start'"))
+        changes.push(("'panel start after'", "''"))
+        changes.push(("'bore seam'", "'mouth seam'"))
+        rejects_changes(b, text, changes)
+        // Move the entire cable cut to the other face. The two loops,
+        // every edge use and all support surfaces stay individually valid.
+        let faces = [l.clone() for l in text.lines() if l.contains("=ADVANCED_FACE('neck ")]
+        let full = [l.clone() for l in faces if l.split("#").len() == 5][0]
+        let other = [l.clone() for l in faces if l.split("#").len() == 4][0]
+        let hole = full.split("#")[3].split(")")[0]
+        let moved = text.replace(full, full.replace(",#$hole)", ")"))
+        rejects_edit(b, text, moved.replace(other, other.replace("),#", ",#$hole),#")))
     }
 }
