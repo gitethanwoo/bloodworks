@@ -8,8 +8,18 @@ The [writer](../pkg/step/write_seam.blood) can cut a periodic face open for exch
 | `rim seam` | One end of a cylinder is a full circle next to a plane. The other is a closed walk of coaxial arcs and axial steps. The arcs turn once in one direction. The nearest existing corner gives a clear path to the full circle. Only the start of that full circle can move. |
 | `arc seam` | Two complete parallels on a ring torus already start on the same meridian. The face orientation selects a circular arc of the minor radius up to a quarter turn. Both starts stay fixed. |
 | `tip seam` | A cone has one complete rim and an isolated apex. The file adds a vertex at the analytic apex. The generator returns immediately from that point, so no second rim is needed. Only this generator can use the new vertex. |
+| `bore seam` | A cylinder with cross holes gets one generator between its end rims. Each opening remains a separate loop on the same face. |
+| `mouth seam` | A smaller bore ends at a closed spline on a crossing cylinder. The line through its fixed start reaches a planar section or an already aligned spline at the other end. |
 
 For a cone tip the writer checks clearance from every existing corner and other supporting surface. A freeform neighbour anywhere on that solid prevents this cut. A bore crossing the cone or touching the tip also prevents it. Unsupported shapes retain their original bounds and may still need a seam on import. See [touching boundaries](step-contacts.md) for the separate handling of pinches.
+
+## Intersecting cylinders
+
+The [cross-bore writer](../pkg/step/seams/cross_seam.blood) checks every control point of each opening. The entire spline must lie between the end rims, on one side of the bore axis and clear of the plane tangent to the proposed line. If the line is blocked and both full circles have free starts next to planes, the writer tries the direction perpendicular to both cylinder axes and repeats the clearance check. At a slotted end, the line runs to an existing corner. Each other arc must miss that direction or lie above the corner.
+
+For a spline forming the whole end of the smaller bore, the writer checks that each cubic piece turns in the same direction, once around in total. It bounds the angular derivative using the controls and their differences. The ends must also have separate height ranges. Only a complete circle or ellipse shared with a plane can move its start. A spline always keeps its start, even if that leaves an importer warning. This can happen after reading and tracing a part again, when its new spline starts miss the same generator.
+
+The [audit](../pkg/io/step_cross.blood) follows every directed edge through its loop and face bound. It requires the cut twice on the same cylinder in opposite directions and the other use of every opening on a different cylinder. The [tests](../pkg/io/step_cross_tests.blood) remove a bound while leaving the original edge uses intact.
 
 ## Independent checks
 
@@ -29,3 +39,9 @@ All 250 bodies imported with zero faulty faces. Poses and interfering component 
 Open CASCADE reported the same face, shell and loop counts throughout. Each stepped-rim seam ends on an existing corner. In those cases the imported shape had one fewer edge and one fewer vertex per seam. For example, the sleeve nut went from 36 edges and 24 vertices to 34 edges and 22 vertices.
 
 The [round-trip tests](../pkg/step/write_tests.blood) cover a slotted tube, tilted fillets, shallow and sharp cones, a reversed cone and a cross-hole at three distances from a drill tip. The [audit tests](../pkg/io/io_tests.blood) include scrambled rim uses, a false curve label and a second edge using an apex. Run them with `blood test --release -k 'STEP'`.
+
+### Cross-bore checks
+
+In a separate comparison with the preceding seams already enabled, Open CASCADE warnings fell from 19 to 16 on the wall sconce, 19 to 16 on the turntable and 3 to 1 on the actuator. All 168 bodies were valid. Face and shell counts, bounds, poses and interference pairs stayed the same. The largest relative change in measured part volume was below 8 × 10⁻¹⁰.
+
+The sconce arm alone went from three warnings to zero. It kept 96 faces and 110 loops with three fewer edges and vertices. The actuator's first sun kept 78 faces. Its loop count rose from 81 to 83, with a separate closed opening in each of the hub and shaft bore walls. Its screw bore still requires an importer seam because its spline starts are misaligned. The [cross-bore tests](../pkg/step/seams/cross_seam_tests.blood) also cover two holes under a slotted rim, a cut blocked by an opening and a spline that turns back between endpoints. Run `blood test --release -k 'cross bore'`.

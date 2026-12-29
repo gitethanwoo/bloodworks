@@ -1,0 +1,135 @@
+// Intersecting bores exercise both the host cylinder and the ends of the smaller one.
+namespace bw.step
+
+fn check_crossing(b: Brep, mouths: u64) needs { std.tasks.Tasks, std.test.Asserts } fails { bw.solid.Error, ReadError } {
+    let text = b.step("cross")
+    check_references(text)
+    assert text.split("EDGE_CURVE('bore seam',").len() == 2
+    assert text.split("EDGE_CURVE('mouth seam',").len() == mouths + 1
+    assert text.split("EDGE_LOOP(").len() + mouths == loops_in(b)
+    let back = read(text)?
+    assert back.notes.is_empty() && back.parts.len() == 1
+    let again = trace(back.parts[0].solid)?
+    assert again.corners.len() == b.corners.len() && again.edges.len() == b.edges.len()
+    assert again.faces.len() == b.faces.len() && loops_in(again) == loops_in(b)
+    // Two different openings still cut the main wall, each shared with a crossing cylinder.
+    let walls = [f.clone() for f in again.faces if f.loops.len() == 4 && f.surface.kind is .Cylinder { .. }]
+    assert walls.len() == 1
+    let beside = again.faces_beside()
+    let holes = [ring[0].edge for ring in walls[0].loops if ring.len() == 1 && again.edges[ring[0].edge].curve is .Spline { .. }]
+    assert holes.len() == 2 && holes[0] != holes[1]
+    for id in holes {
+        assert beside[id].len() == 2 && beside[id][0] != beside[id][1]
+        for k in beside[id] { assert again.faces[k].surface.kind is .Cylinder { .. } }
+    }
+    assert again.step("back").contains("EDGE_CURVE('bore seam',")
+}
+
+test "STEP cross bore retains both openings and never turns a spline to align its start" {
+    provide { std.tasks.PoolTasks } {
+        let bar = rod(5.0, 20.0, bw.solid.ORIGIN, bw.solid.V3.Z, .Under)?
+        for (axis, mouths) in [(bw.solid.V3.X, 0u64), (bw.solid.V3.Y, 1u64)] {
+            let b = trace(bar.cut(rod(2.0, 20.0, bw.solid.ORIGIN, axis, .Over)?)?)?
+            let points = b.corners.clone()
+            let cuts = b.cross_seams(mut points)
+            assert [c for c in cuts if c.is_some()].len() == 1 + mouths
+            for e in b.edges {
+                if e.curve is .Spline { .. } {
+                    assert points[e.from].sub(b.corners[e.from]).length() == 0.0
+                } else {
+                    // A seam through either opening is blocked even when both circles start there.
+                    assert points[e.from].dot(axis).abs() < SAME
+                }
+            }
+            check_crossing(b, mouths)?
+        }
+    }
+}
+
+test "STEP cross bore never cuts through a hole when the neighbouring tapers fix the markers" {
+    provide { std.tasks.PoolTasks } {
+        let bar = bw.solid.Sketch.start(0.0, -10.0).line(4.0, -10.0).line(5.0, -9.0)
+            .line(5.0, 9.0).line(4.0, 10.0).line(0.0, 10.0).revolve()?
+        let b = trace(bar.cut(rod(2.0, 20.0, bw.solid.ORIGIN, bw.solid.V3.X, .Over)?)?)?
+        let wall = [k for k in 0..b.faces.len() if b.faces[k].loops.len() == 4][0]
+        // Point both fixed markers towards the two holes, then between them.
+        for way in [bw.solid.V3.X, bw.solid.V3.Y] {
+            for r in b.faces[wall].loops {
+                let e = b.edges[r[0].edge]
+                if e.curve is .Circle { centre, radius, .. } { b.corners[e.from] = centre.add(way.scale(radius)) }
+            }
+            let points = b.corners.clone()
+            assert b.cross_seams(mut points)[wall].is_some() == (way.y == 1.0)
+            for k in 0..points.len() { assert points[k].sub(b.corners[k]).length() == 0.0 }
+        }
+    }
+}
+
+// Two sloping mouths on a wall with a slot. Near the top the two elliptic arcs turn back
+// under the upper circle. The cut can only reach the lower lip.
+fn slotted_cross_bore() -> Brep needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let top = beyond(v(0.0, 0.0, 18.0), bw.solid.V3.Z)?
+    let slot = top.common(beyond(v(0.0, 2.0, 18.0), v(0.0, 1.0, -0.75))?)?
+    let saw = beyond(v(8.0, 0.0, 10.0), v(1.0, 0.0, 0.1))?
+    let bore = bw.solid.Solid.cylinder(radius: 4.0, height: 22.0, at: v(0.0, 0.0, -1.0), facets: .Over)?
+    let blank = box(20.0, 20.0, 20.0)?.cut(saw)?.cut(bore)?
+    for h in [6.0f64, 3.0] {
+        let hole = bw.solid.Solid.cylinder(radius: 1.25, height: 13.0, at: v(0.0, 0.0, h), axis: bw.solid.V3.X, facets: .Over)?
+        blank = blank.cut(hole)?
+    }
+    trace(blank.cut(slot)?)?
+}
+
+test "STEP cross bore reaches a folded rim and projects two fixed spline starts onto oblique caps" {
+    provide { std.tasks.PoolTasks } {
+        let b = slotted_cross_bore()?
+        let points = b.corners.clone()
+        let cuts = b.cross_seams(mut points)
+        assert [c for c in cuts if c.is_some()].len() == 3
+        for k in 0..cuts.len() {
+            let .Some(cut) = cuts[k] else { continue }
+            let f = b.faces[k]
+            let .Cylinder { axis, .. } = f.surface.kind else { std.test.fail_msg("cut on a plane"); continue }
+            let e = b.edges[f.loops[cut.first][0].edge]
+            let end = b.start(f.loops[cut.second][cut.at])
+            let (p, q) = (points[e.from], points[end])
+            assert q.sub(b.corners[end]).length() == 0.0 && p.sub(q).cross(axis).length() < SAME
+            if f.loops.len() == 4 {
+                assert f.loops[cut.second].len() == 4 && (q.z - 18.0).abs() < SAME
+            } else {
+                let .Ellipse { centre, axis: normal, .. } = e.curve else { std.test.fail_msg("missing ellipse"); continue }
+                assert p.sub(centre).dot(normal).abs() < SAME
+            }
+            for x in [p, q, p.add(q).scale(0.5)] { assert reading(f.surface, x).off.abs() < SAME }
+        }
+        check_crossing(b, 2)?
+    }
+}
+
+test "STEP cross bore rejects hidden obstructions, backtracking splines and shared starts" {
+    provide { std.tasks.PoolTasks } {
+        let b = slotted_cross_bore()?
+        let wall = [k for k in 0..b.faces.len() if b.faces[k].loops.len() == 4 && b.faces[k].surface.kind is .Cylinder { .. }][0]
+        let ids = [r[0].edge for r in b.faces[wall].loops if r.len() == 1 && b.edges[r[0].edge].curve is .Spline { .. }]
+        assert ids.len() == 2
+        for id in ids {
+            let .Spline { at, net } = b.edges[id].curve else { std.test.fail_msg("missing bore"); continue }
+            let bad = b.clone()
+            let points = b.corners.clone()
+            let controls = net.clone()
+            // Both endpoints stay put. A single hidden handle leaves the permitted height range.
+            controls[1] = controls[1].add(v(0.0, 0.0, 20.0))
+            bad.edges[id].curve = .Spline { at: at.clone(), net: controls.clone() }
+            assert bad.cross_seams(mut points)[wall] is .None
+            // With the first tangent reversed, the smaller bore no longer winds monotonically.
+            controls[1] = net[0].scale(2.0).sub(net[1])
+            bad.edges[id].curve = .Spline { at: at.clone(), net: controls.clone() }
+            let cuts = bad.cross_seams(mut points)
+            for k in b.faces_beside()[id] { if k != wall { assert cuts[k] is .None } }
+        }
+        let base = [b.start(r[0]) for r in b.faces[wall].loops if r.len() == 1 && b.edges[r[0].edge].curve is .Circle { .. }][0]
+        b.edges.push(Edge { from: base, to: b.edges[ids[0]].from, curve: .Line })
+        let points = b.corners.clone()
+        assert b.cross_seams(mut points)[wall] is .None && points[base].sub(b.corners[base]).length() == 0.0
+    }
+}
