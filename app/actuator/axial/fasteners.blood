@@ -1,0 +1,114 @@
+/// The same radial fit can hide a short pin, a screw past the floor or an insert partly outside its hole.
+namespace actuator
+
+/// Length inside a straight hole and space from the tip to the far end, both along the direction of insertion.
+struct Engagement { held: f64, room: f64 }
+
+fn Wall.holds(hole: Wall, shaft: Wall) -> Option<Engagement> {
+    if !hole.aligned(shaft) || shaft.radius <= hole.radius { return .None }
+    .Some(Engagement { held: hole.span.shared(shaft.span), room: hole.span.high - shaft.span.high })
+}
+
+fn Report.read_engagement(mut r: Report, name: str, got: Engagement, least: f64, by: Vec<Lever>) {
+    r.at_least("fits", "$name held along the axis, mm", got.held, least, 4, by)
+    r.at_least("fits", "$name tip to far end of hole, mm", got.room, 0.0, 4)
+}
+
+fn Report.check_pins(mut r: Report, s: Actuator, parts: Vec<bw.solid.Solid>) {
+    let up = bw.solid.V3.Z
+    for stage in ["first", "second"] {
+        let key = "${stage}_seat"
+        let least = s.params.number_of(key).max(PIN_SEAT * PIN)
+        for n in 1..(PLANETS + 1) {
+            let name = "$stage pin $n"
+            let .Some(pin) = s.wall(parts, name, "pin side", up) else { r.missed_axial(name); continue }
+            let .Some(hole) = s.wall(parts, "$stage carrier", "pin hole $n side", up) else { r.missed_axial(name); continue }
+            let .Some(got) = hole.holds(pin) else { r.missed_axial(name); continue }
+            r.read_engagement(name, got, least, [s.params.lever(key, .Grows)])
+        }
+    }
+}
+
+/// A fixing insert is credited over its full length in check_fixing. Measure each instance, including those facing down.
+fn Report.check_inserts(mut r: Report, s: Actuator, parts: Vec<bw.solid.Solid>) fails { bw.solid.Error } {
+    for (kind, into, feature, count, along, m) in [
+        ("insert M3 (retainer)", "front housing", "retainer", RETAINER_SCREWS, bw.solid.V3.Z, bw.parts.Metric.M3)
+        ("insert M3 (cap)", "rear housing", "cap", s.params.cap_screws(), bw.solid.V3.Z, .M3)
+        ("insert M3 (board)", "encoder cap", "board", 4u64, DOWN, .M3)
+        ("insert M4", "front housing", "fixing", FIX_SCREWS, DOWN, .M4)
+    ] {
+        let length = insert_for(m)?.length
+        for n in 1..(count + 1) {
+            let name = "$kind $n"
+            let .Some(insert) = s.wall(parts, name, "insert outside", along) else { r.missed_axial(name); continue }
+            let .Some(hole) = s.wall(parts, into, "$feature thread $n wall", along) else { r.missed_axial(name); continue }
+            let .Some(got) = hole.holds(insert) else { r.missed_axial(name); continue }
+            let recess = insert.span.low - hole.span.low
+            let flush = recess.abs() <= SAME_END && (got.held - length).abs() <= SAME_END
+            r.yes("fits", "$name seated length and recess, mm", flush, "${mm(got.held)} and ${mm(recess)}", "${mm(length)} and flush")
+            r.at_least("fits", "$name tip to pocket floor, mm", got.room, 0.0, 4)
+        }
+    }
+}
+
+/// The set screw crosses the shaft bore. Only material outside the bore counts all around the shank.
+/// Its far end must also fit inside the curved outside of the hub. The shaft flat, not a blind floor, stops the tip.
+fn Actuator.crossed_tap(s: Actuator, parts: Vec<bw.solid.Solid>) -> Option<Engagement> {
+    let sun: Option<u64> = try s.find("first sun")
+    let shaft: Option<u64> = try s.find("motor shaft")
+    let set: Option<u64> = try s.find("set screw")
+    let up = bw.solid.V3.Z
+    let .Cylinder { axis, .. } = parts[set?].faces[face_of(parts[set?], "set screw side")?].kind else { return .None }
+    if axis.dot(up).abs() > SAME_END { return .None }
+    let screw = axial_wall(parts[set?], "set screw side", axis)?
+    let hole = axial_wall(parts[sun?], "set screw thread wall", axis, true)?
+    let bore = axial_wall(parts[sun?], "shaft bore side", up, true)?
+    let hub = axial_wall(parts[sun?], "hub side", up, true)?
+    let flat = end_plane(parts[shaft?], "flat -x side", axis)?
+    if !hole.aligned(screw) || !hub.aligned(bore) || screw.radius <= hole.radius { return .None }
+    if screw.centre.sub(hub.centre).dot(axis.cross(up)).abs() > SAME_END { return .None }
+    let z = screw.centre.z
+    if z - screw.radius < hub.span.low || z + screw.radius > hub.span.high || hub.radius <= screw.radius { return .None }
+    let x = hub.centre.dot(axis)
+    let full = Span { low: hole.span.low.max(x + bore.radius), high: hole.span.high.min(x + (hub.radius * hub.radius - screw.radius * screw.radius).sqrt()) }
+    .Some(Engagement { held: full.shared(screw.span), room: screw.span.low - flat })
+}
+
+fn Report.check_taps(mut r: Report, s: Actuator, parts: Vec<bw.solid.Solid>) {
+    for g in s.grips() {
+        let least = g.least * g.thread.sizes().diameter
+        if g.screw == "set screw" {
+            let .Some(got) = s.crossed_tap(parts) else { r.missed_axial(g.screw); continue }
+            r.at_least("fits", "set screw held around its full circumference, mm", got.held, least, 4)
+            r.yes("fits", "set screw tip to motor shaft flat, mm", got.room.abs() <= SAME_END, mm(got.room), "contact")
+            continue
+        }
+        // Threads in a nut or insert do not overlap as drawn. check_threads measures their grip.
+        if g.into == "nut" || g.into.starts_with("insert ") { continue }
+        let (feature, count) = match g.screw {
+            "housing screw" => ("screw", s.params.housing_screws)
+            "cap screw" => ("cap", s.params.cap_screws())
+            "retainer screw" => ("retainer", RETAINER_SCREWS)
+            "flange screw" => ("flange", FLANGE_SCREWS)
+            "board screw" => ("board", 4u64)
+            "motor screw" => ("motor", 4u64)
+            _ => { r.missed_axial(g.screw); continue }
+        }
+        let holes = if feature == "flange" { [k + 1 for (k, dowel) in flange_places() if !dowel] } else { [k + 1 for k in 0..count] }
+        if holes.len() != count { r.missed_axial(g.screw); continue }
+        for i in 0..count {
+            let name = "${g.screw} ${i + 1}"
+            let .Some(rod) = s.wall(parts, name, "screw shank", g.along) else { r.missed_axial(name); continue }
+            let .Some(hole) = s.wall(parts, g.into, "$feature thread ${holes[i]} wall", g.along) else { r.missed_axial(name); continue }
+            let .Some(got) = hole.holds(rod) else { r.missed_axial(name); continue }
+            r.read_engagement(name, got, least, s.params.grip_levers(g.screw, least - got.held))
+        }
+    }
+}
+
+fn Report.check_axial(mut r: Report, s: Actuator, parts: Vec<bw.solid.Solid>) fails { bw.solid.Error } {
+    r.check_bearings(s, parts)
+    r.check_pins(s, parts)
+    if s.layout.process.printed() { r.check_inserts(s, parts)? }
+    r.check_taps(s, parts)
+}
