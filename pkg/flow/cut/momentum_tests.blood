@@ -71,7 +71,15 @@ priv fn ramp_area(g: OpenGrid) -> f64 fails { Error } {
     az
 }
 
+@derive(Copy)
+priv enum OpenFilter { Off, Normal, Affine, Curl, Counted }
+
+@derive(Copy)
+priv enum OpenViscosity { Graph, Wall, WallBounded }
+
 priv struct OpenMotion {
+    curl: Option<CurlPlan>
+    shear: Option<ShearTransfer>
     terms: Vec<NormalTerm>
     ramp_area: f64
     plan: OpenPlan
@@ -80,20 +88,36 @@ priv struct OpenMotion {
     nu: f64
     reset: bool
     smooth: bool
+    visc_rate: f64
 }
 
 // Make both operators from a single geometry. Check once before the
 // first step. No public entry point takes a caller-supplied group map.
 priv fn open_motion(g: OpenGrid, goal: bw.math.Vec2, nu: f64, reset: bool,
-                    smooth: bool = true, least: f64 = 0.5,
-                    affine: bool = false) -> OpenMotion fails { Error } {
+                    filter: OpenFilter = .Normal, viscosity: OpenViscosity = .Graph,
+                    least: f64 = 0.5) -> OpenMotion fails { Error } {
     if !goal.norm_sq().is_finite() || !(nu >= 0.0 && nu.is_finite()) { fail .InvalidDrive }
     if reset && !(goal.x > 0.0 && goal.y > 0.0) { fail .InvalidDrive }
     let plan = open_plan(g,1e-12)?
     let groups = piece_groups(g,least)?
     validate_piece_groups(g,groups,least)?
-    let terms = if affine { normal_terms(g,groups)? } else { [] }
-    OpenMotion { terms: move terms, ramp_area: ramp_area(g)?, plan: move plan, groups: move groups, goal, nu, reset, smooth }
+    let terms = if filter is .Affine { normal_terms(g,groups)? } else { [] }
+    let curl: Option<CurlPlan> = match filter {
+        .Curl => .Some(curl_plan(g)?)
+        .Counted => .Some(counted_curl_plan(g)?)
+        _ => .None
+    }
+    // Keep the old time policy for a direct comparison. The optional
+    // bound affects viscosity in step selection only, never the force.
+    let rate = 6.0f64
+    let shear: Option<ShearTransfer> = if viscosity is .Graph { .None } else {
+        let op = shear_transfer(groups.grid)?
+        if viscosity is .WallBounded { rate = shear_ceiling(op)? }
+        .Some(move op)
+    }
+    let smooth = !(filter is .Off)
+    OpenMotion { terms: move terms, curl: move curl, shear: move shear, visc_rate: rate,
+                 ramp_area: ramp_area(g)?, plan: move plan, groups: move groups, goal, nu, reset, smooth }
 }
 
 priv struct OpenWork {
@@ -110,15 +134,22 @@ priv struct OpenWork {
 
 priv struct OpenStep { velocity: Vec<f64>, work: OpenWork }
 
-// Centred conservative fluxes on the group boundaries. The two-point
-// diffusion uses the original h for every separation. This is a graph
-// regularisation, with no resolved boundary shear.
-priv fn group_impulses(m: OpenMotion, u: [f64], dt: f64, mut b: OpenWork) -> Vec<bw.math.Vec2> fails { Error } {
+// Piece increments plus the shear reconstruction's adjoint on the
+// retained openings. Wall is the solid's impulse on the fluid.
+priv struct OpenImpulse {
+    push: Vec<bw.math.Vec2>
+    extra: Vec<f64> = []
+    wall: bw.math.Vec2 = bw.math.Vec2.zero()
+}
+
+// Centred transport and reset retain the original group velocity.
+// Only viscosity uses the transverse first moment correction.
+priv fn group_impulses(m: OpenMotion, u: [f64], dt: f64, mut b: OpenWork) -> OpenImpulse fails { Error } {
     let d = m.groups.grid
     let speed = [u[k] for k in m.groups.links]
     let mean = piece_mean(d,speed)?
     let push = Vec.filled(mean.len(),bw.math.Vec2.zero())
-    let diff = m.nu/d.h
+    let diff = if m.shear is .None { m.nu/d.h } else { 0.0 }
     for k in 0..d.links.len() {
         let e = d.links[k]
         let v = mean[e.a]
@@ -129,6 +160,16 @@ priv fn group_impulses(m: OpenMotion, u: [f64], dt: f64, mut b: OpenWork) -> Vec
         push[e.b] = push[e.b].add(f)
         b.central -= 0.5*dt*e.length*speed[k]*jump.dot(v.add(w))
         b.visc += dt*diff*e.length*jump.norm_sq()
+    }
+    let extra: Vec<f64> = []
+    let reaction = bw.math.Vec2.zero()
+    if m.shear is .Some(op) {
+        let wall = Vec.filled(d.wall.len(),bw.math.Vec2.zero())
+        let (f,shift) = op.stage(speed,mean,wall,m.nu)?
+        for each in f.wall { reaction = reaction.add(each.scale(dt)) }
+        b.visc += dt*(f.strain+f.penalty)
+        for i in 0..mean.len() { push[i] = push[i].add(f.force[i].scale(dt)) }
+        extra = move shift
     }
     let pitch = d.h*d.n.to_f64()
     for i in 0..mean.len() {
@@ -144,7 +185,7 @@ priv fn group_impulses(m: OpenMotion, u: [f64], dt: f64, mut b: OpenWork) -> Vec
             push[i] = push[i].add(inc)
         }
     }
-    [push[i] for i in m.groups.group]
+    OpenImpulse { push: [push[i] for i in m.groups.group], extra: move extra, wall: reaction }
 }
 
 // Accumulate the exact quadratic correction about the step's starting
@@ -153,18 +194,21 @@ priv fn group_impulses(m: OpenMotion, u: [f64], dt: f64, mut b: OpenWork) -> Vec
 priv fn open_stage(m: OpenMotion, u: [f64], base: [f64], dt: f64) -> OpenStep fails { Error } {
     let g = m.plan.grid
     let b = OpenWork {}
-    let push = group_impulses(m,u,dt,mut b)?
-    let du = piece_kick(g,push)?
+    let applied = group_impulses(m,u,dt,mut b)?
+    let du = piece_kick(g,applied.push)?
+    for i in 0..applied.extra.len() { du[m.groups.links[i]] += dt*applied.extra[i] }
     if m.smooth {
-        if m.terms.is_empty() { b.loss = normal_loss(g,m.groups,u,m.goal.norm(),dt,mut du) }
+        if m.curl is .Some(c) { b.loss = curl_loss(c,u,m.goal.norm(),dt,mut du) }
+        else if m.terms.is_empty() { b.loss = normal_loss(g,m.groups,u,m.goal.norm(),dt,mut du) }
         else { b.loss = affine_loss(m,u,dt,mut du) }
     }
     let pred = [u[k]+du[k] for k in 0..du.len()]
     let p = m.plan.project(pred,.Some(m.goal.y))?
-    let force = cut_impulse(g,u,p.velocity,push,p.pressure,p.drive)?
-    b.wall = force.wall
+    let force = cut_impulse(g,u,p.velocity,applied.push,p.pressure,p.drive)?
+    // The piece increments already include the fluid side of wall drag.
+    b.wall = force.wall.sub(applied.wall)
     b.ramp = m.ramp_area*p.drive
-    b.momentum_error = force.body.sub(force.wall).sub(force.fluid_change).norm()
+    b.momentum_error = force.body.sub(applied.wall).sub(b.wall).sub(force.fluid_change).norm()
     let pitch = g.h*g.n.to_f64()
     b.drive = p.drive*2.0*pitch*pitch*m.goal.y
     b.residual = p.residual

@@ -37,7 +37,7 @@ Use the same blade, pressure ramp, initial condition and grouping. Average the l
 Run `blood test --release -k 'affine filter' pkg/flow`. In the [long-run test](cascade-open.md#reproduction) use the following call inside `row_at`.
 
 ```blood
-let m = open_motion(open_blade(s)?,goal,s.fluid.viscosity_pa_s/s.fluid.density_kg_m3,true,true,0.5,true)?
+let m = open_motion(open_blade(s)?,goal,s.fluid.viscosity_pa_s/s.fluid.density_kg_m3,true,.Affine)?
 ```
 
 Call `row_at(n,phase,0.45,16)` for each row and placement 0 or 0.5. For N128 allow at least 2,400 seconds on a single worker. Compute the averages from the full impulses over passages 9–16 and compare 9–12 with 13–16. The experiment is confined to test files.
