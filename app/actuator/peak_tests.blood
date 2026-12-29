@@ -1,0 +1,225 @@
+/// A separate audit of every node hidden by the front housing strength check. See docs/actuator-peaks.md.
+namespace actuator
+
+// Independent distances in mm. These are diagnostic stations, never applied to the design verdict.
+const OFF_RIM: [f64; 6] = [0.0, 0.125, 0.25, 0.5, 1.0, 2.0]
+const FIX_DEPTH: f64 = 10.0
+
+/// End of the intersection of the housing bore and one ring pin groove, on the shoulder plane.
+fn lip_point(l: Layout, k: u64, side: f64) -> bw.solid.V3 {
+    let (r, g) = (l.r.ring, l.groove())
+    let b = r + 0.5 * l.process.slide
+    let x = (b * b + r * r - g * g) / (2.0 * r)
+    let y = (b * b - x * x).sqrt()
+    let radial = bw.solid.V3.around(1.0, k, RING_PINS, 0.0, 0.0)
+    on_axis(l.z.ring_top + RING_PLAY).add(radial.scale(x)).add(bw.solid.V3.Z.cross(radial).scale(side * y))
+}
+
+fn fixing_floor(l: Layout, k: u64) -> bw.solid.V3 {
+    bw.solid.V3.around(l.r.fix, k, FIX_SCREWS, FIX_TURN, l.z.front_end - FIX_DEPTH)
+}
+
+/// Shortest distance to a complete circular rim in a horizontal plane.
+fn to_rim(v: bw.solid.V3, centre: bw.solid.V3, radius: f64) -> f64 {
+    let w = v.sub(centre)
+    let d = (w.x * w.x + w.y * w.y).sqrt() - radius
+    (d * d + w.z * w.z).sqrt()
+}
+
+@derive(Copy)
+struct PeakZone { index: u64 = 0, value: f64 = 0.0, count: u64 = 0, over: u64 = 0 }
+
+fn PeakZone.record(mut z: PeakZone, i: u64, vm: f64, limit: f64) {
+    if z.count == 0 || z.value < vm {
+        z.value = vm
+        z.index = i
+    }
+    z.count += 1
+    if vm > limit { z.over += 1 }
+}
+
+struct HousingPeaks {
+    retained: PeakZone = PeakZone {}
+    loaded: PeakZone = PeakZone {}
+    fixing: PeakZone = PeakZone {}
+    away: [PeakZone; 6] = [PeakZone {}; 6]
+}
+
+/// The distance scan considers all nodes, even those rejected by near_hold.
+fn housing_peaks(s: Actuator, nodes: Vec<bw.solid.V3>, values: Vec<f64>, short: bool = false) -> HousingPeaks fails { bw.solid.Error } {
+    let l = s.layout.clone()
+    let lips: Vec<bw.solid.V3> = []
+    for k in 0..RING_PINS { for side in [-1.0f64, 1.0] { lips.push(lip_point(l, k, side)) } }
+    let holes = [fixing_floor(l, k) for k in 0..FIX_SCREWS]
+    let insert = insert_for(.M4)?
+    let radius = 0.5 * insert.hole
+    if short {
+        let offset = on_axis(FIX_DEPTH - insert.length)
+        for k in 0..FIX_SCREWS { holes.push(fixing_floor(l, k).add(offset)) }
+    }
+    let start = SPIGOT + 0.2
+    let end = start + l.ring_pin_length()
+    let limit = l.process.material().yield_strength_mpa * LAYERS / SAFETY
+    let out = HousingPeaks {}
+    if nodes.is_empty() || values.len() != nodes.len() { fail refusal("incomplete housing stress field") }
+    for i in 0..nodes.len() {
+        let (v, vm) = (nodes[i], values[i])
+        if !(vm.is_finite() && vm >= 0.0) { fail refusal("invalid housing stress at node $i") }
+        if !near_hold(s, v) { out.retained.record(i, vm, limit) }
+        else if v.z >= start && v.z <= end { out.loaded.record(i, vm, limit) }
+        else if v.z > l.z.front_end - 11.0 { out.fixing.record(i, vm, limit) }
+        let d = std.f64.INFINITY
+        for p in lips { d = d.min(v.sub(p).length()) }
+        for p in holes { d = d.min(to_rim(v, p, radius)) }
+        for j in 0u64..6 {
+            if d < OFF_RIM[j] { break }
+            out.away[j].record(i, vm, limit)
+        }
+    }
+    out
+}
+
+/// Same physical positions on each mesh. The lip line is set into the material on the bisector
+/// of the two cylinder normals, so that a probe cannot slip outside a faceted model.
+fn housing_probes(l: Layout) -> Vec<(str, bw.solid.V3)> fails { bw.solid.Error } {
+    let p = lip_point(l, 0, -1.0)
+    let n = p.outward().add(p.sub(point(l.r.ring, 0.0, p.z)).outward()).unit()
+    let out: Vec<(str, bw.solid.V3)> = []
+    for d in [0.125f64, 0.25, 0.5, 1.0, 2.0, 3.0] {
+        out.push(("lip-$d", p.add(n.scale(0.08)).add(DOWN.scale(d))))
+        out.push(("below-$d", p.add(n.add(DOWN).unit().scale(d))))
+        out.push(("above-$d", p.add(n.sub(DOWN).unit().scale(d))))
+    }
+    for d in [0.0625f64, 0.125, 0.1875, 0.25, 0.5] {
+        out.push(("shallow-$d", p.add(n.scale(0.02)).add(DOWN.scale(d))))
+    }
+    // The blind holes at 0 and 240 degrees. Probe each towards 150 degrees in the global plane.
+    let ray = bw.solid.V3.around(1.0, 0, 1, 150.0, 0.0)
+    for k in [0u64, 4] {
+        let edge = fixing_floor(l, k).add(ray.scale(0.5 * insert_for(.M4)?.hole))
+        for d in [0.125f64, 0.25, 0.5, 1.0, 2.0] {
+            out.push(("hole-${k + 1}-$d", edge.add(ray.add(DOWN).unit().scale(d))))
+            out.push(("floor-${k + 1}-$d", edge.sub(ray.scale(d)).add(DOWN.scale(0.02))))
+        }
+    }
+    let (g, r) = (l.groove(), l.r.front)
+    for d in [0.05f64, 0.5, 0.975, 1.25, 1.9] {
+        out.push(("wall-$d", point(l.r.ring + g + d, 0.0, 10.5)))
+    }
+    out.push(("loaded", point(l.r.ring + (g * g - 2.25).sqrt() + 0.05, -1.5, 10.5)))
+    out.push(("outer", point((r * r - 2.25).sqrt() - 0.05, -1.5, 10.5)))
+    out
+}
+
+fn print_probe(label: str, v: bw.solid.V3, stress: bw.fea.Stress) needs { std.sys.Stdio } fails { bw.math.LinearError } {
+    let t = bw.solid.V3.Z.cross(v.outward())
+    let principal = stress.principal()?
+    std.sys.Stdio.eprintln("$label at=${v.text()} vm=${stress.von_mises()} zz=${stress.zz} hoop=${stress.across(t).dot(t)} principal=${principal.first}/${principal.third}")
+}
+
+/// Keep both controls independent of the current design's choice of support.
+fn peak_supports(l: Layout, short: bool) -> Vec<bw.fea.Support> fails { bw.solid.Error } {
+    if !short { return [.Fixed { face: "fixing thread ${k + 1} wall" } for k in 0..FIX_SCREWS] }
+    let length = insert_for(.M4)?.length
+    let centre = on_axis(l.z.front_end - 0.5 * length)
+    let size = point(2.0 * l.r.front, 2.0 * l.r.front, length)
+    [.Fixed { face: "fixing thread ${k + 1} wall", within: .Some(.Box { centre, size }) } for k in 0..FIX_SCREWS]
+}
+
+fn peak_study(s: Actuator, grid: bw.tet.TetMesh.Options, short: bool) needs { std.tasks.Tasks, std.sys.Stdio, std.test.Asserts } fails { bw.solid.Error, bw.tet.TetMesh.Error, bw.fea.StressError, bw.math.LinearError } {
+    let study = s.housing_study(s.params.loads(s.layout)?)?
+    study.supports = peak_supports(s.layout, short)?
+    let mesh = bw.tet.TetMesh.fill(s.housing_body()?, grid)?
+    let r = bw.fea.solve_stress_parallel(mesh, study)?
+    let a = housing_peaks(s, r.nodes, r.von_mises, short)?
+    let why = if r.suspect is .Some(x) { "$x" } else { "none" }
+    std.sys.Stdio.eprintln("h=${grid.size} turn=${grid.turn} tets=${mesh.tets.len()} nodes=${r.nodes.len()} suspect=$why")
+    if short {
+        let low = std.f64.INFINITY
+        for i in 0..r.nodes.len() { if r.reactions[i].length() > 0.0 { low = low.min(r.nodes[i].z) } }
+        let insert = insert_for(.M4)?
+        let edge = s.layout.z.front_end - insert.length
+        let moment = reaction_moment(r, on_axis(s.layout.z.flange_top))
+        assert low.is_finite() && low >= edge - 1e-9
+        assert r.reaction.sub(point(-200.0, 0.0, 0.0)).length() < 1e-6
+        assert moment.sub(point(0.0, 0.0, 15000.0)).length() < 1.0
+        std.sys.Stdio.eprintln("first reaction Z=$low force=${r.reaction.text()} moment=${moment.text()}")
+        // 0.05 mm into the wall beside the observed concentration at 235° on the first insert.
+        let at = point(s.layout.r.fix, 0.0, edge).add(bw.solid.V3.around(0.5 * insert.hole + 0.05, 0, 1, 235.0, 0.0))
+        for dz in [-1.0f64, -0.5, -0.25, -0.125, 0.0, 0.125, 0.25, 0.5, 1.0] {
+            let v = at.add(on_axis(dz))
+            let .Some(q) = r.at(mesh, v)? else { fail refusal("unlocated insert probe at ${v.text()}") }
+            print_probe("insert dz=$dz", v, q.stress)?
+        }
+    }
+    assert a.away[0].value == r.most_stressed.value && a.away[0].count == r.nodes.len()
+    for (name, z) in [("retained", a.retained), ("masked pin span", a.loaded), ("masked fixings", a.fixing)] {
+        assert z.count > 0
+        print_probe("$name over=${z.over}", r.nodes[z.index], r.stress[z.index])?
+    }
+    for i in 0u64..6 {
+        let z = a.away[i]
+        assert z.count > 0
+        print_probe("outside ${OFF_RIM[i]} over=${z.over}", r.nodes[z.index], r.stress[z.index])?
+    }
+    for (label, pt) in housing_probes(s.layout)? {
+        let .Some(q) = r.at(mesh, pt)? else { fail refusal("unlocated $label at ${pt.text()}") }
+        print_probe("probe $label", pt, q.stress)?
+    }
+}
+
+test "actuator peak audit catches an overload hidden halfway through a loaded wall" {
+    let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+    let lip = lip_point(s.layout, 0, -1.0)
+    let inside = point(42.525, 0.0, 10.5)
+    let outside = point(42.8, 0.0, 10.5)
+    let hole = fixing_floor(s.layout, 0).add(bw.solid.V3.X.scale(2.8))
+    let pts: Vec<bw.solid.V3> = [lip.add(DOWN.scale(0.165)), inside, outside, hole]
+    // Synthetic values. The 10.5 MPa point is parked far from any lip or rim but still inside the excluded wall.
+    let a = housing_peaks(s, pts, [11.1, 10.5, 6.31, 11.6])?
+    assert a.retained.value == 6.31 && a.retained.over == 0
+    assert a.loaded.value == 10.5 && a.loaded.over == 1
+    assert a.fixing.value == 11.6 && a.away[0].over == 3
+    assert a.away[2].value == 10.5 && a.away[2].over == 1
+    assert a.away[5].value == 10.5 && a.away[5].over == 1
+    let end = hole.add(on_axis(1.9))
+    let at_insert: Vec<bw.solid.V3> = [end, end.add(on_axis(0.4))]
+    let b = housing_peaks(s, at_insert, [12.3, 10.9], true)?
+    assert b.fixing.over == 2 && b.away[2].value == 10.9 && b.away[2].over == 1
+    assert b.away[3].count == 0
+    assert housing_peaks(s, at_insert, [12.3, 10.9])?.away[3].over == 2
+    assert (try housing_peaks(s, pts, [11.1])).is_err()
+    assert (try housing_peaks(s, pts, [11.1, std.f64.INFINITY, 6.31, 11.6])).is_err()
+}
+
+test "actuator peak location and fixed probes" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        let l = s.layout.clone()
+        let p = lip_point(l, 0, -1.0)
+        assert (p.sub(on_axis(p.z)).length() - 39.1).abs() < 1e-9
+        assert (p.sub(point(39.0, 0.0, 28.5)).length() - 2.55).abs() < 1e-9
+        assert (p.z - 28.5).abs() < 1e-9 && p.y < 0.0
+        assert (p.z - SPIGOT - 0.2 - l.ring_pin_length() - 2.3).abs() < 1e-9
+        assert (l.r.front - l.r.ring - l.groove() - 1.95).abs() < 1e-9
+        assert (to_rim(point(35.55, 0.0, 50.8), fixing_floor(l, 0), 2.8) - 0.5).abs() < 1e-9
+        let (full, short) = (peak_supports(l, false)?, peak_supports(l, true)?)
+        assert full.len() == 6 && short.len() == full.len()
+        for k in 0..full.len() {
+            let .Fixed { face, within: .None } = full[k] else { fail refusal("expected full hole restraint") }
+            let .Fixed { face: name, within: .Some(.Box { centre, size, .. }) } = short[k] else { fail refusal("expected insert restraint") }
+            assert face == name && name == "fixing thread ${k + 1} wall"
+            assert (size.z - 8.1).abs() < 1e-9 && (centre.z - 0.5 * size.z - 53.0).abs() < 1e-9
+        }
+        if std.sys.Env.var("BW_PEAK_STUDY") is .Some(name) {
+            let grid = match name {
+                "coarse" | "insert" => bw.tet.TetMesh.Options { size: SHELL_COARSE, finest: .Some(0.3 * SHELL_COARSE) }
+                "fine" | "insert-fine" | "control" => bw.tet.TetMesh.Options { size: SHELL_FINER, finest: .Some(0.3 * SHELL_FINER) }
+                "curves" | "insert-curves" => bw.tet.TetMesh.Options { size: 3.0, turn: 6.5, finest: .Some(0.30) }
+                _ => fail refusal("BW_PEAK_STUDY expects coarse, fine, curves, insert, insert-fine, insert-curves or control")
+            }
+            let specimen = if name == "control" { load_case(Params { first_width: 8.0, second_width: 11.0 })? } else { s }
+            peak_study(specimen, grid, name == "insert" || name == "insert-fine" || name == "insert-curves")?
+        }
+    }
+}
