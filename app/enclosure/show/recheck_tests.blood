@@ -1,0 +1,179 @@
+/// Exercise the real saved-preview writer and the command reader in memory. No solver is needed for input inspection.
+namespace enclosure
+
+layer EditedBox: std.sys.Env needs { std.sys.Env } {
+    fn arg(i: u64) -> Option<str> {
+        match i { 0 => .Some("--params"), 1 => .Some("--set"), 2 => .Some("height=30"), _ => .None }
+    }
+    ..
+}
+
+fn save_box(root: str, alternative: bool, board_length: f64 = 79.0, load_width: f64 = 19.0) -> Search
+    needs { std.tasks.Tasks, std.sys.Fs } fails { bw.solid.Error, std.sys.IoError }
+{
+    let (s, report) = records_for_review(alternative, board_length, load_width)?
+    let bundle = if alternative { "alternative" } else { "design" }
+    std.sys.Fs.make_dir_all("$root/$bundle")?
+    std.sys.Fs.write_atomic("$root/search.json", std.bytes.of_str(std.json.encode(s)))?
+    std.sys.Fs.write_atomic("$root/$bundle/report.json", std.bytes.of_str(report.json()))?
+    s
+}
+
+test "saved box requires an explicit context and one unambiguous output or listing" {
+    let invalid: Vec<Vec<str>> = [
+        ["mill", "out", "--search-dir", "box"]
+        ["print", "out", "--from-preview", "edit", "--search-dir"]
+        ["print", "out", "--from-preview", "edit", "--search-dir", " "]
+        ["print", "out", "--from-preview", "edit", "--search-dir", "--params"]
+        ["print", "out", "--from-preview", "edit", "--search-dir", "a", "--search-dir", "b"]
+        ["print", "out", "--from-preview", "edit", "--search-dir", "a", "--from-preview", "edit"]
+        ["print", "out", "--from-preview", "edit", "--search-dir", "a", "--params"]
+        ["mill", "out", "--from-preview", "edit", "--search-dir", "a", "--json"]
+        ["mill", "out", "--from-preview", "edit", "--search-dir", "a", "--set", "wall=3"]
+        ["print", "out", "--from-preview", "edit", "--search-dir", "a", "--goal", "lightest"]
+    ]
+    for args in invalid { assert read_job(args).is_none() }
+}
+
+test "saved box keeps the process and hidden fixed settings during inspection and protects its source files" {
+    for alternative in [false, true] {
+        provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, EditedBox, std.sys.Clock.Fixed } {
+            let root = if alternative { "target/enclosure-alternative" } else { "target/enclosure-search" }
+            let process = if alternative { "mill" } else { "print" }
+            let mode = if alternative { enclosure.show.Mode.Alternative } else { enclosure.show.Mode.Best }
+            let s = save_box(root, alternative)?
+            let .Some(pick) = s.selected else { fail stale("missing fixture selection") }
+            assert enclosure.show.preview(mode) == 0
+            let preview = std.json.decode<bw.show.Parameters>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert preview.sizes.any({ row => row.name == "Original shell mass" && row.source_sha256 == .Some(s.review_sha256.clone()) })
+            // A viewer adds a local version. Both representations must carry the same source.
+            if alternative { preview.version = .Some(8) }
+            let raw = std.json.format_pretty(std.json.encode(preview))?
+            std.sys.Fs.write_atomic("edit.json", std.bytes.of_str(raw))?
+            let wanted = Params { height: 30.0, ..pick.parameters.clone() }
+            let report_path = "$root/${pick.bundle}/report.json"
+            let report = std.sys.Fs.read(report_path)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert command([process.clone(), "--params", "--json", "--search-dir", root.clone(), "--from-preview", "edit.json"]) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "${std.json.encode(wanted)}\n"
+            let .Some(job) = read_job([process.clone(), "checks/new", "--from-preview", "edit.json", "--search-dir", root.clone(), "--no-pictures"]) else { fail stale("valid arguments") }
+            assert !std.sys.Fs.exists(job.out)?
+            job.load_preview()?
+            assert std.sys.Fs.read_text("checks/new/preview.json")? == raw
+            assert std.sys.Fs.read_text("checks/new/parameters.json")? == std.json.encode(wanted)
+            for destination in [job.out.clone(), root.clone(), "$root/${pick.bundle}"] {
+                std.sys.Stdio.Capture.clear_stderr()
+                assert command([process.clone(), destination.clone(), "--from-preview", "edit.json", "--search-dir", root.clone()]) == 2
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("already exists")
+            }
+            let nested = if alternative { "design" } else { "alternative" }
+            std.sys.Fs.symlink(root, "alias")?
+            for destination in ["$root/$nested", "$root/${pick.bundle}/../$nested", "alias/$nested"] {
+                std.sys.Stdio.Capture.clear_stderr()
+                assert command([process.clone(), destination.clone(), "--from-preview", "edit.json", "--search-dir", root.clone()]) == 2
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("outside the saved search")
+            }
+            assert !std.sys.Fs.exists("$root/$nested")?
+            assert std.sys.Fs.read_text("$root/search.json")? == std.json.encode(s)
+            assert std.sys.Fs.read(report_path)? == report
+        }
+    }
+}
+
+test "saved box refuses mixed reports and missing context before creating files" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, EditedBox, std.sys.Clock.Fixed } {
+        let root = "target/enclosure-search"
+        let s = save_box(root, false)?
+        assert enclosure.show.preview(.Best) == 0
+        let bytes = std.sys.Stdio.Capture.stdout_bytes()
+        std.sys.Fs.write_atomic("edit", bytes)?
+        std.sys.Stdio.Capture.clear_stdout()
+        let args: Vec<str> = ["print", "out", "--from-preview", "edit", "--search-dir", root.clone()]
+        assert command(["print", "out", "--from-preview", "edit"]) == 2
+        assert command(["mill", "out", "--from-preview", "edit", "--search-dir", root.clone()]) == 2
+        assert command(["print", "out", "--from-preview", "edit", "--search-dir", "missing"]) == 2
+        assert enclosure.show.preview(.Printed) == 0
+        std.sys.Fs.write_atomic("direct", std.sys.Stdio.Capture.stdout_bytes())?
+        assert command(["print", "out", "--from-preview", "direct", "--search-dir", root.clone()]) == 2
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Fs.make_dir_all("$root/alternative")?
+        std.sys.Fs.write_atomic("$root/alternative/report.json", std.sys.Fs.read("$root/design/report.json")?)?
+        assert command(args) == 2
+        std.sys.Fs.remove("$root/alternative/report.json")?
+        std.sys.Fs.write_atomic("$root/search.json", std.bytes.of_str(std.json.encode(s).replace("\"met\":true", "\"met\":false,\"met\":true")))?
+        assert command(args) == 2
+        std.sys.Fs.write_atomic("$root/search.json", std.bytes.of_str(std.json.encode(s)))?
+        std.sys.Fs.write_atomic("$root/design/report.json", std.bytes.of_str("{}"))?
+        assert command(args) == 2
+        assert !std.sys.Fs.exists("out")? && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "saved box refuses stale dimensions, placements, role changes and tampered computed measurements" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, EditedBox, std.sys.Clock.Fixed } {
+        let root = "target/enclosure-alternative"
+        let _ = save_box(root, true)?
+        assert enclosure.show.preview(.Alternative) == 0
+        let raw = std.sys.Stdio.Capture.stdout_text()?
+        let source = review_at(root)?
+        let record = std.json.decode<bw.show.Parameters>(raw)?
+        for bad in [
+            raw.replace("alternative.show", "best.show"), raw.replace("goal missed", "goal met")
+            raw.replace("\"sizes\":", "\"placed_count\":1,\"sizes\":"), raw.replace("\"sizes\":", "\"version\":0,\"sizes\":")
+            raw.replace("\"value\":30.0", "\"value\":40.0"), raw.replace("\"value\":30.0", "\"value\":35.0")
+            raw.replace("\"unit\":\"mm\"", "\"unit\":\"in\""), raw.replace("\"max\":35.0", "\"max\":40.0")
+        ] {
+            assert bad != raw && (try enclosure.show.from_search(std.bytes.of_str(bad), source.clone())).is_err()
+        }
+        for name in ["Base wall and floor", "Lid push", "Original shell mass", "Current shell mass", "Headroom shortfall", "Shell mass over limit"] {
+            let changed = record.clone()
+            let .Some(i) = changed.sizes.find_index({ row => row.name == name }) else { fail stale("missing test row $name") }
+            changed.sizes[i].value += 0.01
+            assert (try enclosure.show.from_search(std.bytes.of_str(std.json.encode(changed)), source.clone())).is_err()
+        }
+    }
+}
+
+test "saved box binds otherwise identical previews to the exact board, load and report" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Empty, EditedBox, std.sys.Clock.Fixed } {
+        let root = "target/enclosure-search"
+        let original = save_box(root, false)?
+        assert enclosure.show.preview(.Best) == 0
+        let raw = std.sys.Stdio.Capture.stdout_text()?
+        let first = review_at(root)?
+        let hash = original.review_sha256
+        let field = ",\"source_sha256\":\"$hash\""
+        assert raw.contains(field)
+        for bad in [raw.replace(field, ""), raw.replace(field, "$field$field"), raw.replace(hash, hash.upper())] {
+            assert bad != raw && (try enclosure.show.from_search(std.bytes.of_str(bad), first.clone())).is_err()
+        }
+        std.sys.Fs.write_atomic("saved", std.bytes.of_str(raw))?
+        for (board, load_width) in [(78.0f64, 19.0f64), (79.0, 18.0)] {
+            let other = save_box(root, false, board, load_width)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert enclosure.show.preview(.Best) == 0
+            let second = std.sys.Stdio.Capture.stdout_text()?
+            // Neither hidden setting affects the visible size rows. Only the binding distinguishes the previews.
+            assert hash != other.review_sha256 && raw.replace(hash, other.review_sha256) == second
+            assert command(["print", "wrong", "--from-preview", "saved", "--search-dir", root.clone()]) == 2
+            assert !std.sys.Fs.exists("wrong")?
+        }
+    }
+}
+
+/// The real case-insensitive filesystem preserves spelling in resolve(), even for an existing parent.
+layer FoldedVolume: std.sys.Fs needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path.lower())? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path.lower())? }
+    ..
+}
+
+test "saved box rejects another spelling of a source directory but permits a sibling sharing its prefix" {
+    provide { std.sys.MemFs, FoldedVolume } {
+        std.sys.Fs.make_dir_all("source")?
+        let bad: Option<()> = try reserve_recheck("source", "SOURCE/alternative")
+        assert bad.is_none() && !std.sys.Fs.exists("source/alternative")?
+        reserve_recheck("source", "source-rechecked")?
+        assert std.sys.Fs.exists("source-rechecked")?
+    }
+}

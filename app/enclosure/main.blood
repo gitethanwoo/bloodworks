@@ -1,11 +1,11 @@
 /// Makes the two-piece enclosure, for the printer or for the mill, checks it, and writes its files and pictures.
 namespace enclosure
 
-const USAGE: str = "usage: enclosure print|mill OUT_DIR [--set SIZE=VALUE]... [--no-pictures] [--goal GOAL]\n       enclosure print|mill --params [--json] [--set SIZE=VALUE]...\n  --from-preview FILE   import enclosure.show JSON for print without --set or --goal\n  Writes STEP, STL and 3MF of the base and the lid, the whole box as STEP, pictures, report.txt and report.json.\n  --set       another value for a size. --params lists them all, in mm and N\n  --goal      e.g. \"lightest, headroom=17, max_g=130\" for the least shell mass with minimum board headroom in mm and optional mass cap in g.\n              Searches heights 30, 35, 40 and walls 2.5, 3, 3.5 mm. Use --set to fix either size. See docs/enclosure-search.md.\n  Ends with 0 for a verified answer, 1 for a missed goal or failed check, 2 if called wrongly.\n"
+const USAGE: str = "usage: enclosure print|mill OUT_DIR [--set SIZE=VALUE]... [--no-pictures] [--goal GOAL]\n       enclosure print|mill --params [--json] [--set SIZE=VALUE]...\n  --from-preview FILE   import preview JSON without --set or --goal (enclosure.show requires print)\n  --search-dir DIR      required with saved best or alternative previews. Match the process and use a new OUT_DIR.\n  Writes STEP, STL and 3MF of the base and the lid, the whole box as STEP, pictures, report.txt and report.json.\n  --set       another value for a size. --params lists them all, in mm and N\n  --goal      e.g. \"lightest, headroom=17, max_g=130\" for the least shell mass with minimum board headroom in mm and optional mass cap in g.\n              Searches heights 30, 35, 40 and walls 2.5, 3, 3.5 mm. Use --set to fix either size. See docs/enclosure-search.md.\n  Ends with 0 for a verified answer, 1 for a missed goal or failed check, 2 if called wrongly.\n"
 
 struct Job {
     p: Params, out: str = "", pictures: bool = true, list: bool = false, json: bool = false
-    goal: Option<Goal> = .None, fixed: Vec<str> = [], preview: Option<str> = .None
+    goal: Option<Goal> = .None, fixed: Vec<str> = [], preview: Option<str> = .None, search_dir: Option<str> = .None
 }
 
 /// None when the words make no sense.
@@ -19,10 +19,17 @@ fn read_job(args: Vec<str>) -> Option<Job> {
             "--params" => { job.list = true }
             "--json" => { job.json = true }
             "--no-pictures" => { job.pictures = false }
-            "--from-preview" => {
+            "--from-preview" | "--search-dir" => {
+                let search = args[i] == "--search-dir"
                 i += 1
-                if i >= args.len() || job.preview.is_some() || args[i].is_empty() || args[i].starts_with("-") { return .None }
-                job.preview = .Some(args[i].clone())
+                if i >= args.len() || args[i].trim().is_empty() || args[i].starts_with("-") { return .None }
+                if search {
+                    if job.search_dir.is_some() { return .None }
+                    job.search_dir = .Some(args[i].clone())
+                } else {
+                    if job.preview.is_some() { return .None }
+                    job.preview = .Some(args[i].clone())
+                }
             }
             "--goal" => {
                 i += 1
@@ -43,7 +50,8 @@ fn read_job(args: Vec<str>) -> Option<Job> {
         }
         i += 1
     }
-    if job.preview.is_some() && (process != .Print || job.goal.is_some() || !job.fixed.is_empty()) { return .None }
+    if job.search_dir.is_some() && (job.preview.is_none() || job.list && job.out != "" || job.json && !job.list) { return .None }
+    if job.preview.is_some() && (process != .Print && job.search_dir.is_none() || job.goal.is_some() || !job.fixed.is_empty()) { return .None }
     if job.goal.is_some() && (job.list || job.json || !job.supported()) { return .None }
     if job.list || job.out != "" { .Some(job) } else { .None }
 }
@@ -119,17 +127,26 @@ fn list(job: Job) needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad 
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    let .Some(job) = read_job(std.os.args()) else {
+    provide { std.tasks.PoolTasks } { command(std.os.args()) }
+}
+
+fn command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some(job) = read_job(args) else {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    if job.preview is .Some(path) {
-        try {
-            let bytes = std.sys.Fs.read_regular_bounded(path, bw.show.PREVIEW_LIMIT)?
-            job.p = enclosure.show.imported(std.bytes.Bytes.into_vec(bytes))?
-        } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("cannot read preview $path")
+    if job.preview.is_some() {
+        job.load_preview() catch {
+            std.sys.IoError { kind: .Exists, path: exists } => {
+                std.sys.Stdio.eprintln("$exists already exists. Choose a new directory for the enclosure recheck.")
+                return 2
+            }
+            std.sys.IoError { path: file, .. } => {
+                std.sys.Stdio.eprintln("cannot read or write $file")
+                return 2
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("cannot read the saved enclosure search or report")
                 return 2
             }
             e => {
@@ -145,16 +162,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         } }
         return 0
     }
-    provide { std.tasks.PoolTasks } {
-        run(job) catch {
-            std.sys.IoError { path, .. } => {
-                std.sys.Stdio.eprintln("cannot write $path")
-                return 1
-            }
-            e => {
-                std.sys.Stdio.eprintln("the enclosure cannot be made: $e")
-                return 1
-            }
+    if job.search_dir.is_some() { std.sys.Stdio.eprintln("Checking the preview geometry and loads. The original search goal and verdict stay with the saved selection.") }
+    run(job) catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("cannot write $path")
+            return 1
+        }
+        e => {
+            std.sys.Stdio.eprintln("the enclosure cannot be made: $e")
+            return 1
         }
     }
 }
