@@ -1,7 +1,26 @@
 // The 3D view, the search and the links between list, view and drawing. The model stands in model.js, so that this also works from a disk.
-const $ = id => document.getElementById(id), figure = $('view'), canvas = figure.querySelector('canvas'), gl = canvas.getContext('webgl2', { antialias: true, alpha: true });
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], sub = (a, b) => a.map((x, i) => x - b[i]), times = (a, k) => a.map(x => x * k);
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], unit = a => times(a, 1 / Math.hypot(...a));
+
+// As in app/view, rotate the camera and lights into the model's frame. Exchanging
+// Y and Z also reverses X so orbiting, picking and lighting keep their handedness.
+function camera(design, { mid, size, turn, tilt, zoom }, w, h) {
+  const modelAxes = v => design.y_up ? v : [-v[0], v[2], v[1]];
+  const vertical = modelAxes([0, 1, 0]);
+  const out = modelAxes([Math.sin(turn) * Math.cos(tilt), Math.sin(tilt), Math.cos(turn) * Math.cos(tilt)]);
+  const right = unit(cross(vertical, out)), up = cross(out, right);
+  const key = unit(out.map((x, i) => x + .5 * up[i] - .45 * right[i]));
+  const k = zoom / (size * 1.04), [kx, ky] = w > h ? [k * h / w, k] : [k, k * w / h], z = -1 / (size * 2.2);
+  const cam = new Float32Array([
+    right[0] * kx, up[0] * ky, out[0] * z, 0,
+    right[1] * kx, up[1] * ky, out[1] * z, 0,
+    right[2] * kx, up[2] * ky, out[2] * z, 0,
+    -dot(right, mid) * kx, -dot(up, mid) * ky, -dot(out, mid) * z, 1,
+  ]);
+  return { out, vertical, key, cam };
+}
+
+const $ = id => document.getElementById(id), figure = $('view'), canvas = figure.querySelector('canvas'), gl = canvas.getContext('webgl2', { antialias: true, alpha: true });
 const names = $('names') ? JSON.parse($('names').textContent) : {}, rows = [...document.querySelectorAll('tr[data-part]')];
 let lit = '', draw = () => {};
 // The live viewer knows a part only by its name.
@@ -46,10 +65,10 @@ function view() {
     gl.linkProgram(p); return { p, at: name => gl.getUniformLocation(p, name) };
   };
   const solid = program('layout(location=0) in vec3 place; layout(location=1) in vec3 way; uniform mat4 cam; out vec3 n; void main() { n = way; gl_Position = cam * vec4(place, 1.); }',
-    `in vec3 n; uniform vec3 colour, toEye, key; uniform float solidity, glow, flat_; out vec4 c;
+    `in vec3 n; uniform vec3 colour, toEye, key, vertical; uniform float solidity, glow, flat_; out vec4 c;
     void main() { if (flat_ > .5) { c = vec4(colour, 1.); return; }
       vec3 m = normalize(n); if (dot(m, toEye) < 0.) m = -m;
-      float light = .42 + .2 * m.y + .45 * max(dot(m, key), 0.), shine = .2 * pow(max(dot(m, normalize(key + toEye)), 0.), 40.);
+      float light = .42 + .2 * dot(m, vertical) + .45 * max(dot(m, key), 0.), shine = .2 * pow(max(dot(m, normalize(key + toEye)), 0.), 40.);
       vec3 lit = mix(pow(colour * light + shine, vec3(.625)), vec3(.23, .61, .83), glow); float a = mix(solidity + (1. - solidity) * .5 * pow(1. - abs(dot(m, toEye)), 2.), 1., glow * .7); c = vec4(lit * a, a); }`);
   const wire = program('layout(location=0) in vec3 place; uniform mat4 cam; void main() { gl_Position = cam * vec4(place, 1.); gl_Position.z -= .0006; }', 'uniform vec4 ink; out vec4 c; void main() { c = vec4(ink.rgb * ink.a, ink.a); }');
   const data = Uint8Array.from(atob(window.MODEL), c => c.charCodeAt(0)).buffer, long = new DataView(data).getUint32(0, true), design = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, long)));
@@ -65,15 +84,12 @@ function view() {
   }
   const mid = low.map((x, k) => (x + high[k]) / 2), size = Math.hypot(...sub(high, low)) / 2;
   let turn = .65, tilt = .42, zoom = 1, waiting = false;
-  const rig = () => {
-    const out = [Math.sin(turn) * Math.cos(tilt), Math.sin(tilt), Math.cos(turn) * Math.cos(tilt)], right = unit(cross([0, 1, 0], out)), up = cross(out, right);
-    const w = canvas.clientWidth, h = canvas.clientHeight, k = zoom / (size * 1.04), [kx, ky] = w > h ? [k * h / w, k] : [k, k * w / h], z = -1 / (size * 2.2);
-    return { out, right, up, cam: new Float32Array([right[0] * kx, up[0] * ky, out[0] * z, 0, right[1] * kx, up[1] * ky, out[1] * z, 0, right[2] * kx, up[2] * ky, out[2] * z, 0, -dot(right, mid) * kx, -dot(up, mid) * ky, -dot(out, mid) * z, 1]) };
-  };
+  const rig = () => camera(design, { mid, size, turn, tilt, zoom }, canvas.clientWidth, canvas.clientHeight);
   const body = (r, p, colour, flat, glow) => { gl.uniform3fv(solid.at('colour'), colour); gl.uniform1f(solid.at('flat_'), flat); gl.uniform1f(solid.at('glow'), glow); gl.uniform1f(solid.at('solidity'), p.clear ? .3 : 1); gl.bindVertexArray(p.body); gl.drawElements(gl.TRIANGLES, 3 * p.tris, gl.UNSIGNED_INT, 0); };
   const start = r => {
     gl.viewport(0, 0, canvas.width, canvas.height); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); gl.enable(gl.DEPTH_TEST); gl.useProgram(solid.p);
-    gl.uniformMatrix4fv(solid.at('cam'), false, r.cam); gl.uniform3fv(solid.at('toEye'), r.out); gl.uniform3fv(solid.at('key'), unit(r.out.map((x, k) => x + .5 * r.up[k] - .45 * r.right[k])));
+    gl.uniformMatrix4fv(solid.at('cam'), false, r.cam); gl.uniform3fv(solid.at('toEye'), r.out);
+    gl.uniform3fv(solid.at('vertical'), r.vertical); gl.uniform3fv(solid.at('key'), r.key);
   };
   const paint = () => {
     waiting = false;
