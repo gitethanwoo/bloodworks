@@ -1,0 +1,177 @@
+/// Cancel H's first moment on interrupted links before measuring its
+/// squared norm. This is an optional cut-row experiment, not a blade law.
+namespace bw.flow
+
+@derive(Copy)
+priv struct NormalTerm {
+    row: u64
+    sample: u64
+    weight: f64 // from sample to row
+    adjoint: f64 // transpose in the h x aperture metric
+}
+
+priv fn affine_add(mut a: Vec<u64>, i: u64) fails { Error } {
+    for j in a { if i == j { return } }
+    if a.len() >= 256 { fail .InvalidMask }
+    a.push(i)
+}
+
+// Open links crossing a periodic seam are stored on the upper / right
+// side. Use differences in the local chart for both the moment and fit.
+priv fn affine_near(q: f64, period: f64) -> f64 {
+    if q > 0.5*period { q-period }
+    else if q < -0.5*period { q+period }
+    else { q }
+}
+
+priv fn affine_delta(g: OpenGrid, a: bw.math.Vec2, b: bw.math.Vec2) -> bw.math.Vec2 {
+    let p = g.n.to_f64()*g.h
+    bw.math.Vec2.new(affine_near(a.x-b.x,p),affine_near(a.y-b.y,2.0*p)).scale(1.0/g.h)
+}
+
+// H applied to x/h and z/h on each row, including internal links twice
+// at one group. Subtracting a common origin after an ordinary global H
+// instead would treat a periodic seam as a jump by a domain width.
+priv fn affine_moment(g: OpenGrid, r: PieceGroups) -> Vec<bw.math.Vec2> fails { Error } {
+    if g.n < 16 { fail .InvalidGrid }
+    let n = 2*r.grid.pieces.len()
+    let length = Vec.filled(n,0.0f64)
+    let sum = Vec.filled(n,bw.math.Vec2.zero())
+    for e in g.links {
+        let side = if e.axial { 1u64 } else { 0u64 }
+        for j in [r.group[e.a],r.group[e.b]] {
+            let k = 2*j+side
+            let d = affine_delta(g,e.centre,r.grid.pieces[j].centroid)
+            if !(d.norm_sq() < 36.0) { fail .InvalidGrid }
+            length[k] += e.length
+            sum[k] = sum[k].add(d.scale(e.length))
+        }
+    }
+    for k in 0..n {
+        if length[k] > 0.0 { sum[k] = sum[k].scale(1.0/length[k]) }
+    }
+    let out: Vec<bw.math.Vec2> = Vec.with_capacity(g.links.len())
+    for e in g.links {
+        let side = if e.axial { 1u64 } else { 0u64 }
+        let d = bw.math.Vec2.zero()
+        for j in [r.group[e.a],r.group[e.b]] {
+            let t = affine_delta(g,e.centre,r.grid.pieces[j].centroid)
+            d = d.add(t.sub(sum[2*j+side]))
+        }
+        out.push(d.scale(0.5))
+    }
+    out
+}
+
+// Weighted least squares, with the constant removed by centring the
+// point cloud. Require 1 / trace(C^-1) >= 1 for the 2x2 scatter matrix
+// in cell units. This bounds the norm of the fitted gradient. A rank
+// deficient neighbourhood needs more samples, never an arbitrary slope.
+priv fn affine_stencil(g: OpenGrid, i: u64, links: [u64], d: bw.math.Vec2,
+                       mut terms: Vec<NormalTerm>) -> bool {
+    let e = g.links[i]
+    let at = bw.math.Vec2.zero()
+    let size = 0.0f64
+    for j in links {
+        let q = g.links[j]
+        let weight = q.length/g.h
+        size += weight
+        let offset = affine_delta(g,q.centre,e.centre)
+        if offset.norm() >= 0.5*g.n.to_f64() { return false }
+        at = at.add(offset.scale(weight))
+    }
+    if size <= 0.0 { return false }
+    at = at.scale(1.0/size)
+    let xx = 0.0f64
+    let xy = 0.0f64
+    let yy = 0.0f64
+    for j in links {
+        let q = g.links[j]
+        let w = q.length/g.h
+        let t = affine_delta(g,q.centre,e.centre).sub(at)
+        xx += w*t.x*t.x
+        xy += w*t.x*t.y
+        yy += w*t.y*t.y
+    }
+    let det = xx*yy-xy*xy
+    if !(det >= xx+yy && det > 0.0) { return false }
+    let a = bw.math.Vec2.new(yy*d.x-xy*d.y,xx*d.y-xy*d.x).scale(1.0/det)
+    for j in links {
+        let q = g.links[j]
+        let t = affine_delta(g,q.centre,e.centre).sub(at)
+        let w = a.dot(t)/g.h
+        terms.push(NormalTerm { row: i, sample: j, weight: w*q.length, adjoint: w*e.length })
+    }
+    true
+}
+
+priv fn normal_terms(g: OpenGrid, r: PieceGroups) -> Vec<NormalTerm> fails { Error } {
+    let first = Vec.filled(r.grid.pieces.len(),2*g.links.len())
+    let next = Vec.filled(2*g.links.len(),0u64)
+    let out: Vec<NormalTerm> = []
+    for k in 0..g.links.len() {
+        let e = g.links[k]
+        let a = r.group[e.a]
+        let b = r.group[e.b]
+        next[2*k] = first[a]
+        first[a] = 2*k
+        next[2*k+1] = first[b]
+        first[b] = 2*k+1
+    }
+    let moments = affine_moment(g,r)?
+    for i in 0..g.links.len() {
+        let e = g.links[i]
+        let d = moments[i]
+        if d.norm() < 1e-10 { continue }
+        let groups: Vec<u64> = [r.group[e.a]]
+        affine_add(mut groups,r.group[e.b])?
+        let samples: Vec<u64> = []
+        let start = 0u64
+        let found = false
+        for pass in 0..4u64 {
+            let stop = groups.len()
+            for a in start..stop {
+                let k = first[groups[a]]
+                while k < next.len() {
+                    let f = g.links[k/2]
+                    if e.axial == f.axial { affine_add(mut samples,k/2)? }
+                    affine_add(mut groups,if k%2 == 0 { r.group[f.b] } else { r.group[f.a] })?
+                    k = next[k]
+                }
+            }
+            start = stop
+            if out.len() > 1048576 { fail .InvalidMask }
+            if affine_stencil(g,i,samples,d,mut out) {
+                found = true
+                break
+            }
+        }
+        if !found { fail .InvalidMask }
+    }
+    out
+}
+
+priv fn affine_defect(m: OpenMotion, u: [f64]) -> Vec<f64> {
+    let k = normal_difference(m.plan.grid,m.groups,u)
+    for t in m.terms { k[t.row] -= t.weight*u[t.sample] }
+    k
+}
+
+priv fn affine_adjoint(m: OpenMotion, k: [f64]) -> Vec<f64> {
+    let y = normal_difference(m.plan.grid,m.groups,k)
+    for t in m.terms { y[t.sample] -= t.adjoint*k[t.row] }
+    y
+}
+
+priv fn affine_loss(m: OpenMotion, u: [f64], dt: f64, mut du: Vec<f64>) -> f64 {
+    let g = m.plan.grid
+    let k = affine_defect(m,u)
+    let y = affine_adjoint(m,k)
+    let rate = 4.0/3.0*m.goal.norm()/g.h
+    let loss = 0.0f64
+    for i in 0..u.len() {
+        du[i] -= rate*dt*y[i]
+        loss += rate*dt*g.links[i].length*g.h*k[i]*k[i]
+    }
+    loss
+}
