@@ -14,7 +14,7 @@ target/library audit "M4 nut"
 
 ## Reviewed on 2026-12-29 UTC
 
-Toolbox 9 contains **2,066 standard entries**. The following 203 have reviewed supplier options. The other 1,863 are unverified. They include 75 taper pins, 18 quick-release pins, 13 rivet nuts, 34 press-fit nuts and 43 sealing washers from a shop's tables, and 35 thumb screws, 7 flange nuts, 108 spring pins, 140 shims and 7 rod ends. These families identify their local source and standard. Some flange, pin, shank and rod end features are estimates.
+Toolbox 10 contains **2,690 standard entries**. The following 203 have reviewed supplier options. The other 2,487 are unverified. They include 624 O-rings, 75 taper pins, 18 quick-release pins, 13 rivet nuts, 34 press-fit nuts and 43 sealing washers from a shop's tables, and 35 thumb screws, 7 flange nuts, 108 spring pins, 140 shims and 7 rod ends. These families identify their local source and standard. Some flange, pin, shank and rod end features are estimates.
 
 | Scope | First-party references | Fields checked |
 |---|---|---|
@@ -68,7 +68,7 @@ These checks assume heat installation in printed thermoplastic. Follow the [make
 
 ## Existing libraries
 
-Toolbox 9 refreshes older libraries once, including both version 7 layouts. It adds the evidence column where missing and keeps imported STEP files, citations, user edits, IDs and placements. A same-name user part wins over an incoming standard entry. An old size override stays visible but loses supplier verification until its catalogue size is restored. Choose another entry to change size. A retired standard part with edits or placements remains available for reference. A new placement requires a current size. Placement notes carry the supplier code and revision or an unverified warning.
+Toolbox 10 refreshes older libraries once, including both version 7 layouts. It adds the evidence column where missing and keeps imported STEP files, citations, user edits, IDs and placements. A same-name user part wins over an incoming standard entry. An old size override stays visible but loses supplier verification until its catalogue size is restored. Choose another entry to change size. A retired standard part with edits or placements remains available for reference. A new placement requires a current size. Placement notes carry the supplier code and revision or an unverified warning.
 
 For an imported part, `target/library cite NAME DOCUMENT REVISION` records the user's reference without certifying the part. Both arguments are required. The default database is in the home folder. Set `BLOODWORKS_LIBRARY` to a path under `target/` for a disposable test.
 

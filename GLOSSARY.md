@@ -80,6 +80,7 @@
 - `PullPin` — A quick-release pin: a sprung ball holds it until its ring is pulled
 - `RivetNut` — A nut that is set into sheet from one side
 - `PressNut` — A nut that is pressed into a hole in sheet, flush with the far side
+- `ORing` — A round rubber ring that seals when its groove squeezes it
 - `SealingWasher` — A copper or rubber washer that keeps fluid in under a screw
 - `Shim` — A thin ring that fills a gap on a shaft
 - `RodEnd` — An eye with a ball that swivels, on a threaded shank, for linkages
