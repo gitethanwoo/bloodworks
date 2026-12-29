@@ -1,0 +1,98 @@
+namespace sconce
+
+// Evaluate the finite ruling explicitly on the arm's changed chamfers
+// and roof. For a cut in reverse order the signed edge knots are -u.
+priv fn arm_edge_error(s: bw.solid.Surface, p: bw.solid.V3, t: f64) -> f64 {
+    if s.patch is .Some(patch) {
+        let u = t.abs().clamp(patch.us[0], patch.us[patch.us.len() - 1])
+        let a = patch.at(u, patch.vs[0]).p
+        let d = patch.at(u, patch.vs[patch.vs.len() - 1]).p.sub(a)
+        let f = (p.sub(a).dot(d) / d.dot(d)).clamp(0.0, 1.0)
+        return p.sub(a.add(d.scale(f))).length()
+    }
+    match s.kind {
+        .Cylinder { origin, axis, radius } => (p.sub(origin).cross(axis).length() - radius).abs()
+        .Plane { normal, offset } => (p.dot(normal) - offset).abs()
+        _ => std.f64.INFINITY
+    }
+}
+
+priv fn check_arm_edges(s: bw.solid.Solid, replay: bool) needs { std.tasks.Tasks, std.test.Asserts } fails { bw.solid.Error, bw.step.ReadError } {
+    let old = bw.step.trace(s)?
+    let b = bw.step.trace_with_tight_splines(s)?
+    assert old.edges.len() == b.edges.len() && old.corners.len() == b.corners.len()
+    assert old.faces.len() == b.faces.len() && old.lumps.len() == b.lumps.len()
+    let beside: Vec<Vec<u64>> = [[] for _ in b.edges]
+    for i in 0..b.faces.len() {
+        let f = b.faces[i]
+        assert f.flipped == old.faces[i].flipped && f.loops.len() == old.faces[i].loops.len()
+        for j in 0..f.loops.len() {
+            let ring = f.loops[j]
+            let was = old.faces[i].loops[j]
+            assert ring.len() == was.len()
+            for k in 0..ring.len() {
+                assert ring[k].edge == was[k].edge && ring[k].forward == was[k].forward
+                beside[ring[k].edge].push(i)
+            }
+        }
+    }
+    let (moved, changed, spans, roofs, bores) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    for k in 0..b.corners.len() {
+        let d = b.corners[k].sub(old.corners[k]).length()
+        if d > 0.0 { moved += 1 }
+        assert d < 2e-6
+    }
+    for k in 0..b.edges.len() {
+        let e = b.edges[k]
+        assert e.from == old.edges[k].from && e.to == old.edges[k].to
+        let .Spline { at, net } = e.curve else { continue }
+        let .Spline { net: before, .. } = old.edges[k].curve else { assert false; return }
+        spans += at.len() - 1
+        let (a, d) = (b.corners[e.from], b.corners[e.to])
+        assert net[0].sub(a).length() == 0.0 && net[net.len() - 1].sub(d).length() == 0.0
+        if net.len() == before.len() && for i in 0..net.len() {
+            if net[i].sub(before[i]).length() > 0.0 { break false }
+        } else { true } { continue }
+        changed += 1
+        assert beside[k].len() == 2
+        for face in beside[k] {
+            let surface = b.faces[face].surface
+            let roof = surface.name == "channel roof"
+            if roof { roofs += 1; assert at.len() == 3 }
+            if surface.kind is .Cylinder { .. } { bores += 1 }
+            for j in 1..at.len() {
+                for m in 0..9 {
+                    let t = at[j - 1] + (at[j] - at[j - 1]) * m.to_f64() / 8.0
+                    let p = e.spot(a, d, (t - at[0]) / (at[at.len() - 1] - at[0])).0
+                    let gap = arm_edge_error(surface, p, t)
+                    assert gap < 1e-7
+                    if roof { assert gap < 1e-10 }
+                }
+            }
+        }
+    }
+    assert moved == 4 && changed >= 14 && roofs == 2 && bores >= 4 && spans <= 1450
+    if replay {
+        assert old.step("arm") == bw.step.trace(s)?.step("arm")
+        let back = bw.step.read(b.step("arm"))?
+        assert back.notes.is_empty() && back.parts.len() == 1 && back.parts[0].solid.inspect().sound
+        let roundtrip = bw.step.trace_with_tight_splines(back.parts[0].solid)?
+        assert roundtrip.faces.len() == b.faces.len() && roundtrip.lumps.len() == 1
+    }
+}
+
+test "tight splines on the arm preserve every edge use and survive STEP readback" {
+    provide { std.tasks.PoolTasks } {
+        check_arm_edges(oriented(arm(Params {})?, true)?, true)?
+    }
+}
+
+test "tight splines on the arm handle a bore with the rim in two pieces" {
+    provide { std.tasks.PoolTasks } {
+        let axis = bw.solid.v3(1.0, 2.0, -3.0)
+        let shift = bw.solid.v3(-161.0, 73.5, 39.125)
+        let part = oriented(arm(Params {})?, true)?
+        check_arm_edges(part.rotated(degrees: 39.25, axis: axis)?.moved(shift)?, false)?
+        check_arm_edges(part.mirrored(normal: axis)?.moved(shift)?, false)?
+    }
+}
