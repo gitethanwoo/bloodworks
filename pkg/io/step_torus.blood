@@ -1,0 +1,144 @@
+namespace bw.io
+
+/// Only the two cuts of a whole ring can account for two extra closed
+/// edges. Index the original lines to check their geometry on demand.
+struct TorusAudit {
+    edges: Set<u64>
+    whole: Vec<u64>
+    at: Map<u64, u64>
+    degree: Map<u64, u64>
+}
+
+fn TorusAudit.new() -> TorusAudit {
+    TorusAudit { edges: Set.new(), whole: [], at: Map.new(), degree: Map.new() }
+}
+
+fn TorusAudit.record(mut t: TorusAudit, id: u64, line: u64, body: str, refs: [u64]) {
+    t.at.insert(id, line)
+    for ref in refs { t.degree.insert(ref, (t.degree.lookup(ref) ?? 0) + 1) }
+    if body.starts_with("EDGE_CURVE('torus parallel',") || body.starts_with("EDGE_CURVE('torus meridian',") {
+        let _ = t.edges.insert(id)
+    }
+    if body.starts_with("CLOSED_SHELL(") && refs.len() == 1 && body == "CLOSED_SHELL('',(#${refs[0]}));" {
+        t.whole.push(refs[0])
+    }
+}
+
+priv fn TorusAudit.body(t: TorusAudit, lines: Vec<str>, id: u64) -> str {
+    let .Some(i) = t.at.lookup(id) else { return "" }
+    let line = lines[i]
+    let eq = line.find("=") catch { NotFound => return "" }
+    line[eq + 1..line.len()].trim().clone()
+}
+
+/// Match only the writer's simple records. Any missing, non-numeric
+/// or non-finite field fails the proof.
+priv fn torus_numbers(body: str, prefix: str, suffix: str, count: u64) -> Option<Vec<f64>> {
+    if !(body.starts_with(prefix) && body.ends_with(suffix) && body.len() > prefix.len() + suffix.len()) { return .None }
+    let inner = body[prefix.len()..body.len() - suffix.len()].clone()
+    let fields = inner.split(",")
+    if fields.len() != count { return .None }
+    let out: Vec<f64> = []
+    for field in fields {
+        let v = std.num.parse_f64(field) catch { std.Malformed { .. } => return .None }
+        if !v.is_finite() { return .None }
+        out.push(v)
+    }
+    .Some(out)
+}
+
+priv fn torus_refs(body: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    collect_hash_refs(body, mut ids)
+    ids
+}
+
+priv fn TorusAudit.xyz(t: TorusAudit, lines: Vec<str>, id: u64, kind: str) -> Option<bw.solid.V3> {
+    let .Some(v) = torus_numbers(t.body(lines, id), "$kind('',(", "));", 3) else { return .None }
+    .Some(bw.solid.v3(v[0], v[1], v[2]))
+}
+
+priv struct TorusFrame { origin: bw.solid.V3, z: bw.solid.V3, x: bw.solid.V3 }
+
+priv fn TorusAudit.frame(t: TorusAudit, lines: Vec<str>, id: u64) -> Option<TorusFrame> {
+    let body = t.body(lines, id)
+    let ids = torus_refs(body)
+    if ids.len() != 3 || body != "AXIS2_PLACEMENT_3D('',#${ids[0]},#${ids[1]},#${ids[2]});" { return .None }
+    let .Some(origin) = t.xyz(lines, ids[0], "CARTESIAN_POINT") else { return .None }
+    let .Some(z) = t.xyz(lines, ids[1], "DIRECTION") else { return .None }
+    let .Some(x) = t.xyz(lines, ids[2], "DIRECTION") else { return .None }
+    if !((z.length() - 1.0).abs() < 1e-12 && (x.length() - 1.0).abs() < 1e-12 && x.dot(z).abs() < 1e-12) { return .None }
+    .Some(TorusFrame { origin, z, x })
+}
+
+const TORUS_FIT: f64 = 1e-7
+
+/// The parallel shares the surface frame. The meridian turns from
+/// the radial direction towards the axis at their one common vertex.
+priv fn TorusAudit.geometry(t: TorusAudit, lines: Vec<str>, surface: u64, parallel: u64, meridian: u64, vertex: u64) -> bool {
+    let torus = t.body(lines, surface)
+    let equator = t.body(lines, parallel)
+    let section = t.body(lines, meridian)
+    let start = t.body(lines, vertex)
+    let (a, b, c) = (torus_refs(torus), torus_refs(section), torus_refs(start))
+    if a.len() != 1 || b.len() != 1 || c.len() != 1 || start != "VERTEX_POINT('',#${c[0]});" { return false }
+    let .Some(r) = torus_numbers(torus, "TOROIDAL_SURFACE('',#${a[0]},", ");", 2) else { return false }
+    let .Some(e) = torus_numbers(equator, "CIRCLE('',#${a[0]},", ");", 1) else { return false }
+    let .Some(m) = torus_numbers(section, "CIRCLE('',#${b[0]},", ");", 1) else { return false }
+    if !(r[0] > r[1] + TORUS_FIT && r[1] > TORUS_FIT && (e[0] - r[0] - r[1]).abs() < TORUS_FIT && m[0] == r[1]) { return false }
+    let .Some(f) = t.frame(lines, a[0]) else { return false }
+    let .Some(g) = t.frame(lines, b[0]) else { return false }
+    let .Some(p) = t.xyz(lines, c[0], "CARTESIAN_POINT") else { return false }
+    let angle = 1e-12f64.min(TORUS_FIT / r[1])
+    g.origin.sub(f.origin.add(f.x.scale(r[0]))).length() < TORUS_FIT &&
+        g.x.sub(f.x).length() < angle && g.z.sub(f.x.cross(f.z)).length() < angle &&
+        p.sub(f.origin.add(f.x.scale(e[0]))).length() < TORUS_FIT && p.sub(g.origin.add(g.x.scale(m[0]))).length() < TORUS_FIT
+}
+
+/// A complete torus occupies an entire shell. Its one loop walks
+/// a, b, -a, -b. On a cavity the meridian comes first.
+priv fn TorusAudit.pair(t: TorusAudit, lines: Vec<str>, face: u64) -> Option<(u64, u64)> {
+    let wall = t.body(lines, face)
+    let ids = torus_refs(wall)
+    if ids.len() != 2 || !wall.starts_with("ADVANCED_FACE('") { return .None }
+    let (bound, surface) = (ids[0], ids[1])
+    let outward = wall.ends_with(",.T.);")
+    let sense = if outward { ".T." } else { ".F." }
+    if !wall.ends_with("',(#$bound),#$surface,$sense);") { return .None }
+    let limit = t.body(lines, bound)
+    let loops = torus_refs(limit)
+    if loops.len() != 1 || limit != "FACE_BOUND('',#${loops[0]},.T.);" { return .None }
+    let loop_ = t.body(lines, loops[0])
+    let uses = torus_refs(loop_)
+    if uses.len() != 4 || loop_ != "EDGE_LOOP('',(#${uses[0]},#${uses[1]},#${uses[2]},#${uses[3]}));" { return .None }
+    for id in [face, bound, loops[0]] { if t.degree.lookup(id) != .Some(1) { return .None } }
+    let edges: Vec<u64> = []
+    for i in 0..4 {
+        let use = t.body(lines, uses[i])
+        let refs = torus_refs(use)
+        let forward = if i < 2 { ".T." } else { ".F." }
+        if refs.len() != 1 || use != "ORIENTED_EDGE('',*,*,#${refs[0]},$forward);" { return .None }
+        if t.degree.lookup(uses[i]) != .Some(1) || t.degree.lookup(refs[0]) != .Some(2) || !t.edges.contains(refs[0]) { return .None }
+        edges.push(refs[0])
+    }
+    if edges[0] != edges[2] || edges[1] != edges[3] { return .None }
+    let (p, m) = if outward { (edges[0], edges[1]) } else { (edges[1], edges[0]) }
+    let parallel = t.body(lines, p)
+    let meridian = t.body(lines, m)
+    let (a, b) = (torus_refs(parallel), torus_refs(meridian))
+    if a.len() != 3 || b.len() != 3 || a[2] == b[2] || t.degree.lookup(a[0]) != .Some(4) { return .None }
+    let v = a[0]
+    if parallel != "EDGE_CURVE('torus parallel',#$v,#$v,#${a[2]},.T.);" ||
+        meridian != "EDGE_CURVE('torus meridian',#$v,#$v,#${b[2]},.T.);" { return .None }
+    if !t.geometry(lines, surface, a[2], b[2], v) { return .None }
+    .Some((p, m))
+}
+
+fn TorusAudit.valid(t: TorusAudit, lines: Vec<str>) -> bool {
+    let seen: Set<u64> = Set.new()
+    for face in t.whole {
+        let .Some((p, m)) = t.pair(lines, face) else { continue }
+        if !seen.insert(p) || !seen.insert(m) { return false }
+    }
+    seen.len() == t.edges.len()
+}
