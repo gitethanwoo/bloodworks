@@ -1,0 +1,140 @@
+/// Pull an unterminated encoder tail out while the populated cap moves in.
+namespace actuator
+
+/// In the cap frame the path always lies at X <= root.x, Z >= root.z and Y = 0.
+/// Exclude the entire expanded region from each triangle of the travelling assembly.
+priv fn clear_of_feed(body: bw.solid.Solid, root: bw.solid.V3, room: f64) -> bool {
+    for t in body.tris {
+        let (a, b, c) = (body.verts[t.a], body.verts[t.b], body.verts[t.c])
+        if a.x.min(b.x).min(c.x) > root.x + room || a.z.max(b.z).max(c.z) < root.z - room { continue }
+        if a.y.min(b.y).min(c.y) > room || a.y.max(b.y).max(c.y) < 0.0 - room { continue }
+        return false
+    }
+    true
+}
+
+/// Two straight pilot probes can approach the same hand-off point before closing the cap.
+priv fn lead_pilots(parts: [view bw.solid.Solid], start: bw.solid.V3, end: bw.solid.V3) needs { std.tasks.Tasks, std.test.Asserts } fails { bw.solid.Error } {
+    let side = bw.solid.Solid.cylinder(radius: 0.5, height: end.x - start.x + 1.0, axis: bw.solid.V3.X, at: start)?
+    let rear = bw.solid.Solid.cylinder(radius: 0.5, height: start.z - end.z - 0.55, at: end)?
+    assert side.insertion(bw.solid.V3.X, parts, .None, 1e-6)?.seats
+    assert rear.insertion(bw.solid.V3.Z, parts, .None, 1e-6)?.seats
+    let near = side.clearance(rear)?
+    assert near.state == .Apart && near.gap > 0.049 && near.gap < 0.061
+}
+
+/// A radius and the length of the straight leg at the board must both fit between the planes.
+priv fn feed_length(start: bw.solid.V3, end: bw.solid.V3, r: f64) -> Option<f64> {
+    let (dx, dz) = (end.x - start.x, start.z - end.z)
+    if !(dx.is_finite() && dz.is_finite() && r > 0.0 && r <= dx && r <= dz && start.y == end.y) { return .None }
+    .Some(dx - r + 0.5 * PI * r + dz - r)
+}
+
+/// Add a stationary, flanged guide to the front of the matched ring. Its round face
+/// intentionally bears on the inside of the turn. The rib and cheeks must stay clear.
+priv fn lead_guide(a: MotorStack, start: bw.solid.V3, root: bw.solid.V3, r: f64) -> (bw.solid.Solid, bw.solid.Solid) needs { std.tasks.Tasks, std.test.Asserts } fails { bw.solid.Error } {
+    let y = bw.solid.V3.Y
+    let at = point(root.x - r, 0.0, start.z - r)
+    let web = bw.solid.Solid.block(width: 6.0, depth: 5.0, height: 4.7, at: point(-23.0, 0.0, at.z - 4.9), name: "guide web")?
+    let turn = bw.solid.Solid.cylinder(radius: 3.75, height: 6.0, axis: y, at: at.sub(y.scale(3.0)), name: "turn", tolerance: 0.001)?
+    let ring = a.ring.join(web)?.join(turn)?
+    for (off, name) in [(-3.7f64, "left"), (2.7, "right")] {
+        let cheek = bw.solid.Solid.cylinder(radius: 4.50, height: 1.0, axis: y, at: at.add(y.scale(off)), name: name.clone())?
+        ring = ring.join(cheek)?
+        let span = axial_wall(ring, "$name side", y, true) ?? fail refusal("missing cheek")
+        assert (span.span.length() - 1.0).abs() < SAME_END
+        assert span.span.low > 0.5 * CABLE + CABLE_ROOM || span.span.high < 0.0 - 0.5 * CABLE - CABLE_ROOM
+    }
+    sensor_body(ring, 5)
+    let face = axial_wall(ring, "turn side", y, true) ?? fail refusal("missing turn")
+    assert face.centre.sub(at).length() < SAME_END && (face.span.length() - 5.4).abs() < SAME_END
+    assert (face.radius + 0.5 * CABLE - r).abs() < SAME_END
+    // Every point of the quarter circle lies at distance r from this axis. The two
+    // straight portions are tangent rays. The 16 chords lie slightly inside the circle.
+    let path = stack_path(start.z, root.z, root.x, r)
+    for k in 1..(path.len() - 1) { assert (path[k].sub(face.centre).length() - r).abs() < SAME_END }
+    (ring, web)
+}
+
+/// Mount the wired board with its tail standing straight on the bench before threading it.
+priv fn lead_board(a: MotorStack, boot: bw.solid.Solid, root: bw.solid.V3, guide: bw.solid.Solid) needs { std.tasks.Tasks, std.test.Asserts } fails { bw.solid.Error } {
+    let hw = trial_hardware(Params {}, a.l)?
+    let shift = a.s.offset.sub(on_axis(a.s.thick))
+    let tail = bw.solid.Solid.cylinder(radius: 0.5 * CABLE, height: 85.0, at: root)?
+    assert tail.clearance(boot)?.state == .Touching && tail.clearance(a.pcb)?.gap >= CABLE_ROOM
+    assert tail.insertion(DOWN, [a.cap])?.seats && a.pcb.insertion(DOWN, [a.cap])?.seats
+    for n in 1..5 {
+        let bolt = hw.pieces[hw.find("board screw $n")?].solid.moved(shift)?
+        let insert = hw.pieces[hw.find("insert M3 (board) $n")?].solid.moved(shift)?
+        let tool = driver(bolt, DOWN, 2.5)?
+        assert bolt.insertion(DOWN, [a.cap, a.pcb, insert, boot, tail])?.seats
+        assert tool.insertion(DOWN, [a.cap, a.pcb, boot, tail])?.seats && tool.clearance(tail)?.gap >= 0.2
+        assert bolt.insertion(bw.solid.V3.Z, [guide])?.seats && insert.insertion(bw.solid.V3.Z, [guide])?.seats
+    }
+}
+
+test "PKP lead feeds the signal tail continuously as the populated cap closes" {
+    provide { std.tasks.PoolTasks } {
+        let a = motor_stack()?
+        let port = lead_port(a)?
+        let edge = end_plane(a.pcb, "board -x side", bw.solid.V3.X) ?? fail refusal("missing board edge")
+        let bottom = end_plane(a.pcb, "board base", bw.solid.V3.Z) ?? fail refusal("missing board face")
+        let root = point(edge - 4.0, 0.0, bottom + 0.5 * BOARD_THICK)
+        let (stroke, r) = (30.0f64, 6.0f64)
+        let start = point(-60.0, 0.0, a.l.exit_height())
+        let waiting = root.sub(on_axis(stroke))
+        // Proposed 7 x 6 x 4 edge termination. Its front face carries the axial tail.
+        let boot = bw.solid.Solid.block(width: 7.0, depth: 6.0, height: 4.0, at: point(edge - 3.5, 0.0, root.z - 4.0), name: "tail block")?
+        stack_closed([boot])
+        let seat = boot.clearance(a.pcb)?
+        assert seat.state == .Touching && (seat.contact_area - 4.8).abs() < SAME_END
+        assert boot.insertion(DOWN, [a.cap])?.seats && boot.clearance(a.cap)?.gap > CABLE_ROOM
+        let (guide, web) = lead_guide(a, start, root, r)?
+        let up = bw.solid.V3.Z
+        assert guide.insertion(up, [port.shell, port.socket, port.access, a.frame, a.shaft, a.magnet])?.seats
+        assert boot.insertion(up, [guide, port.shell, a.frame, a.shaft, a.magnet])?.seats
+        assert boot.clearance(guide)?.gap >= CABLE_ROOM
+        assert a.cap.insertion(up, [guide])?.seats && a.pcb.insertion(up, [guide])?.seats
+        lead_board(a, boot, root, guide)?
+        let path = stack_path(start.z, waiting.z, root.x, r)
+        let sag = r * (1.0 - (PI / 64.0).cos())
+        let radius = 0.5 * CABLE + sag
+        // The curved portion stays in front of the block. The only contact is the axial root.
+        assert start.z - r - root.z > radius + CABLE_ROOM
+        assert clear_of_feed(a.pcb, root, radius + CABLE_ROOM) && clear_of_feed(a.cap, root, radius + CABLE_ROOM)
+        assert !clear_of_feed(boot, root, radius)
+        let bolts = stack_hardware(a)?
+        let solids: Vec<bw.solid.Solid> = [port.shell, port.socket, port.access, a.frame, a.mount, a.shaft, a.magnet, a.sun, a.lock, a.ring, web]
+        let g = bw.solid.Group.new()
+        for i in 0..solids.len() { g.add("body $i", solids[i])? }
+        for i in 0..bolts.len() {
+            g.add("hardware $i", bolts[i])?
+            // Includes the four board screws and inserts that travel with the cap.
+            assert clear_of_feed(bolts[i], root, radius + CABLE_ROOM)
+            assert boot.insertion(bw.solid.V3.Z, [bolts[i]])?.seats
+            // The entire added guide lies between Y ±3.70 during axial installation.
+            let (lo, hi) = bolts[i].mesh().bounds()
+            assert lo.y > 3.70 + CABLE_ROOM || hi.y < -3.70 - CABLE_ROOM
+        }
+        assert g.parts.len() == 47
+        lead_pilots([guide], start, waiting)?
+        lead_pilots(g.parts, start, waiting)?
+        // Every intermediate path is a prefix of this one, down to the advancing root.
+        let seen = bw.solid.passage(g.parts, path, 2.0 * radius)?
+        assert seen.clear && seen.tightest.reserve >= CABLE_ROOM && seen.enclosed >= CHANNEL_WALL - 0.1
+        assert (seen.largest - 5.1).abs() < SAME_END
+        assert seen.by_part[2].reserve > 9.0
+        let small = bw.solid.passage([solids[0]], path, 4.8)?
+        assert small.reaches && small.tightest.reserve < CABLE_ROOM
+        assert !bw.solid.passage([solids[0]], path, 5.2)?.reaches
+        let lip = end_plane(solids[0], "ridge flat +x side", bw.solid.V3.X) ?? fail refusal("missing exit flat")
+        let inside = feed_length(point(lip, 0.0, start.z), root, r) ?? fail refusal("no bend")
+        let shut = feed_length(start, root, r) ?? fail refusal("no closed route")
+        let open = feed_length(start, waiting, r) ?? fail refusal("no open route")
+        assert inside > 27.80 && inside < 27.81 && shut > 51.70 && shut < 51.71
+        assert (open - shut - stroke).abs() < SAME_END
+        assert open > seen.length && open - seen.length < 0.004
+        assert 85.0 - open > 3.29 && shut < 60.0 && open > 60.0
+        assert feed_length(start, root, 10.0).is_none()
+    }
+}
