@@ -1,0 +1,146 @@
+namespace bw.flow
+
+priv enum DragSeed { Inlet, Average, Split }
+
+priv struct DragRecord {
+    frames: Vec<Vec<bw.math.Vec2>>
+    steps: u64
+    mean: FittedMean
+    early: f64
+    late: f64
+    jump: f64
+    field: FittedField
+}
+
+// Snapshot times as sixteenths of the full run.
+priv fn drag_frames() -> Vec<f64> { [0.0,0.001,0.01,0.05,0.1,0.25,0.5,1.0,2.0,4.0,8.0,12.0,16.0] }
+
+priv fn drag_run(s: FittedStudy, g: FittedMesh, op: FittedTransport, variant: DragSeed) -> DragRecord fails { Error } {
+    if s.panels > 32 || s.pitches > 16 || s.cfl != 0.5 || !s.trace || s.upwind != 1.0 { fail .InvalidLimit }
+    let (duration,dynamic,_) = fitted_validate(s)?
+    let samples = fitted_samples(s,g)?
+    let state = fitted_start(g,op,Vec.filled(g.edges.len(),op.inlet))
+    if variant is .Average {
+        state.q = drag_average(g,state.q)
+    } else if variant is .Split {
+        // Use the split load only while constructing q at t=0.
+        let load = drive_load(g,Vec.filled(g.cells.len(),op.inlet))?
+        let unit = drive_load(g,Vec.filled(g.cells.len(),bw.math.Vec2.new(0.0,1.0)))?
+        let p = op.projection.clone()
+        drive_response(g,unit,mut p)
+        for i in 0..state.q.len() { state.q[i] = load.force[i].scale(1.0/g.edges[i].area) }
+        let _ = fitted_drive(g,p,op.inlet.y,mut state.q,mut state.work.phi)
+    }
+    // Control-plane integrals do not enter the step, force or station samples.
+    let sums = [fitted_sum(g),fitted_sum(g)]
+    let times = [duration*(f/16.0) for f in drag_frames()]
+    let frames: Vec<Vec<bw.math.Vec2>> = [state.q.clone()]
+    let time: f64 = 0.0
+    let initial: f64 = 0.0
+    let steps = 0u64
+    for window in 0..4u64 {
+        let until = (window+1).to_f64()*0.25*duration
+        let before = fitted_storage(g,state.q)
+        if window == 2 { initial = fitted_kinetic(g,state.q) }
+        while time < until {
+            if steps >= 150000 { fail .Unconverged }
+            let dt = fitted_advance(g,op,mut state,until-time,s.cfl,window>=2,mut sums[window%2])?
+            if window >= 2 { fitted_sample(g,mut samples,state.q,dt,op.inlet) }
+            // The swap in fitted_advance leaves the old field in a.
+            // Interpolate observations only. Do not move a step boundary.
+            while frames.len() < times.len() && time+dt >= times[frames.len()] {
+                let t = times[frames.len()]
+                if t == time+dt { frames.push(state.q.clone()) }
+                else {
+                    let f = (t-time)/dt
+                    let q = state.a.clone()
+                    fitted_mix(state.q,mut q,1.0-f)
+                    frames.push(q)
+                }
+            }
+            time += dt
+            steps += 1
+        }
+        if window >= 2 { sums[window-2].storage = fitted_storage(g,state.q).sub(before) }
+    }
+    assert frames.len() == times.len()
+    let (a,_,_) = fitted_window(s,g,samples,sums[0],duration*0.25,dynamic)?
+    let (b,_,_) = fitted_window(s,g,samples,sums[1],duration*0.25,dynamic)?
+    let sum = fitted_sum(g)
+    for item in sums { fitted_join(mut sum,item) }
+    let (mean,_,pa) = fitted_window(s,g,samples,sum,duration*0.5,dynamic)?
+    let energy = fitted_energy(state.budget,fitted_kinetic(g,state.q)-initial,pa.scale)?
+    let field = fitted_field(s,samples,sum.phi,pa,duration,dynamic)?
+    assert energy.residual_w_m.abs() < 1e-8
+    DragRecord { frames, mean, steps, field, early: a.drag, late: b.drag, jump: energy.upwind_w_m }
+}
+
+priv fn drag_profile(a: FittedStation, b: FittedStation) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.profile.len() {
+        let x = a.profile[i]
+        let y = b.profile[i]
+        sum += bw.math.Vec2.new(x.pitch_m_s-y.pitch_m_s,x.axial_m_s-y.axial_m_s).norm_sq()
+    }
+    (sum/a.profile.len().to_f64()).sqrt()
+}
+
+@derive(Copy,std.Json)
+priv struct DragChange {
+    passage: f64, overlap: f64, velocity: f64, carrier: f64, upstream: f64
+}
+
+priv fn drag_compare(s: FittedStudy, g: FittedMesh, a: DragRecord, b: DragRecord) -> Vec<DragChange> fails { Error } {
+    let samples = fitted_samples(s,g)?
+    let diff = [a.frames[0][i].sub(b.frames[0][i]) for i in 0..g.edges.len()]
+    let norm = 2.0*fitted_kinetic(g,diff)
+    if !(norm > 0.0) { fail .InvalidDrive }
+    let rows: Vec<DragChange> = []
+    let area: f64 = 0.0
+    for t in g.cells { area += t.area }
+    for k in 0..a.frames.len() {
+        let q = [a.frames[k][i].sub(b.frames[k][i]) for i in 0..g.edges.len()]
+        let memory: f64 = 0.0
+        for i in 0..q.len() { memory += g.edges[i].area*diff[i].dot(q[i]) }
+        let carrier: f64 = 0.0
+        for t in g.cells {
+            let u = t.na.dot(q[t.a])
+            let v = t.nb.dot(q[t.b])
+            carrier += bw.math.Vec2.new(t.nb.y*u-t.na.y*v,t.na.x*v-t.nb.x*u).norm_sq()/(4.0*t.area)
+        }
+        let upstream: f64 = 0.0
+        for i in 0..s.probes {
+            let p = samples.velocity[i].probe
+            let t = g.cells[p.cell]
+            upstream += q[t.a].scale(p.a).add(q[t.b].scale(p.b)).add(q[t.c].scale(p.c)).norm_sq()
+        }
+        let speed = (2.0*fitted_kinetic(g,q)/area).sqrt()
+        rows.push(DragChange {
+            passage: drag_frames()[k]*s.pitches.to_f64()/16.0, overlap: memory/norm
+            velocity: speed, carrier: (carrier/area).sqrt(), upstream: (upstream/s.probes.to_f64()).sqrt()
+        })
+    }
+    rows
+}
+
+test "fitted drag history reproduces ordinary startup and resolves tangential perturbation decay" {
+    let s = fitted_case(16)
+    s.pitches = 2
+    let g = fitted_mesh(s)?
+    let inlet = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let op = fitted_transport(g,inlet,s.fluid.viscosity_pa_s/s.fluid.density_kg_m3,1.0,true,true)?
+    let ref = solve_fitted(s)?
+    let a = drag_run(s,g,op,.Inlet)?
+    assert a.steps == ref.steps && a.mean.drag == ref.mean.drag && a.mean.lift == ref.mean.lift
+    assert a.early == ref.early.drag && a.late == ref.late.drag && a.jump == ref.energy.upwind_w_m
+    assert drag_profile(a.field.upstream,ref.field.upstream) == 0.0 && drag_profile(a.field.wake,ref.field.wake) == 0.0
+    for variant in [DragSeed.Average,DragSeed.Split] {
+        let b = drag_run(s,g,op,variant)?
+        let rows = drag_compare(s,g,a,b)?
+        assert (rows[0].overlap-1.0).abs() < 1e-14 && rows[0].velocity > 1.0
+        if variant is .Average { assert rows[0].carrier < 1e-12 }
+        else { assert rows[0].carrier > 0.5 }
+        assert rows[8].passage == 0.25 && rows[8].overlap.abs() < 0.01
+        assert rows[8].carrier > 0.05 && drag_profile(a.field.wake,b.field.wake) > 0.0
+    }
+}

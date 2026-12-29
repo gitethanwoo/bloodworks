@@ -1,0 +1,163 @@
+namespace bw.flow
+
+// A directional difference of the affine velocity, computed from the
+// physical triangle and its three midpoint values, including seam copies.
+priv fn drag_difference(t: FittedCell, q: [bw.math.Vec2], d: bw.math.Vec2) -> bw.math.Vec2 {
+    let x = t.opposite.sub(t.p).scale(0.5)
+    let y = t.opposite.sub(t.q).scale(0.5)
+    let a = q[t.b].sub(q[t.a]).scale(d.cross(y))
+    let b = q[t.c].sub(q[t.a]).scale(x.cross(d))
+    a.add(b).scale(1.0/x.cross(y))
+}
+
+// Wall basis i is zero at the midpoint of either other edge. Its product
+// with the full upwind velocity integrates to delta(N_i)*delta(q)/12 on
+// a unit interval. Both differences use the same orientation.
+priv fn drag_advection(g: FittedMesh, q: [bw.math.Vec2], i: u64) -> bw.math.Vec2 {
+    let e = g.edges[i]
+    let t = g.cells[e.left]
+    let force = bw.math.Vec2.zero()
+    for (j,n) in [(t.a,t.na),(t.b,t.nb),(t.c,t.nc)] {
+        let side = g.edges[j]
+        if side.right == std.u64.MAX { continue }
+        let flux = n.dot(q[j])
+        let other = if side.left == e.left { side.right } else { side.left }
+        let up = if flux >= 0.0 { e.left } else { other }
+        let tangent = bw.math.Vec2.new(-n.y,n.x)
+        let slope = drag_difference(g.cells[up],q,tangent)
+        force = force.sub(slope.scale(flux*e.normal.dot(tangent)/(12.0*t.area)))
+    }
+    force
+}
+
+priv struct DragParts {
+    advection: bw.math.Vec2
+    viscous: bw.math.Vec2
+    drive: bw.math.Vec2
+    pressure: bw.math.Vec2
+    discharge: f64 = 0.0
+    jump: f64 = 0.0
+    diffusion: f64 = 0.0
+    time: f64 = 0.0
+    error: f64 = 0.0
+}
+
+priv fn drag_project(n: bw.math.Vec2, v: bw.math.Vec2) -> bw.math.Vec2 { n.scale(n.dot(v)/n.norm_sq()) }
+
+priv fn drag_observe(g: FittedMesh, op: FittedTransport, start: [bw.math.Vec2], q: [bw.math.Vec2],
+                     after: [bw.math.Vec2], work: FittedWork, stage: FittedStage, weight: f64,
+                     w: DragWeights, mut parts: DragParts) {
+    let dt = weight*stage.dt
+    let x = drag_action(g,q,w.x,op.nu)
+    let z = drag_action(g,q,w.z,op.nu)
+    let d = drag_action(g,q,w.drive,op.nu)
+    let power = drag_action(g,q,q,op.nu)
+    parts.pressure = parts.pressure.add(bw.math.Vec2.new(drag_total(x),drag_total(z)).scale(dt))
+    parts.discharge += dt*drag_total(d)
+    parts.jump -= dt*power.jump
+    parts.diffusion -= dt*power.viscous
+    assert power.transport.abs() < 1e-9
+    for i in g.wall {
+        let e = g.edges[i]
+        let n = e.normal
+        let t = g.cells[e.left]
+        let convection = drag_advection(g,q,i)
+        let normal = drag_difference(t,q,n)
+        let check = convection.sub(normal.scale(op.nu)).sub(work.force[i])
+        parts.error = parts.error.max(check.norm())
+        let drive = bw.math.Vec2.new(0.0,stage.drive*e.area)
+        if g.slip {
+            parts.advection = parts.advection.add(drag_project(n,convection).scale(dt))
+            parts.drive = parts.drive.add(drag_project(n,drive).scale(weight))
+        } else {
+            parts.advection = parts.advection.add(convection.scale(dt))
+            parts.drive = parts.drive.add(drive.scale(weight))
+            parts.viscous = parts.viscous.sub(drag_project(n,normal).scale(op.nu*dt))
+        }
+    }
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        parts.time -= weight*e.area*q[i].sub(start[i]).dot(after[i].sub(q[i]))
+        if op.fringe[i] == 0.0 { continue }
+        let free = q[i].add(work.force[i].scale(stage.dt/e.area))
+        let gamma = stage.dt*op.fringe[i]
+        let reset = op.inlet.sub(free).scale(weight*e.area*gamma/(1.0+gamma))
+        parts.pressure = parts.pressure.add(drag_impulse(w,i,reset))
+        parts.discharge += w.drive[i].dot(reset)
+    }
+}
+
+priv fn drag_account(h: u64, slip: bool) fails { Error } {
+    let s = fitted_case(h)
+    s.laplacian_slip = slip
+    let g = fitted_mesh(s)?
+    let rho = s.fluid.density_kg_m3
+    let inlet = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let op = fitted_transport(g,inlet,s.fluid.viscosity_pa_s/rho,1.0,true,true)?
+    let state = fitted_start(g,op,Vec.filled(g.edges.len(),inlet))
+    let sum = fitted_sum(g)
+    let before = fitted_storage(g,state.q)
+    let initial = state.q.clone()
+    let w = drag_weights(g,op.projection)
+    let zero = bw.math.Vec2.zero()
+    let parts = DragParts { advection: zero, viscous: zero, drive: zero, pressure: zero }
+    let work = fitted_work(g)
+    let elapsed: f64 = 0.0
+    for step in 0..4u64 {
+        let q = state.q.clone()
+        let dt = fitted_advance(g,op,mut state,1.0,0.5,true,mut sum)?
+        elapsed += dt
+        // Replay the accepted step. Observe Euler increments before blending.
+        let a = q.clone()
+        let b = q.clone()
+        let c = q.clone()
+        let x = fitted_stage(g,op,q,mut a,mut work,dt,0.0)?
+        drag_observe(g,op,q,q,a,work,x,1.0/6.0,w,mut parts)
+        let y = fitted_stage(g,op,a,mut b,mut work,dt,0.0)?
+        drag_observe(g,op,q,a,b,work,y,1.0/6.0,w,mut parts)
+        fitted_mix(q,mut b,0.25)
+        let z = fitted_stage(g,op,b,mut c,mut work,dt,0.0)?
+        drag_observe(g,op,q,b,c,work,z,2.0/3.0,w,mut parts)
+        for i in 0..q.len() { parts.time += 0.5*g.edges[i].area*state.q[i].sub(q[i]).norm_sq() }
+    }
+    sum.storage = fitted_storage(g,state.q).sub(before)
+    let scale = rho/elapsed
+    let gauge = FittedGauge { mean: 0.37*sum.phi[0], upstream: g.start, drive: sum.drive, scale }
+    let wall = fitted_surface(g,sum,gauge,1.0)?
+    let m = fitted_mean(s,g,sum,wall,scale,row_chord(s.section)?)?
+    let area: f64 = 0.0
+    for j in g.wall { area -= g.edges[j].mid.x*g.edges[j].normal.x }
+    // The reaction uses periodic pressure. Restore the uniform gradient
+    // over the polygon area to compare it with the wall integral.
+    let gradient = -scale*sum.drive
+    let gap = bw.math.Vec2.new(m.pitch_n_m-m.reaction_pitch_n_m,m.axial_n_m-m.reaction_axial_n_m-gradient*area)
+    let estimate = parts.advection.add(parts.viscous).add(parts.drive).scale(scale)
+    let pressure = bw.math.Vec2.new(m.pressure_pitch_n_m,m.pressure_axial_n_m)
+    assert pressure.sub(parts.pressure.scale(scale)).norm() < 2e-11
+    assert (parts.discharge-sum.drive).abs() < 1e-12*sum.drive.abs()
+    assert parts.error < 2e-14
+    assert gap.sub(estimate).norm() < 2e-11
+    assert parts.advection.norm()*scale > 0.5 && parts.drive.norm()*scale > 0.01
+    if slip { assert parts.viscous.norm() == 0.0 }
+    else { assert parts.viscous.norm()*scale > 0.001 }
+    // Form the short-window kinetic change before summing to avoid
+    // subtracting nearly equal total energies at microsecond scales.
+    let storage: f64 = 0.0
+    for i in 0..initial.len() {
+        let v = state.q[i]
+        storage += 0.5*g.edges[i].area*v.sub(initial[i]).dot(v.add(initial[i]))
+    }
+    let energy = fitted_energy(state.budget,storage,scale)?
+    assert (parts.jump*scale-energy.upwind_w_m).abs() < 1e-9
+    assert (parts.diffusion*scale-energy.viscous_w_m).abs() < 1e-10
+    assert (parts.time*scale-energy.time_w_m).abs() < 2e-11
+    assert energy.upwind_w_m > 1000.0 && energy.time_w_m > 0.01
+    assert energy.residual_w_m.abs() < 1e-9
+}
+
+test "fitted drag reconstructs jump work, temporal remainder and wall impulses on both blade closures" {
+    for h in [16u64,32] {
+        drag_account(h,false)?
+        drag_account(h,true)?
+    }
+}

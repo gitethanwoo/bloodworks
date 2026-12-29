@@ -1,0 +1,101 @@
+namespace bw.flow
+
+// First integrate (1-r²)^3 over the interval in [-1,1]. The exact
+// mean over a±b uses the even terms in a Taylor expansion about a.
+priv fn drag_bypass(g: FittedMesh, e: FittedEdge) -> bw.math.Vec2 {
+    let r = ((e.mid.x-g.center).abs()/g.pitch-0.5)/0.2
+    let d = e.normal.y.abs()/(0.4*g.pitch)
+    if r+d <= -1.0 { return bw.math.Vec2.zero() }
+    let left = (r-d).max(-1.0)
+    let a = 0.5*(r+d+left)
+    let b = 0.5*(r+d-left)
+    let c = 1.0-a*a
+    let w = c*c*c+b*b*(c*(5.0*a*a-1.0)+b*b*(0.6-3.0*a*a-b*b/7.0))
+    let weight = if r-d < -1.0 { b/d } else { 1.0 }
+    bw.math.Vec2.new(0.0,w*weight)
+}
+
+@derive(Copy)
+priv struct DragPressure {
+    amplitude: f64
+    drive: f64
+    wall: bw.math.Vec2
+    free: f64
+}
+
+// At unit peak speed and density, normalise accelerations with pitch
+// and pressure forces per span with inverse pitch. Separate the free
+// pressure response by removing the projected uniform drive.
+priv fn drag_gradient(g: FittedMesh, p: FittedProjection, force: [bw.math.Vec2]) -> DragPressure {
+    let rate = [force[i].scale(1.0/g.edges[i].area) for i in 0..force.len()]
+    let phi = Vec.filled(g.cells.len(),0.0f64)
+    let drive = fitted_drive(g,p,0.0,mut rate,mut phi)
+    let area: f64 = 0.0
+    for c in g.cells { area += c.area }
+    let wall = bw.math.Vec2.zero()
+    let free = wall
+    for i in g.wall {
+        let e = g.edges[i]
+        wall = wall.sub(e.normal.scale(phi[e.left]-drive*(e.mid.y-g.start)))
+        free = free.sub(e.normal.scale(phi[e.left]-drive*p.potential[e.left]))
+    }
+    assert fitted_discharge(g,rate).abs() < 1e-12
+    DragPressure {
+        amplitude: g.pitch*(2.0*fitted_kinetic(g,rate)/area).sqrt()
+        drive: drive*g.pitch, wall: wall.scale(1.0/g.pitch), free: free.norm()/g.pitch
+    }
+}
+
+// On this instantaneous field reversal changes the sign of the jump
+// operator. The centered operator is quadratic and keeps its sign.
+priv fn drag_defect(h: u64) -> (DragPressure,f64) fails { Error } {
+    let g = fitted_mesh(fitted_case(h))?
+    let bulk = 0.2*32.0/35.0
+    let op = fitted_transport(g,bw.math.Vec2.new(0.0,bulk),0.0,1.0,false,true)?
+    let q = [drag_bypass(g,e) for e in g.edges]
+    assert (fitted_discharge(g,q)-bulk).abs() < 1e-15
+    for t in g.cells { assert fitted_flux(t,q).abs() < 1e-16 }
+    let work = fitted_work(g)
+    let _ = fitted_momentum(g,op,q,mut work)?
+    for i in g.wall {
+        let t = g.cells[g.edges[i].left]
+        assert q[t.a].norm_sq()+q[t.b].norm_sq()+q[t.c].norm_sq() == 0.0
+        assert work.force[i].norm_sq() == 0.0
+    }
+    let loss = fitted_dissipation(g,op,q).1
+    let forward = work.force.clone()
+    let _ = fitted_momentum(g,op,[v.scale(-1.0) for v in q],mut work)?
+    let odd = [forward[i].sub(work.force[i]).scale(0.5) for i in 0..q.len()]
+    let even = [forward[i].add(work.force[i]).scale(0.5) for i in 0..q.len()]
+    op.upwind = 0.0
+    let _ = fitted_momentum(g,op,q,mut work)?
+    let power: f64 = 0.0
+    let centered: f64 = 0.0
+    for i in 0..q.len() {
+        assert even[i].sub(work.force[i]).norm() < 1e-16
+        power -= q[i].dot(odd[i])
+        centered -= q[i].dot(even[i])
+    }
+    assert (power-loss).abs() < 1e-16 && centered.abs() < 1e-16
+    let a = drag_gradient(g,op.projection,forward)
+    let b = drag_gradient(g,op.projection,odd)
+    let c = drag_gradient(g,op.projection,even)
+    let w = drag_weights(g,op.projection)
+    let x = drag_action(g,q,w.x,0.0)
+    let z = drag_action(g,q,w.z,0.0)
+    assert b.wall.scale(g.pitch).sub(bw.math.Vec2.new(x.jump,z.jump)).norm() < 1e-14
+    assert c.wall.scale(g.pitch).sub(bw.math.Vec2.new(x.transport,z.transport)).norm() < 1e-14
+    assert a.wall.sub(b.wall.add(c.wall)).norm() < 1e-13
+    assert b.wall.norm() > 8.0*c.wall.norm() && b.drive > 10.0*c.drive.abs()
+    assert b.free > b.wall.norm() && b.amplitude > 3.0*c.amplitude
+    (a,loss/g.pitch)
+}
+
+test "fitted drag trace jumps generate pressure on a stationary blade outside the shear band" {
+    let (a,la) = drag_defect(16)?
+    let (b,lb) = drag_defect(32)?
+    let (c,lc) = drag_defect(64)?
+    assert la > 7.0*lb && lb > 7.0*lc && lc > 0.0
+    assert a.wall.norm() > 2.0*b.wall.norm() && b.wall.norm() > 2.0*c.wall.norm()
+    assert c.amplitude < 0.55*b.amplitude && b.amplitude < 0.6*a.amplitude
+}
