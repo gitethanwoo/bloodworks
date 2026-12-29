@@ -1,0 +1,111 @@
+// Exercise the proposed time scale on the original apertures. The
+// viscous energy assertion below is for a homogeneous perturbation,
+// separate from the combined time-step comparison.
+namespace bw.flow
+
+@derive(Copy,std.Json)
+priv struct CeilingStep {
+    beta: f64
+    rate: f64
+    viscous: f64
+    control: f64
+    combined: f64
+    face_count: u64
+}
+
+// Compare the two policies on the same initialized carrier. No change
+// to the open passage code. All times in seconds and rates in s^-1.
+priv fn ceiling_step(m: OpenMotion, op: ShearTransfer) -> CeilingStep fails { Error } {
+    let g = m.plan.grid
+    let h = g.h
+    let u = open_start(m)?
+    let speed = [u[k] for k in m.groups.links]
+    let b = transport_balance(m.groups.grid,speed,1e-9)?
+    let other = b.rate+20.0*m.goal.y/(g.n.to_f64()*h)
+    let beta = shear_ceiling(op)?
+    let rate = beta*m.nu/(h*h)
+    CeilingStep {
+        beta, rate, viscous: 0.45/rate
+        control: 0.45/(other+6.0*m.nu/(h*h)), combined: 0.45/(other+rate)
+        face_count: m.groups.links.len()
+    }
+}
+
+priv fn ceiling_motion(n: u64, phase: f64) -> OpenMotion fails { Error } {
+    let s = station_case(n,phase)
+    let goal = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    open_motion(open_blade(s)?,goal,s.fluid.viscosity_pa_s/s.fluid.density_kg_m3,true)?
+}
+
+priv fn ceiling_advance(m: OpenMotion, op: ShearTransfer, rate: f64, fraction: f64) fails { Error } {
+    let g = m.plan.grid
+    let r = m.groups
+    let d = r.grid
+    let q = m.plan.project(shear_seed(g),.Some(0.0))?.velocity
+    let speed = [q[k] for k in r.links]
+    let wall = Vec.filled(d.wall.len(),bw.math.Vec2.zero())
+    let (f,extra) = op.stage(speed,piece_mean(d,speed)?,wall,m.nu)?
+    let dt = fraction/rate
+    let kick = [f.force[i].scale(dt/d.pieces[i].area) for i in 0..d.pieces.len()]
+    let push = [kick[j] for j in r.group]
+    let raw = piece_kick(g,push)?
+    let grouped = piece_kick(d,kick)?
+    let retained = Vec.filled(q.len(),0.0f64)
+    for j in 0..r.links.len() {
+        retained[r.links[j]] = grouped[j]+dt*extra[j]
+        raw[r.links[j]] += dt*extra[j]
+    }
+    // The two pressure inputs differ only by a gradient. Include the
+    // internal links, whose embedded grouped contributions are zero.
+    let phi: Vec<f64> = []
+    for i in 0..g.pieces.len() {
+        let arm = d.pieces[r.group[i]].centroid.sub(g.pieces[i].centroid)
+        phi.push(arm.dot(push[i]))
+    }
+    for k in 0..q.len() {
+        let e = g.links[k]
+        let gradient = (phi[e.a]-phi[e.b])/g.h
+        assert (raw[k]-retained[k]-gradient).abs() < 1e-12
+    }
+    let next = m.plan.project([q[k]+raw[k] for k in 0..q.len()],.Some(0.0))?.velocity
+    let before = 0.0f64
+    let after = 0.0f64
+    let work = 0.0f64
+    let correction = 0.0f64
+    for k in 0..q.len() {
+        let mass = g.h*g.links[k].length
+        let delta = next[k]-q[k]
+        before += 0.5*mass*q[k]*q[k]
+        after += 0.5*mass*next[k]*next[k]
+        work += mass*q[k]*delta
+        correction += mass*delta*delta
+    }
+    let loss = dt*(f.strain+f.penalty)
+    assert loss > 0.0 && (work+loss).abs() < 1e-11*before
+    assert correction <= fraction*loss
+    assert before-after >= (1.0-0.5*fraction)*loss
+}
+
+test "shear ceiling sizes an energy decreasing step on the original cut graph" {
+    for n in [16u64,32] {
+        for phase in [0.0f64,0.5] {
+            let m = ceiling_motion(n,phase)?
+            let op = shear_transfer(m.groups.grid)?
+            let s = ceiling_step(m,op)?
+            assert s.beta < 40.0 && s.rate > 0.0
+            assert s.combined < s.viscous && s.combined < s.control
+            assert s.combined > 0.95*s.control
+            ceiling_advance(m,op,s.rate,0.45)?
+            ceiling_advance(m,op,s.rate,1.95)?
+        }
+    }
+}
+
+@budget(max_steps: 200000000, max_heap_allocs: 128)
+priv fn ceiling_cost(op: ShearTransfer) -> f64 fails { Error } { shear_ceiling(op)? }
+
+test "work limit: shear ceiling uses bounded scratch on a grouped blade" {
+    let d = piece_groups(open_blade(station_case(16,0.5))?)?.grid
+    let op = shear_transfer(d)?
+    assert ceiling_cost(op)? < 40.0
+}
