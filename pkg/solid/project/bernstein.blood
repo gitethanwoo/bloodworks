@@ -1,0 +1,154 @@
+// Tensor Bernstein coefficients in u-major order. A curve has degree zero in v.
+namespace bw.solid
+
+priv struct ProjectPoly { m: u64, n: u64, c: Vec<f64> }
+
+priv fn proj_poly(m: u64, n: u64) -> ProjectPoly {
+    ProjectPoly { m, n, c: Vec.filled<f64>((m+1)*(n+1),0.0) }
+}
+
+priv fn proj_range(p: ProjectPoly) -> (f64,f64) {
+    let (lo,hi) = (p.c[0],p.c[0])
+    for x in p.c { lo = lo.min(x); hi = hi.max(x) }
+    (lo,hi)
+}
+
+priv fn proj_norm(p: ProjectPoly) -> f64 {
+    let (a,b) = proj_range(p)
+    a.abs().max(b.abs())
+}
+
+priv fn proj_scale(p: ProjectPoly, f: f64) -> ProjectPoly {
+    ProjectPoly { m: p.m, n: p.n, c: [x*f for x in p.c] }
+}
+
+priv fn proj_sum(p: ProjectPoly, q: ProjectPoly, f: f64 = 1.0) -> ProjectPoly {
+    ProjectPoly { m: p.m, n: p.n, c: [p.c[i]+f*q.c[i] for i in 0..p.c.len()] }
+}
+
+// B(i,p) B(j,q) = B(i+j,p+q) choose(p,i) choose(q,j) / choose(p+q,i+j).
+priv fn proj_product(a: ProjectPoly, b: ProjectPoly) -> ProjectPoly {
+    let r = proj_poly(a.m+b.m,a.n+b.n)
+    let (u,v) = (binomials(r.m),binomials(r.n))
+    let (au,av) = (binomials(a.m),binomials(a.n))
+    let (bu,bv) = (binomials(b.m),binomials(b.n))
+    for i in 0..a.m+1 { for j in 0..a.n+1 {
+        let f = a.c[i*(a.n+1)+j]*au[i]*av[j]
+        if f == 0.0 { continue }
+        for k in 0..b.m+1 {
+            let h = f*bu[k]/u[i+k]
+            for l in 0..b.n+1 {
+                r.c[(i+k)*(r.n+1)+j+l] += h*b.c[k*(b.n+1)+l]*bv[l]/v[j+l]
+            }
+        }
+    } }
+    r
+}
+
+priv fn proj_diff(a: ProjectPoly, u: bool) -> ProjectPoly {
+    let (step,d) = if u { (a.n+1,a.m) } else { (1u64,a.n) }
+    let p = proj_poly(if u { a.m-1 } else { a.m },if u { a.n } else { a.n-1 })
+    for i in 0..p.m+1 { for j in 0..p.n+1 {
+        let k = i*(a.n+1)+j
+        p.c[i*(p.n+1)+j] = (a.c[k+step]-a.c[k])*d.to_f64()
+    } }
+    p
+}
+
+// Split with de Casteljau so the same convex-hull test applies again on either half.
+priv fn proj_divide(a: ProjectPoly, u: bool, t: f64 = 0.5) -> (ProjectPoly,ProjectPoly) {
+    let (left,right) = (a.clone(),a.clone())
+    let (d,step,rows,skip) = if u { (a.m,a.n+1,a.n+1,1u64) } else { (a.n,1u64,a.m+1,a.n+1) }
+    for j in 0..rows {
+        let base = j*skip
+        for i in 1..d+1 {
+            for k in 0..d+1-i {
+                let at = base+k*step
+                right.c[at] = (1.0-t)*right.c[at]+t*right.c[at+step]
+            }
+            left.c[base+i*step] = right.c[base]
+        }
+    }
+    (left,right)
+}
+
+priv fn proj_piece(a: ProjectPoly, lo: f64, hi: f64) -> ProjectPoly {
+    if lo == 1.0 { return proj_divide(a,true,lo).1 }
+    let right = if lo == 0.0 { a.clone() } else { proj_divide(a,true,lo).1 }
+    if hi == 1.0 { right } else { proj_divide(right,true,(hi-lo)/(1.0-lo)).0 }
+}
+
+priv fn proj_basis(d: u64, t: f64) -> Vec<f64> {
+    let out = binomials(d)
+    let (a,b) = (1.0f64,1.0f64)
+    for i in 0..d+1 {
+        out[i] *= a
+        out[d-i] *= b
+        a *= t
+        b *= 1.0-t
+    }
+    out
+}
+
+priv fn proj_eval(a: ProjectPoly, u: f64, v: f64 = 0.0) -> f64 {
+    let (x,y) = (proj_basis(a.m,u),proj_basis(a.n,v))
+    let sum = 0.0f64
+    for i in 0..a.m+1 { for j in 0..a.n+1 { sum += a.c[i*(a.n+1)+j]*x[i]*y[j] } }
+    sum
+}
+
+// The x,y,z components of a homogeneous patch, or the four coefficients
+// of a scalar field affine in the source position (one polynomial per coefficient).
+priv struct ProjectNet { x: ProjectPoly, y: ProjectPoly, z: ProjectPoly, w: ProjectPoly }
+
+priv fn proj_net(m: u64, n: u64, controls: Vec<Weighted>) -> ProjectNet fails { Error } {
+    let h = ProjectNet {
+        x: ProjectPoly { m,n,c: [p.xyz.x for p in controls] }
+        y: ProjectPoly { m,n,c: [p.xyz.y for p in controls] }
+        z: ProjectPoly { m,n,c: [p.xyz.z for p in controls] }
+        w: ProjectPoly { m,n,c: [p.w for p in controls] }
+    }
+    for p in controls {
+        if !(p.w > 0.0 && p.w.is_finite() && p.xyz.dot(p.xyz).is_finite()) {
+            fail shapes_bad("projection: unstable homogeneous coordinates, check weights and knots")
+        }
+    }
+    h
+}
+
+priv fn proj_dot(h: ProjectNet, d: V3) -> ProjectPoly {
+    proj_sum(proj_sum(proj_scale(h.x,d.x),h.y,d.y),h.z,d.z)
+}
+
+priv fn proj_value(h: ProjectNet, t: f64) -> V3 {
+    v3(proj_eval(h.x,t),proj_eval(h.y,t),proj_eval(h.z,t)).scale(1.0/proj_eval(h.w,t))
+}
+
+priv fn proj_slice(h: ProjectNet, a: f64, b: f64) -> ProjectNet {
+    ProjectNet { x: proj_piece(h.x,a,b), y: proj_piece(h.y,a,b), z: proj_piece(h.z,a,b), w: proj_piece(h.w,a,b) }
+}
+
+// Bound the deviation from a line at the same parameter, including variable
+// rational speed. Elevate X to degree p+1 and subtract W times the line.
+priv fn proj_chord(h: ProjectNet, a: V3, b: V3) -> f64 fails { Error } {
+    let gap = 0.0f64
+    let n = h.w.m+1
+    for i in 0..n+1 {
+        let e = ORIGIN
+        let w = 0.0f64
+        let t = i.to_f64()/n.to_f64()
+        if i < n {
+            let q = v3(h.x.c[i],h.y.c[i],h.z.c[i])
+            e = q.sub(a.scale(h.w.c[i])).scale(1.0-t)
+            w = h.w.c[i]*(1.0-t)
+        }
+        if i > 0 {
+            let q = v3(h.x.c[i-1],h.y.c[i-1],h.z.c[i-1])
+            e = e.add(q.sub(b.scale(h.w.c[i-1])).scale(t))
+            w += h.w.c[i-1]*t
+        }
+        if !(w > 0.0 && (e.length()/w).is_finite()) { fail shapes_bad("projection: invalid weight along the chord") }
+        gap = gap.max(e.length()/w)
+    }
+    gap
+}

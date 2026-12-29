@@ -1,0 +1,92 @@
+// The constrained minimum can sit on a domain edge, crease, trim or hole.
+// Parameterize each edge exactly and cut it where the surface formula changes.
+namespace bw.solid
+
+priv struct ProjectRim { uv: ProjectNet, xyz: ProjectNet, previous: Option<u64> = .None }
+
+priv fn proj_rim_uv(e: ShapesEdge, a: f64, b: f64) -> ProjectNet fails { Error } {
+    let (p,q) = (e.at(a),e.at(b))
+    if e.kind == .Line { return proj_line(p,q)? }
+    let ctrl: Vec<Weighted> = [Weighted { xyz: p,w: 1.0 }]
+    if e.kind == .Arc {
+        let w = (e.sweep*(b-a)*0.5).cos()
+        let middle = e.at((a+b)*0.5).add(e.centre.scale(w-1.0))
+        ctrl.push(Weighted { xyz: middle,w })
+    } else {
+        ctrl.push(Weighted { xyz: p.add(e.slope(a).scale((b-a)/3.0)),w: 1.0 })
+        ctrl.push(Weighted { xyz: q.sub(e.slope(b).scale((b-a)/3.0)),w: 1.0 })
+    }
+    ctrl.push(Weighted { xyz: q,w: 1.0 })
+    proj_net(ctrl.len()-1,0,ctrl)?
+}
+
+priv fn proj_rim_cuts(e: ShapesEdge, a: f64, b: f64, axis: u64, k: Knots, mut cuts: Vec<f64>) {
+    let (p,q) = (e.at(a).along(axis),e.at(b).along(axis))
+    let start = std.slice.partition_point(k.values,{ x => x <= p.min(q) })
+    for i in start..k.values.len() {
+        let x = k.values[i]
+        if x >= p.max(q) { break }
+        if i > 0 && x == k.values[i-1] { continue }
+        let (l,r) = (a,b)
+        for _ in 0..55 {
+            let t = (l+r)*0.5
+            if (e.at(t).along(axis) < x) == (p < q) { l = t } else { r = t }
+        }
+        cuts.push((l+r)*0.5)
+    }
+}
+
+priv fn proj_trim_rims(f: Trimmed, tiles: Vec<ProjectTile>, mut out: Vec<ProjectRim>) fails { Error } {
+    for loop_ in f.loops {
+        let first = out.len()
+        for e in loop_ {
+            let ts = trim_marks(e)
+            for i in 1..ts.len() {
+                let (a,b) = (ts[i-1],ts[i])
+                let cuts: Vec<f64> = [a,b]
+                proj_rim_cuts(e,a,b,0,f.surface.u,mut cuts)
+                proj_rim_cuts(e,a,b,1,f.surface.v,mut cuts)
+                cuts.sort_by { x,y => shapes_order(x,y) }
+                for j in 1..cuts.len() {
+                    let (l,r) = (cuts[j-1],cuts[j])
+                    if r == l { continue }
+                    if out.len() >= 4096 { fail shapes_bad("projection: split a complex trim") }
+                    let uv = proj_rim_uv(e,l,r)?
+                    let tile = proj_tile_at(f.surface,tiles,e.at((l+r)*0.5))?
+                    out.push(ProjectRim { uv: uv.clone(),xyz: proj_map(tiles[tile],uv)? })
+                }
+            }
+        }
+        for i in first..out.len() { out[i].previous = .Some(if i == first { out.len()-1 } else { i-1 }) }
+    }
+}
+
+// A simple interior knot of a quadratic or higher surface has a single
+// tangent plane. Its two sides already share every stationary solution.
+priv fn proj_border(k: Knots, t: f64, period: f64, trimmed: bool) -> bool {
+    if t == k.low() { return !trimmed && (period == 0.0 || k.degree == 1) }
+    if t == k.high() { return !trimmed && period == 0.0 }
+    let first = std.slice.partition_point(k.values,{ x => x < t })
+    let end = std.slice.partition_point(k.values,{ x => x <= t })
+    end-first == k.degree
+}
+
+priv fn proj_rims(s: Nurbs, trim: Option<Trimmed>, period: V3, tiles: Vec<ProjectTile>) -> Vec<ProjectRim> fails { Error } {
+    let out: Vec<ProjectRim> = []
+    if trim is .Some(f) { proj_trim_rims(f,tiles,mut out)? }
+    for tile in tiles {
+        for axis in 0..2 {
+            for last in [false,true] {
+                let k = if axis == 0 { s.u } else { s.v }
+                let t = if last { tile.hi.along(axis) } else { tile.lo.along(axis) }
+                if last && t != k.high() { continue }
+                if !proj_border(k,t,period.along(axis),trim.is_some()) { continue }
+                let a = if axis == 0 { v3(t,tile.lo.y,0.0) } else { v3(tile.lo.x,t,0.0) }
+                let b = if axis == 0 { v3(t,tile.hi.y,0.0) } else { v3(tile.hi.x,t,0.0) }
+                let uv = proj_line(a,b)?
+                out.push(ProjectRim { uv: uv.clone(),xyz: proj_map(tile,uv)? })
+            }
+        }
+    }
+    out
+}

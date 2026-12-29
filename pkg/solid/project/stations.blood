@@ -1,0 +1,141 @@
+// A station is an exhaustive search on the original parameter domain. Ray
+// roots are sorted front to back. Pull retains all numerically tied minima.
+namespace bw.solid
+
+@derive(Copy)
+priv struct ProjectRay { d: V3, a: V3 }
+priv struct ProjectTarget {
+    surface: Nurbs
+    trim: Option<Trimmed>
+    period: V3
+    ray: Option<ProjectRay>
+    tiles: Vec<ProjectTile>
+    rims: Vec<ProjectRim>
+    fields: Vec<(PullField,PullField)> = []
+    sides: Vec<PullField> = []
+}
+
+priv struct ProjectFoot { point: ProjectionPoint, rim: Option<(u64,f64)> = .None, continuum: bool = false }
+priv struct ProjectSample { t: f64, p: V3, hits: Vec<ProjectFoot> = [] }
+
+priv fn proj_target(s: Nurbs, trim: Option<Trimmed>, period: V3, direction: Option<V3>) -> ProjectTarget fails { Error } {
+    let ray: Option<ProjectRay> = .None
+    if direction is .Some(way) {
+        if !(way.length() > 1e-100 && way.length().is_finite()) { fail shapes_bad("projection: specify a finite nonzero direction") }
+        let d = way.unit()
+        let a = d.cross(if d.x.abs() > 0.7 { V3.Y } else { V3.X }).unit()
+        ray = .Some(ProjectRay { d,a })
+    }
+    let tiles = proj_tiles(s)?
+    let rims = proj_rims(s,trim,period,tiles)?
+    let result = ProjectTarget { surface: s.clone(),trim: trim.clone(),period,ray,tiles,rims }
+    if ray.is_none() {
+        for q in result.tiles { result.fields.push((pull_field(q.net,true),pull_field(q.net,false))) }
+        for q in result.rims { result.sides.push(pull_field(q.xyz,true)) }
+    }
+    result
+}
+
+priv fn proj_uv(q: ProjectionPoint) -> V3 { v3(q.u,q.v,0.0) }
+
+priv fn proj_shift(d: f64, period: f64) -> f64 {
+    if period == 0.0 { d } else { d-period*(d/period).round() }
+}
+
+priv fn proj_step(a: V3, b: V3, period: V3) -> V3 {
+    v3(proj_shift(b.x-a.x,period.x),proj_shift(b.y-a.y,period.y),0.0)
+}
+
+priv fn proj_same(s: ProjectTarget, a: ProjectionPoint, b: ProjectionPoint) -> bool {
+    let d = proj_step(proj_uv(a),proj_uv(b),s.period)
+    d.x.abs() <= (s.surface.u.high()-s.surface.u.low())*1e-11 &&
+    d.y.abs() <= (s.surface.v.high()-s.surface.v.low())*1e-11 && a.p.sub(b.p).length() <= 1e-8
+}
+
+priv fn proj_candidate(s: ProjectTarget, mut sample: ProjectSample, uv: V3, rim: Option<(u64,f64)> = .None, continuum: bool = false) fails { Error } {
+    let (u,v) = (uv.x.clamp(s.surface.u.low(),s.surface.u.high()),uv.y.clamp(s.surface.v.low(),s.surface.v.high()))
+    if s.trim is .Some(face) {
+        if !face.contains(u,v) {
+            if rim is .Some(at) && s.rims[at.0].previous.is_some() { fail proj_uncertain("unstable trim membership") }
+            return
+        }
+    }
+    let j = s.surface.lift(u,v,s.surface.u.span(u),s.surface.v.span(v)).project()?
+    let delta = j.p.sub(sample.p)
+    let distance = delta.length()
+    if s.ray is .Some(ray) {
+        if delta.dot(ray.d) < -1e-10 { return }
+        if delta.cross(ray.d).length() > 1e-9 { fail proj_uncertain("ray residual exceeds 1e-9 mm") }
+        if !(j.du.cross(j.dv).dot(ray.d).abs() > 1e-9*j.du.length()*j.dv.length()) {
+            fail proj_uncertain("tangent ray or singular surface")
+        }
+    }
+    let point = ProjectionPoint { t: sample.t,u,v,p: j.p,distance_mm: distance }
+    for other in mut sample.hits {
+        if proj_same(s,point,other.point) {
+            if rim.is_some() && other.rim.is_none() { other.rim = rim }
+            other.continuum = other.continuum || continuum
+            return
+        }
+    }
+    if sample.hits.len() >= 4096 { fail proj_uncertain("too many candidates") }
+    sample.hits.push(ProjectFoot { point,rim,continuum })
+}
+
+priv fn proj_ray_field(h: ProjectNet, p: V3, axis: V3) -> ProjectPoly {
+    proj_sum(proj_dot(h,axis),h.w,-axis.dot(p))
+}
+
+priv fn proj_boundary_samples(s: ProjectTarget, mut sample: ProjectSample) fails { Error } {
+    for i in 0..s.rims.len() {
+        let rim = s.rims[i]
+        let field = s.sides[i]
+        let f = pull_equation(field,sample.p)
+        let constant = pull_constant(field,sample.p,f)
+        let ts: Vec<f64> = []
+        // A join is a minimum only if distance stops decreasing here.
+        // Otherwise artificial splits near a true foot can create false ties.
+        if rim.previous is .Some(index) {
+            let before = pull_equation(s.sides[index],sample.p)
+            if before.c[before.m] <= 0.0 && f.c[0] >= 0.0 { ts.push(0.0) }
+        } else { ts.push(0.0); ts.push(1.0) }
+        if constant { ts.push(0.5) }
+        else { for t in proj_edge_roots(f)? { ts.push(t) } }
+        for t in ts { proj_candidate(s,mut sample,proj_value(rim.uv,t),.Some((i,t)),constant)? }
+    }
+}
+
+priv fn proj_sample(s: ProjectTarget, p: V3, t: f64) -> ProjectSample fails { Error } {
+    let sample = ProjectSample { t,p }
+    for i in 0..s.tiles.len() {
+        let tile = s.tiles[i]
+        let (f,g) = if s.ray is .Some(ray) {
+            if proj_range(proj_ray_field(tile.net,p,ray.d)).1 < -1e-10 { continue }
+            (proj_ray_field(tile.net,p,ray.a),proj_ray_field(tile.net,p,ray.d.cross(ray.a)))
+        } else {
+            let x = pull_equation(s.fields[i].0,p)
+            let y = pull_equation(s.fields[i].1,p)
+            if pull_constant(s.fields[i].0,p,x) || pull_constant(s.fields[i].1,p,y) {
+                fail proj_uncertain("ambiguous continuum of stationary points or degenerate patch")
+            }
+            (x,y)
+        }
+        for uv in proj_roots(f,g)? {
+            proj_candidate(s,mut sample,tile.lo.add(tile.hi.sub(tile.lo).times(uv)))?
+        }
+    }
+    if s.ray.is_none() { proj_boundary_samples(s,mut sample)? }
+    sample.hits.sort_by { a,b => shapes_order(a.point.distance_mm,b.point.distance_mm) }
+    if s.ray.is_none() {
+        if sample.hits.is_empty() { fail proj_uncertain("no nearest point in the retained domain") }
+        let best = sample.hits[0].point.distance_mm
+        let tied: Vec<ProjectFoot> = []
+        for hit in sample.hits {
+            if hit.point.distance_mm-best > 1e-10 { break }
+            if hit.continuum { fail proj_uncertain("ambiguous continuum of nearest boundary points") }
+            tied.push(hit.clone())
+        }
+        sample.hits = tied
+    }
+    sample
+}

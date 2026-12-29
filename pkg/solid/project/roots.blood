@@ -1,0 +1,127 @@
+// Isolate common zeros on the closed unit square. Reject unresolved boxes:
+// a Newton seed alone is insufficient evidence that a second sheet is absent.
+namespace bw.solid
+
+priv struct ProjectJacobian { a: ProjectPoly, b: ProjectPoly, c: ProjectPoly, d: ProjectPoly }
+@derive(Copy)
+priv struct ProjectBox { lo: V3, hi: V3, depth: u64 = 0 }
+priv struct ProjectRoots { uv: Vec<V3> = [], visited: u64 = 0 }
+
+priv fn proj_uncertain(reason: str) -> Error {
+    Error.Stuck { message: "projection: $reason, split the curve or surface near the contact" }
+}
+
+priv fn proj_possible(f: ProjectPoly) -> bool {
+    let (a,b) = proj_range(f)
+    a <= 2e-14 && b >= -2e-14
+}
+
+priv fn proj_mid(f: ProjectPoly) -> f64 {
+    let (lo,hi) = proj_range(f)
+    (lo+hi)*0.5
+}
+
+// Bound one coefficient of I - inverse(mid J) J over the entire box.
+priv fn proj_radius(a: ProjectPoly, b: ProjectPoly, x: f64, y: f64) -> f64 {
+    let (l,h) = proj_range(a)
+    let (s,t) = proj_range(b)
+    (x.abs()*(h-l)+y.abs()*(t-s))*0.5
+}
+
+// A row-sum norm below one gives injectivity by the integral mean value
+// theorem. Keep extra margin for rounding and Newton iteration at the border.
+priv fn proj_unique(j: ProjectJacobian) -> bool {
+    let (a,b,c,d) = (proj_mid(j.a),proj_mid(j.b),proj_mid(j.c),proj_mid(j.d))
+    let det = (a*d-b*c).abs()
+    if !(det > 1e-13*(a.abs()+b.abs())*(c.abs()+d.abs())) { return false }
+    let x = proj_radius(j.a,j.c,d,b)+proj_radius(j.b,j.d,d,b)
+    let y = proj_radius(j.a,j.c,c,a)+proj_radius(j.b,j.d,c,a)
+    x.max(y) < 0.8*det
+}
+
+priv fn proj_refine(f: ProjectPoly, g: ProjectPoly, j: ProjectJacobian) -> Option<V3> {
+    let (u,v) = (0.5f64,0.5f64)
+    for _ in 0..18 {
+        let (x,y) = (proj_eval(f,u,v),proj_eval(g,u,v))
+        let (a,b) = (proj_eval(j.a,u,v),proj_eval(j.b,u,v))
+        let (c,d) = (proj_eval(j.c,u,v),proj_eval(j.d,u,v))
+        let det = a*d-b*c
+        if !(det.abs() > 0.0) { return .None }
+        let (du,dv) = ((b*y-d*x)/det,(c*x-a*y)/det)
+        if du.abs().max(dv.abs()) < 2e-12 && x.abs().max(y.abs()) <= 3e-14 { return .Some(v3(u,v,0.0)) }
+        let (s,t) = ((u+du).clamp(0.0,1.0),(v+dv).clamp(0.0,1.0))
+        if s == u && t == v { break }
+        u = s
+        v = t
+    }
+    .None
+}
+
+priv fn proj_search(f: ProjectPoly, g: ProjectPoly, cell: ProjectBox, mut out: ProjectRoots) fails { Error } {
+    if !proj_possible(f) || !proj_possible(g) { return }
+    out.visited += 1
+    if out.visited > 12000 || cell.depth > 52 || out.uv.len() > 512 {
+        fail proj_uncertain("ambiguous or tangent root")
+    }
+    let j = ProjectJacobian { a: proj_diff(f,true),b: proj_diff(f,false),c: proj_diff(g,true),d: proj_diff(g,false) }
+    let size = cell.hi.sub(cell.lo)
+    if proj_unique(j) {
+        if proj_refine(f,g,j) is .Some(q) {
+            let uv = cell.lo.add(size.times(q))
+            for p in out.uv { if p.sub(uv).length() <= 5e-12 { return } }
+            out.uv.push(uv)
+            return
+        }
+    }
+    let u = size.x >= size.y
+    let step = (if u { V3.X } else { V3.Y }).times(size).scale(0.5)
+    let (f0,f1) = proj_divide(f,u)
+    let (g0,g1) = proj_divide(g,u)
+    proj_search(f0,g0,ProjectBox { lo: cell.lo,hi: cell.hi.sub(step),depth: cell.depth+1 },mut out)?
+    proj_search(f1,g1,ProjectBox { lo: cell.lo.add(step),hi: cell.hi,depth: cell.depth+1 },mut out)?
+}
+
+priv fn proj_roots(f: ProjectPoly, g: ProjectPoly) -> Vec<V3> fails { Error } {
+    let (a,b) = (proj_norm(f),proj_norm(g))
+    if !a.is_finite() || !b.is_finite() { fail proj_uncertain("nonfinite root equation") }
+    let x = proj_scale(f,1.0/a.max(1e-100))
+    let y = proj_scale(g,1.0/b.max(1e-100))
+    if !proj_possible(x) || !proj_possible(y) { return [] }
+    if a < 1e-100 || b < 1e-100 { fail proj_uncertain("ambiguous continuum or singular surface") }
+    let out = ProjectRoots {}
+    proj_search(x,y,ProjectBox { lo: ORIGIN,hi: v3(1.0,1.0,0.0) },mut out)?
+    out.uv
+}
+
+// A one-dimensional boundary has its own stationary points, including
+// endpoints at surface knots. Never infer monotonicity from samples alone.
+priv fn proj_root_interval(f: ProjectPoly, a: f64, b: f64, depth: u64, mut out: Vec<f64>) fails { Error } {
+    if !proj_possible(f) { return }
+    if depth > 42 || out.len() > 512 { fail proj_uncertain("ambiguous stationary point on a boundary") }
+    let (lo,hi) = proj_range(proj_diff(f,true))
+    if lo > 0.0 || hi < 0.0 {
+        let (p,q) = (f.c[0],f.c[f.m])
+        if p.abs() <= 2e-14 { out.push(a) }
+        if q.abs() <= 2e-14 { out.push(b) }
+        if (p < 0.0) == (q < 0.0) || p == 0.0 || q == 0.0 { return }
+        let (l,r) = (0.0f64,1.0f64)
+        for _ in 0..50 {
+            let t = (l+r)*0.5
+            if (proj_eval(f,t) < 0.0) == (p < 0.0) { l = t } else { r = t }
+        }
+        out.push(a+(b-a)*(l+r)*0.5)
+        return
+    }
+    let (left,right) = proj_divide(f,true)
+    let mid = (a+b)*0.5
+    proj_root_interval(left,a,mid,depth+1,mut out)?
+    proj_root_interval(right,mid,b,depth+1,mut out)?
+}
+
+priv fn proj_edge_roots(f: ProjectPoly) -> Vec<f64> fails { Error } {
+    let n = proj_norm(f)
+    if !(n > 1e-100 && n.is_finite()) { fail proj_uncertain("ambiguous continuum on a boundary") }
+    let out: Vec<f64> = []
+    proj_root_interval(proj_scale(f,1.0/n),0.0,1.0,0,mut out)?
+    out
+}
