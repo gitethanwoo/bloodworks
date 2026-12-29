@@ -1,0 +1,80 @@
+// Write the measured STEP contact files, plus a manifest of the current
+// writer's bytes. No external reader runs in this command.
+namespace bw.contact_samples
+
+struct Sample { name: str, part: bw.solid.Solid }
+struct Batch { cases: Vec<Sample> = [] }
+
+fn Batch.add(mut b: Batch, name: str, part: bw.solid.Solid) {
+    b.cases.push(Sample { name: name.clone(), part: part.clone() })
+}
+
+fn Sample.checked(s: Sample) -> (str, str) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let b = bw.step.trace(s.part) catch { e => fail bw.solid.Error.Stuck { message: "${s.name} trace failed, $e" } }
+    let text = b.step(s.name)
+    let read = bw.step.read(text, 0.01) catch {
+        bw.step.ReadError { message, .. } => fail bw.solid.Error.Stuck { message: "${s.name} read failed, $message" }
+    }
+    let bodies = 0u64
+    // Recovering another exact boundary from the imported facets is a
+    // distinct operation. Record any refusal without dropping that file.
+    let available = true
+    for p in read.parts {
+        bodies += p.solid.inspect().bodies
+        if (try bw.mass.weigh(p.solid, density_kg_m3: 1.0, tolerance: 1e-6)) is .Err(_) { available = false }
+    }
+    let count = b.lumps.len()
+    if count == 0 || bodies != count {
+        fail bw.solid.Error.Stuck { message: "${s.name} read back $bodies bodies from $count" }
+    }
+    let shells = count
+    for l in b.lumps { shells += l.hollows.len() }
+    let digest = std.text.to_hex(std.crypto.sha256(std.bytes.of_str(text)).to_vec())
+    (text, "${s.name}.step,$digest,$count,$shells,$bodies,$available\n")
+}
+
+fn Batch.write(b: Batch, dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bw.solid.Error } {
+    // Exclusive creation prevents another run from replacing an earlier set.
+    std.sys.Fs.create_dir(dir)?
+    let seen: Set<str> = Set.new()
+    let rows: Vec<str> = []
+    for s in b.cases {
+        if !seen.insert(s.name.clone()) { fail bw.solid.Error.Stuck { message: "duplicate sample ${s.name}" } }
+        let (text, row) = s.checked()?
+        std.sys.Fs.write_atomic("$dir/${s.name}.step", std.bytes.of_str(text))?
+        rows.push(row)
+    }
+    // The manifest is the last file, so an interrupted run has no completion record.
+    let manifest = "step_file,sha256,source_bodies,source_shells,read_bodies,read_brep_available\n"
+    rows.sort()
+    for row in rows { manifest.push(row) }
+    let bytes = std.bytes.of_str(manifest)
+    std.sys.Fs.write_atomic("$dir/manifest.csv", bytes)?
+    std.text.to_hex(std.crypto.sha256(bytes).to_vec())
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bw.solid.Error } {
+    if args.len() != 1 || args[0].trim().is_empty() || args[0].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: blood run bw.contact_samples.main --release -- NEW_DIR")
+        return 2
+    }
+    let dir = args[0]
+    if std.sys.Fs.exists(dir)? {
+        std.sys.Stdio.eprintln("Choose a new directory. $dir already exists.")
+        return 2
+    }
+    let set = samples()?
+    if set.cases.len() != 179 { fail bw.solid.Error.Stuck { message: "expected 179 contact samples, got ${set.cases.len()}" } }
+    let digest = set.write(dir)?
+    std.sys.Stdio.write_out("Wrote 179 STEP files and manifest.csv in $dir\nManifest SHA-256 $digest\n")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { std.tasks.PoolTasks } {
+        run(std.os.args()) catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot create or write $path"); 1 }
+            e => { std.sys.Stdio.eprintln("$e"); 1 }
+        }
+    }
+}
