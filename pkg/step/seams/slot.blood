@@ -26,7 +26,7 @@ priv fn Bore.slot_span(c: Bore, net: Vec<bw.solid.V3>, i: u64) -> bool {
 // Test the actual controls recovered from the written double knots. Strict axial
 // monotonicity keeps every interior point below the high end and above the low end.
 // An open half-plane through the axis makes the short signed angular increment unique.
-priv fn Bore.slot_side(c: Bore, b: Brep, e: Edge, a: bw.solid.V3, z: bw.solid.V3, mut slot: Slot) -> bool {
+priv fn Bore.slot_side(c: Bore, b: Brep, e: Edge, a: bw.solid.V3, z: bw.solid.V3, mut slot: Slot, slope: f64) -> bool {
     let .Spline { net: controls, at } = e.curve else { return false }
     if at.len() < 2 || controls.len() != 3 * (at.len() - 1) + 1 { return false }
     let net = controls.clone()
@@ -34,8 +34,12 @@ priv fn Bore.slot_side(c: Bore, b: Brep, e: Edge, a: bw.solid.V3, z: bw.solid.V3
     for j in 1..at.len() {
         if !(at[j].is_finite() && at[j - 1].is_finite() && at[j] > at[j - 1]) { return false }
     }
+    let knots = if slope > 0.0 {
+        let .Some(values) = written_knots(at) else { return false }
+        values
+    } else { at.clone() }
     for j in 1..at.len() - 1 {
-        net[3 * j] = cross_joint(controls, at, j)
+        net[3 * j] = cross_joint(controls, knots, j)
         if !(net[3 * j].sub(controls[3 * j]).length() < SAME) { return false }
     }
     let up = if net[net.len() - 1].sub(net[0]).dot(c.axis) > 0.0 { c.axis } else { c.axis.scale(-1.0) }
@@ -45,20 +49,27 @@ priv fn Bore.slot_side(c: Bore, b: Brep, e: Edge, a: bw.solid.V3, z: bw.solid.V3
         if i > 0 && !(net[i].sub(net[i - 1]).dot(up) > SAME) { return false }
         slot.hull.push(d)
     }
-    for j in 0..at.len() - 1 { if !c.slot_span(net, 3 * j) { return false } }
+    for j in 0..at.len() - 1 {
+        if slope > 0.0 {
+            if !c.fits_piece(net, 3 * j, slope) { return false }
+        } else if !c.slot_span(net, 3 * j) { return false }
+    }
     true
 }
 
 // A window has one arc on each level and no net turn. A stepped end has
 // equally directed arcs, and turns once opposite the complete parallel.
-fn Bore.slot(c: Bore, b: Brep, ring: Vec<Use>, winding: f64) -> Option<Slot> {
+// The cone uses an apex as its origin and a zero radius at that height.
+fn Bore.slot(c: Bore, b: Brep, ring: Vec<Use>, winding: f64, slope: f64 = 0.0, reversed: bool = false) -> Option<Slot> {
     if ring.len() < 4 || ring.len() % 2 != 0 || (winding == 0.0 && ring.len() != 4) { return .None }
     let slot = Slot { low: std.f64.INFINITY, high: -std.f64.INFINITY, bottom: 0, top: 0 }
     let seen: Set<u64> = Set.new()
     for k in 0..ring.len() {
         let i = b.start(ring[k])
         let (h, r, _) = about(c.origin, c.axis, b.corners[i])
-        if !seen.insert(i) || !(h.is_finite() && (r - c.radius).abs() < SAME) { return .None }
+        let radius = c.radius + slope * h
+        if !seen.insert(i) || !(h.is_finite() && (r - radius).abs() < SAME) { return .None }
+        if slope > 0.0 && !(h > FIT && radius > FIT) { return .None }
         if h < slot.low { slot.low = h; slot.bottom = k }
         if h > slot.high { slot.high = h; slot.top = k }
     }
@@ -72,16 +83,27 @@ fn Bore.slot(c: Bore, b: Brep, ring: Vec<Use>, winding: f64) -> Option<Slot> {
         let (p, q) = (b.corners[b.start(u)], b.corners[b.start(next)])
         let (h, _, a) = about(c.origin, c.axis, p)
         let (t, _, z) = about(c.origin, c.axis, q)
-        if !(a.dot(z) > 0.0 && (slot.high - h < SAME || h - slot.low < SAME)) { return .None }
+        // At the bottom of an inward cone the bounding parallel may
+        // exceed half a turn. Use its actual directed sweep. This arc
+        // is strictly below the cut and contributes no window hull.
+        let lower = slope > 0.0 && reversed && winding < 0.0 && h - slot.low < SAME && e.curve is .Circle { .. }
+        if !((lower || a.dot(z) > 0.0) && (slot.high - h < SAME || h - slot.low < SAME)) { return .None }
         let angle = a.cross(z).dot(c.axis).atan2(a.dot(z))
         if e.curve is .Circle { centre, axis: normal, radius } {
             if !(b.edges[next.edge].curve is .Spline { .. }) || (h - t).abs() >= SAME { return .None }
             if !((normal.length() - 1.0).abs() < 1e-12) { return .None }
-            let .Some(part) = c.section(b, e) else { return .None }
-            let positive = if winding == 0.0 { slot.high - h < SAME } else { winding > 0.0 }
-            if (u.forward == (part.normal.dot(c.axis) > 0.0)) != positive || (angle > 0.0) != positive { return .None }
+            let level = Bore { origin: c.origin, axis: c.axis, radius: c.radius + slope * h }
+            let .Some(part) = level.section(b, e) else { return .None }
+            let positive = if winding == 0.0 { (slot.high - h < SAME) != reversed } else { winding > 0.0 }
+            if (u.forward == (part.normal.dot(c.axis) > 0.0)) != positive { return .None }
             let sweep = e.sweep(b.corners[e.from], b.corners[e.to]).1
-            if !(sweep * c.radius > FIT && (angle.abs() - sweep).abs() * c.radius < SAME) { return .None }
+            if !(sweep * level.radius > FIT) { return .None }
+            if lower {
+                if !((std.f64.TAU - sweep) * level.radius > FIT) { return .None }
+                turn -= sweep
+                continue
+            }
+            if (angle > 0.0) != positive || !((angle.abs() - sweep).abs() * level.radius < SAME) { return .None }
             // The two endpoints and the intersection of their tangents enclose this short arc.
             let (_, _, x) = about(centre, normal, p)
             let (_, _, y) = about(centre, normal, q)
@@ -91,10 +113,10 @@ fn Bore.slot(c: Bore, b: Brep, ring: Vec<Use>, winding: f64) -> Option<Slot> {
             }
         } else {
             if !(b.edges[next.edge].curve is .Circle { .. }) || (h - t).abs() <= FIT { return .None }
-            if !c.slot_side(b, e, a, z, mut slot) { return .None }
+            if !c.slot_side(b, e, a, z, mut slot, slope) { return .None }
         }
         turn += angle
     }
-    if !((turn - winding * std.f64.TAU).abs() * c.radius < SAME) { return .None }
+    if !((turn - winding * std.f64.TAU).abs() * (c.radius + slope * slot.high) < SAME) { return .None }
     .Some(slot)
 }
