@@ -1,0 +1,161 @@
+namespace bw.flow
+
+// Unit pitch and two metres downstream. For the translation, evaluate the
+// exact cell averages at time t. For the steady vortex, take the carrier
+// as the curl of the tracer divided by 2 pi so its material derivative is
+// identically zero, even though both components vary in both directions.
+priv fn transport_wave(g: OpenGrid, time: f64, vortex: bool) -> Vec<f64> {
+    let a = std.f64.PI*g.h
+    let scale = a.sin()/a*(0.5*a).sin()/(0.5*a)
+    let shift = if vortex { 0.0 } else { time }
+    let values: Vec<f64> = []
+    for p in g.pieces {
+        let x = p.centroid.x-0.75*shift
+        let z = p.centroid.y+0.5*shift
+        values.push(0.25+scale*(std.f64.TAU*x).sin()*(std.f64.PI*z).sin())
+    }
+    values
+}
+
+priv fn transport_curl(g: OpenGrid, psi: [f64]) -> Vec<f64> {
+    let speed: Vec<f64> = []
+    for e in g.links {
+        let i = g.pieces[e.a].cell
+        let j = i%g.n
+        let k = i/g.n
+        let u = (j+1)%g.n
+        let v = (k+1)%(2*g.n)
+        let end = psi[u+g.n*v]
+        speed.push(if e.axial { (psi[j+g.n*v]-end)/g.h } else { (end-psi[u+g.n*k])/g.h })
+    }
+    speed
+}
+
+priv fn transport_carrier(g: OpenGrid, vortex: bool) -> Vec<f64> {
+    if !vortex { return [if e.axial { -0.5f64 } else { 0.75f64 } for e in g.links] }
+    let psi: Vec<f64> = []
+    for p in g.pieces {
+        let x = (p.cell%g.n).to_f64()*g.h
+        let z = (p.cell/g.n).to_f64()*g.h
+        psi.push((std.f64.TAU*x).sin()*(std.f64.PI*z).sin()/std.f64.TAU)
+    }
+    transport_curl(g,psi)
+}
+
+@derive(Copy,Show)
+priv struct TransportMeasure {
+    relative: f64
+    loss: f64
+    donor: f64
+    minimum: f64
+    peak: f64
+}
+
+priv fn transport_measure(n: u64, vortex: bool) -> TransportMeasure fails { Error } {
+    let g = open_domain(n,1.0)
+    let speed = transport_carrier(g,vortex)
+    let q = transport_wave(g,0.0,vortex)
+    let exact = transport_wave(g,0.375,vortex)
+    let dt = 0.375*g.h
+    let loss: f64 = 0.0
+    let donor: f64 = 0.0
+    let defect: f64 = 0.0
+    let work: f64 = 0.0
+    let minimum: f64 = 1.0
+    let peak: f64 = 0.0
+    let initial: f64 = 0.0
+    let mass: f64 = 0.0
+    for u in q {
+        initial += 0.5*g.h*g.h*u*u
+        mass += g.h*g.h*u
+    }
+    for j in 0..n {
+        let r = transport_step(g,speed,q,dt,1e-14)?
+        if j == 0 || j+1 == n { check_piece_transport(g,speed,q,dt,r) }
+        assert r.loss > -1e-13 && r.residual < 1e-14
+        loss += r.loss
+        donor += r.donor_loss
+        work += r.defect_work
+        defect += r.defect
+        minimum = minimum.min(r.fraction)
+        peak = peak.max(dt*r.rate)
+        q = r.value
+    }
+    let square: f64 = 0.0
+    let norm: f64 = 0.0
+    let energy: f64 = 0.0
+    for i in 0..q.len() {
+        square += (q[i]-exact[i])*(q[i]-exact[i])
+        norm += (exact[i]-0.25)*(exact[i]-0.25)
+        mass -= g.h*g.h*q[i]
+        energy += 0.5*g.h*g.h*q[i]*q[i]
+    }
+    assert (mass+defect).abs() < 1e-12 && (initial-energy-loss+work).abs() < 1e-12
+    assert loss >= -1e-12 && loss < donor
+    TransportMeasure { relative: (square/norm).sqrt(), loss: loss/initial, donor: donor/initial, minimum, peak }
+}
+
+test "cut transport exceeds first order on translated and steady periodic waves" {
+    for vortex in [false,true] {
+        let prev = transport_measure(16,vortex)?
+        for n in [32u64,64,128] {
+            let now = transport_measure(n,vortex)?
+            assert prev.relative > 3.0*now.relative && prev.loss > now.loss
+            assert now.minimum == 1.0 && now.peak <= 0.5
+            prev = now
+        }
+    }
+}
+
+// Each ribbon gets its own norm. The area of the wider ribbon would
+// otherwise mask an error in the narrow one by six orders of magnitude.
+priv fn transport_ribbon_error(n: u64) -> (f64,f64) fails { Error } {
+    let g = transport_ribbons(n,1.0/1048576.0)
+    let speed = [if k%2 == 0 { -1.0f64 } else { 0.5f64 } for k in 0..g.links.len()]
+    let a = std.f64.PI*g.h
+    let scale = a.sin()/a
+    let q = [scale*(std.f64.TAU*p.centroid.x).sin() for p in g.pieces]
+    let dt = 0.375*g.h
+    for _ in 0..n {
+        let r = transport_step(g,speed,q,dt)?
+        check_piece_transport(g,speed,q,dt,r)
+        q = r.value
+    }
+    let sum = [0.0f64,0.0]
+    for i in 0..q.len() {
+        let x = g.pieces[i].centroid.x-0.375*speed[i]
+        let diff = q[i]-scale*(std.f64.TAU*x).sin()
+        sum[i%2] += diff*diff
+    }
+    let norm = 0.5*n.to_f64()*scale*scale
+    ((sum[0]/norm).sqrt(),(sum[1]/norm).sqrt())
+}
+
+test "cut transport resolves both counterpropagating waves even in a sliver" {
+    let (thin,wide) = transport_ribbon_error(16)?
+    for n in [32u64,64,128] {
+        let (a,b) = transport_ribbon_error(n)?
+        assert thin > 3.0*a && wide > 3.0*b
+        thin = a
+        wide = b
+    }
+}
+
+test "cut transport limits rough extrema in a reversing discrete curl without adding energy" {
+    let g = open_domain(12,1.5)
+    let limited: u64 = 0
+    for j in 1..9u64 {
+        let stream = [((13*i*i+j*7*i+3*j)%79).to_f64()/256.0 for i in 0..g.pieces.len()]
+        let speed = transport_curl(g,stream)
+        let q = [((11*i*i+j*3*i+7*j)%61).to_f64()/16.0-2.0 for i in 0..g.pieces.len()]
+        let dt = 1.0/transport_rate(g,speed)?
+        for sign in [-1.0f64,1.0] {
+            let carrier = [sign*u for u in speed]
+            let r = transport_step(g,carrier,q,dt)?
+            check_piece_transport(g,carrier,q,dt,r)
+            assert r.residual == 0.0 && r.loss > 0.0
+            limited += r.limited
+        }
+    }
+    assert limited > 0
+}
