@@ -14,6 +14,8 @@ target/library audit "M4 nut"
 
 ## Reviewed on 2026-12-29 UTC
 
+Toolbox 8 contains **1,883 standard entries**. The following 203 have reviewed supplier options. The other 1,680 are unverified. They include 35 thumb screws, 7 flange nuts, 108 spring pins, 140 shims and 7 rod ends. These five families identify their local source and standard. Some flange, pin and rod end features are estimates.
+
 | Scope | First-party references | Fields checked |
 |---|---|---|
 | 151 Holo-Krome alloy-steel cap screws, M2–M12, through 120 mm | [9702604HK WF_712001, 2023, pp. 22–23](https://www.holo-krome.com/uploads/7/2/7/5/72754089/2023-hk_9702604_holokrome_gencat_web.pdf#page=22) and [HK.M.SHCS.4762.12.9.BO rev 00, 2019-01-07, p. 1](https://www.holo-krome.com/uploads/7/2/7/5/72754089/metric_socket_head_cap_screw.pdf#page=1) | ISO 4762, property class 12.9, exact under-head length and product code, thread, pitch, key, head diameter limits, maximum height and minimum socket depth |
@@ -30,7 +32,7 @@ Only the named option carries these ratings. Cr and C0r are basic bearing rating
 
 ## Existing libraries
 
-Toolbox 7 adds an evidence column. The refresh keeps imported STEP files, user edits, IDs and placements. A same-name user part wins over an incoming standard entry. An old size override stays visible but loses supplier verification until its catalogue size is restored. Choose another entry to change size. A retired standard part with edits or placements remains available for reference. A new placement requires a current size. Placement notes carry the supplier code and revision or an unverified warning.
+Toolbox 8 refreshes older libraries once, including both version 7 layouts. It adds the evidence column where missing and keeps imported STEP files, citations, user edits, IDs and placements. A same-name user part wins over an incoming standard entry. An old size override stays visible but loses supplier verification until its catalogue size is restored. Choose another entry to change size. A retired standard part with edits or placements remains available for reference. A new placement requires a current size. Placement notes carry the supplier code and revision or an unverified warning.
 
 For an imported part, `target/library cite NAME DOCUMENT REVISION` records the user's reference without certifying the part. Both arguments are required. The default database is in the home folder. Set `BLOODWORKS_LIBRARY` to a path under `target/` for a disposable test.
 

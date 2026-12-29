@@ -75,6 +75,9 @@
 - `Fit` — How a bearing sits in its seat: press, slip or an ISO zone
 - `Insert` — A heat-set threaded insert
 - `Dowel` — A hardened pin that lines two parts up
+- `SpringPin` — A slotted pin that holds itself in a plain drilled hole; also called a roll pin
+- `Shim` — A thin ring that fills a gap on a shaft
+- `RodEnd` — An eye with a ball that swivels, on a threaded shank, for linkages
 - `Shoulder` — A screw with a smooth shoulder to turn on, ordered by that shoulder
 - `Tapping` — A pointed screw that cuts its own thread in sheet
 - `Rivet` — A blind rivet, set from one side; its length goes by what it holds together
