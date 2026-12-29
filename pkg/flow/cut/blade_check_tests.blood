@@ -1,0 +1,321 @@
+/// Independent area, first-moment, connectivity and closure checks
+/// on the Hermite blade embedded in periodic Cartesian squares.
+namespace bw.flow
+
+@derive(Copy)
+priv struct BladeIntegral { area: f64, x: f64, z: f64 }
+
+// Green's formula on the original clockwise Hermite curve. The highest
+// degree is eight (x² dz or z² dx), so five Gauss nodes suffice.
+priv fn blade_exact(section: BladeSection) -> BladeIntegral {
+    let x = [-0.001*v for v in section.arc_mm]
+    let z = [0.001*v for v in section.axial_mm]
+    let last = x.len()-1
+    let d: Vec<f64> = [0.0]
+    for i in 0..last {
+        d.push(d[i]+bw.math.Vec2.new(x[i+1]-x[i],z[i+1]-z[i]).norm())
+    }
+    let a = BladeIntegral { area: 0.0, x: 0.0, z: 0.0 }
+    let nodes = [0.0f64,0.5384693101056831,-0.5384693101056831,0.9061798459386640,-0.9061798459386640]
+    let w = [0.5688888888888889f64,0.4786286704993665,0.4786286704993665,0.2369268850561891,0.2369268850561891]
+    for i in 0..=last {
+        let span = if i == last { 1.0 } else { d[i+1]-d[i] }
+        for j in 0..5u64 {
+            let t = 0.5*span*(1.0+nodes[j])
+            let (px,dx) = if i == last { (x[i]+t*(x[0]-x[i]),x[0]-x[i]) } else { skin_point(d,x,d[i]+t) }
+            let (pz,dz) = if i == last { (z[i]+t*(z[0]-z[i]),z[0]-z[i]) } else { skin_point(d,z,d[i]+t) }
+            let weight = 0.5*span*w[j]
+            a.area += weight*pz*dx
+            a.x -= weight*0.5*px*px*dz
+            a.z += weight*0.5*pz*pz*dx
+        }
+    }
+    a
+}
+
+@derive(Copy)
+priv struct BladeSum { total: f64, lost: f64 = 0.0 }
+
+priv fn BladeSum.add(mut a: BladeSum, term: f64) {
+    let v = term-a.lost
+    let b = a.total+v
+    a.lost = (b-a.total)-v
+    a.total = b
+}
+
+// Recover the excluded solid from the pressure or dual fragments alone.
+priv fn blade_excluded(g: OpenGrid) -> BladeIntegral {
+    let pitch = g.n.to_f64()*g.h
+    let a = BladeSum { total: 2.0*pitch*pitch }
+    let x = BladeSum { total: a.total*(g.origin.x+0.5*pitch) }
+    let z = BladeSum { total: a.total*(g.origin.y+pitch) }
+    for p in g.pieces {
+        a.add(-p.area)
+        x.add(-p.area*p.centroid.x)
+        z.add(-p.area*p.centroid.y)
+    }
+    BladeIntegral { area: a.total, x: x.total, z: z.total }
+}
+
+@derive(Copy)
+priv struct BladeClosure {
+    n: bw.math.Vec2 = bw.math.Vec2.zero()
+    x: bw.math.Vec2 = bw.math.Vec2.zero()
+    z: bw.math.Vec2 = bw.math.Vec2.zero()
+    moment: bw.math.Vec2 = bw.math.Vec2.zero()
+}
+
+// p is the edge midpoint relative to the reported centroid. n is the
+// outward vector area. All quantities use units of h. Check the integrals
+// of 1, x, z and the two centred second powers along each boundary.
+priv fn BladeClosure.add(mut c: BladeClosure, p: bw.math.Vec2, n: bw.math.Vec2) {
+    c.n = c.n.add(n)
+    c.x = c.x.add(n.scale(p.x))
+    c.z = c.z.add(n.scale(p.y))
+    c.moment.x += (p.x*p.x+n.y*n.y/12.0)*n.x
+    c.moment.y += (p.y*p.y+n.x*n.x/12.0)*n.y
+}
+
+@derive(Copy, std.Json)
+priv struct BladeStats {
+    cells: u64
+    parts: u64
+    pieces: u64
+    links: u64
+    walls: u64
+    split_cells: u64 = 0
+    split_faces: u64 = 0
+    min_fraction: f64 = 1.0
+    min_open: f64 = 1.0
+    closure: f64 = 0.0
+    area_error: f64
+    pitch_error: f64
+    axial_error: f64
+}
+
+priv fn blade_check(g: OpenGrid, exact: BladeIntegral, parts: u64) -> BladeStats {
+    let n = g.n
+    let h = g.h
+    let shape = blade_excluded(g)
+    let stats = BladeStats {
+        cells: n, parts, pieces: g.pieces.len(), links: g.links.len(), walls: g.wall.len()
+        area_error: (shape.area/exact.area-1.0).abs()
+        pitch_error: (shape.x/exact.x-1.0).abs(), axial_error: (shape.z/exact.z-1.0).abs()
+    }
+    let count = Vec.filled(2*n*n,0u64)
+    let forms = Vec.filled(g.pieces.len(),BladeClosure {})
+    for p in g.pieces {
+        assert p.area > 0.0 && p.area <= h*h*(1.0+1e-12)
+        count[p.cell] += 1
+        if count[p.cell] == 2 { stats.split_cells += 1 }
+        stats.min_fraction = stats.min_fraction.min(p.area/(h*h))
+    }
+    let seam: u64 = 0
+    for i in 0..g.links.len() {
+        let e = g.links[i]
+        assert e.length > 0.0 && e.length <= h
+        stats.min_open = stats.min_open.min(e.length/h)
+        let a = g.pieces[e.a]
+        let b = g.pieces[e.b]
+        let j = a.cell%n
+        let k = a.cell/n
+        let axis = if e.axial { bw.math.Vec2.new(0.0,1.0) } else { bw.math.Vec2.new(1.0,0.0) }
+        let cut = e.centre.sub(g.origin).scale(1.0/h)
+        let width = e.length/h
+        let normal = axis.scale(width)
+        let u = blade_component(cut,!e.axial)
+        let low = (if e.axial { j } else { k }).to_f64()
+        assert u-0.5*width >= low-1e-11 && u+0.5*width <= low+1.0+1e-11
+        let plane = (if e.axial { k } else { j }).to_f64()+1.0
+        assert (cut.dot(axis)-plane).abs() < 1e-11
+        let next = if e.axial { j+n*((k+1)%(2*n)) } else { (j+1)%n+n*k }
+        assert b.cell == next
+        let other = e.centre
+        if next < a.cell {
+            other = other.sub(axis.scale(plane*h))
+            seam += 1
+        }
+        if i > 0 {
+            let prev = g.links[i-1]
+            if e.axial == prev.axial && g.pieces[prev.a].cell == a.cell {
+                let delta = blade_component(e.centre.sub(prev.centre),!e.axial)
+                assert delta > 0.5*(e.length+prev.length)
+                if i == 1 || g.links[i-2].axial != e.axial || g.pieces[g.links[i-2].a].cell != a.cell {
+                    stats.split_faces += 1
+                }
+            }
+        }
+        forms[e.a].add(e.centre.sub(a.centroid).scale(1.0/h),normal)
+        forms[e.b].add(other.sub(b.centroid).scale(1.0/h),normal.scale(-1.0))
+    }
+    assert seam == 3*n
+    for i in 0..g.wall.len() {
+        let e = g.wall[i]
+        let p = g.pieces[e.piece]
+        assert blade_same(e.end,g.wall[(i+1)%g.wall.len()].start)
+        for v in [e.start,e.end] {
+            let x = (v.x-g.origin.x)/h-(p.cell%n).to_f64()
+            let z = (v.y-g.origin.y)/h-(p.cell/n).to_f64()
+            assert x >= -1e-11 && x <= 1.0+1e-11 && z >= -1e-11 && z <= 1.0+1e-11
+        }
+        let t = e.end.sub(e.start).scale(1.0/h)
+        let r = e.start.add(e.end).scale(0.5).sub(p.centroid).scale(1.0/h)
+        forms[e.piece].add(r,bw.math.Vec2.new(t.y,-t.x))
+    }
+    for i in 0..forms.len() {
+        let c = forms[i]
+        let fraction = g.pieces[i].area/(h*h)
+        let ex = c.x.sub(bw.math.Vec2.new(fraction,0.0))
+        let ez = c.z.sub(bw.math.Vec2.new(0.0,fraction))
+        let error = c.n.norm().max(c.moment.norm()).max(ex.norm()).max(ez.norm())
+        assert error < 1e-10
+        stats.closure = stats.closure.max(error)
+    }
+    stats
+}
+
+// Check that the last skin knot connects directly to the first and
+// that any cuts of this blunt base preserve its direction and length.
+priv fn blade_base(g: OpenGrid, section: BladeSection) {
+    let i = section.arc_mm.len()-1
+    let a = bw.math.Vec2.new(-0.001*section.arc_mm[i],0.001*section.axial_mm[i])
+    let b = bw.math.Vec2.new(-0.001*section.arc_mm[0],0.001*section.axial_mm[0])
+    let length: f64 = 0.0
+    let base = false
+    for e in g.wall {
+        if e.start.sub(a).norm() < 1e-14 { base = true }
+        if base {
+            let d = e.end.sub(e.start)
+            assert d.dot(b.sub(a)) > 0.0 && d.cross(b.sub(a)).abs() < 1e-18
+            length += d.norm()
+        }
+    }
+    assert base && (length-b.sub(a).norm()).abs() < 1e-14
+    assert g.wall[0].start.sub(b).norm() < 1e-14
+}
+
+// Reproduce the physical split from cascade-traces.md. Independently
+// bisect z in metres on the last skin interval. The other crossing is
+// the straight-line interpolation of the two trailing corners.
+priv fn blade_tail(g: OpenGrid, section: BladeSection) {
+    let x = [-0.001*v for v in section.arc_mm]
+    let z = [0.001*v for v in section.axial_mm]
+    let d: Vec<f64> = [0.0]
+    for i in 0..64u64 {
+        d.push(d[i]+bw.math.Vec2.new(x[i+1]-x[i],z[i+1]-z[i]).norm())
+    }
+    let level = g.origin.y+505.0*g.h
+    let first = g.origin.x+365.0*g.h
+    assert (level*1e3-68.954416).abs() < 5e-7
+    assert (first*1e3-31.807806).abs() < 5e-7
+    assert z[63] < level && z[64] > level
+    let low = d[63]
+    let high = d[64]
+    for _ in 0..56u64 {
+        let t = 0.5*(low+high)
+        if skin_point(d,z,t).0 < level { low = t } else { high = t }
+    }
+    let skin = skin_point(d,x,0.5*(low+high)).0
+    let base = x[64]+(level-z[64])*(x[0]-x[64])/(z[0]-z[64])
+    assert (skin*1e3-31.886075).abs() < 5e-7
+    assert (base*1e3-31.950777).abs() < 5e-7
+    let links: Vec<OpenLink> = []
+    for e in g.links {
+        if e.axial && g.pieces[e.a].cell == 365+504*g.n { links.push(e) }
+    }
+    assert links.len() == 2
+    assert links[0].a != links[1].a && links[0].b == links[1].b
+    for (e,l,r) in [(links[0],first,skin),(links[1],base,first+g.h)] {
+        assert (e.centre.y-level).abs() < 1e-14
+        assert (e.centre.x-0.5*e.length-l).abs() < 1e-14
+        assert (e.centre.x+0.5*e.length-r).abs() < 1e-14
+    }
+}
+
+priv fn blade_dual_check(n: u64, parts: u64) -> (OpenGrid,BladeStats) fails { Error } {
+    let s = station_case(n,0.0)
+    let g = open_blade_offset(s,parts,bw.math.Vec2.new(0.0,0.5))?
+    if n == 512 { blade_tail(g,s.section) }
+    blade_base(g,s.section)
+    let stats = blade_check(g,blade_exact(s.section),parts)
+    (move g,stats)
+}
+
+@derive(Copy, std.Json)
+priv struct BladeDifference { total: f64, worst: f64, relative: f64 }
+
+// Require unchanged connections, lengths and centres before comparing
+// areas by fragment. Absolute differences expose cancellation between
+// convex and concave portions of the blade.
+priv fn blade_change(a: OpenGrid, b: OpenGrid, solid: f64) -> BladeDifference {
+    assert a.links.len() == b.links.len() && a.pieces.len() == b.pieces.len()
+    for i in 0..a.links.len() {
+        let l = a.links[i]
+        let r = b.links[i]
+        assert l.a == r.a && l.b == r.b && l.axial == r.axial
+        assert (l.length-r.length).abs() < 1e-14 && l.centre.sub(r.centre).norm() < 1e-14
+    }
+    let diff = BladeDifference { total: 0.0, worst: 0.0, relative: 0.0 }
+    for i in 0..a.pieces.len() {
+        assert a.pieces[i].cell == b.pieces[i].cell
+        let d = (a.pieces[i].area-b.pieces[i].area).abs()
+        diff.total += d
+        diff.worst = diff.worst.max(d/(b.h*b.h))
+        diff.relative = diff.relative.max(d/b.pieces[i].area)
+    }
+    diff.total /= solid
+    diff
+}
+
+test "cut blade preserves the third fragment near the nose and the MAC origins" {
+    let n = 24u64
+    let s = station_case(n,0.0)
+    let pressure = open_blade(s)?
+    let total: u64 = 0
+    for p in pressure.pieces {
+        if p.cell == 7+18*n { total += 1 }
+    }
+    assert total == 3
+    let grid = row_grid(n,s.pitch_mm*0.001,0.5*(32.0990-24.6639)*0.001,37.6428*0.001)
+    let exact = blade_exact(s.section)
+    for phase in [0.0f64,0.5] {
+        s.phase = phase
+        for shift in [bw.math.Vec2.zero(),bw.math.Vec2.new(0.5,0.0),bw.math.Vec2.new(0.0,0.5)] {
+            let g = open_blade_offset(s,32,shift)?
+            let offset = bw.math.Vec2.new(-grid.offset+(shift.x-phase)*grid.h,grid.start+shift.y*grid.h)
+            assert g.h == grid.h && g.origin.sub(offset).norm() < 1e-14
+            blade_base(g,s.section)
+            let stats = blade_check(g,exact,32)
+            assert stats.area_error < 2e-6 && stats.pitch_error < 2e-4 && stats.axial_error < 2e-6
+            assert stats.split_cells > 0 && stats.split_faces > 0
+        }
+    }
+    let (_,check) = blade_dual_check(64,32)?
+    assert check.min_fraction > 0.0 && check.min_fraction < 1e-6
+}
+
+test "cut blade converges in area and both first moments while preserving openings" {
+    let s = station_case(32,0.0)
+    let exact = blade_exact(s.section)
+    assert (exact.area*1e6-299.186971251).abs() < 1e-8
+    for shift in [bw.math.Vec2.zero(),bw.math.Vec2.new(0.5,0.0),bw.math.Vec2.new(0.0,0.5)] {
+        let coarse = open_blade_offset(s,4,shift)?
+        let prev = blade_check(coarse,exact,4)
+        let change = BladeDifference { total: 1.0, worst: 1.0, relative: 1.0 }
+        for parts in [8u64,16,32,64] {
+            let g = open_blade_offset(s,parts,shift)?
+            let check = blade_check(g,exact,parts)
+            let delta = blade_change(coarse,g,exact.area)
+            assert delta.total <= 0.30*change.total+1e-12
+            assert delta.worst <= 0.30*change.worst+1e-12
+            assert check.area_error <= 0.30*prev.area_error+1e-12
+            assert check.pitch_error <= 0.30*prev.pitch_error+1e-10
+            assert check.axial_error <= 0.30*prev.axial_error+1e-12
+            change = delta
+            coarse = move g
+            prev = check
+        }
+        assert prev.area_error < 5e-7 && prev.pitch_error < 5e-5 && prev.axial_error < 5e-7
+        assert change.total < 2e-6 && change.worst < 4e-6 && change.relative < 0.002
+    }
+}
