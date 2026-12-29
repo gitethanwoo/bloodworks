@@ -1,0 +1,85 @@
+namespace library
+
+fn citation_refused(id: i64, document: str, revision: str) -> bool needs { sql.Db } fails { sql.Error } {
+    try {
+        let _ = cite(id, document, revision)?
+        false
+    } catch { Error.Refused { .. } => true, _ => ? }
+}
+
+test "supplier lookup searches product codes, carries evidence into placements and refuses legacy dimensions" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = open()?
+        let (found, rated) = (0u64, 0u64)
+        for i in items()? {
+            assert i.evidence.revision.is_some() && i.evidence.catalog_size == .Some(i.size.clone())
+            if i.evidence.offer.is_some() { found += 1 }
+            if (try i.supplier()).is_ok() { rated += 1 }
+        }
+        assert found == 203 && rated == 203
+        let screws = find("holo-krome 76066")?
+        assert screws.len() == 1 && screws[0].name == "M4 × 14 cap screw" && screws[0].supplier()?.sku == "76066"
+        assert screws[0].call.contains(".cap_screw(length: 14.0,")
+        assert find("m4 cap 18")?.is_empty() && find("NSK 608")?.len() == 1
+        let absent = try { named("M4 × 18 cap screw")?.name } catch { Error.Refused { why } => why, _ => ? }
+        assert absent.contains("in this library")
+        let thin = named("6700 bearing")?
+        assert thin.supplier()?.revision == "3701 2026 A-11" && told(thin).contains("Cr 1050 N")
+        let nut = named("M4 nut")?
+        assert (try nut.supplier()).is_err() && told(nut).contains("Unverified") && citation_refused(nut.id, "vendor", "rev B")?
+        let b = named("608 bearing")?
+        let o = Order { part: b.id, onto: "seat", face: "cylinder", nth: 0, out: [0.0, 0.0, 1.0], at: [1.0, 2.0, 3.0] }
+        let _ = place("bearing.show", o)?
+        let r = std.json.decode<Vec<bw.show.Placed>>(list_for("bearing.show")?)?[0].facts.clone()
+        assert r.source == "Outsource" && r.note.contains("NSK 608") && r.note.contains("E1103d") && r.note.contains("Cr 3650 N")
+        let edit = Edit { id: b.id, name: b.name.clone(), folder: b.folder.clone(), about: b.about() }
+        edit.about.size = "8 × 22 × 9 mm"
+        assert edited(edit)?.contains("catalogue size")
+        edit.about.size = b.size.clone()
+        edit.about.number = "MY-608"
+        assert describe(edit)?.supplier()?.sku == "608"
+        // A plausible but wrong cached rating must not survive an offline check.
+        let id = b.id
+        let changed = std.json.encode(b.evidence).replace("3650", "3750")
+        let _ = sql"UPDATE parts SET evidence = $changed WHERE id = $id".exec()?
+        assert audit(item(id)?).status == "unverified" && (try item(id)?.supplier()).is_err()
+        assert !list_for("bearing.show")?.contains("Cr 3750")
+    }
+}
+
+fn old_row(id: i64, name: str, own: i64, edited: i64, size: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO parts(id, name, folder, note, call, own, least, tap, wide, bore, low, high, colour, finish, step, model, edited, size)
+        VALUES($id, $name, 'Saved', 'Original note', '', $own, 0, 0, 0, 0, 0, 1, '[1,1,1]', '', 'original STEP', x'00', $edited, $size)".exec()?
+}
+
+test "supplier upgrade from toolbox six preserves conflicting user parts, edited sizes and retired placements" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        sql.exec_script(OLD)?
+        for column in ADDED { let _ = sql.unsafe_raw("ALTER TABLE parts ADD COLUMN $column").exec()? }
+        let _ = sql"INSERT INTO filled(version) VALUES(6)".exec()?
+        old_row(1, "M4 × 14 cap screw", 1, 0, "mine")?
+        old_row(2, "M4 × 12 cap screw", 0, 1, "M4 × 13, ISO 4762")?
+        old_row(3, "Retired part", 0, 1, "local annotation")?
+        old_row(4, "Retired placement", 0, 0, "old size")?
+        let _ = sql"INSERT INTO placed(design, part, name, onto, face, nth, way, spot) VALUES('fixture.show', 4, 'Was here', 'seat', 'top', 0, '[0,0,1]', '[1,2,3]')".exec()?
+        assert open()? > 200 && open()? == 0
+        let mine = item(1)?
+        assert mine.own == 1 && mine.size == "mine" && step_of(1)? == "original STEP" && (try mine.supplier()).is_err()
+        assert item(2)?.size == "M4 × 13, ISO 4762" && item(2)?.note == "Original note" && (try item(2)?.supplier()).is_err()
+        assert item(3)?.evidence.retired && item(3)?.size == "local annotation" && step_of(3)? == "original STEP"
+        assert item(4)?.evidence.retired && list_for("fixture.show")?.contains("Retired from") && list_for("fixture.show")?.contains("Was here")
+        for part in [2i64, 3, 4] {
+            let o = Order { part, onto: "seat", face: "top", nth: 0, out: [0.0, 0.0, 1.0], at: [1.0, 2.0, 3.0] }
+            let result = try { place("new.show", o)? } catch { Error.Refused { why } => why, _ => ? }
+            assert result.contains("retired or mismatched size")
+        }
+        assert list_for("new.show")? == ""
+        let cited = cite(1, "supplier drawing 'A'", "rev 2")?
+        assert cited.evidence.origin == "supplier drawing 'A'" && cited.evidence.revision == .Some("rev 2")
+        assert citation_refused(1, "other", " ")? && citation_refused(1, "bad\nname", "rev 3")?
+        let _ = changed(cited, ["note=custom"])?
+        assert item(1)?.evidence.revision == .Some("rev 2") && (try item(1)?.supplier()).is_err()
+        let restored = changed(item(2)?, ["size=M4 × 12, ISO 4762"])?
+        assert restored.supplier()?.sku == "76064"
+    }
+}

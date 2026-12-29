@@ -1,0 +1,124 @@
+/// Supplier evidence is separate from editable stock policy, make/buy source, part numbers and notes.
+namespace library
+
+/// The origin and revision of the drawing data, and the specific supplier option, if one was checked.
+/// A catalogue size stays next to the editable description so that an old size override cannot inherit a check.
+@derive(std.Json)
+pub struct Evidence {
+    pub origin: str = "Imported STEP"
+    pub revision: Option<str> = .None
+    pub catalog_name: Option<str> = .None
+    pub catalog_size: Option<str> = .None
+    pub offer: Option<bw.parts.Offer> = .None
+    pub retired: bool = false
+}
+
+impl sql.FromVal for Evidence {
+    fn from_val(v: sql.Val) -> Evidence fails { sql.Error } {
+        let .Text(s) = v else { fail .Decode }
+        if s.is_empty() { return Evidence {} }
+        std.json.decode<Evidence>(s) ?? fail .Decode
+    }
+}
+
+fn Wanted.origin(w: Wanted) -> str {
+    match w {
+        .Ball { .. } => "pkg/parts/bearings.blood"
+        .Sleeve { .. } => "pkg/parts/inserts.blood (example)"
+        .Nut { .. } | .Washer { .. } => "pkg/parts/screws.blood"
+        .Tapping { .. } | .Rivet { .. } => "pkg/parts/sheets.blood (legacy McMaster-Carr lookup)"
+        .Clip { .. } => "pkg/parts/rings.blood (legacy McMaster-Carr lookup)"
+        .Other { h, .. } if h == .Hex => "pkg/parts/sold.blood (legacy McMaster-Carr lookup)"
+        .Other { .. } | .Cap { .. } | .Flat { .. } => "pkg/parts/sold.blood and screws.blood (bd_warehouse and local tables)"
+        .Standoff { .. } | .Spacer { .. } | .Locknut { .. } | .LockWasher { .. } | .Rod { .. } | .Dowel { .. } | .Shoulder { .. } => "pkg/parts/pins.blood (legacy McMaster-Carr lookup)"
+    }
+}
+
+fn Wanted.evidence(w: Wanted, r: Recipe) -> Evidence fails { bw.solid.Error } {
+    let e = Evidence {
+        origin: w.origin(), revision: .Some("Bloodworks toolbox $TOOLBOX")
+        catalog_name: .Some(r.name.clone()), catalog_size: .Some(r.about.size.clone())
+    }
+    match w {
+        .Cap { m, long } => { if m.cap_stock().contains(long) { e.offer = .Some(m.cap_supplier(long)?) } }
+        .Ball { b } => { e.offer = .Some(b.supplier()?) }
+        _ => {}
+    }
+    e
+}
+
+/// Stale or user-supplied data must never be mistaken for a manufacturer's reviewed row.
+fn Evidence.applies(e: Evidence, name: str, size: str, own: i64) -> bool {
+    own == 0 && !e.retired && e.catalog_name == .Some(name.clone()) && e.catalog_size == .Some(size.clone())
+}
+
+/// Recheck cached claims against the reviewed tables. Even a well-formed but stale SKU or rating must not pass.
+fn current(name: str, size: str, o: bw.parts.Offer) -> bool {
+    if o.supplier == "NSK" {
+        let .Some(b) = (try bw.parts.Bearing.named(o.sku)).ok() else { return false }
+        return name == "${b.name} bearing" && size == bearing_size(b) && (try b.supplier()).ok() == .Some(o.clone())
+    }
+    if o.supplier == "Holo-Krome" {
+        for m in bw.parts.Metric.all() {
+            let thread = m.sizes().name
+            if !name.starts_with("$thread × ") { continue }
+            for long in m.cap_stock() {
+                if name == "$thread × ${short(long)} cap screw" {
+                    return (try m.order(.Cap, long)).ok() == .Some(size.clone()) && (try m.cap_supplier(long)).ok() == .Some(o.clone())
+                }
+            }
+        }
+    }
+    false
+}
+
+fn Evidence.review(mut e: Evidence, name: str, size: str, own: i64) {
+    if e.offer is .Some(o) {
+        if !e.applies(name, size, own) || e.revision != .Some("Bloodworks toolbox $TOOLBOX") || !current(name, size, o) { e.offer = .None }
+    }
+}
+
+fn Item.review(mut i: Item) {
+    if i.evidence.offer.is_none() { return }
+    let (name, size, own) = (i.name.clone(), i.size.clone(), i.own)
+    i.evidence.review(name, size, own)
+}
+
+/// Machine-readable result of the offline check, including the actual saved size alongside the catalogue value.
+@derive(std.Json)
+struct Audit { name: str, size: str, status: str, evidence: Evidence }
+
+fn audit(i: Item) -> Audit {
+    let status = if i.evidence.retired { "retired" } else if i.evidence.offer.is_some() { "verified" } else { "unverified" }
+    Audit { name: i.name.clone(), size: i.size.clone(), status, evidence: i.evidence.clone() }
+}
+
+/// A short trace for a parts list. A source identifier for a drawing is not a manufacturer's revision.
+fn Evidence.summary(e: Evidence) -> str {
+    if e.retired { return "Retired from the local catalogue, unverified" }
+    if e.offer is .Some(o) { return "Supplier option ${o.supplier} ${o.sku}, ${o.revision}, ${o.rating()}" }
+    let revision = e.revision ?? "revision unknown"
+    "Unverified supplier data, ${e.origin}, $revision"
+}
+
+/// Human-provided documents remain unverified. The CLI and other callers must supply a document and revision together.
+pub fn cite(id: i64, document: str, revision: str) -> Item needs { sql.Db } fails { Error, sql.Error } {
+    if item(id)?.own != 1 { fail refused("Standard parts keep their catalogue references") }
+    let origin = shown(document, "The supplier document", 1024)?
+    if origin.is_empty() { fail refused("Give the supplier document and revision") }
+    let e = Evidence { origin, revision: .Some(clean(revision, "The document revision")?) }
+    let evidence = std.json.encode(e)
+    let _ = sql"UPDATE parts SET evidence = $evidence WHERE own = 1 AND id = $id".exec()?
+    item(id)?
+}
+
+/// Strict purchasing lookup. Refuses an unknown revision, dimensions alone, legacy stock claims and edited sizes.
+pub fn Item.supplier(i: Item) -> bw.parts.Offer fails { Error } {
+    let e = i.evidence.clone()
+    e.review(i.name, i.size, i.own)
+    let .Some(o) = e.offer else {
+        fail refused("${i.name}: no matching supplier row verified in the local catalogue. ${e.summary()}")
+    }
+    if o.radial.is_none() && o.property_class.is_none() { fail refused("${i.name}: envelope checked, ratings unverified in ${o.revision}") }
+    o.clone()
+}
