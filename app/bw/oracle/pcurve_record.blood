@@ -2,6 +2,7 @@
 namespace bw
 
 const PCURVE_SCHEMA: str = "bw.step.pcurves.v1"
+const PCURVE_POLES: str = "bw.step.pcurves.v2"
 const PCURVE_MIB: u64 = 1048576
 const PCURVE_USES: u64 = 50000
 const PCURVE_COMPONENTS: u64 = 4096
@@ -38,6 +39,7 @@ struct PcurveUse {
     orientation: str
     @std.Json(omit_empty) sample: Option<PcurveSample> = .None
     @std.Json(omit_empty) reason: Option<str> = .None
+    @std.Json(omit_empty) pole: Option<PcurvePole> = .None
 }
 
 @derive(std.Json)
@@ -88,6 +90,10 @@ priv fn pcurve_number(c: std.json.Cursor) fails { std.json.Bad, CommandError } {
 
 /// Check decoded keys too, so `edge` and `\u0065dge` cannot coexist.
 fn pcurve_keys(c: std.json.Cursor, known: Vec<str>) fails { std.json.Bad, CommandError } {
+    let _ = checked_pcurve_keys(c, known)?
+}
+
+fn checked_pcurve_keys(c: std.json.Cursor, known: Vec<str>) -> u64 fails { std.json.Bad, CommandError } {
     let seen: Set<str> = Set.new()
     let fields = c
     while fields.next_field()? is .Some(f) {
@@ -98,8 +104,8 @@ fn pcurve_keys(c: std.json.Cursor, known: Vec<str>) fails { std.json.Bad, Comman
         match key {
             "parameter" | "tolerance_mm" | "distance_mm" | "error_mm" | "ratio" | "lower_mm" | "upper_mm" |
             "worst_t" | "t_near" | "direct_at_worst_mm" | "cross_mm" | "grid_peak_t" |
-            "x_mm" | "y_mm" | "z_mm" => pcurve_number(f.value)?
-            "spatial_mm" | "interval" | "trim_interval" | "uv" | "middle_uv" | "point_mm" | "on_surface_mm" | "grids_mm" => {
+            "vertex_tolerance_mm" | "edge_tolerance_mm" | "x_mm" | "y_mm" | "z_mm" => pcurve_number(f.value)?
+            "vertex_mm" | "first_uv" | "last_uv" | "spatial_mm" | "interval" | "trim_interval" | "uv" | "middle_uv" | "point_mm" | "on_surface_mm" | "grids_mm" => {
                 let items = f.value
                 let count = 0u64
                 while items.next_elem()? is .Some(item) {
@@ -111,6 +117,7 @@ fn pcurve_keys(c: std.json.Cursor, known: Vec<str>) fails { std.json.Bad, Comman
             _ => ()
         }
     }
+    seen.len()
 }
 
 fn pcurve_doc(data: [u8]) -> std.json.Cursor from { data } fails { std.json.Bad, CommandError } {
@@ -124,23 +131,35 @@ fn pcurve_doc(data: [u8]) -> std.json.Cursor from { data } fails { std.json.Bad,
 priv fn portable_pcurves(data: [u8]) -> PcurveRecord fails { std.json.Bad, CommandError } {
     let doc = pcurve_doc(data)?
     pcurve_keys(doc, ["schema", "kernel", "version", "step_sha256", "diagnostics", "components"])?
+    let v2 = doc.field("schema")?.as_str()? == PCURVE_POLES
+    let incomplete: Vec<(u64, u64)> = []
     let entries = doc.field("components")?
     let (parts, uses) = (0u64, 0u64)
     while entries.next_elem()? is .Some(part) {
         parts += 1
         if parts > PCURVE_COMPONENTS { fail bad_pcurves("too many pcurve components") }
         pcurve_keys(part, ["component", "bodies", "shells", "faces", "wires", "edges", "uses"])?
+        let begin = uses
         let rows = part.field("uses")?
         while rows.next_elem()? is .Some(row) {
             uses += 1
             if uses > PCURVE_USES { fail bad_pcurves("too many edge uses") }
-            pcurve_keys(row, ["face", "wire", "use", "edge", "outer", "seam", "orientation", "sample", "reason"])?
+            pcurve_keys(row, ["face", "wire", "use", "edge", "outer", "seam", "orientation", "sample", "reason", "pole"])?
+            if row.get_field("pole")? is .Some(pole) {
+                if !v2 || row.field("reason")?.as_str()? != "degenerated" || row.get_field("sample")?.is_some() {
+                    fail bad_pcurves("pole evidence requires a v2 degenerated use")
+                }
+                if !all_pole_fields(pole)? { incomplete.push((parts - 1, uses - begin - 1)) }
+            }
             if row.get_field("sample")? is .Some(sample) {
                 pcurve_keys(sample, ["tolerance_mm", "distance_mm", "parameter", "grid_intervals", "extra_evaluations", "spatial_mm"])?
             }
         }
     }
-    doc.decode<PcurveRecord>()?
+    let record = doc.decode<PcurveRecord>()?
+    // A default decoded value cannot fill a missing measurement.
+    for (i, j) in incomplete { record.components[i].uses[j].pole = .None }
+    record
 }
 
 fn read_pcurves(data: [u8]) -> PcurveRecord fails { CommandError } {

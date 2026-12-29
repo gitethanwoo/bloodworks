@@ -1,0 +1,214 @@
+/// Analytic fixtures for singleton poles. All observations are synthetic.
+namespace bw
+
+priv fn pole_shape(profile: bool = false) -> bw.step.Brep needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if !profile { return bw.step.trace(bw.solid.Solid.cone(base_radius: 5.0, height: 9.0)?)? }
+    let sketch = bw.solid.Sketch.start(0.0, 0.0).line(4.0, 0.0).curve([(4.0, 4.0), (2.0, 6.0), (0.5, 7.5), (0.0, 8.0)])
+    bw.step.trace(sketch.line(0.0, 0.0).revolve(at: bw.solid.v3(2.0, 7.0, -8.0))?)?
+}
+
+priv fn pole_indices(step: str) -> Vec<u64> fails { CommandError } {
+    let ids: Vec<u64> = []
+    for row in step.lines() {
+        if row.contains("=VERTEX_POINT('apex',") {
+            let label = row.split("=")[0]
+            ids.push(pcurve_id(label[1..label.len()])?)
+        }
+    }
+    ids
+}
+
+priv fn fake_pole(apex: u64, profile: bool = false, d: f64 = 0.0) -> PcurvePole {
+    let v = if profile { 1.0 } else { 0.0 - 106.0f64.sqrt() }
+    let turn = std.f64.TAU
+    PcurvePole {
+        degenerated: true, has_3d_curve: false, same_range: true, same_parameter: true
+        vertex_count: 1, vertex_uses: 2, opposite_ends: true, vertex: 2, apex
+        vertex_mm: if profile { [2.0, 7.0, 0.0] } else { [0.0, 0.0, 9.0] }
+        vertex_tolerance_mm: 1e-7, edge_tolerance_mm: 1e-7
+        surface: if profile { "SurfaceOfRevolution" } else { "Cone" }, trim: "Line"
+        trim_interval: [0.0, turn], first_uv: [if profile { turn } else { 0.0 }, v], last_uv: [if profile { 0.0 } else { turn }, v]
+        grid_intervals: 1024, extra_evaluations: 11, parameter: std.f64.PI, uv: [std.f64.PI, v]
+        on_surface_mm: if profile { [2.0, 7.0, d] } else { [d, 0.0, 9.0] }, distance_mm: d, cross_mm: 0.0
+    }
+}
+
+priv fn observed_pole(step: str, p: PcurvePole) -> PcurveRecord {
+    let first = PcurveUse { face: 1, wire: 1, use: 1, edge: 1, orientation: "FORWARD", outer: true, seam: false, sample: .Some(fake_probe()) }
+    let rim = PcurveUse { face: 2, orientation: "REVERSED", ..first.clone() }
+    let seam = PcurveUse { edge: 2, use: 2, seam: true, orientation: "FORWARD", ..rim.clone() }
+    let pole = PcurveUse { edge: 3, use: 3, sample: .None, reason: .Some("degenerated"), pole: .Some(p.clone()), ..rim.clone() }
+    let back = PcurveUse { use: 4, orientation: "REVERSED", ..seam.clone() }
+    let part = PcurvePart { component: 1, bodies: 1, shells: 1, faces: 2, wires: 2, edges: 3, uses: [first, rim, seam, pole, back] }
+    PcurveRecord {
+        schema: PCURVE_POLES, kernel: "synthetic", version: "1", step_sha256: oracle_digest(std.bytes.of_str(step))
+        diagnostics: 0, components: [part]
+    }
+}
+
+test "pcurve replay separates point and edge samples in both full-turn directions" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        for profile in [false, true] {
+            let step = pole_shape(profile)?.step("turned")
+            let s = fake_pole(pole_indices(step)?[0], profile, 1e-7)
+            let record = observed_pole(step, s)
+            std.sys.write_text("private.step", step)?
+            let data = std.json.encode(record)
+            let out = std.json.decode<PcurveReport>(curve_call(data, 0)?)?
+            assert out.passed && out.schema == POLE_RESULT && out.coverage == "COMPLETE" && out.counts.uses == 5
+            assert out.counts.tested == 4 && out.counts.degenerated == 1 && out.counts.grid_probes == 4100 && out.counts.additional_probes == 44
+            assert out.poles is .Some(p) && p.tested == 1 && p.above == 0 && p.grid_probes == 1025 && p.additional_probes == 11
+            assert out.poles is .Some(p) && p.worst is .Some(w) && w.ratio == 1.0 && w.vertex == 2 && w.apex == s.apex
+            let text = curve_args()
+            let _ = text.pop()?
+            let brief = curve_call(data, 0, text)?
+            assert brief.contains("4/4 regular uses sampled") && brief.contains("1/1 poles sampled")
+            // A cyclic rotation can put the singleton at the first use.
+            let rotated = [record.components[0].uses[k].clone() for k in [0u64, 3, 4, 1, 2]]
+            record.components[0].uses = rotated
+            for i in 1..5 { record.components[0].uses[i].use = i }
+            let _ = curve_call(std.json.encode(record), 0)?
+            std.sys.write_text("private.step", "$step\n")?
+            let stale = std.json.decode<PcurveReport>(curve_call(data, 1)?)?
+            assert stale.verdict == "STALE" && stale.counts.tested == 0 && stale.poles is .Some(p) && p.tested == 0
+        }
+    }
+}
+
+test "pcurve replay retains pole excursions with either limiting tolerance even alongside a gap" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = pole_shape()?.step("cone")
+        std.sys.write_text("private.step", step)?
+        for edge in [true, false] {
+            let pole = fake_pole(pole_indices(step)?[0], false, 1.0000000000000001e-7)
+            if edge { pole.vertex_tolerance_mm = 1e-4 } else { pole.edge_tolerance_mm = 1e-4 }
+            let record = observed_pole(step, pole)
+            record.components[0].uses[0].sample = .None
+            record.components[0].uses[0].reason = .Some("missing")
+            let r = std.json.decode<PcurveReport>(curve_call(std.json.encode(record), 1)?)?
+            assert r.verdict == "FAILED" && r.coverage == "PARTIAL" && r.counts.unusable == 1 && r.counts.above == 0
+            assert r.excursions.is_empty() && r.poles is .Some(p) && p.above == 1 && p.excursions[0].ratio > 1.0
+        }
+    }
+}
+
+test "pcurve replay leaves absent or unsupported poles incomplete including a spline or half turn" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = pole_shape()?.step("cone")
+        std.sys.write_text("private.step", step)?
+        let p = fake_pole(pole_indices(step)?[0])
+        let record = observed_pole(step, p)
+        let data = std.json.encode(record)
+        let blob = std.json.encode(p)
+        for gap in [
+            "{}", blob.replace("\"distance_mm\":0.0,", ""), blob.replace("\"degenerated\":true,", ""),
+            std.json.encode(PcurvePole { trim: "BSplineCurve", ..p.clone() }),
+            std.json.encode(PcurvePole { surface: "Sphere", ..p.clone() }),
+            std.json.encode(PcurvePole { last_uv: [std.f64.PI, p.last_uv[1]], ..p.clone() }),
+            std.json.encode(PcurvePole { trim_interval: [1.0, std.f64.TAU + 1.0], parameter: std.f64.PI + 1.0, ..p.clone() }),
+            std.json.encode(PcurvePole { first_uv: [1.0, p.uv[1]], last_uv: [std.f64.TAU + 1.0, p.uv[1]], uv: [std.f64.PI + 1.0, p.uv[1]], ..p.clone() }),
+            std.json.encode(PcurvePole { last_uv: [std.f64.TAU, p.last_uv[1] + 1e-12], ..p.clone() }),
+            std.json.encode(PcurvePole { same_range: false, ..p.clone() }),
+            std.json.encode(PcurvePole { same_parameter: false, ..p.clone() }),
+            std.json.encode(PcurvePole { grid_intervals: 32, ..p.clone() }),
+            std.json.encode(PcurvePole { extra_evaluations: 10, ..p.clone() }),
+            std.json.encode(PcurvePole { edge_tolerance_mm: 0.0, ..p.clone() }),
+            std.json.encode(PcurvePole { cross_mm: 1.1e-9, ..p.clone() }),
+            std.json.encode(PcurvePole { vertex_mm: [], ..p.clone() })
+        ] {
+            let changed = data.replace(blob, gap)
+            assert changed != data
+            let r = std.json.decode<PcurveReport>(curve_call(changed, 3)?)?
+            assert r.verdict == "INCOMPLETE" && r.counts.degenerated == 1 && r.counts.tested == 4 && r.unavailable.len() == 1
+            assert r.poles is .Some(x) && x.tested == 0 && x.unavailable == 1
+        }
+        record.components[0].uses[3].pole = .None
+        let _ = curve_call(std.json.encode(record), 3)?
+        record.schema = PCURVE_SCHEMA
+        let v1 = curve_call(std.json.encode(record), 3)?
+        assert !v1.contains("\"poles\"") && v1.contains("bw.step.pcurves.result.v1")
+        let _ = curve_call(data.replace(PCURVE_POLES, PCURVE_SCHEMA), 4)?
+    }
+}
+
+test "pcurve replay rejects substituted vertices, malformed grids and ordinary edges claimed as poles" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = pole_shape()?.step("cone")
+        std.sys.write_text("private.step", step)?
+        let p = fake_pole(pole_indices(step)?[0])
+        let record = observed_pole(step, p)
+        let data = std.json.encode(record)
+        let blob = std.json.encode(p)
+        for (old, new) in [
+            ("\"apex\":", "\"apex\":null,\"apex\":"), ("\"trim\":", "\"unverified\":true,\"trim\":"),
+            ("\"vertex\":2", "\"vertex\":2,\"\\u0076ertex\":2"), ("\"cross_mm\":0.0", "\"cross_mm\":1e-999"),
+            ("\"cross_mm\":0.0", "\"cross_mm\":1e999"), ("\"cross_mm\":0.0", "\"cross_mm\":null")
+        ] {
+            let changed = data.replace(old, new)
+            assert changed != data
+            let _ = curve_call(changed, 4)?
+        }
+        for bad in [
+            PcurvePole { degenerated: false, ..p.clone() }, PcurvePole { has_3d_curve: true, ..p.clone() },
+            PcurvePole { vertex_count: 2, ..p.clone() }, PcurvePole { vertex_uses: 1, ..p.clone() },
+            PcurvePole { opposite_ends: false, ..p.clone() }, PcurvePole { vertex: 0, ..p.clone() },
+            PcurvePole { apex: p.apex - 1, ..p.clone() }, PcurvePole { surface: "SurfaceOfRevolution", ..p.clone() },
+            PcurvePole { vertex: 3, ..p.clone() },
+            PcurvePole { vertex_mm: [1e-10, 0.0, 9.0], on_surface_mm: [1e-10, 0.0, 9.0], ..p.clone() },
+            PcurvePole { first_uv: [0.0, 1.0], last_uv: [std.f64.TAU, 1.0], uv: [std.f64.PI, 1.0], ..p.clone() },
+            PcurvePole { vertex_mm: [0.0, 0.0], ..p.clone() }, PcurvePole { uv: [0.0, p.uv[1]], ..p.clone() },
+            PcurvePole { parameter: 0.2, uv: [0.2, p.uv[1]], ..p.clone() }, PcurvePole { parameter: -1.0, ..p.clone() },
+            PcurvePole { distance_mm: 2e-7, ..p.clone() }, PcurvePole { vertex_tolerance_mm: -1e-7, ..p.clone() },
+            PcurvePole { on_surface_mm: [1e-7, 0.0, 9.0], ..p.clone() }
+        ] {
+            let _ = curve_call(data.replace(blob, std.json.encode(bad)), 4)?
+        }
+        record.components[0].uses[0].pole = .Some(p.clone())
+        let _ = curve_call(std.json.encode(record), 4)?
+        record.components[0].uses[0].sample = .None
+        record.components[0].uses[0].reason = .Some("degenerated")
+        let _ = curve_call(std.json.encode(record), 4)?
+        // Replace the singleton with the first rim use, keeping total counts.
+        record.components[0].uses[0].edge = 3
+        record.components[0].uses[3].edge = 1
+        record.components[0].uses[3].sample = .Some(fake_probe())
+        record.components[0].uses[3].reason = .None
+        record.components[0].uses[3].pole = .None
+        record.components[0].uses[3].orientation = "FORWARD"
+        let _ = curve_call(std.json.encode(record), 4)?
+    }
+}
+
+test "pcurve replay requires the right occurrence, isolated apex, full cone or clamped profile" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = bw.step.assembly("two", [
+            bw.step.Item { name: "cone", solid: pole_shape()? }
+            bw.step.Item { name: "turned", solid: pole_shape(true)? }
+        ])
+        let ids = pole_indices(step)?
+        let first = fake_pole(ids[0])
+        let other = fake_pole(ids[1], true)
+        let record = observed_pole(step, first)
+        let part = observed_pole(step, other).components[0].clone()
+        part.component = 2
+        record.components.push(part)
+        std.sys.write_text("private.step", step)?
+        let data = std.json.encode(record)
+        let r = std.json.decode<PcurveReport>(curve_call(data, 0)?)?
+        assert r.counts.components == 2 && r.poles is .Some(p) && p.tested == 2
+        let shifted = data.replace(std.json.encode(first), std.json.encode(other))
+        let _ = curve_call(shifted, 4)?
+        for (before, after) in [
+            ("0.50709850439234", "0.507"), ("(4,2,2,2,4)", "(4,2,2,3,3)"),
+            ("EDGE_CURVE('profile tip',", "EDGE_CURVE('wrong',"),
+            ("9.00000000000000", "9.00000100000000"), ("AXIS1_PLACEMENT(", "AXIS2_PLACEMENT_3D(")
+        ] {
+            let changed = step.replace(before, after)
+            assert changed != step
+            std.sys.write_text("private.step", changed)?
+            // Deliberately recompute the digest. Each source-side contradiction must still fail.
+            record.step_sha256 = oracle_digest(std.bytes.of_str(changed))
+            let _ = curve_call(std.json.encode(record), 4)?
+        }
+    }
+}

@@ -42,6 +42,7 @@ struct PcurveReport {
     worst: Option<PcurvePeak> = .None
     excursions: Vec<PcurvePeak> = []
     unavailable: Vec<PcurveGap> = []
+    @std.Json(omit_empty) poles: Option<PoleReport> = .None
 }
 
 fn pcurve_spatial(s: PcurveSample) -> str fails { CommandError } {
@@ -64,11 +65,19 @@ fn pcurve_gap(reason: str) -> bool {
     }
 }
 
-priv fn PcurveReport.measure(mut r: PcurveReport, part: u64, u: PcurveUse) -> bool fails { CommandError } {
+priv fn PcurveReport.measure(mut r: PcurveReport, part: u64, u: PcurveUse, mut poles: PoleReport) -> bool fails { CommandError } {
     if u.reason is .Some(reason) {
         if u.sample.is_some() || !pcurve_gap(reason) { fail bad_pcurves("unknown or contradictory unavailable edge use") }
-        if reason == "degenerated" { r.counts.degenerated += 1 } else { r.counts.unusable += 1 }
-        r.unavailable.push(PcurveGap { component: part, face: u.face, wire: u.wire, use: u.use, edge: u.edge, reason: reason.clone() })
+        let why = reason.clone()
+        if reason == "degenerated" {
+            r.counts.degenerated += 1
+            if u.pole is .Some(s) {
+                why = poles.measure(part, u, s)?
+                if why.is_empty() { return false }
+            }
+            poles.unavailable += 1
+        } else { r.counts.unusable += 1 }
+        r.unavailable.push(PcurveGap { component: part, face: u.face, wire: u.wire, use: u.use, edge: u.edge, reason: why })
         return false
     }
     let .Some(s) = u.sample else { fail bad_pcurves("edge use lacks a sample or a reason") }
@@ -107,7 +116,7 @@ priv fn PcurveReport.measure(mut r: PcurveReport, part: u64, u: PcurveUse) -> bo
 }
 
 /// Each regular edge has two opposite uses, including both lifts of each seam.
-/// A reader-added pole is a single unavailable use and cannot replace an ordinary edge.
+/// A reader-added pole is a singleton and cannot replace an ordinary edge.
 priv fn pair_uses(a: PcurveUse, b: PcurveUse) fails { CommandError } {
     if a.orientation == b.orientation || a.seam != b.seam || (a.face == b.face) != a.seam ||
             a.reason == .Some("degenerated") || b.reason == .Some("degenerated") {
@@ -119,13 +128,15 @@ priv fn pair_uses(a: PcurveUse, b: PcurveUse) fails { CommandError } {
 }
 
 /// The address is local to the recorded occurrence. Require a contiguous traversal from one.
-priv fn PcurveReport.part(mut r: PcurveReport, p: PcurvePart) fails { CommandError } {
+priv fn PcurveReport.part(mut r: PcurveReport, p: PcurvePart, mut poles: PoleReport) fails { CommandError } {
     let total = p.uses.len()
     if p.component != r.counts.components + 1 || total == 0 || total > PCURVE_USES - r.counts.uses ||
             p.edges == 0 || p.edges > total || p.bodies == 0 || p.bodies > p.shells || p.shells > p.faces ||
             p.faces > p.wires || p.wires > total {
         fail bad_pcurves("invalid component order or topology counts")
     }
+    let vertices: Set<u64> = Set.new()
+    let apices: Set<u64> = Set.new()
     let first = Vec.filled<Option<u64>>(p.edges, .None)
     let paired = Vec.filled(p.edges, false)
     let exceeded = Vec.filled(p.edges, false)
@@ -152,6 +163,12 @@ priv fn PcurveReport.part(mut r: PcurveReport, p: PcurvePart) fails { CommandErr
                 u.edge == 0 || u.edge > p.edges || (u.orientation != "FORWARD" && u.orientation != "REVERSED") {
             fail bad_pcurves("missing, repeated or invalid address in component ${p.component} at row ${i + 1}")
         }
+        if u.pole is .Some(s) {
+            if r.schema != POLE_RESULT || u.reason != .Some("degenerated") || !vertices.insert(s.vertex) || !apices.insert(s.apex) {
+                fail bad_pcurves("unexpected or repeated pole measurement")
+            }
+            p.check_tip(i, s)?
+        }
         let edge = u.edge - 1
         if paired[edge] { fail bad_pcurves("more than two uses of one edge") }
         if first[edge] is .Some(j) {
@@ -160,7 +177,7 @@ priv fn PcurveReport.part(mut r: PcurveReport, p: PcurvePart) fails { CommandErr
         } else { first[edge] = .Some(i) }
         if u.seam { r.counts.seam_uses += 1 }
         if !outer { r.counts.inner_uses += 1 }
-        if r.measure(p.component, u)? && !exceeded[edge] {
+        if r.measure(p.component, u, mut poles)? && !exceeded[edge] {
             exceeded[edge] = true
             r.counts.above_edges += 1
         }
@@ -180,7 +197,7 @@ priv fn PcurveReport.part(mut r: PcurveReport, p: PcurvePart) fails { CommandErr
 }
 
 fn pcurve_summary(record: PcurveRecord) -> PcurveReport fails { CommandError } {
-    if record.schema != PCURVE_SCHEMA || !pcurve_label(record.kernel) || !pcurve_label(record.version) ||
+    if (record.schema != PCURVE_SCHEMA && record.schema != PCURVE_POLES) || !pcurve_label(record.kernel) || !pcurve_label(record.version) ||
             record.step_sha256.len() != 64 || !std.enc.is_lower_hex(record.step_sha256) {
         fail bad_pcurves("invalid pcurve schema, reader, version or STEP digest")
     }
@@ -189,7 +206,10 @@ fn pcurve_summary(record: PcurveRecord) -> PcurveReport fails { CommandError } {
         step_sha256: record.step_sha256.clone(), recorded_step_sha256: record.step_sha256.clone()
         kernel: record.kernel.clone(), version: record.version.clone(), diagnostics: .Some(record.diagnostics)
     }
-    for part in record.components { r.part(part)? }
+    let poles = PoleReport {}
+    if record.schema == PCURVE_POLES { r.schema = POLE_RESULT }
+    for part in record.components { r.part(part, mut poles)? }
+    if record.schema == PCURVE_POLES { r.poles = .Some(poles) }
     r.coverage = if r.unavailable.is_empty() && record.diagnostics == 0 { "COMPLETE" } else { "PARTIAL" }
     r
 }

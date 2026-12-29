@@ -1,0 +1,124 @@
+/// A reader's collapsed UV line is compared with a placed vertex. It has
+/// no separate spatial curve. It never supplies a regular edge sample.
+namespace bw
+
+const POLE_RESULT: str = "bw.step.pcurves.result.v2"
+
+// Defaults allow an incomplete observation to decode. The decoder
+// discards it as a whole if even one of the fields was missing.
+@derive(std.Json)
+struct PcurvePole {
+    degenerated: bool = false, has_3d_curve: bool = true
+    same_range: bool = false, same_parameter: bool = false
+    vertex_count: u64 = 0, vertex_uses: u64 = 0, opposite_ends: bool = false
+    vertex: u64 = 0, apex: u64 = 0, vertex_mm: Vec<f64> = []
+    vertex_tolerance_mm: f64 = 0.0, edge_tolerance_mm: f64 = 0.0
+    surface: str = "", trim: str = ""
+    trim_interval: Vec<f64> = [], first_uv: Vec<f64> = [], last_uv: Vec<f64> = []
+    grid_intervals: u64 = 0, extra_evaluations: u64 = 0
+    parameter: f64 = 0.0, uv: Vec<f64> = [], on_surface_mm: Vec<f64> = []
+    distance_mm: f64 = 0.0, cross_mm: f64 = 0.0
+}
+
+fn all_pole_fields(data: std.json.Cursor) -> bool fails { std.json.Bad, CommandError } {
+    let keys: Vec<str> = [
+        "degenerated", "has_3d_curve", "same_range", "same_parameter", "vertex_count", "vertex_uses", "opposite_ends"
+        "vertex", "apex", "vertex_mm", "vertex_tolerance_mm", "edge_tolerance_mm", "surface", "trim", "trim_interval"
+        "first_uv", "last_uv", "grid_intervals", "extra_evaluations", "parameter", "uv", "on_surface_mm", "distance_mm", "cross_mm"
+    ]
+    checked_pcurve_keys(data, keys)? == keys.len()
+}
+
+@derive(std.Json)
+struct PolePeak {
+    component: u64, face: u64, wire: u64, use: u64, edge: u64, apex: u64, vertex: u64, surface: str
+    parameter: f64, distance_mm: f64, tolerance_mm: f64, ratio: f64
+}
+
+@derive(std.Json)
+struct PoleReport {
+    tested: u64 = 0, unavailable: u64 = 0, above: u64 = 0
+    grid_probes: u64 = 0, additional_probes: u64 = 0
+    max_distance_mm: Option<f64> = .None
+    worst: Option<PolePeak> = .None
+    excursions: Vec<PolePeak> = []
+}
+
+// A cap contributes a single outer wire. The pole lies between opposite
+// uses of one seam. The fourth use belongs to an ordinary rim.
+fn PcurvePart.check_tip(p: PcurvePart, i: u64, pole: PcurvePole) fails { CommandError } {
+    let u = p.uses[i]
+    let j = i + 1 - u.use
+    if u.seam || !u.outer || u.wire != 1 || u.use > 4 || j + 4 > p.uses.len() ||
+            p.uses[j + 3].face != u.face || p.uses[j + 3].wire != 1 ||
+            (j + 4 < p.uses.len() && p.uses[j + 4].face == u.face) {
+        fail bad_pcurves("pole does not belong to a single four-use outer wire")
+    }
+    let a = p.uses[j + (u.use + 2) % 4]
+    let z = p.uses[j + u.use % 4]
+    let rim = p.uses[j + (u.use + 1) % 4]
+    if !a.seam || !z.seam || a.edge != z.edge || a.orientation == z.orientation || rim.seam || rim.reason == .Some("degenerated") ||
+            !pole.degenerated || pole.has_3d_curve || pole.vertex_count != 1 || pole.vertex_uses != 2 || !pole.opposite_ends ||
+            pole.vertex == 0 || pole.vertex > 2 * p.edges || pole.apex == 0 {
+        fail bad_pcurves("expected a singleton pole with two opposite ends at one vertex and a paired seam")
+    }
+}
+
+priv fn PcurvePole.probed(s: PcurvePole, f: f64) -> bool {
+    let grid = s.grid_intervals.to_f64()
+    if (f - (f * grid).round() / grid).abs() < 1e-12 { return true }
+    let end = f.min(1.0 - f)
+    for x in [1e-8f64, 1e-6, 1e-4] { if (x - end).abs() < 1e-12 { return true } }
+    false
+}
+
+// Only a complete turn at constant V. The source check independently
+// compares V and the vertex against the actual cone or turned profile.
+fn PcurvePole.gap(s: PcurvePole) -> str fails { CommandError } {
+    if (s.surface != "Cone" && s.surface != "SurfaceOfRevolution") || s.trim != "Line" { return "unsupported_pole_path" }
+    if !s.same_parameter || !s.same_range || s.cross_mm > 1e-9 { return "unavailable_pole_lift" }
+    if s.trim_interval.is_empty() || s.first_uv.is_empty() || s.last_uv.is_empty() || s.uv.is_empty() ||
+            s.vertex_mm.is_empty() || s.on_surface_mm.is_empty() || s.edge_tolerance_mm == 0.0 ||
+            s.vertex_tolerance_mm == 0.0 || s.grid_intervals == 0 || s.extra_evaluations == 0 { return "missing_pole_data" }
+    if s.trim_interval.len() != 2 || s.first_uv.len() != 2 || s.last_uv.len() != 2 || s.uv.len() != 2 ||
+            s.vertex_mm.len() != 3 || s.on_surface_mm.len() != 3 || s.distance_mm < 0.0 || s.cross_mm < 0.0 ||
+            !(s.vertex_tolerance_mm > 0.0 && s.edge_tolerance_mm > 0.0) {
+        fail bad_pcurves("invalid pole dimension, distance or tolerance")
+    }
+    if (s.grid_intervals != 1024 && s.grid_intervals != 4096) || s.extra_evaluations != 11 { return "unsupported_pole_grid" }
+    let (a, b) = (s.trim_interval[0], s.trim_interval[1])
+    if !(a < b && s.parameter >= a && s.parameter <= b) { fail bad_pcurves("invalid pole interval or peak parameter") }
+    let turn = s.last_uv[0] - s.first_uv[0]
+    // Only the native interval and the seam pair at U = 0 and U = 2π.
+    if !(a.abs() < 1e-10 && (b - std.f64.TAU).abs() < 1e-10 && (turn.abs() - std.f64.TAU).abs() < 1e-10 &&
+            s.first_uv[0].min(s.last_uv[0]).abs() < 1e-10 && s.first_uv[1] == s.last_uv[1]) { return "unsupported_pole_path" }
+    let fraction = (s.parameter - a) / (b - a)
+    if !s.probed(fraction) || !((s.uv[0] - (s.first_uv[0] + fraction * turn)).abs() < 1e-10 && s.uv[1] == s.first_uv[1]) {
+        fail bad_pcurves("pole witness does not lie on the sampled UV line")
+    }
+    let d = 0.0f64
+    for i in 0..3 { d = d.hypot(s.vertex_mm[i] - s.on_surface_mm[i]) }
+    let tol = s.vertex_tolerance_mm.min(s.edge_tolerance_mm)
+    if !(d.is_finite() && (s.distance_mm / tol).is_finite() && (d - s.distance_mm).abs() <= 1e-12 * s.distance_mm) ||
+            (d > tol) != (s.distance_mm > tol) {
+        fail bad_pcurves("pole vertex and lifted witness disagree with the reported peak")
+    }
+    ""
+}
+
+fn PoleReport.measure(mut r: PoleReport, component: u64, u: PcurveUse, s: PcurvePole) -> str fails { CommandError } {
+    let reason = s.gap()?
+    if !reason.is_empty() { return reason }
+    let tol = s.vertex_tolerance_mm.min(s.edge_tolerance_mm)
+    let peak = PolePeak {
+        component, face: u.face, wire: u.wire, use: u.use, edge: u.edge, apex: s.apex, vertex: s.vertex, surface: s.surface.clone()
+        parameter: s.parameter, distance_mm: s.distance_mm, tolerance_mm: tol, ratio: s.distance_mm / tol
+    }
+    r.tested += 1
+    r.grid_probes += s.grid_intervals + 1
+    r.additional_probes += s.extra_evaluations
+    if s.distance_mm > tol { r.above += 1; r.excursions.push(peak.clone()) }
+    r.max_distance_mm = .Some((r.max_distance_mm ?? 0.0).max(s.distance_mm))
+    if r.worst is .None || (r.worst is .Some(w) && peak.ratio > w.ratio) { r.worst = .Some(peak) }
+    ""
+}
