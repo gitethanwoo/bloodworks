@@ -10,6 +10,7 @@ struct BatchCoverage {
     verdict: str = "INCOMPLETE"
     passed: bool = false
     totals: BatchTotals
+    @std.Json(omit_empty) fits: Option<FitTotals> = .None
     files: Vec<FileCoverage> = []
 }
 
@@ -44,6 +45,7 @@ struct FileCoverage {
     @std.Json(omit_empty) interference_complete: Option<bool> = .None
     @std.Json(omit_empty) interference_pairs: Option<u64> = .None
     @std.Json(omit_empty) maximum_relative_volume_error: Option<f64> = .None
+    @std.Json(omit_empty) fits: Option<FileFits> = .None
     @std.Json(omit_empty) failed: Map<str, u64> = Map.new()
     @std.Json(omit_empty) unavailable: Map<str, u64> = Map.new()
     @std.Json(omit_empty) skipped: Map<str, u64> = Map.new()
@@ -75,6 +77,7 @@ priv fn FileCoverage.observe(mut row: FileCoverage, m: StepMeasurements) {
 
 priv fn FileCoverage.summarize(mut row: FileCoverage, report: StepOracleReport) {
     row.status = report.verdict.clone()
+    if report.fits is .Some(f) && f.status == "INVALID" { row.problem = "fits" }
     row.reference_component_count = .Some(report.reference.component_count)
     row.reference_body_count = .Some(report.reference.body_count)
     for c in report.checks {
@@ -87,33 +90,31 @@ priv fn FileCoverage.summarize(mut row: FileCoverage, report: StepOracleReport) 
     }
 }
 
-priv fn FileCoverage.compare_file(mut row: FileCoverage, item: RequestedStep, root: str) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn FileCoverage.inputs(mut row: FileCoverage, item: RequestedStep, root: str) -> Option<StepOracleReport> needs { std.sys.Fs, std.tasks.Tasks } {
     row.problem = "step"
     let data = batch_file(root, item.id) catch { std.sys.IoError { kind, .. } => {
         if kind is .NotFound { row.status = "MISSING" }
-        return
+        return .None
     } }
     if data.len() != item.bytes || oracle_digest(data) != item.step_sha256 {
         row.status = "STALE"
-        return
+        return .None
     }
     row.problem = "measurements"
     let record = batch_file(root, row.sidecar) catch { std.sys.IoError { kind, .. } => {
         if kind is .NotFound { row.status = "MISSING" }
-        return
+        return .None
     } }
-    let sample = measurements(record) catch { std.json.Bad { .. } | CommandError { .. } => return }
+    let sample = measurements(record) catch { std.json.Bad { .. } | CommandError { .. } => return .None }
     if sample.step_sha256 != item.step_sha256 {
         row.status = "STALE"
-        return
+        return .None
     }
     row.observe(sample)
     row.problem = "step"
-    let reference = step_reference(item.id, data) catch { CommandError { .. } => return }
-    let report = StepOracleReport { source: "replay", reference, measurements: .Some(sample) }
-    let _ = report.close()
+    let reference = step_reference(item.id, data) catch { CommandError { .. } => return .None }
     row.problem = ""
-    row.summarize(report)
+    .Some(StepOracleReport { source: "replay", reference, measurements: .Some(sample) })
 }
 
 priv fn BatchTotals.count(mut t: BatchTotals, status: str) {
@@ -125,28 +126,44 @@ priv fn BatchTotals.count(mut t: BatchTotals, status: str) {
         "MISSING" => { t.missing += 1 }
         _ => { t.unreadable += 1 }
     }
-    t.replayed = t.passed + t.failed + t.incomplete
 }
 
 fn BatchCoverage.exit(r: BatchCoverage) -> u8 {
     if r.totals.stale > 0 || r.totals.failed > 0 { return FOUND_FAULTS }
+    if r.fits is .Some(f) && f.stale > 0 { return FOUND_FAULTS }
+    if r.fits is .Some(f) && f.invalid > 0 { return BAD_FILE }
     if r.totals.unreadable > 0 { return BAD_FILE }
     if r.totals.passed == r.totals.requested && r.totals.requested > 0 { 0 } else { NOT_ALL_CHECKED }
 }
 
-fn coverage(request: StepRequest, root: str, suffix: str, digest: str) -> BatchCoverage needs { std.sys.Fs, std.tasks.Tasks } {
+fn coverage(request: StepRequest, root: str, suffix: str, digest: str, with_fits: bool) -> BatchCoverage needs { std.sys.Fs, std.tasks.Tasks } {
     let report = BatchCoverage { request_sha256: digest.clone(), suffix: suffix.clone(), totals: BatchTotals { requested: request.files.len() } }
+    let totals = FitTotals {}
     let seen: Map<str, str> = Map.new()
     // Process one assembly at a time. Each STEP reader can already use all available tasks.
     for item in request.files {
         let row = FileCoverage { id: item.id.clone(), sidecar: sidecar_id(item.id, suffix) }
         if seen.lookup(item.step_sha256) is .Some(other) { row.same_export_as = other.clone() }
         else { seen.insert(item.step_sha256.clone(), item.id.clone()) }
-        row.compare_file(item, root)
+        let inputs = row.inputs(item, root)
+        let comparison: Option<FitReport> = .None
+        if with_fits {
+            let (summary, result) = batch_fits(root, item, inputs, row.interference_pairs ?? 0)
+            totals.count(summary)
+            row.fits = .Some(summary)
+            comparison = result
+        }
+        if inputs is .Some(replay) {
+            replay.fits = comparison
+            let _ = replay.close()
+            row.summarize(replay)
+            report.totals.replayed += 1
+        }
         report.totals.count(row.status)
         report.files.push(row)
     }
     report.totals.distinct_exports = seen.len()
+    if with_fits { report.fits = .Some(totals) }
     let exit = report.exit()
     report.passed = exit == 0
     report.verdict = match exit { 0 => "PASSED", 1 => "FAILED", 4 => "UNREADABLE", _ => "INCOMPLETE" }

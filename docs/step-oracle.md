@@ -46,6 +46,25 @@ For a comparison, `failed`, `unavailable` and `skipped` count checks by name. `m
 
 A stale or failed row gives exit 1, followed in precedence by unreadable files (4), missing or incomplete results (3) and all passed (0). Invalid arguments give 2 and an invalid request gives 4. The checker continues after a bad row.
 
+### Comparing fit declarations across the batch
+
+Keep [design declarations](#explaining-expected-interference) in the review copy of the bundle, separate from the blind request. Once the reader returns measurements, add `--with-fits` to the same check.
+
+```sh
+./target/bw oracle --batch check target/bundle/request.json \
+    --suffix .occt.json --with-fits > target/coverage-with-fits.json
+```
+
+For `parts/pin.stp` this checks `parts/pin.occt.json` against `parts/pin.fits.json`. Both paths use the same root as the STEP. No directory scan is needed. The check refuses links and measurement names that collide with any declaration path. Without the flag, the command ignores declarations and omits the `fits` fields.
+
+Read the top-level `fits` totals alongside `totals` and the individual `files[].fits` rows. Each row identifies the declaration path and, when readable, its SHA-256. Names and reasons stay in the single-file replay.
+
+- `files` counts paths with a declaration or a read error. Check this count against the review inventory. `absent` counts optional files that were absent. An `ABSENT` row expects no overlaps, so each identifiable overlap is `unexpected`.
+- `matched` counts observed pairs that the design called for. `unexpected` counts other observed pairs. For validated declarations, `missing` counts pairs absent after a complete search and `unconfirmed` counts those still unresolved. `unclassified` counts observations that could not be compared safely.
+- `stale`, `invalid`, `ambiguous` and `incomplete` count rows with the corresponding [fit status](#explaining-expected-interference). `blocked` means the request digest agrees with the declaration, but the STEP or measurements could not be replayed. These declarations contribute no pair counts because their component names could not be checked.
+
+**Every observed overlap still fails replay.** A complete search missing a required pair or a stale declaration also gives exit 1. An invalid declaration gives exit 4 unless a failure takes precedence. A matching pair says nothing about interference depth. Each requested path contributes separately, even when exports share a digest.
+
 ## Collecting measurements
 
 1. Retain the original export. Compute the lower-case SHA-256 of the bytes supplied to the independent importer, including line endings. Record its kernel and version.
@@ -80,6 +99,16 @@ This **synthetic test** uses the default `bw bracket` export and analytic dimens
 ```
 
 The first five fields are required. A failed import should set `imported` to `false` and include the diagnostics. Unknown and duplicate fields are rejected. The result retains the reported kernel in `measurements.kernel`. Measurements from Open CASCADE apply only to that reader.
+
+### Collecting a SOLIDWORKS record separately
+
+These steps are for an operator with independent access to SOLIDWORKS. The current bridge cannot perform this collection.
+
+1. Hash the received file and [open the complete STEP](https://help.solidworks.com/2025/English/Solidworks/sldworks/t_reading_step_iges_acis_sw.htm) using its own units and original assembly structure. Load geometry for faceted B-reps. Record the product version, import settings, errors and warnings. Capture [Import Diagnostics](https://help.solidworks.com/2025/English/Solidworks/sldworks/HIDD_DVE_HEALING.htm) before healing each part. Omit `faulty_faces` if an initial count is unavailable.
+2. Match each leaf occurrence to its original STEP name, count its solid bodies and read its volume from [Mass Properties](https://help.solidworks.com/2025/English/SolidWorks/sldworks/t_displaying_mass_properites.htm). Use mm and mm³. Keep unavailable or ambiguous values out of the record.
+3. A collector can read [component placement relative to the assembly root](https://help.solidworks.com/2025/English/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.IComponent2~Transform2.html). Apply the frame comparison below. For world bounds, query each body's [extreme points](https://help.solidworks.com/2025/english/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IBody2~GetExtremePoint.html?format=P&value=) in both directions along each world axis, transforming directions into body coordinates and points back to world coordinates as needed. [GetBodyBox returns approximate values](https://help.solidworks.com/2026/English/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IBody2~GetBodyBox.html) unsuitable for this comparison.
+4. Run [Interference Detection](https://help.solidworks.com/2025/english/SolidWorks/sldworks/HIDD_DVE_INTERFERENCE.htm?id=7.13.3.5) across the full assembly. Include hidden components, inspect ignored results and expand subassemblies. Record positive shared volumes between distinct occurrences, including fasteners and press fits. If any pairs were excluded or their volumes could not be established, set `complete` to `false`.
+5. Save one `.solidworks.json` measurement record per export. Use `--suffix .solidworks.json --with-fits` on the same request. Keep the operator log and raw results with the records.
 
 ## Explaining expected interference
 
