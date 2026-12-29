@@ -2,7 +2,7 @@
 
 **Goal** — Give an agent a brief or reference photos and get back an editable design, engineering evidence and the files needed to build and inspect it. A failed check should identify the part, the feature and the next useful measurement or edit.
 
-**Review · 29 December 2026 UTC** — All 365 [STEP paths](docs/step-validation.md#coverage-beyond-the-main-request) imported in Open CASCADE. Further checks passed for 353, failed for eleven and remain incomplete for one. The next external comparison is the [seven-file SOLIDWORKS handoff](docs/solidworks-handoff.md). **Hold R3 purchasing and machining.** Its [bearing shoulders](docs/turntable-bearing.md) conflict with the manufacturer’s mounting dimensions. The 3D rotor study also remains on hold pending 2D convergence.
+**Review · 29 December 2026 UTC** — All 365 [STEP paths](docs/step-validation.md#coverage-beyond-the-main-request) imported in Open CASCADE without transfer warnings. Further checks passed for 354 and failed for eleven. The next external comparison is the [seven-file SOLIDWORKS handoff](docs/solidworks-handoff.md). **Hold R3 purchasing and machining.** Its [bearing shoulders](docs/turntable-bearing.md) conflict with the manufacturer’s mounting dimensions. The 3D rotor study also remains on hold pending 2D convergence.
 
 [Current capabilities](#current-capabilities) · [Next milestones](#next-milestones) · [Hardware trials](#hardware-trials) · [How to verify progress](#how-to-verify-progress)
 
@@ -73,7 +73,7 @@ A checked box below records the scope actually exercised. For example, a CAD imp
 - [x] Preserve alternatives on [small actuator grids](docs/actuator-search.md) after a failed full check. After correcting the bearing moments, both three- and five-width searches selected 11 mm, saving 18.04 g over the default. The raw housing peak including excluded edges needs review.
 - [x] Rebuild the [planetary stage](docs/planetary-view.md) across 20 sun tooth count and width combinations. The preview checks placement and static fits. Full motion and load cases require a fresh design run.
 - [x] Reproduce a missed design over [five widths](docs/actuator-enumeration.md) and compare the corrected search with independent builds. Up to eight points now retain every formula survivor for a quick build.
-- [x] Compare larger searches with [direct builds of 16 and 24 choices](docs/actuator-grid.md). Both found the lightest candidate on their grids. At 6 / 11 mm it weighs 1,829.73 g. Investigate local stresses before considering fabrication.
+- [x] Compare larger searches with [direct builds of 16 and 24 choices](docs/actuator-grid.md). Both found the lightest candidate on their grids. At 6 / 11 mm it weighs 1,829.73 g. The [local stress study](docs/actuator-peaks.md) puts the retained factor at 4.09, but the restraint edge reaches 12.33 MPa and a factor of 2.11 against a 2.50 target. Keep fabrication on hold.
 - [ ] Extend parameter discovery beyond the supported examples. Test searches with multiple roots and repeat the handoff on a measured physical build.
 
 **Later work** — Nonlinear contact and friction, fatigue and wear, sheet-metal unfolding, SubD, aeroacoustics, alternate CAD layouts and Metal acceleration. Use a hardware failure or a benchmark to prioritize each.

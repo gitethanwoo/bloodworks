@@ -152,7 +152,13 @@ requires a local review even if every internal check passes.
 
 The following housing results at `799284a` use rigid support on the whole
 10 mm hole. They isolate the change in how the load is applied. The current
-solver restricts that support to the engaged length above.
+solver restricts that support to the engaged length above. At `24b74ea`
+the default 8 / 12 mm housing gave 6.017 and 5.961 MPa. The fine peak
+remained at (43.477, −1.422, 6.418) mm, the largest movement was
+0.04792 mm, and the reaction moment about the flange centre was
+(−0.010, 0, 15000) N mm. The output results were unchanged. For the
+lighter 6 / 11 mm proposal the [local study](actuator-peaks.md) finds
+a higher stress at the new restraint edge and a factor below 2.5.
 
 These are filtered von Mises peaks in MPa, using the original exclusions
 at the pin roots, fixed faces, fixing threads and grooves.
@@ -192,6 +198,6 @@ case. To run the current four production solves separately, run
 
 ```sh
 BW_ACTUATOR_STUDY=1 BLOOD_NO_VERDICT_CACHE=1 BLOOD_THREADS=2 \
-  blood test --release --show-output --timeout 300 \
+  blood test --release --show-output --timeout 500 \
   -k "actuator equilibrium transfer on production grids" app/actuator
 ```
