@@ -20,6 +20,7 @@ Open `desk-fan.step` in the assembly frame. Each component file uses its own fra
 | Pod to motor | Pod bore Ø7. Motor mounting face at head-local Z70. | The Ø3.6 cable ends on the motor envelope. A supplier must provide a compatible outlet. |
 | Grille and stand | Ring opening 5.2. Two Ø5 stand passages. | The bare lead must be smaller than each opening. This screen excludes connectors, bends and insertion motion. |
 | Inside the foot | At Z12 the hollow radius is 29 − (12 − 8) = 25. Both cable ends lie at radius 17.8. | Verify the circular caps and room inside the taper, clear of the lid. |
+| Outside the stand | The plug lead ends 19.4 mm beyond the Ø91.2 column in this drawing. | Require at least one cable diameter beyond the column, even if the cavity shrinks. This is a short representation of a loose lead. |
 | Motor to rotor | The foot starts at Z70 and the bell ends at Z93. | The requested motor length must match the available 23 mm. A 25 mm request fails by 2 mm. A shorter motor leaves a gap and also fails. |
 
 Earlier the motor lead stopped 2 mm before the motor and ended at radius 27.6 inside the stand drilling. A collision check alone allowed both gaps. The [lead check](../app/fan/leads.blood) now inspects the end planes of the actual placed solids. It checks axial alignment and every rim vertex against the declared cable radius. The end positions follow the hollow dimensions when they change.
