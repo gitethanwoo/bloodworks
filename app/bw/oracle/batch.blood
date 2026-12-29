@@ -1,0 +1,79 @@
+/// A blind request identifies exact exports and what the other reader should
+/// report. It contains neither the local directory nor the expected geometry.
+namespace bw
+
+const REQUEST_SCHEMA: str = "bw.step.request.v1"
+
+@derive(std.Json)
+struct StepRequest { schema: str, measurement_schema: str, checks: Vec<str>, files: Vec<RequestedStep> }
+
+@derive(std.Json)
+struct RequestedStep { id: str, bytes: u64, step_sha256: str }
+
+priv fn make_request(root: str, ids: Vec<str>) -> StepRequest needs { std.sys.Fs } fails { CommandError } {
+    batch_ids(ids)?
+    let files: Vec<RequestedStep> = []
+    for id in ids {
+        let data = batch_file(root, id) catch {
+            std.sys.IoError { .. } => fail bad_file("cannot read $id", "use ordinary files and directories below the chosen root")
+        }
+        // No modeling or repair here. A second reader can still try a solid Bloodworks refuses.
+        let text = std.bytes.trim_ascii(data)
+        if !std.bytes.starts_with(text, "ISO-10303-21;") || !std.bytes.ends_with(text, "END-ISO-10303-21;") {
+            fail bad_file("$id lacks a STEP header or trailer", "select the complete original export")
+        }
+        files.push(RequestedStep { id: id.clone(), bytes: data.len(), step_sha256: oracle_digest(data) })
+    }
+    StepRequest { schema: REQUEST_SCHEMA, measurement_schema: MEASUREMENT_SCHEMA, checks: requested_checks(), files }
+}
+
+priv fn read_request(bytes: [u8]) -> StepRequest fails { CommandError } {
+    let request = try {
+        let decoded = std.json.decode_bytes<StepRequest>(bytes)?
+        check_keys(std.json.Cursor.new(bytes), "request")?
+        decoded
+    } catch {
+        std.json.Bad { .. } => fail bad_file("malformed STEP request", "supply the output of bw oracle --batch request")
+        e => fail e
+    }
+    if request.schema != REQUEST_SCHEMA || request.measurement_schema != MEASUREMENT_SCHEMA || request.checks != requested_checks() {
+        fail bad_file("unsupported request or changed checks", "use the original $REQUEST_SCHEMA manifest")
+    }
+    batch_ids([f.id.clone() for f in request.files]) catch { CommandError { message, next, .. } => fail bad_file(message, next) }
+    for f in request.files {
+        if f.bytes == 0 || f.step_sha256.len() != 64 || !std.enc.is_lower_hex(f.step_sha256) {
+            fail bad_file("invalid size or digest for ${f.id}", "regenerate the request from the original exports")
+        }
+    }
+    request
+}
+
+priv fn batch_root(args: Args, fallback: str) -> str needs { std.sys.Fs } fails { CommandError } {
+    let root = args.last("--root") ?? if fallback.is_empty() { "." } else { fallback.clone() }
+    let info = std.sys.Fs.lstat(root) catch {
+        std.sys.IoError { .. } => fail bad_file("cannot open the batch root", "select the bundle directory with --root")
+    }
+    if root.is_empty() || !(info.kind is .Dir) { fail bad_file("invalid batch root", "choose a directory with --root") }
+    root
+}
+
+fn oracle_batch(args: Args, mode: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
+    if mode == "request" && !args.has("--suffix") {
+        let request = make_request(batch_root(args, ".")?, args.operands)?
+        std.sys.Stdio.write_out("${std.json.encode(request)}\n")?
+        return 0
+    }
+    if mode != "check" || args.operands.len() != 1 {
+        fail called_wrong("invalid batch mode or arguments", "use --batch request FILE.step ... or --batch check REQUEST.json [--suffix .occt.json]")
+    }
+    let suffix = args.last("--suffix") ?? ".measurements.json"
+    if !sidecar_suffix(suffix) { fail called_wrong("invalid measurement suffix", "use a suffix such as .occt.json without any directory") }
+    let bytes = local_file(args.operands[0]) catch {
+        std.sys.IoError { .. } => fail bad_file("cannot read the request", "choose a regular JSON file")
+    }
+    let request = read_request(bytes)?
+    let root = batch_root(args, std.path.parent(args.operands[0]) ?? ".")?
+    let report = coverage(request, root, suffix, oracle_digest(bytes))
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    report.exit()
+}
