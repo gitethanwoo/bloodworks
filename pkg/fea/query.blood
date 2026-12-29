@@ -1,0 +1,75 @@
+/// Stress and displacement at a point in the undeformed mesh.
+namespace bw.fea
+
+/// Displacement in mm and the six components of stress in MPa, in the axes of the study.
+pub struct StressAt { pub moved: bw.solid.V3, pub stress: Stress }
+
+/// Interpolate a single solid's nodal displacement and volume-averaged stress tensor.
+/// Use the same mesh as the solve. An empty answer means the point could not be located
+/// in any element, including a point on the true surface just outside the curved mesh.
+pub fn StressResult.at(r: StressResult, mesh: bw.tet.TetMesh, point: bw.solid.V3) -> Option<StressAt> fails { StressError } {
+    if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
+        fail .BadLoad { message: "the point needs three finite coordinates" }
+    }
+    let n = r.nodes.len()
+    let m = element_mesh(mesh, if n == mesh.nodes.len() { .Linear } else { .Quadratic })?
+    if n != m.nodes.len() || n != r.moved.len() || n != r.stress.len() {
+        fail .BadMesh { message: "the mesh and the result must cover the same nodes of one solid" }
+    }
+    for i in 0..n {
+        let (a, b) = (r.nodes[i], m.nodes[i])
+        if a.x != b.x || a.y != b.y || a.z != b.z { fail .BadMesh { message: "node $i differs from the solve" } }
+        // Work relative to the query so distance from the file origin cannot swamp the inverse map.
+        m.nodes[i] = a.sub(point)
+    }
+    for t in 0..mesh.tets.len() {
+        let .Some(w) = weights_at_point(m, t, bw.solid.ORIGIN) else { continue }
+        let first = m.elems[t * m.per]
+        let out = StressAt { moved: r.moved[first].scale(w[0]), stress: r.stress[first].scale(w[0]) }
+        for i in 1..m.per {
+            let k = m.elems[t * m.per + i]
+            out.moved = out.moved.add(r.moved[k].scale(w[i]))
+            out.stress = out.stress.add(r.stress[k].scale(w[i]))
+        }
+        if !(out.stress.von_mises().is_finite() && out.moved.length().is_finite()) {
+            fail .NotSolved { message: "nonfinite stress or displacement at the point" }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// The corner nodes bound a straight element. For curved edges, include the six
+/// quadratic Bézier controls. Each is twice the middle node minus the chord midpoint.
+priv fn weights_at_point(m: ElementMesh, t: u64, p: bw.solid.V3) -> Option<[f64; 10]> {
+    let ids = m.elems[t * m.per..(t + 1) * m.per]
+    let (lo, hi) = (m.nodes[ids[0]], m.nodes[ids[0]])
+    for i in 1u64..4 {
+        lo = bw.solid.V3.low(lo, m.nodes[ids[i]])
+        hi = bw.solid.V3.high(hi, m.nodes[ids[i]])
+    }
+    if m.per == 10 && m.curved[t] {
+        for k in 0u64..6 {
+            let (a, b) = bw.tet.EDGES[k]
+            let mid = m.nodes[ids[a]].add(m.nodes[ids[b]]).scale(0.5)
+            let control = m.nodes[ids[4 + k]].scale(2.0).sub(mid)
+            lo = bw.solid.V3.low(lo, control)
+            hi = bw.solid.V3.high(hi, control)
+        }
+    }
+    if p.x < lo.x || p.x > hi.x || p.y < lo.y || p.y > hi.y || p.z < lo.z || p.z > hi.z { return .None }
+    // The inverse map can converge outside the element, or stall on a curved edge.
+    // Clip only roundoff at a boundary, then verify the forward map in mm.
+    let at = shares_at(m, t, p)
+    let sum = 0.0f64
+    for i in 0u64..4 {
+        if !(at[i] >= -1e-12 && at[i] <= 1.0 + 1e-12) { return .None }
+        at[i] = at[i].max(0.0)
+        sum += at[i]
+    }
+    if !((sum - 1.0).abs() <= 4e-12) { return .None }
+    for i in 0u64..4 { at[i] /= sum }
+    let w = node_weights(m.per == 10, at)
+    if !(place_of(m, t, w).sub(p).length() <= 1e-12 * hi.sub(lo).length()) { return .None }
+    .Some(w)
+}

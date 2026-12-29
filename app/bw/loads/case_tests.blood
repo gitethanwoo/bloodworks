@@ -1,0 +1,152 @@
+/// Exercise the public command, STEP reader, mesh, solve and JSON output together.
+namespace bw
+
+priv fn save_bar() needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, bw.solid.Error } {
+    save("bar.step", [("bar", block_at(0.0, 0.0, 0.0, 4.0, 5.0, 20.0)?)])?
+}
+
+/// Restrict only the normal on three perpendicular planes so Poisson contraction is free.
+priv fn uniaxial(force: str, size: str) -> Vec<str> {
+    [
+        "--rest", "block -x side=+x", "--rest", "block -y side=0,1,0", "--rest", "block base=z"
+        "--push", "block top=0,0,$force", "--material", "al6061_t6", "--mesh", size.clone()
+    ]
+}
+
+test "load case gives F over A and Hooke displacement on two meshes through both commands" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save_bar()?
+        let count: u64 = 0
+        for size in ["4", "2"] {
+            let flags = uniaxial("2000", size)
+            let (code, r) = verified("bar.step", flags)?
+            assert code == 0 && r.verdict == "CLEAN"
+            let .Some(s) = r.load_case else { fail called_wrong("no load case", "check verify's report") }
+            assert s.material == "al6061_t6" && s.youngs_modulus_mpa == 68900.0 && s.yield_strength_mpa == 276.0
+            assert s.element == "TET10" && !s.automatic_mesh && s.mesh_mm == std.num.parse_f64(size)?
+            assert s.tetrahedra > count && s.nodes > 0 && s.unknowns > 0 && s.steps > 0
+            assert s.least_angle_deg > 0.0 && s.greatest_angle_deg < 180.0 && s.max_aspect_ratio > 1.0 && s.min_openness == 1.0
+            count = s.tetrahedra
+            assert s.part == "bar" && s.supports.len() == 3 && s.supports[2].face == "block base" && s.supports[2].kind == "along"
+            assert s.supports[2].direction == .Some([0.0, 0.0, 1.0]) && (s.supports[2].reaction_n[2] + 2000.0).abs() < 1e-6
+            assert s.loads.len() == 1 && s.loads[0].face == "block top" && s.loads[0].force_n == .Some([0.0, 0.0, 2000.0])
+            assert s.imbalance_n < 1e-6 && s.peak_warning is .None && !s.limitations.is_empty()
+            assert (s.peak_mpa - 100.0).abs() < 1e-7 && ((s.peak_safety ?? 0.0) - 2.76).abs() < 1e-8
+            let (code, text) = ran("pick bar.step 1.3,2.4,9.6 --json", flags)?
+            let p = std.json.decode<PickReport>(text)?
+            assert code == 0 && p.side == "inside"
+            let .Some(q) = p.stress else { fail called_wrong("no point stress", "check pick's report") }
+            assert q.at_mm == [1.3, 2.4, 9.6] && q.at_mm != p.at && q.mesh_mm == s.mesh_mm && q.tetrahedra == s.tetrahedra
+            assert (q.zz_mpa - 100.0).abs() < 1e-7 && (q.von_mises_mpa - 100.0).abs() < 1e-7
+            for v in [q.xx_mpa, q.yy_mpa, q.xy_mpa, q.yz_mpa, q.zx_mpa] { assert v.abs() < 1e-7 }
+            let strain = 100.0 / 68900.0
+            assert (q.moved_mm[0] + 0.33 * strain * 1.3).abs() < 1e-11
+            assert (q.moved_mm[1] + 0.33 * strain * 2.4).abs() < 1e-11
+            assert (q.moved_mm[2] - strain * 9.6).abs() < 1e-11
+            assert std.json.encode(p.load_case) == std.json.encode(r.load_case)
+        }
+    }
+}
+
+test "load case checks yield even with clear-of, and pressure is inward" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save_bar()?
+        let full = uniaxial("6000", "3")
+        full.push("--clear-of")
+        full.push("2")
+        let (code, r) = verified("bar.step", full)?
+        assert code == FOUND_FAULTS && r.verdict == "FAULTS" && r.finding_count == 1
+        let f = r.findings[0]
+        assert f.rule == "yield" && f.limit == 276.0 && f.unit == "MPa" && (f.value - 300.0).abs() < 1e-7
+        assert f.part == "bar" && f.at.len() == 3 && !f.fix.is_empty()
+        assert r.load_case is .Some(s) && s.clear is .Some(c) && c.nodes_skipped > 0 && (c.peak_mpa - 300.0).abs() < 1e-7
+        // Superpose a 20 MPa squeeze on the 5 by 20 side and a 100 MPa pull on the 4 by 5 top.
+        let mixed = uniaxial("2000", "3")
+        mixed.push("--press")
+        mixed.push("block +x side=20")
+        let (code, r) = verified("bar.step", mixed)?
+        let .Some(s) = r.load_case else { fail called_wrong("no combined loads", "check the face names") }
+        assert code == 0 && s.loads.len() == 2 && (s.peak_mpa - 12400.0f64.sqrt()).abs() < 1e-7
+        assert (s.force_n[0] + 2000.0).abs() < 1e-6 && (s.force_n[2] - 2000.0).abs() < 1e-6 && s.imbalance_n < 1e-6
+        let pressure = uniaxial("2000", "4")
+        pressure[6] = "--press"
+        pressure[7] = "block top=100"
+        let (code, text) = ran("pick bar.step 2,2,20 --json", pressure)?
+        let p = std.json.decode<PickReport>(text)?
+        assert code == 0 && p.side == "surface" && p.stress is .Some(q) && (q.zz_mpa + 100.0).abs() < 1e-7 && q.moved_mm[2] < 0.0
+        assert p.load_case is .Some(s) && s.loads[0].pressure_mpa == .Some(100.0) && (s.force_n[2] + 2000.0).abs() < 1e-7
+        let info = ran("verify bar.step", pressure)?.1
+        for word in ["block base", "block top", "al6061_t6", "TET10", "MPa", "mm", "N", "mesh"] { assert info.contains(word) }
+    }
+}
+
+test "load case cannot turn missing calculations or an unbounded bracket peak into CLEAN" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save_bar()?
+        let loose: Vec<str> = ["--rest", "block base=z", "--push", "block top=0,0,1000", "--mesh", "3", "--material", "al6061_t6"]
+        let (code, r) = verified("bar.step", loose)?
+        assert code == NOT_ALL_CHECKED && r.verdict == "INCOMPLETE" && r.not_checked.len() == 1 && r.load_case is .None
+        assert r.not_checked[0].why.contains("can still") && !r.not_checked[0].next.is_empty()
+        assert ran("pick bar.step 2,2,8 --json", loose)?.0 == NOT_ALL_CHECKED
+        for flags in [uniaxial("100", "0.00001"), ["--hold", "block base", "--press", "block top=2", "--clear-of", "100", "--material", "pla", "--mesh", "4"]] {
+            let (code, r) = verified("bar.step", flags)?
+            assert code == NOT_ALL_CHECKED && !r.not_checked.is_empty() && r.load_case is .None
+        }
+        save("bracket.step", [("bracket", LBracketSpec.default().build()?)])?
+        let flags: Vec<str> = ["--hold", "bracket web_back", "--push", "bracket flange_tip=0,0,-500", "--mesh", "8", "--material", "al6061_t6", "--clear-of", "15"]
+        let (code, r) = verified("bracket.step", flags)?
+        assert code == NOT_ALL_CHECKED && r.verdict == "INCOMPLETE" && r.not_checked[0].check == "physical peak stress"
+        let .Some(s) = r.load_case else { fail called_wrong("no bracket analysis", "check the load case") }
+        assert s.peak_warning is .Some(w) && w.contains("sharp inner corner")
+        assert s.clear is .Some(q) && q.distance_mm == 15.0 && q.peak_mpa < s.peak_mpa && q.nodes_skipped > 0
+        // Static equilibrium about the centroid of the web. The force's lever arm is 80 mm.
+        assert (s.supports[0].torque_n_mm[0] - 500.0 * 80.0).abs() < 1e-4 && s.imbalance_n < 1e-6
+    }
+}
+
+test "load case rejects ambiguous faces, wrong units, bad numbers and missing inputs" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save_bar()?
+        let base: Vec<str> = ["--hold", "block base", "--push", "block top=0,0,1000"]
+        let bad: Vec<Vec<str>> = [
+            ["--mesh", "2"], ["--clear-of", "1"], ["--hold", "block base"], ["--press", "block top=5"], base.clone()
+            ["--hold", "missing", "--push", "block top=0,0,1", "--material", "pla"]
+            ["--hold", "block base", "--press", "block base=1", "--material", "pla"]
+            ["--hold", "block base", "--push", "block top=0,0,0", "--material", "pla"]
+            ["--hold", "block base", "--press", "block top=0", "--material", "pla"]
+            ["--hold", "block base", "--push", "block top=1,2,3kg", "--material", "pla"]
+            ["--hold", "block base", "--press", "block top=nan", "--material", "pla"]
+            ["--rest", "block base=0,0,0", "--press", "block top=1", "--material", "pla"]
+        ]
+        for (flag, value) in [("--mesh", "0"), ("--mesh", "-1"), ("--mesh", "1e500"), ("--clear-of", "0"), ("--material", "steel304"), ("--press", "block top=1")] {
+            let more = base.clone()
+            for word in ["--material", "pla", flag.clone(), value.clone()] { more.push(word.clone()) }
+            bad.push(more)
+        }
+        for flags in bad {
+            for line in ["verify bar.step --json", "pick bar.step 2,2,3 --json"] {
+                let (code, text) = ran(line, flags)?
+                assert code == CALLED_WRONG && !std.json.decode<ErrorSeen>(text)?.error.next.is_empty()
+            }
+        }
+        let flags = uniaxial("100", "3")
+        assert ran("pick bar.step 2,2,30 --json", flags)?.0 == CALLED_WRONG
+        save("two.step", [("a", block_at(0.0, 0.0, 0.0, 4.0, 5.0, 20.0)?), ("b", block_at(10.0, 0.0, 0.0, 4.0, 5.0, 20.0)?)])?
+        assert ran("verify two.step --json", flags)?.0 == CALLED_WRONG
+        assert ran("pick two.step 2,2,8 --json", flags)?.0 == CALLED_WRONG
+        assert verified("two.step --part a", flags)?.0 == 0
+        let body = block_at(0.0, 0.0, 0.0, 4.0, 5.0, 20.0)?
+        save("loose.step", [("pair", bw.solid.Solid.row(body, count: 2, step: bw.solid.v3(10.0, 0.0, 0.0))?)])?
+        let (code, r) = verified("loose.step --bodies 2", flags)?
+        assert code == NOT_ALL_CHECKED && r.not_checked[0].why.contains("connected")
+        let ambiguous = as_file([("part", body)])
+        for f in mut ambiguous.parts[0].solid.faces { if f.name == "block +y side" { f.name = "block top" } }
+        let args = verify_spec().read(flags)?
+        let reason = match try study_of(args, ambiguous) { .Err(e) => e.message.clone(), .Ok(_) => "" }
+        assert reason.contains("2 faces called")
+        for line in ["verify bar.step --material pla --json", "pick bar.step 2,2,30 --json"] {
+            let (code, text) = ran(line)?
+            assert code == 0 && !text.contains("load_case") && !text.contains("\"stress\"")
+        }
+    }
+}
