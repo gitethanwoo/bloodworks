@@ -39,6 +39,7 @@ A new part gets a folder in `app/` and uses `bw.solid`.
 
 ### Layer 1 — Analytic & NURBS Curves/Surfaces (`pkg/solid`, `pkg/step`)
 - **[Freeform editing](docs/freeform.md).** `bw.solid.Nurbs` represents editable clamped rational surfaces of degree 1–11. Use [periodic nets](docs/periodic.md) for wrapped geometry, [UV trim loops](docs/trimming.md) for irregular boundaries and [3DM exchange](docs/rhino.md) for standalone curves and surfaces. Use exact knot insertion, splitting, isocurves and profile lofts before conversion to kernel patches. `surface_edges` diagnoses boundaries, `Nurbs.continuity` samples G0/G1/G2 and `sew` checks a closed shell of compatible faces.
+- **[Surface intersections](docs/intersections.md)** — `Nurbs.intersections` uses a spatial search, joins segments and corrects the curves against both rational surfaces. Contact and topology checks are sampled. Use `IntersectionCurve.closed_on` before trimming across seams.
 - **Scope (implemented):** Planes, cylinders, cones, balls, rings and `Patch`es of cubic pieces; distance and direction to each; the line, circle, ellipse or spline in which two of them meet.
 - **Next:** rational B-splines.
 - **Oracle:** Analytic derivatives vs. autodiff/finite-difference; SSI curves satisfy both implicit surface equations `< 1e-12`.

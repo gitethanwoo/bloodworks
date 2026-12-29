@@ -1,0 +1,208 @@
+/// Intersections between two NURBS surfaces. Parameters are always on the original knot domains.
+namespace bw.solid
+
+/// Position in millimetres and corresponding parameters on the first (u,v) and second (s,t) surfaces.
+@derive(Copy)
+pub struct Crossing { pub p: V3, pub u: f64, pub v: f64, pub s: f64, pub t: f64 }
+
+/// One ordered intersection polyline. The closed flag requires closure on both parameter planes.
+pub struct IntersectionCurve { pub points: Vec<Crossing>, pub closed: bool }
+
+struct CutLine { a: Crossing, b: Crossing }
+
+/// Weld only tessellation roundoff. The user's chord tolerance could be larger than
+/// the gap between two independent branches. Keep distinct parameter sheets apart.
+priv const JOIN_MM: f64 = 1e-8
+priv const NO_NODE: u64 = 0xffffffffffffffff
+
+@derive(Copy, Eq, Hash)
+priv struct Cell3 { x: i64, y: i64, z: i64 }
+priv struct Link { seed: Crossing, chain: u64, first: u64 = NO_NODE, second: u64 = NO_NODE }
+priv struct Network { cells: Map<Cell3,u64>, nodes: Vec<Link>, widths: [f64;4] }
+
+priv fn cell_at(p: V3) -> Cell3 {
+    Cell3 { x: (p.x/JOIN_MM).floor().to_i64(), y: (p.y/JOIN_MM).floor().to_i64(), z: (p.z/JOIN_MM).floor().to_i64() }
+}
+
+priv fn same_sheet(x: Crossing, y: Crossing, w: [f64;4]) -> bool {
+    (x.u-y.u).abs() <= w[0]*1e-8 && (x.v-y.v).abs() <= w[1]*1e-8 &&
+    (x.s-y.s).abs() <= w[2]*1e-8 && (x.t-y.t).abs() <= w[3]*1e-8
+}
+
+priv fn Network.vertex(mut g: Network, x: Crossing) -> u64 fails { Error } {
+    let c = cell_at(x.p)
+    let found = NO_NODE
+    for i in -1i64..2 { for j in -1i64..2 { for k in -1i64..2 {
+        let key = Cell3 { x: c.x+i, y: c.y+j, z: c.z+k }
+        let n = g.cells.lookup(key) ?? NO_NODE
+        while n != NO_NODE {
+            let y = g.nodes[n].seed
+            if y.p.sub(x.p).length() <= JOIN_MM && same_sheet(x,y,g.widths) {
+                if found != NO_NODE { fail Error.Stuck { message: "intersection: ambiguous vertex near ${x.p.text()}" } }
+                found = n
+            }
+            n = g.nodes[n].chain
+        }
+    } } }
+    if found != NO_NODE { return found }
+    let id = g.nodes.len()
+    g.nodes.push(Link { seed: x, chain: g.cells.lookup(c) ?? NO_NODE })
+    g.cells.insert(c,id)
+    id
+}
+
+/// A transverse intersection has exactly two neighbours except at the edge of a face.
+/// An intersection lying along a mesh edge can be seen by several pairs of triangles.
+priv fn Network.connect(mut g: Network, i: u64, j: u64) fails { Error } {
+    if g.nodes[i].first == j || g.nodes[i].second == j { return }
+    if g.nodes[i].first == NO_NODE { g.nodes[i].first = j }
+    else if g.nodes[i].second == NO_NODE { g.nodes[i].second = j }
+    else { fail Error.Stuck { message: "intersection branches at ${g.nodes[i].seed.p.text()}, split the surfaces or refine" } }
+}
+
+priv fn network_of(lines: Vec<CutLine>, a: Nurbs, b: Nurbs) -> Network fails { Error } {
+    let g = Network { cells: Map.new(), nodes: [],
+        widths: [a.u.high()-a.u.low(),a.v.high()-a.v.low(),b.u.high()-b.u.low(),b.v.high()-b.v.low()] }
+    for line in lines {
+        let i = g.vertex(line.a)?
+        let j = g.vertex(line.b)?
+        if i == j { continue }
+        g.connect(i,j)?
+        g.connect(j,i)?
+    }
+    g
+}
+
+priv fn at_limit(k: Knots, t: f64) -> bool {
+    let e = (k.high()-k.low())*1e-12
+    (t-k.low()).abs() <= e || (t-k.high()).abs() <= e
+}
+
+priv fn at_edge(x: Crossing, a: Nurbs, b: Nurbs) -> bool {
+    at_limit(a.u,x.u) || at_limit(a.v,x.v) || at_limit(b.u,x.s) || at_limit(b.v,x.t)
+}
+
+priv fn Network.strands(g: Network, a: Nurbs, b: Nurbs) -> Vec<IntersectionCurve> fails { Error } {
+    let seen = Vec.filled<bool>(g.nodes.len(),false)
+    let paths: Vec<IntersectionCurve> = []
+    // Walk end to end before tracing loops. Starting at a middle vertex would split an open path.
+    for closed in [false,true] { for start in 0..g.nodes.len() {
+        if seen[start] || (g.nodes[start].second != NO_NODE) != closed { continue }
+        let points: Vec<Crossing> = []
+        let prev = NO_NODE
+        let i = start
+        while i != NO_NODE && !seen[i] {
+            let node = g.nodes[i]
+            if node.first == NO_NODE || (node.second == NO_NODE && !at_edge(node.seed,a,b)) {
+                fail Error.Stuck { message: "intersection ends inside a face at ${node.seed.p.text()}, split the surfaces or refine" }
+            }
+            points.push(node.seed)
+            seen[i] = true
+            let next = if prev == node.first { node.second } else { node.first }
+            prev = i
+            i = next
+        }
+        if closed {
+            if i != start || points.len() < 3 { fail Error.Stuck { message: "intersection did not form a simple loop" } }
+            points.push(g.nodes[start].seed)
+        } else if i != NO_NODE { fail Error.Stuck { message: "intersection has a junction" } }
+        paths.push(IntersectionCurve { points, closed })
+    } }
+    paths
+}
+
+/// A crossing close to a mesh corner can introduce an arbitrarily short edge in one
+/// of the two UV sketches. Remove only redundant samples well within the geometry
+/// budget. The replacement chord still goes through the full two-surface refinement.
+priv fn redundant(a: Crossing, b: Crossing, tolerance: f64) -> bool {
+    let d = a.p.sub(b.p).length()
+    if d <= JOIN_MM { return true }
+    d <= 0.25*tolerance && ((a.u-b.u).hypot(a.v-b.v) < 1.01e-4 || (a.s-b.s).hypot(a.t-b.t) < 1.01e-4)
+}
+
+priv fn corrected(path: IntersectionCurve, a: Nurbs, b: Nurbs, tolerance: f64) -> IntersectionCurve fails { Error } {
+    let samples = [refine_crossing(a,b,path.points[0],tolerance)?].to_vec()
+    for i in 1..path.points.len() {
+        let last = i+1 == path.points.len()
+        let right = if path.closed && last { samples[0] } else { refine_crossing(a,b,path.points[i],tolerance)? }
+        if !last && redundant(samples[samples.len()-1],right,tolerance) { continue }
+        if last {
+            while samples.len() > 1 && redundant(samples[samples.len()-1],right,tolerance) {
+                let _ = samples.try_pop()
+            }
+        }
+        samples.push(right)
+    }
+    if (path.closed && samples.len() < 4) || (samples.len() == 2 && samples[0].p.sub(samples[1].p).length() <= JOIN_MM) {
+        fail Error.Stuck { message: "intersection collapsed during refinement, reduce tolerance" }
+    }
+    let points: Vec<Crossing> = [samples[0]]
+    for i in 1..samples.len() { refine_span(a,b,samples[i-1],samples[i],tolerance,mut points)? }
+    // A regular trace cannot double back through its own last step. This can happen
+    // when two sides of a grazing contact correct to a single branch.
+    let n = points.len()
+    for i in 1..n {
+        if !path.closed && i+1 == n { break }
+        let next = if i+1 == n { 1u64 } else { i+1 }
+        let forward = points[next].p.sub(points[i].p)
+        let back = points[i-1].p.sub(points[i].p)
+        if forward.dot(back) > 0.9999 * forward.length() * back.length() {
+            fail Error.Stuck { message: "intersection doubles back near ${points[i].p.text()}, reduce tolerance" }
+        }
+    }
+    IntersectionCurve { points, closed: path.closed }
+}
+
+/// Choose the parameter plane for an intersection outline, in the original call order.
+@derive(Copy, Eq)
+pub enum IntersectionSide { First, Second }
+
+priv fn coordinates(x: Crossing, side: IntersectionSide) -> V3 {
+    if side == .First { v3(x.u,x.v,0.0) } else { v3(x.s,x.t,0.0) }
+}
+
+/// Check closure on a particular face. A loop on the first face can cross the
+/// parameter seam of the second face and have two different endpoints there.
+pub fn IntersectionCurve.closed_on(c: IntersectionCurve, side: IntersectionSide) -> bool {
+    if c.points.len() < 4 { return false }
+    let a = c.points[0]
+    let b = c.points[c.points.len()-1]
+    a.p.sub(b.p).length() <= JOIN_MM && coordinates(a,side).sub(coordinates(b,side)).length() <= 1e-12
+}
+
+/// A closed intersection as a polygonal UV sketch for Nurbs.trim or Sketch.hole.
+/// Reject open paths and segments below the sketch resolution instead of silently closing or altering them.
+pub fn IntersectionCurve.outline(c: IntersectionCurve, side: IntersectionSide) -> Sketch fails { Error } {
+    if !c.closed_on(side) { fail shapes_bad("intersection: need a closed loop to make a trim outline") }
+    let start = coordinates(c.points[0],side)
+    let sketch = Sketch.start(start.x,start.y)
+    let prev = start
+    for i in 1..c.points.len() {
+        let p = coordinates(c.points[i],side)
+        if p.sub(prev).length() < 1e-4 { fail shapes_bad("intersection: trim edge below sketch resolution, rescale the parameter domain") }
+        if i+1 < c.points.len() { sketch = sketch.line(p.x,p.y) }
+        else if p.sub(start).length() > 1e-12 { fail shapes_bad("intersection: loop is open in the selected parameter plane") }
+        prev = p
+    }
+    sketch
+}
+
+/// Trace transverse surface intersections, with XYZ points and UVs on both NURBS faces.
+/// Tolerance in mm controls the search grid and sampled chord error. Split at creases first.
+/// Tangencies and overlaps are unsupported. See docs/intersections.md for resolution limits.
+pub fn Nurbs.intersections(a: Nurbs, b: Nurbs, tolerance: f64 = 0.02) -> Vec<IntersectionCurve> fails { Error } {
+    a.check()?
+    b.check()?
+    shapes_need([shapes_tolerance_fault("intersection",tolerance)])?
+    let lines = find_crossings(a,b,tolerance)?
+    let net = network_of(lines,a,b)?
+    let out: Vec<IntersectionCurve> = []
+    let count: u64 = 0
+    for path in net.strands(a,b)? {
+        let c = corrected(path,a,b,tolerance)?
+        count += c.points.len()
+        if count > 500000 { fail Error.Stuck { message: "intersection: too many samples, split a surface" } }
+        out.push(c)
+    }
+    out
+}

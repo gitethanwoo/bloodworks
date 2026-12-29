@@ -8,6 +8,7 @@ For a drilled plate, bearing seat or other shape with a simple exact constructio
 | --- | --- |
 | Add controls while keeping the shape | [Degree elevation and knot insertion](degree.md) |
 | Wrap a profile around a bore or make a closed ring | [Periodic curves and surfaces](periodic.md) |
+| Find the common curves of two surfaces | [Experimental intersections and trim outlines](intersections.md) |
 | Keep an irregular boundary or cut holes in parameter space | [Trim and untrim](trimming.md) |
 | Read or write standalone Rhino curves or surfaces | [3DM exchange](rhino.md) |
 

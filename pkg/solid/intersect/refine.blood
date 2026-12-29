@@ -1,0 +1,139 @@
+/// Correct triangle intersections on the original rational surfaces and refine both parameter traces.
+namespace bw.solid
+
+/// Reciprocal vectors turn a displacement in a tangent plane into changes of its two parameters.
+priv struct ContactFrame { p: V3, normal: V3, u: V3, v: V3 }
+
+priv fn contact_frame(s: Nurbs, u: f64, v: f64) -> ContactFrame fails { Error } {
+    let j = s.lift(u,v,s.u.span(u),s.v.span(v)).project()?
+    let n = j.du.cross(j.dv)
+    let area = n.length()
+    if !(area > 1e-11 * j.du.length() * j.dv.length() && area.is_finite()) {
+        fail shapes_bad("intersection: singular surface at ($u, $v)")
+    }
+    let normal = n.scale(1.0/area)
+    ContactFrame { p: j.p, normal, u: j.dv.cross(normal).scale(1.0/area), v: normal.cross(j.du).scale(1.0/area) }
+}
+
+priv fn domain_point(k: Knots, t: f64) -> f64 fails { Error } {
+    let eps = 1e-12 * (k.high()-k.low())
+    if !(t >= k.low()-eps && t <= k.high()+eps) { fail shapes_bad("intersection: seed outside knot domain") }
+    if t <= k.low()+eps { k.low() } else if t >= k.high()-eps { k.high() } else { t }
+}
+
+/// The two tangent planes meet in a line. Select the point closest to the seed, unless
+/// a boundary fixes its location or an interior subdivision specifies a slicing plane.
+priv fn correct_contact(a: Nurbs, b: Nurbs, seed: Crossing, guide: V3, limit: f64, only: u64 = 4) -> Crossing fails { Error } {
+    let q = [domain_point(a.u,seed.u)?,domain_point(a.v,seed.v)?,domain_point(b.u,seed.s)?,domain_point(b.v,seed.t)?]
+    let lo = [a.u.low(),a.v.low(),b.u.low(),b.v.low()]
+    let hi = [a.u.high(),a.v.high(),b.u.high(),b.v.high()]
+    let slicing = guide.dot(guide) > 0.0
+    let fixed = [false,false,false,false]
+    for i in 0..4 { fixed[i] = !slicing && (only == 4 || only == i) && (q[i] == lo[i] || q[i] == hi[i]) }
+    let eps = 1e-10 + seed.p.length()*2e-15
+    for _ in 0..24 {
+        let x = contact_frame(a,q[0],q[1])?
+        let y = contact_frame(b,q[2],q[3])?
+        let cross = x.normal.cross(y.normal)
+        let sine = cross.length()
+        if !(sine > 1e-8) { fail shapes_bad("intersection: tangent or coincident surfaces, cannot resolve one curve") }
+        let line = cross.scale(1.0/sine)
+        let dx = x.p.sub(seed.p)
+        let dy = y.p.sub(seed.p)
+        let delta = y.normal.cross(line).scale(dx.dot(x.normal)/sine).add(line.cross(x.normal).scale(dy.dot(y.normal)/sine))
+        let axes = [x.u,x.v,y.u,y.v]
+        let step = 0.0f64
+        if slicing {
+            let along = guide.dot(line)
+            if along.abs() < 1e-8 { fail shapes_bad("intersection: ambiguous chord, reduce tolerance") }
+            step = -guide.dot(delta)/along
+        } else {
+            // At a shared corner use the best conditioned constraint, then check all locks via residual.
+            let best = 1e-9f64
+            for i in 0..4 {
+                if !fixed[i] { continue }
+                let direction = axes[i].unit()
+                let along = direction.dot(line)
+                if along.abs() > best {
+                    best = along.abs()
+                    step = direction.dot((if i < 2 { dx } else { dy }).sub(delta))/along
+                }
+            }
+        }
+        let target = delta.add(line.scale(step))
+        let left = target.sub(dx)
+        let right = target.sub(dy)
+        if left.length().max(right.length()) <= eps && x.p.sub(y.p).length() <= eps {
+            let p = x.p.add(y.p).scale(0.5)
+            if !(p.sub(seed.p).length() <= limit) { fail shapes_bad("intersection: correction too far from seed, reduce tolerance") }
+            return Crossing { p, u: q[0], v: q[1], s: q[2], t: q[3] }
+        }
+        for i in 0..4 {
+            if fixed[i] { continue }
+            let d = axes[i].dot(if i < 2 { left } else { right })
+            if !d.is_finite() { fail shapes_bad("intersection: unstable surface derivatives") }
+            q[i] = (q[i]+d).clamp(lo[i],hi[i])
+        }
+    }
+    fail shapes_bad("intersection: correction did not settle in the knot domains, reduce tolerance")
+}
+
+fn refine_crossing(a: Nurbs, b: Nurbs, seed: Crossing, tolerance: f64) -> Crossing fails { Error } {
+    let limit = 8.0*tolerance
+    let tried = try correct_contact(a,b,seed,ORIGIN,limit)
+    if tried is .Ok(hit) { return hit }
+    // Two triangulated boundaries may agree at a vertex where the true edges are slightly apart.
+    // Retain one boundary only if it gives a unique point inside the other patch.
+    let q = [domain_point(a.u,seed.u)?,domain_point(a.v,seed.v)?,domain_point(b.u,seed.s)?,domain_point(b.v,seed.t)?]
+    let lo = [a.u.low(),a.v.low(),b.u.low(),b.v.low()]
+    let hi = [a.u.high(),a.v.high(),b.u.high(),b.v.high()]
+    let edges = [i for i in 0..4 if q[i] == lo[i] || q[i] == hi[i]]
+    if edges.len() >= 2 {
+        let found: Option<Crossing> = .None
+        for i in edges {
+            if (try correct_contact(a,b,seed,ORIGIN,limit,i)) is .Ok(hit) {
+                if found is .Some(prior) && prior.p.sub(hit.p).length() > 1e-9 {
+                    fail shapes_bad("intersection: ambiguous boundary, reduce tolerance")
+                }
+                found = .Some(hit)
+            }
+        }
+        if found is .Some(hit) { return hit }
+    }
+    let .Err(e) = tried else { fail shapes_bad("intersection: correction failed") }
+    fail e
+}
+
+/// Rounding beyond an extreme knot would invalidate the span lookup, even for equal endpoints.
+priv fn between_params(x: f64, y: f64, f: f64) -> f64 { (x+(y-x)*f).clamp(x.min(y),x.max(y)) }
+
+priv fn sample_contact(left: Crossing, right: Crossing, f: f64) -> Crossing {
+    Crossing {
+        p: left.p.add(right.p.sub(left.p).scale(f))
+        u: between_params(left.u,right.u,f), v: between_params(left.v,right.v,f)
+        s: between_params(left.s,right.s,f), t: between_params(left.t,right.t,f)
+    }
+}
+
+/// Test both UV chords against the straight 3D chord, including quarter points to expose inflections.
+/// Project the midpoint to the actual intersection, then bisect again when either trace bows away.
+priv fn refine_piece(a: Nurbs, b: Nurbs, left: Crossing, right: Crossing, tolerance: f64, depth: u64, mut out: Vec<Crossing>) fails { Error } {
+    if depth > 24 || out.len() >= 500000 { fail shapes_bad("intersection: curve refinement exceeded its limit") }
+    let chord = right.p.sub(left.p)
+    let seed = sample_contact(left,right,0.5)
+    let mid = correct_contact(a,b,seed,chord.unit(),chord.length().max(8.0*tolerance))?
+    let gap = mid.p.sub(seed.p).length()
+    for f in [0.25f64,0.5,0.75] {
+        let z = sample_contact(left,right,f)
+        let x = contact_frame(a,z.u,z.v)?
+        let y = contact_frame(b,z.s,z.t)?
+        gap = gap.max(x.p.sub(z.p).length()).max(y.p.sub(z.p).length())
+    }
+    if gap <= 0.5*tolerance { out.push(right); return }
+    refine_piece(a,b,left,mid,tolerance,depth+1,mut out)?
+    refine_piece(a,b,mid,right,tolerance,depth+1,mut out)?
+}
+
+fn refine_span(a: Nurbs, b: Nurbs, left: Crossing, right: Crossing, tolerance: f64, mut out: Vec<Crossing>) fails { Error } {
+    refine_piece(a,b,left,right,tolerance,0,mut out)?
+}

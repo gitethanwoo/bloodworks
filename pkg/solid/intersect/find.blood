@@ -1,0 +1,257 @@
+/// Seed the intersection of two regular NURBS faces using conforming triangle grids.
+/// Keep the parameters on both faces. A seed on one border must stay on that border during correction.
+namespace bw.solid
+
+priv struct FindGrid {
+    us: Vec<f64>
+    vs: Vec<f64>
+    points: Vec<V3>
+    normals: Vec<V3>
+    error: f64
+}
+
+priv fn find_axis(knots: Vec<f64>, steps: u64) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = []
+    for i in 0..knots.len()-1 {
+        let lo = knots[i]
+        let delta = (knots[i+1]-lo)/steps.to_f64()
+        for j in 0..steps {
+            let x = lo+delta*j.to_f64()
+            if !(x < knots[i+1]) || (j > 0 && x <= out[out.len()-1]) {
+                fail Error.Stuck { message: "intersection: knot spacing too small to build a search grid" }
+            }
+            out.push(x)
+        }
+    }
+    out.push(knots[knots.len()-1])
+    out
+}
+
+/// Bound |N - I(N)| by |N-P| + |P-I(P)| + |I(P-N)|, where P is the bicubic fit
+/// and I barycentric interpolation in each parameter triangle. The first and last
+/// terms cost tolerance/32 each. Patch.steps bounds the middle term by 3/16.
+/// Thus each true face is within tolerance/4 of the seed mesh at equal parameters.
+priv fn find_grid(s: Nurbs, tolerance: f64) -> FindGrid fails { Error } {
+    let p = s.patch(tolerance/32.0)?
+    let (nu,nv) = p.steps(tolerance*0.1875)?
+    if ((p.us.len()-1)*nu+1)*((p.vs.len()-1)*nv+1) > 300000 {
+        fail Error.Stuck { message: "intersection: more than 300000 search vertices on one face, split it or use a coarser tolerance" }
+    }
+    let us = find_axis(p.us,nu)?
+    let vs = find_axis(p.vs,nv)?
+    let points: Vec<V3> = Vec.with_capacity(us.len()*vs.len())
+    let normals: Vec<V3> = Vec.with_capacity(us.len()*vs.len())
+    for u in us {
+        let i = s.u.span(u)
+        for v in vs {
+            let q = s.lift(u,v,i,s.v.span(v)).project()?
+            points.push(q.p)
+            normals.push(q.du.cross(q.dv).unit())
+        }
+    }
+    let error = tolerance*0.25
+    if s.u.degree == 1 && s.v.degree == 1 && s.weights.is_empty() {
+        // A plane with affine parameters has no chord error, even at coarse tolerances.
+        let a = s.net[3].sub(s.net[2]).sub(s.net[1].sub(s.net[0]))
+        if s.net.len() == 4 { error = a.length()/(4.0*nu.to_f64()*nv.to_f64()) }
+    }
+    FindGrid { us, vs, points, normals, error }
+}
+
+priv fn FindGrid.count(g: FindGrid) -> u64 { 2*(g.us.len()-1)*(g.vs.len()-1) }
+
+/// Estimate the departure of the true normals from the triangle normal over the entire cell,
+/// including the fourth corner across the diagonal. A shallow intersection can turn back on
+/// itself several times within the permitted positional error. This is a sampling guard.
+priv fn FindGrid.turn(g: FindGrid, t: ChkTri) -> f64 {
+    let row = g.vs.len()
+    let i = t.id/2 + t.id/2/(row-1)
+    let far = 0.0f64
+    for j in [i,i+1,i+row,i+row+1] { far = far.max(chk_square(g.normals[j],t.n)) }
+    far.sqrt()
+}
+
+priv fn FindGrid.triangle(g: FindGrid, id: u64) -> ChkTri fails { Error } {
+    let row = g.vs.len()
+    let i = id/2 + id/2/(row-1)
+    let a = g.points[i]
+    let d = g.points[i+row+1]
+    let t = if id%2 == 0 { chk_tri(a,g.points[i+row],d,id) } else { chk_tri(a,d,g.points[i+1],id) }
+    if t.is_sliver() { fail Error.Stuck { message: "intersection: singular or poorly conditioned search triangle near ${a.text()}" } }
+    t
+}
+
+priv fn FindGrid.tree(g: FindGrid) -> ChkTree fails { Error } {
+    let tris: Vec<ChkTri> = Vec.with_capacity(g.count())
+    for i in 0..g.count() { tris.push(g.triangle(i)?) }
+    chk_plant(tris)
+}
+
+/// Return exact cell ends when rounding off the barycentric coordinates at an edge.
+priv fn find_lerp(a: f64, b: f64, f: f64) -> f64 {
+    if f <= 1e-12 { a } else if f >= 1.0-1e-12 { b } else { a+(b-a)*f }
+}
+
+priv fn FindGrid.uv(g: FindGrid, t: ChkTri, p: V3) -> (f64,f64) {
+    let b = t.b.sub(t.a)
+    let c = t.c.sub(t.a)
+    let r = p.sub(t.a)
+    let area = b.cross(c).dot(t.n)
+    let v = r.cross(c).dot(t.n)/area
+    let w = b.cross(r).dot(t.n)/area
+    let (x,y) = if t.id%2 == 0 { (v+w,w) } else { (v,v+w) }
+    let i = t.id/2/(g.vs.len()-1)
+    let j = t.id/2%(g.vs.len()-1)
+    (find_lerp(g.us[i],g.us[i+1],x),find_lerp(g.vs[j],g.vs[j+1],y))
+}
+
+priv fn find_seed(a: FindGrid, b: FindGrid, x: ChkTri, y: ChkTri, p: V3) -> Crossing {
+    let (u,v) = a.uv(x,p)
+    let (s,t) = b.uv(y,p)
+    Crossing { p,u,v,s,t }
+}
+
+/// Intersect the triangle with the other plane, including an entire edge or just one vertex.
+/// Use signed distances to avoid solving from a distant origin when the planes are nearly parallel.
+priv fn find_slice(t: ChkTri, plane: ChkTri, direction: V3) -> Option<(V3,V3)> {
+    let p = [t.a,t.b,t.c]
+    let d = [t.a.sub(plane.a).dot(plane.n),t.b.sub(plane.a).dot(plane.n),t.c.sub(plane.a).dot(plane.n)]
+    for i in 0..3 { if d[i].abs() < 1e-10 { d[i] = 0.0 } }
+    let (lo,hi) = (ORIGIN,ORIGIN)
+    let have = false
+    for i in 0..3 {
+        let j = (i+1)%3
+        if d[i] != 0.0 && d[i]*d[j] >= 0.0 { continue }
+        let hit = if d[i] == 0.0 { p[i] } else { p[i].add(p[j].sub(p[i]).scale(d[i]/(d[i]-d[j]))) }
+        if !have || hit.sub(lo).dot(direction) < 0.0 { lo = hit }
+        if !have || hit.sub(hi).dot(direction) > 0.0 { hi = hit }
+        have = true
+    }
+    if have { .Some((lo,hi)) } else { .None }
+}
+
+priv fn find_line(x: ChkTri, y: ChkTri) -> Option<(V3,V3)> {
+    let d = x.n.cross(y.n)
+    if d.dot(d) < 1e-20 { return .None }
+    let .Some((a,b)) = find_slice(x,y,d) else { return .None }
+    let .Some((c,e)) = find_slice(y,x,d) else { return .None }
+    let from = if c.sub(a).dot(d) > 0.0 { c } else { a }
+    let to = if e.sub(b).dot(d) < 0.0 { e } else { b }
+    if to.sub(from).dot(d) > 1e-10*d.length() { .Some((from,to)) } else { .None }
+}
+
+priv struct SearchCuts {
+    lines: Vec<CutLine> = []
+    hit: Map<u64,bool>
+    close: Vec<(u64,u64)> = []
+    checked: u64 = 0
+    uncertain: bool = false
+}
+
+/// A pair of cells may share a vertex with a neighbouring pair carrying a segment.
+/// If the two meshes come within their summed error bounds elsewhere, a sub-grid loop
+/// or tangency cannot be ruled out. Refuse that case rather than reporting no intersection.
+priv fn find_neighbours(g: FindGrid, cell: u64) -> Vec<u64> {
+    let row = g.vs.len()-1
+    let (i,j) = (cell/row,cell%row)
+    let out: Vec<u64> = []
+    for a in (if i == 0 { 0u64 } else { i-1 })..std.num.min(i+2,g.us.len()-1) {
+        for b in (if j == 0 { 0u64 } else { j-1 })..std.num.min(j+2,row) { out.push(a*row+b) }
+    }
+    out
+}
+
+priv fn SearchCuts.resolved(c: SearchCuts, x: FindGrid, y: FindGrid) -> bool {
+    for (i,j) in c.close {
+        let found = false
+        let cands = find_neighbours(y,j)
+        for a in find_neighbours(x,i) {
+            for b in cands { if c.hit.lookup((a << 32) | b) is .Some(_) { found = true; break } }
+            if found { break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// If every vertex could lie on the opposite plane within this face's chord error,
+/// signs at the grid vertices cannot distinguish a single crossing from several
+/// hidden folds. Even the end normals of a higher-degree lobe can match its secant.
+priv fn find_uncertain(t: ChkTri, plane: ChkTri, error: f64) -> bool {
+    if error == 0.0 { return false }
+    for p in [t.a,t.b,t.c] { if p.sub(plane.a).dot(plane.n).abs() > error { return false } }
+    true
+}
+
+priv fn SearchCuts.inspect(mut cuts: SearchCuts, a: FindGrid, b: FindGrid, x: ChkTri, y: ChkTri, slack: f64) fails { Error } {
+    cuts.checked += 1
+    if cuts.checked > 5000000 { fail Error.Stuck { message: "intersection: too many candidate triangles, split a surface" } }
+    let (i,j) = (x.id/2,y.id/2)
+    if find_line(x,y) is .Some((p,q)) {
+        if cuts.lines.len() >= 100000 { fail Error.Stuck { message: "intersection: more than 100000 candidate segments, split a surface" } }
+        cuts.lines.push(CutLine { a: find_seed(a,b,x,y,p), b: find_seed(a,b,x,y,q) })
+        cuts.hit.insert((i << 32) | j,true)
+    } else if x.gap(y,slack*slack).far <= slack*slack {
+        if cuts.close.len() >= 100000 { fail Error.Stuck { message: "intersection: too many near or coincident faces" } }
+        cuts.close.push((i,j))
+    } else { return }
+    // The change in the cross product of the unit normals is at most the sum of
+    // the two normal changes. If it can vanish, the sampled crossing is suspect.
+    if x.n.cross(y.n).length() <= a.turn(x)+b.turn(y) ||
+        find_uncertain(x,y,a.error) || find_uncertain(y,x,b.error) { cuts.uncertain = true }
+}
+
+priv fn search_faces(a: FindGrid, b: FindGrid) -> Option<Vec<CutLine>> fails { Error } {
+    let tree = b.tree()?
+    let slack = a.error+b.error+1e-10
+    let cuts = SearchCuts { hit: Map.new() }
+    for i in 0..a.count() {
+        let x = a.triangle(i)?
+        let box = (x.a.low(x.b).low(x.c),x.a.high(x.b).high(x.c))
+        let k: u64 = 0
+        while k < tree.nodes.len() {
+            let node = tree.nodes[k]
+            if !boxes_meet(box,(node.lo,node.hi),slack) { k = node.skip; continue }
+            for j in node.first..node.first+node.count {
+                let y = tree.tris[j]
+                if boxes_meet(box,(y.a.low(y.b).low(y.c),y.a.high(y.b).high(y.c)),slack) {
+                    cuts.inspect(a,b,x,y,slack)?
+                }
+            }
+            k += 1
+        }
+    }
+    if !cuts.uncertain && cuts.resolved(a,b) { .Some(cuts.lines) } else { .None }
+}
+
+priv fn find_hull(s: Nurbs) -> (V3,V3) {
+    let lo = s.net[0]
+    let hi = lo
+    for p in s.net { lo = lo.low(p); hi = hi.high(p) }
+    (lo,hi)
+}
+
+/// Candidate segments before stitching and rational correction. A whole edge shared by two mesh
+/// triangles can occur twice. Refine close pairs without nearby segments and shallow crossings
+/// where changes of the sampled normals could admit a fold. Fail after three finer searches.
+fn find_crossings(a: Nurbs, b: Nurbs, tolerance: f64) -> Vec<CutLine> fails { Error } {
+    if !boxes_meet(find_hull(a),find_hull(b),1e-10) { return [] }
+    for scale in [1.0f64,0.125,0.015625,0.001953125] {
+        let x = find_grid(a,tolerance*scale)?
+        let y = find_grid(b,tolerance*scale)?
+        if x.count() >= y.count() {
+            if search_faces(x,y)? is .Some(lines) { return lines }
+        } else {
+            if search_faces(y,x)? is .Some(lines) {
+                let out: Vec<CutLine> = []
+                for line in lines {
+                    let p = line.a
+                    let q = line.b
+                    out.push(CutLine { a: Crossing { p: p.p, u: p.s, v: p.t, s: p.u, t: p.v }, b: Crossing { p: q.p, u: q.s, v: q.t, s: q.u, t: q.v } })
+                }
+                return out
+            }
+        }
+    }
+    fail Error.Stuck { message: "intersection: possible tangency, coincident faces or unresolved close approach, split the surfaces or use a finer tolerance" }
+}
