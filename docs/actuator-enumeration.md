@@ -1,0 +1,75 @@
+# Check the actuator search against five builds
+
+**11.5 mm is the lightest passing output planet width on this five-point grid.** The task fixes the reduction at 64×, the radial load at 200 N and output torque at 15 N·m. The two gear stages each use a 12-tooth sun, 36-tooth planets and the same 84-tooth ring. All five widths share one search root.
+
+## Direct builds and search result
+
+| Width | Direct parts list sum | Search mass | Output pins | Checks run directly | Front housing stress ratio |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 11 mm | 1,870.57 g | 1,870.57 g | 20 mm | 513 of 514 passed | 1.157 |
+| 11.5 mm | 1,879.59 g | 1,879.59 g | 20 mm | 514 of 514 passed | 1.139 |
+| 12 mm | 1,888.61 g | 1,888.61 g | 20 mm | 465 quick findings passed | Unmeasured |
+| 12.5 mm | 1,897.61 g | 1,897.63 g | 20 mm | 465 quick findings passed | Unmeasured |
+| 13 mm | 1,939.56 g | 1,939.57 g | 24 mm | 465 quick findings passed | Unmeasured |
+
+The sole rejection at 11 mm was the [front housing mesh check](../app/actuator/strength.blood). It compares the fine and coarse peak stresses across the printed layers and requires a ratio from 0.850 to 1.150. Failure leaves the stress estimate unresolved. The engineering limits and mesh settings stayed fixed.
+
+The [parts list](../app/actuator/files.blood) rounds 39 group masses to 0.01 g each. The search rounds only the final [model total](../app/actuator/mass.blood). Rounding the parts list can change its sum by at most 39 × 0.005 = 0.195 g. The smallest separation between adjacent sums is 9 g, well above the combined 0.39 g rounding allowance. The jump at 13 mm includes the next stocked pin length and a heavier output carrier. Linear extrapolation would miss that change.
+
+Only 11 mm can beat the passing 11.5 mm design by mass, and it failed a mandatory check. The heavier alternatives cannot improve that result even if they pass. Their quick runs omit strength, play and turn, so their feasibility remains open. The direct enumeration uses the design's own geometry and engineering checks. It independently chooses and ranks the candidates. Physical masses, motor and bearing data, loads and the stress model still need validation.
+
+## Where the search stopped
+
+At `1c41a32` the five widths were just above the four-design cutoff. The search considered two designs by formula, retained only 11 mm and returned exit code 1 after its full check. The mesh failure offered no direction for a repair, and the other candidates had already been discarded. The direct 11 mm run reproduced the rejected report byte for byte.
+
+The [grid check](../app/actuator/search.blood) now covers at most two batches of four designs. The bound counts all roots and all axes together. One batch suffices when at most four points pass the calculation. If a fifth survives, [the search](../app/actuator/goal.blood) finishes the second batch before relying on built masses. The 0.2% margin on formula estimates is empirical and cannot certify that an unbuilt design is heavier. Full checks stop at the first success in built mass order.
+
+The revised search built all five widths, rejected 11 mm and selected 11.5 mm. Both full reports matched their respective direct runs byte for byte. The selected parts list also matched. The search returned exit code 0 with `met=true`, `all_by_formula=true`, `built=5` and `fully_checked=2`.
+
+Moving the five-point range up by 0.5 mm put the winner first. The search still built five designs to compare masses but stopped after one full check. It returned the identical 11.5 mm report and parts list. These release runs used two threads, one run at a time. Wall time includes file output and excludes compilation.
+
+| Search | Width range | Quick builds | Full checks | Wall time | Peak resident memory |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Before | 11–13 mm | 1 | 1 | 227.51 s | 6.31 GiB |
+| Revised | 11–13 mm | 5 | 2 | 523.76 s | 7.12 GiB |
+| Revised, winner first | 11.5–13.5 mm | 5 | 1 | 277.34 s | 6.39 GiB |
+
+At nine or more points the [larger search](actuator-search.md) can still miss an alternative. Its 80-build limit includes repairs. As a control, the nine combinations of `second_width=11..12` and `rear_wall=3.9..4.1` with `torque=60` produced identical `search.json` and `search.txt` files before and after the change. Both runs rejected the overload by formula.
+
+## Reproduce the comparison
+
+Run from the repository root with fresh output directories. The following commands use the same NEMA 17 motor, printed PETG-CF housing, 64× reduction and other source defaults. Only the output planet width varies.
+
+```sh
+export BLOOD_THREADS=2
+blood build actuator.main --release -o target/actuator
+goal='ratio=64..64, module=0.8, ring_teeth=84, output_bearing=6808, housing_screws=6, first_width=8, second_width=11..13, first_seat=6.5, second_seat=7, shank=3.5, ring_rim=4.5, first_backlash=0.2, second_backlash=0.065, wall=4.5, rear_wall=4, rear_flange=6, mount=6, cap=4, flange=8'
+target/actuator target/width-search --goal "$goal"
+```
+
+For the winner-first run, change `second_width=11..13` to `second_width=11.5..13.5` and use a new output folder.
+
+Choose the five widths by hand for the independent run. These commands bypass search, its estimates and the choice of candidates. The first run is expected to exit 1, so run it separately in a shell that stops on errors.
+
+```sh
+target/actuator target/width-11 --set second_width=11
+```
+
+```sh
+target/actuator target/width-11.5 --set second_width=11.5
+for width in 12 12.5 13
+do
+  target/actuator "target/width-$width" --set "second_width=$width" --quick
+done
+```
+
+Each directory contains its own `report.json` and `parts.json`. Check the parameters and failed findings, then total the masses of the part groups. Each line's `mass` includes the quantity.
+
+```sh
+for width in 11 11.5 12 12.5 13
+do
+  awk -v w="$width" '/"mass":/ { g += $2; n++ } END { printf "%.1f mm, %d rows, %.2f g\n", w, n, g }' "target/width-$width/parts.json"
+done
+```
+
+[Shortlist tests](../app/actuator/enumeration_tests.blood) repeat the five builds and check the eight- and nine-point boundaries without running the slow analyses. Run them with `blood test --release -k 'actuator shortlist'`.
