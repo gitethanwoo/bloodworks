@@ -1,0 +1,79 @@
+namespace shim.show
+
+fn run_shim(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    parametric.run(Shim {}, "shim.show", "Two-bolt mounting shim", args)
+}
+
+@derive(std.Json)
+struct Verified { passed: bool, parameters: bw.show.Parameters, checks: Vec<parametric.Check>, step_sha256: str }
+
+test "parametric shim binds discovery, live model, preview replay and exact exported bytes" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let edits: Vec<str> = ["--set", "length=56", "--set", "pitch=36", "--set", "width=18", "--set", "thickness=2.5"]
+        let args: Vec<str> = ["--params"]
+        args.append_cloned(edits)
+        assert run_shim(args) == 0
+        let json = std.sys.Stdio.Capture.stdout_text()?
+        let params = std.json.decode<bw.show.Parameters>(json)?
+        assert params.design == "shim.show" && params.sizes.len() == 8 && params.placed_count.is_none()
+        assert [s.value for s in params.sizes] == [56.0, 18.0, 2.5, 36.0, 4.5, 7.75, 6.75, 3.0]
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Fs.write_atomic("/placed", b"[]")?
+        args = ["/model", "--with", "/placed"]
+        args.append_cloned(edits)
+        assert run_shim(args) == 0
+        let live = bw.show.parameters_in(std.sys.Fs.read("/model")?, "shim.show")?
+        assert std.json.encode(live) == std.json.encode(params)
+        live.version = .Some(7)
+        std.sys.Fs.write_atomic("/snapshot", std.bytes.of_str(std.json.encode(live)))?
+        assert run_shim(["--check", "--from-preview", "/snapshot"]) == 0
+        let result = std.json.decode<Verified>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert result.passed && result.checks.len() == 16 && std.json.encode(result.parameters) == std.json.encode(params)
+        assert result.checks.any({ c => c.name == "volume" && (c.measured - 2440.478435956008).abs() < 1e-8 })
+        args = ["/edited.step", "--step"]
+        args.append_cloned(edits)
+        assert run_shim(args) == 0
+        let step = std.sys.Fs.read("/edited.step")?
+        assert result.step_sha256 == std.text.to_hex(std.crypto.sha256(step).to_vec())
+        assert run_shim(["/edited.step", "--step"]) == 1 && std.sys.Fs.read("/edited.step")? == step
+        live.sizes[5].value += 1.0
+        std.sys.Fs.write_atomic("/snapshot", std.bytes.of_str(std.json.encode(live)))?
+        assert run_shim(["--check", "--from-preview", "/snapshot"]) == 1
+    }
+}
+
+test "parametric shim rejects impossible ligaments, off-grid and read-only edits while accepting coupled edits" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        let bad: Vec<Vec<str>> = [
+            ["--params", "--set", "length=42"], ["--params", "--set", "pitch=72"]
+            ["/out", "--set", "width=12", "--set", "thickness=4"], ["/out", "--set", "thickness=2.25"]
+            ["/out", "--set", "thickness=NaN"], ["/out", "--set", "pitch=32", "--set", "pitch=36"]
+            ["/out", "--set", "bore=5"], ["/out", "--step", "--part", "unknown"]
+        ]
+        for args in bad { assert run_shim(args) == 1 && !std.sys.Fs.exists("/out")? }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("length to at least 43")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("width to at least 13")
+        assert run_shim(["--params", "--set", "length=42", "--set", "pitch=30"]) == 0
+        assert run_shim(["--check", "--set", "length=24", "--set", "pitch=12", "--set", "width=12", "--set", "thickness=0.5"]) == 0
+        assert run_shim(["--check", "--set", "length=90", "--set", "pitch=72", "--set", "width=40", "--set", "thickness=5"]) == 0
+        assert run_shim(["--check", "--from-preview", "/snapshot", "--set", "length=56"]) == 2
+    }
+}
+
+test "parametric shim keeps added library parts visible and refuses a base-only recheck of their snapshot" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        assert run_shim(["/one.step", "--step", "--part", "Mounting shim"]) == 0
+        let extra = bw.show.Placed {
+            name: "Added shim", step: std.sys.Fs.read_text("/one.step")?, colour: [0.4, 0.5, 0.6], finish: ""
+            onto: "Mounting shim", face: "lost seat", nth: 0, out: [0.0, 0.0, 1.0], at: [0.0, 0.0, 2.0]
+        }
+        std.sys.Fs.write_atomic("/with", std.bytes.of_str(std.json.encode<Vec<bw.show.Placed>>([extra])))?
+        assert run_shim(["/model", "--with", "/with"]) == 0
+        let p = bw.show.parameters_in(std.sys.Fs.read("/model")?, "shim.show")?
+        assert p.placed_count == .Some(1)
+        std.sys.Fs.write_atomic("/params", std.bytes.of_str(std.json.encode(p)))?
+        assert run_shim(["--check", "--from-preview", "/params"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("placed library parts")
+        assert run_shim(["/export", "--with", "/with", "--step"]) == 1 && !std.sys.Fs.exists("/export")?
+    }
+}

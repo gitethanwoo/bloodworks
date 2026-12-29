@@ -1,0 +1,107 @@
+/// The command line is shared with other .show programs. --check replays the base part only.
+namespace parametric
+
+struct Job { wish: bw.show.Request, check: bool, replay: Option<str> }
+
+fn command(args: Vec<str>) -> Option<Job> {
+    let words: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let from: Option<str> = .None
+    let k = 0u64
+    while k < args.len() {
+        let a = args[k]
+        if a.is_empty() || a.starts_with("-") && !a.starts_with("--") { return .None }
+        if a.starts_with("--") && a != "--set" && !seen.insert(a.clone()) { return .None }
+        if a != "--from-preview" { words.push(if a == "--check" { "--params" } else { a.clone() }) }
+        if a == "--part" || a == "--with" || a == "--set" || a == "--from-preview" {
+            k += 1
+            if k >= args.len() || args[k].is_empty() || args[k].starts_with("--") { return .None }
+            if a == "--from-preview" { from = .Some(args[k].clone()) } else { words.push(args[k].clone()) }
+        }
+        k += 1
+    }
+    let check = seen.contains("--check")
+    let wish = bw.show.request(words, true)?
+    if check && seen.contains("--params") || from.is_some() && (!check || !wish.edits.is_empty()) ||
+        wish.pages && wish.step || wish.part.is_some() && !wish.step { return .None }
+    .Some(Job { wish, check, replay: from })
+}
+
+/// One scratch file belongs to the viewer's repeated Save Part command. Caller-selected outputs must be new.
+fn write_file(w: bw.show.Request, design: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stem = "target/view/$design"
+    if w.step && w.part.is_some() && w.file == "$stem.part.step" && w.placed == .Some("$stem.placed") {
+        std.sys.Fs.write_atomic(w.file, bytes)?
+        return
+    }
+    let fd = std.sys.Fs.open(w.file, .CreateNew)?
+    let result = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    result?
+}
+
+fn deliver(design: str, title: str, b: Built, w: bw.show.Request, base: str)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, bw.solid.Error } {
+    let text = if w.placed is .Some(path) { std.sys.Fs.read_text(path)? } else { "[]" }
+    let all = bw.show.filled([b.piece.clone()], text)?
+    if !all.added.is_empty() {
+        std.sys.Stdio.eprintln("Checks cover only the base part. Review library parts and their fits separately.")
+        if (w.pages || w.step) && !all.astray.is_empty() { fail bad("Reattach unseated parts before exporting") }
+    }
+    if w.pages {
+        std.sys.Fs.create_dir(w.file)?
+        let date = std.time.format_date(std.time.local(std.sys.Clock.wall())?.date)
+        let done = pages.write(w.file, title, all.pieces, b.piece.facts, date)?
+        for issue in done.missing { std.sys.Stdio.eprintln("Missing drawing information for $issue") }
+        for issue in done.outside { std.sys.Stdio.eprintln("Review outsourced part $issue") }
+        if !done.faults.is_empty() { fail bad(std.text.join(done.faults, "\n")) }
+    } else if w.step {
+        let step = if all.added.is_empty() && w.part.is_none() { base.clone() } else { bw.show.step_of(title, all.pieces, w.part)? }
+        write_file(w, design, std.bytes.of_str(step))?
+    } else {
+        write_file(w, design, all.model(title, b.values.rows)?)?
+    }
+}
+
+/// Run from the design's main under std.tasks.PoolTasks. Every model and export must pass the base part checks.
+pub fn run<P: Part>(p: P, design: str, title: str, args: Vec<str>) -> u8
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !design.ends_with(".show") || design.len() > 128 || title.trim().is_empty() ||
+        design.split(".").any({ word => word.is_empty() || std.bytes.of_str(word).any({ b => b != '_' && !std.text.is_ascii_alnum(b) }) }) {
+        std.sys.Stdio.eprintln("Give the design's .show namespace and a title")
+        return 2
+    }
+    let .Some(job) = command(args) else {
+        std.sys.Stdio.eprintln("usage: $design FILE [--with PLACED] [--step [--part NAME] | --pages] [--set key=value]...\n       $design --params [--set key=value]...\n       $design --check [--set key=value]... | --check --from-preview FILE")
+        return 2
+    }
+    let why = try {
+        let b = if job.replay is .Some(path) {
+            let bytes = std.sys.Fs.read_regular_bounded(path, bw.show.PREVIEW_LIMIT)?
+            replay(p, design, bytes.view_of())?
+        } else { build(p, job.wish)? }
+        if job.wish.list && !job.check {
+            std.sys.Stdio.write_out("${std.json.encode(bw.show.Parameters { design: design.clone(), sizes: b.values.rows.clone() })}\n")?
+            return 0
+        }
+        sound(b.piece.solid)?
+        let step = bw.show.step_of(title, [b.piece.clone()])?
+        let report = checked(p, design, b, step)?
+        if job.check {
+            std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+            return if report.passed { 0 } else { 1 }
+        }
+        if !report.passed { fail bad("Base part measurements failed. Run --check with the same dimensions for details") }
+        deliver(design, title, b, job.wish, step)?
+        return 0
+    } catch {
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => message
+        bw.solid.Error.Empty => "No part remains"
+        std.Malformed { .. } => "Expected a text list of placed parts"
+        std.sys.IoError { path, .. } => if job.replay.is_some() { "Cannot read a preview of at most ${bw.show.PREVIEW_LIMIT} bytes" }
+            else if path == job.wish.file && !path.is_empty() { "Cannot create $path. Choose a fresh output path." }
+            else { "Cannot read or write $path" }
+    }
+    std.sys.Stdio.eprintln(why)
+    1
+}
