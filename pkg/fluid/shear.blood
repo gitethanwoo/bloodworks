@@ -1,0 +1,113 @@
+/// Turbulence by two equations: Menter's k-omega SST, in his form of 2003 ("Ten years of industrial experience with the SST
+/// turbulence model"). `eddy` holds k, the energy of the turbulence, and `beat` holds omega, its rate.
+namespace bw.fluid
+
+priv const BETA_STAR: f64 = 0.09
+priv const A1: f64 = 0.31
+
+/// How rough the air of an inlet is: speed of the turbulence over speed of the air.
+const ROUGHNESS: f64 = 0.0025
+
+/// k and omega of the air that comes in, from its speed and its eddy viscosity over the fluid's.
+@inline fn fresh(speed: f64, eddy: f64, nu: f64) -> (f64, f64) {
+    let k = 1.5*(ROUGHNESS*speed)*(ROUGHNESS*speed)
+    (k, k/(eddy*nu))
+}
+
+/// 1 inside a layer at a wall, 0 far from it. The second is broader.
+priv fn layers(k: f64, w: f64, d: f64, nu: f64, cross: f64) -> (f64, f64) {
+    let (a, b) = (k.sqrt()/(BETA_STAR*w*d), 500.0*nu/(d*d*w))
+    let one = a.max(b).min(4.0*0.856*k/(cross.max(1e-10)*d*d))
+    let two = (2.0*a).max(b)
+    ((one*one*one*one).tanh(), (two*two).tanh())
+}
+
+/// a near walls, b far from them.
+@inline priv fn blended(one: f64, a: f64, b: f64) -> f64 { one*a+(1.0-one)*b }
+
+priv fn Solver.menter_cell(s: Solver, i: u64) -> (Brew, Brew) {
+    let (k, w, d) = (s.eddy[i], s.beat[i], s.shape.wall[i])
+    let cross = 2.0*0.856/w*s.eddy_slope[i].dot(s.beat_slope[i])
+    let (one, two) = layers(k, w, d, s.nu, cross)
+    let shear = s.slope[i].shear_rate()
+    let thick = A1*k/(A1*w).max(shear*two)
+    let grow = (thick*shear*shear).min(10.0*BETA_STAR*k*w)
+    let energy = Brew { source: grow-BETA_STAR*k*w, stiff: BETA_STAR*w, spread: s.nu+blended(one, 0.85, 1.0)*thick, held: .None }
+    let beta = blended(one, 0.075, 0.0828)
+    let even = s.nu+blended(one, 0.5, 0.856)*thick
+    if s.scrape(i) is .Some(rub) {
+        // The sublayer's rate and the log layer's, blended.
+        let (low, high) = (6.0*s.nu/(0.075*d*d), rub/(0.3*KAPPA*d))
+        return (energy, Brew { source: 0.0, stiff: 0.0, spread: even, held: .Some((low*low+high*high).sqrt()) })
+    }
+    // It goes as 1/omega. With that in the step, omega at most doubles where it has dipped.
+    let rest = (1.0-one)*cross
+    (energy, Brew { source: blended(one, 5.0/9.0, 0.44)*grow/thick.max(1e-300)-beta*w*w+rest, stiff: 2.0*beta*w+rest.abs()/w, spread: even, held: .None })
+}
+
+/// One implicit step of k and of omega, on the flow of this round.
+fn Solver.stir_menter(mut s: Solver) needs { std.tasks.Tasks } {
+    let from = s.case.mesh.inner
+    let (rim_k, rim_w) = (std.mem.take(mut s.brink), std.mem.take(mut s.brink2))
+    std.tasks.par_for_chunks_mut(mut rim_k, CHUNK, { c, mut part =>
+        for q in 0..part.len() {
+            let f = from+c*CHUNK+q
+            let i = s.case.mesh.own[f].to_u64()
+            part[q] = match s.case.rims[s.case.mesh.patch_of(f)] {
+                .Wall { .. } => {
+                    // k falls to nothing through the sublayer. A cell that ends beyond it loses none to the wall.
+                    let y = s.rub(f).1
+                    let bare = if y > 5.0 { (5.0/y).pow(4.0) } else { 1.0 }
+                    Brink { there: s.eddy[i]*(1.0-bare), leak: s.nu }
+                }
+                .Inlet { velocity, eddy } => Brink { there: fresh(velocity.norm(), eddy, s.nu).0, leak: s.nu*(1.0+eddy) }
+                _ => Brink { there: s.eddy[i], leak: 0.0 }
+            }
+        }
+    })
+    std.tasks.par_for_chunks_mut(mut rim_w, CHUNK, { c, mut part =>
+        for q in 0..part.len() {
+            let f = from+c*CHUNK+q
+            let i = s.case.mesh.own[f].to_u64()
+            part[q] = match s.case.rims[s.case.mesh.patch_of(f)] {
+                .Inlet { velocity, eddy } => Brink { there: fresh(velocity.norm(), eddy, s.nu).1, leak: s.nu*(1.0+eddy) }
+                _ => Brink { there: s.beat[i], leak: 0.0 }
+            }
+        }
+    })
+    let (slope_k, slope_w) = (std.mem.take(mut s.eddy_slope), std.mem.take(mut s.beat_slope))
+    s.scalar_slopes(s.eddy, rim_k, mut slope_k)
+    s.scalar_slopes(s.beat, rim_w, mut slope_w)
+    s.eddy_slope = slope_k
+    s.beat_slope = slope_w
+    let (brew_k, brew_w) = (std.mem.take(mut s.brew), std.mem.take(mut s.brew2))
+    std.tasks.par_for_chunks_mut(mut brew_k, CHUNK, { c, mut part => for q in 0..part.len() { part[q] = s.menter_cell(c*CHUNK+q).0 } })
+    std.tasks.par_for_chunks_mut(mut brew_w, CHUNK, { c, mut part => for q in 0..part.len() { part[q] = s.menter_cell(c*CHUNK+q).1 } })
+    let (energy, beat) = (std.mem.take(mut s.eddy), std.mem.take(mut s.beat))
+    let (slope_k, slope_w) = (std.mem.take(mut s.eddy_slope), std.mem.take(mut s.beat_slope))
+    s.ferry(energy, slope_k, brew_k, rim_k)
+    std.tasks.par_for_chunks_mut(mut energy, CHUNK, { c, mut part => for q in 0..part.len() { part[q] = positive(part[q], s.fix[c*CHUNK+q]) } })
+    s.ferry(beat, slope_w, brew_w, rim_w)
+    std.tasks.par_for_chunks_mut(mut beat, CHUNK, { c, mut part => for q in 0..part.len() { part[q] = positive(part[q], s.fix[c*CHUNK+q]) } })
+    s.eddy = energy
+    s.beat = beat
+    s.eddy_slope = slope_k
+    s.beat_slope = slope_w
+    s.brew = brew_k
+    s.brew2 = brew_w
+    s.brink = rim_k
+    s.brink2 = rim_w
+    let thick = std.mem.take(mut s.thick)
+    std.tasks.par_for_chunks_mut(mut thick, CHUNK, { c, mut part =>
+        for q in 0..part.len() {
+            let i = c*CHUNK+q
+            let (k, w) = (s.eddy[i], s.beat[i])
+            let (_, two) = layers(k, w, s.shape.wall[i], s.nu, 0.0)
+            part[q] = s.nu+(A1*k/(A1*w).max(s.slope[i].shear_rate()*two)).min(1e6*s.nu)
+        }
+    })
+    s.thick = thick
+}
+
+/// Neither k nor omega may reach zero. A step takes at most nine tenths of them.
+@inline priv fn positive(v: f64, step: f64) -> f64 { (v+step).max(0.1*v) }

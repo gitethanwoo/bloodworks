@@ -52,6 +52,15 @@ struct Solver {
     mix: System
     eddy_slope: Vec<bw.math.Vec3>
     old_eddy: Vec<f64>
+    /// What each cell does to a quantity of turbulence, and each rim face.
+    brew: Vec<Brew>
+    brink: Vec<Brink>
+    sums: Vec<(f64, f64)>
+    /// The second quantity of the k-omega model.
+    beat: Vec<f64>
+    beat_slope: Vec<bw.math.Vec3>
+    brew2: Vec<Brew>
+    brink2: Vec<Brink>
     /// Pressure at each face.
     face_p: Vec<f64>
     /// Momentum left over in the last round, over what passes through the cells.
@@ -91,6 +100,7 @@ fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error }
     if !(c.model is .Laminar) { shape.wall = wall_distance(c.mesh, c.rims) }
     let nu = c.viscosity/c.density
     let first: f64 = 0.0
+    let second = c.model is .Menter
     for r in c.rims { if r is .Inlet { eddy, .. } { first = first.max(eddy) } }
     if first == 0.0 { first = 3.0 }
     if c.model is .Laminar { first = 0.0 }
@@ -122,15 +132,24 @@ fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error }
     let thick = nu+first*nu*thicken(first)
     let mix = a.clone()
     let still = c.model is .Laminar
+    let nw = nf-c.mesh.inner
+    let pace = c.pace()
+    let (energy, beat) = fresh(pace.max(1e-12), first.max(1e-12), nu)
+    let none = Brew { source: 0.0, stiff: 0.0, spread: 0.0, held: .None }
+    let edge = Brink { there: 0.0, leak: 0.0 }
+    if second { thick = nu*(1.0+first) }
     Solver {
         soak: Vec.filled(if still { 0 } else { nf }, Soak { push: 0.0, near: 0.0, far: 0.0 }), mix
         eddy_slope: Vec.filled(n, zero), old_eddy: Vec.filled(n, 0.0f64)
         grid: Multigrid.build(a), nu, u: Vec.filled(n, c.start), p: Vec.filled(n, 0.0f64), flux
-        eddy: Vec.filled(n, first*nu), thick: Vec.filled(n, thick)
+        brew: Vec.filled(if still { 0 } else { n }, none), brink: Vec.filled(if still { 0 } else { nw }, edge), sums: Vec.filled(if still { 0 } else { n }, (0.0f64, 0.0f64))
+        brew2: Vec.filled(if second { n } else { 0 }, none), brink2: Vec.filled(if second { nw } else { 0 }, edge)
+        beat: Vec.filled(if second { n } else { 0 }, beat), beat_slope: Vec.filled(if second { n } else { 0 }, zero)
+        eddy: Vec.filled(n, if second { energy } else { first*nu }), thick: Vec.filled(n, thick)
         slope: Vec.filled(n, blank), hold: Vec.filled(n, bw.math.Vec3.new(1.0, 1.0, 1.0)), press: Vec.filled(n, zero)
         pass: Vec.filled(nf, Pass { push: zero, near: 0.0, far: 0.0, nu: 0.0 }), cell: Vec.filled(n, Cell { rest: zero, rate: 0.0, links: 0.0, drag: 0.0 })
         move_u: Vec.filled(n, zero), old_u: Vec.filled(n, zero), link: Vec.filled(links, 0.0f64), diag: Vec.filled(n, 0.0f64)
-        lead: Vec.filled(nf, Lead { flow: 0.0, give: 0.0 }), fix: Vec.filled(n, 0.0f64), rest: Vec.filled(n, 0.0f64), face_p: Vec.filled(nf, 0.0f64), pace: c.pace()
+        lead: Vec.filled(nf, Lead { flow: 0.0, give: 0.0 }), fix: Vec.filled(n, 0.0f64), rest: Vec.filled(n, 0.0f64), face_p: Vec.filled(nf, 0.0f64), pace
         case: c, shape
     }
 }
@@ -318,7 +337,10 @@ fn Solver.carry(mut s: Solver) needs { std.tasks.Tasks } {
                 } else { h.along(skew) }
                 let (a, b) = (t.share, 1.0-t.share)
                 let nu = a*s.thick[i]+b*s.thick[j]
-                let stress = v.sub(u).scale(t.straight).add(g.along(skew).scale(a)).add(bend.scale(b)).scale(nu)
+                let main = v.sub(u).scale(t.straight)
+                let side = g.along(skew).scale(a).add(bend.scale(b))
+                // Only the straight part is implicit. In long thin slanted cells the rest would outgrow it.
+                let stress = main.add(side.scale(share_of(main.norm(), side.norm()))).scale(nu)
                 let c = nu*t.straight
                 part[q] = Pass { push: carried.scale(flow).sub(stress), near: c+(-flow).max(0.0), far: c+flow.max(0.0), nu }
                 continue
@@ -571,7 +593,7 @@ fn Solver.close(mut s: Solver) needs { std.tasks.Tasks } fails { Error } {
     })
     s.u = u
     let p = std.mem.take(mut s.p)
-    blend(1.0, s.fix, 1.0, mut p)
+    blend(TAKEN, s.fix, 1.0, mut p)
     let open = false
     for r in s.case.rims { if r is .Outlet { .. } { open = true } }
     if !open {
@@ -580,6 +602,10 @@ fn Solver.close(mut s: Solver) needs { std.tasks.Tasks } fails { Error } {
     }
     s.p = p
 }
+
+/// Share of each pressure change that is kept. Its flow through slanted faces is left out of the solve, and with all of it
+/// a grid slanted by 35 degrees blows up. Less costs no rounds.
+priv const TAKEN: f64 = 0.7
 
 /// Momentum left over in all cells, over what passes through them.
 priv fn Solver.measure(mut s: Solver) needs { std.tasks.Tasks } {

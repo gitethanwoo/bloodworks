@@ -1,0 +1,137 @@
+/// How a quantity of turbulence is carried, spreads, grows and decays: one implicit step, shared by the models.
+namespace bw.fluid
+
+/// What a face passes on of the eddy variable, seen from its near cell.
+@derive(Copy)
+struct Soak { push: f64, near: f64, far: f64 }
+
+/// What happens to the quantity inside a cell: growth less decay, how fast that falls as the quantity rises, and the value it is
+/// held to where a wall sets it. `spread` is how well it spreads.
+@derive(Copy)
+struct Brew { source: f64, stiff: f64, spread: f64, held: Option<f64> }
+
+/// Value outside a rim face, and how well the quantity gets through.
+@derive(Copy)
+struct Brink { there: f64, leak: f64 }
+
+/// Value carried through a face: second order where the variable is smooth, never past its neighbours (van Leer).
+@inline fn carried(up: f64, down: f64, ahead: f64, share: f64) -> f64 {
+    let gap = down-up
+    let r = 2.0*ahead-gap
+    // r and gap of one sign: smooth. Otherwise a peak, carried plainly.
+    if r*gap <= 0.0 { up } else { up+share*2.0*r*gap/(r+gap) }
+}
+
+/// Slopes of a quantity in every cell. `there` gives its value at the rim faces.
+fn Solver.scalar_slopes(s: Solver, value: [f64], brink: [Brink], mut slope: [bw.math.Vec3]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut slope, CHUNK, { k, mut part =>
+        let m: view Mesh = s.case.mesh
+        for q in 0..part.len() {
+            let i = k*CHUNK+q
+            let v = value[i]
+            let sum = bw.math.Vec3.zero()
+            for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+                let f = m.face[e].to_u64()
+                let there = if f < m.inner { value[(if m.own[f].to_u64() == i { m.far[f] } else { m.own[f] }).to_u64()] } else { brink[f-m.inner].there }
+                sum = sum.add(s.shape.speed_slope[e].scale(there-v))
+            }
+            part[q] = sum
+        }
+    })
+}
+
+/// One implicit step of a quantity, on the flow of this round.
+fn Solver.ferry(mut s: Solver, value: [f64], slope: [bw.math.Vec3], brew: [Brew], brink: [Brink]) needs { std.tasks.Tasks } {
+    let soak = std.mem.take(mut s.soak)
+    std.tasks.par_for_chunks_mut(mut soak, CHUNK, { k, mut part =>
+        let m: view Mesh = s.case.mesh
+        for q in 0..part.len() {
+            let f = k*CHUNK+q
+            let t: view Seat = s.shape.seat[f]
+            let i = m.own[f].to_u64()
+            let flow = s.flux[f]
+            let (v, g) = (value[i], slope[i])
+            if f >= m.inner {
+                let b = brink[f-m.inner]
+                let c = b.leak*t.straight
+                part[q] = Soak { push: flow*(if flow < 0.0 { b.there } else { v })-c*(b.there-v), near: c+(-flow).max(0.0), far: 0.0 }
+                continue
+            }
+            let j = m.far[f].to_u64()
+            let (w, h) = (value[j], slope[j])
+            if f >= m.join_from { h = m.join.turn(h) }
+            let through = if flow >= 0.0 { carried(v, w, g.dot(t.span), 1.0-t.share) } else { carried(w, v, -h.dot(t.span), t.share) }
+            let nu = t.share*brew[i].spread+(1.0-t.share)*brew[j].spread
+            let c = nu*t.straight
+            let bend = g.scale(t.share).add(h.scale(1.0-t.share)).dot(t.skew)
+            part[q] = Soak { push: flow*through-c*(w-v)-nu*bend, near: c+(-flow).max(0.0), far: c+flow.max(0.0) }
+        }
+    })
+    s.soak = soak
+    let mix = std.mem.take(mut s.mix.link)
+    let piece = 6*CHUNK
+    std.tasks.par_for_chunks_mut(mut mix, piece, { k, mut part =>
+        let e = k*piece
+        let i = row_at(s.shape.start, e)
+        for q in 0..part.len() {
+            while s.shape.start[i+1].to_u64() <= e+q { i += 1 }
+            let f = s.case.mesh.face_of(s.shape, i, e+q)
+            part[q] = if s.case.mesh.own[f].to_u64() == i { s.soak[f].near } else { s.soak[f].far }
+        }
+    })
+    s.mix.link = mix
+    let sums = std.mem.take(mut s.sums)
+    std.tasks.par_for_chunks_mut(mut sums, CHUNK, { k, mut part =>
+        for q in 0..part.len() { let i = k*CHUNK+q; part[q] = s.weigh(i, value[i], brew[i]) }
+    })
+    s.sums = sums
+    let diag = std.mem.take(mut s.mix.diag)
+    let rest = std.mem.take(mut s.rest)
+    std.tasks.par_for_chunks_mut(mut diag, 4*CHUNK, { k, mut part => for q in 0..part.len() { part[q] = s.sums[4*k*CHUNK+q].0 } })
+    std.tasks.par_for_chunks_mut(mut rest, 4*CHUNK, { k, mut part => for q in 0..part.len() { part[q] = s.sums[4*k*CHUNK+q].1 } })
+    s.mix.diag = diag
+    s.rest = rest
+    let now = std.mem.take(mut s.fix)
+    let old = std.mem.take(mut s.old_eddy)
+    std.tasks.par_for_chunks_mut(mut now, 4*CHUNK, { _, mut part => std.slice.fill(mut part, 0.0) })
+    for pass in 0..6u64 {
+        copy(now, mut old)
+        s.mix.sweep(s.rest, old, pass%2 == 1, mut now)
+    }
+    s.old_eddy = old
+    s.fix = now
+}
+
+/// Diagonal and leftover of the step in a cell.
+@inline priv fn Solver.weigh(s: Solver, i: u64, v: f64, b: Brew) -> (f64, f64) {
+    let m: view Mesh = s.case.mesh
+    let (sum, links, out): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+        let f = m.face[e].to_u64()
+        let p = s.soak[f]
+        if m.own[f].to_u64() == i { sum -= p.push; links += p.near; out += s.flux[f] } else { sum += p.push; links += p.far; out -= s.flux[f] }
+    }
+    let volume = m.volume[i]
+    if b.held is .Some(goal) { let big = 1e6*(links+volume*s.cell[i].rate); return (big, big*(goal-v)) }
+    (links+volume*(s.cell[i].rate+b.stiff), sum+v*out+volume*b.source)
+}
+
+/// Mean friction speed at the walls a cell touches. Nothing for a cell that touches none.
+fn Solver.scrape(s: Solver, i: u64) -> Option<f64> {
+    let m: view Mesh = s.case.mesh
+    let (rub, walls): (f64, f64) = (0.0, 0.0)
+    for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+        let f = m.face[e].to_u64()
+        if f >= m.inner && s.case.rims[m.patch_of(f)] is .Wall { .. } {
+            let (_, pull) = s.drag(f)
+            rub += (pull.norm()/m.area[f].norm()).sqrt()
+            walls += 1.0
+        }
+    }
+    if walls > 0.0 { .Some(rub/walls) } else { .None }
+}
+
+/// One step of turbulence, by the model of the case.
+fn Solver.stir(mut s: Solver) needs { std.tasks.Tasks } {
+    match s.case.model { .Laminar => {}, .Spalart => { s.stir_spalart() }, .Menter => { s.stir_menter() } }
+}
