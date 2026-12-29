@@ -1,0 +1,107 @@
+/// Clockwise circles in parameter space. Each hole has four explicit uses of 3D edges.
+namespace bw.io
+
+/// A complete hole in the original (u,v) domain. Radius is in parameter units.
+@derive(Copy, Eq)
+pub struct RhinoCircle {
+    pub centre: (f64,f64)
+    pub radius: f64
+}
+
+@derive(Copy)
+priv struct RhinoQuarter { circle: RhinoCircle, index: u64 }
+
+/// A bilinear cell is affine only when its mixed term vanishes. Compare
+/// exact differences and products so a slight warp or ellipse cannot pass.
+priv fn circle_support(s: bw.solid.Nurbs) -> bool {
+    if s.u.degree != 1 || s.v.degree != 1 || s.net.len() != 4 || !s.weights.is_empty() { return false }
+    if bw.math.two_diff(s.u.high(),s.u.low()) != bw.math.two_diff(s.v.high(),s.v.low()) { return false }
+    let size: Vec<f64> = []
+    let dot: Vec<f64> = []
+    for i in 0..3 {
+        let o = s.net[0].along(i)
+        let (u,du) = bw.math.two_diff(s.net[2].along(i),o)
+        let (v,dv) = bw.math.two_diff(s.net[1].along(i),o)
+        if du != 0.0 || dv != 0.0 || bw.math.two_diff(s.net[3].along(i),s.net[2].along(i)) != (v,dv) { return false }
+        // Bound the products away from overflow and underflow, including their low bits.
+        for x in [u,v] { if x != 0.0 && !(x.abs() >= 1e-120 && x.abs() <= 1e120) { return false } }
+        for p in [bw.math.two_prod(u,u),bw.math.two_prod(-v,v)] {
+            size = bw.math.grow_expansion(size.view_of(),p.1)
+            size = bw.math.grow_expansion(size.view_of(),p.0)
+        }
+        let q = bw.math.two_prod(u,v)
+        dot = bw.math.grow_expansion(dot.view_of(),q.1)
+        dot = bw.math.grow_expansion(dot.view_of(),q.0)
+    }
+    s.net[2].sub(s.net[0]).length() > 0.0 && bw.math.expansion_sign(size.view_of()) == 0.0 && bw.math.expansion_sign(dot.view_of()) == 0.0
+}
+
+priv fn circle_axis(i: u64) -> (f64,f64) {
+    match i%4 { 0 => (1.0,0.0), 1 => (0.0,-1.0), 2 => (-1.0,0.0), _ => (0.0,1.0) }
+}
+
+priv fn circle_point(h: RhinoCircle, i: u64) -> (f64,f64) {
+    let d = circle_axis(i)
+    (h.centre.0+h.radius*d.0,h.centre.1+h.radius*d.1)
+}
+
+/// The tangent intersection is the middle control. Affinity lets us
+/// lift all three controls directly, keeping the quarter-circle weights.
+priv fn quarter_edge(s: bw.solid.Nurbs, a: (f64,f64), b: (f64,f64), i: u64) -> bw.solid.Spline fails { bw.solid.Error } {
+    let mid = if i%2 == 0 { (a.0,b.1) } else { (b.0,a.1) }
+    bw.solid.Spline {
+        knots: bw.solid.Knots.uniform(2,3)?
+        points: [s.at(p.0,p.1)?.p for p in [a,mid,b]]
+        weights: [1.0,0.5f64.sqrt(),1.0]
+    }
+}
+
+/// ON_ArcCurve stores the centre and radius explicitly. A clockwise
+/// quadrant's local X and Y axes are its start and end radii, normal -Z.
+priv fn put_uv_quarter(mut b: std.bytes.Bytes, q: RhinoQuarter) {
+    let d = std.bytes.Bytes.new()
+    d.push_byte(0x10)
+    for p in [q.circle.centre,circle_axis(q.index),circle_axis(q.index+1)] {
+        d.push_u64_le(p.0.to_bits())
+        d.push_u64_le(p.1.to_bits())
+        d.push_u64_le(0)
+    }
+    // Plane normal, plane equation and radius.
+    for x in [0.0f64,0.0,-1.0,0.0,0.0,-1.0,0.0,q.circle.radius] { d.push_u64_le(x.to_bits()) }
+    // WriteCircle retains three obsolete points in every archive version.
+    for i in 0..3 {
+        let p = circle_point(q.circle,q.index+i)
+        d.push_u64_le(p.0.to_bits())
+        d.push_u64_le(p.1.to_bits())
+        d.push_u64_le(0)
+    }
+    d.push_u64_le(0)
+    d.push_u64_le(std.f64.HALF_PI.to_bits())
+    put_unit_interval(mut d)
+    d.push_u32_le(2)
+    let uuid: Vec<u8> = [0x2a,0xbe,0x33,0xcf,0xb4,0x09,0xd4,0x11,0xbf,0xfb,0,0x10,0x83,1,0x22,0xf0]
+    put_class(mut b,uuid,d)
+}
+
+priv fn uv_quarter(data: [u8], c: Span) -> Option<ParamCurve> fails { bw.solid.Error } {
+    let p = c.start+1
+    if payload(data,c)? != p+244 || data[c.start] != 0x10 || word_at(data,p+240) != 2 {
+        fail damaged("invalid UV arc record")
+    }
+    let h = RhinoCircle { centre: (real_at(data,p),real_at(data,p+8)), radius: real_at(data,p+128) }
+    let (low,high) = (real_at(data,p+224),real_at(data,p+232))
+    if !(h.radius > 0.0 && h.radius.is_finite() && h.centre.0.is_finite() && h.centre.1.is_finite() &&
+        high > low && (high-low).is_finite()) { fail damaged("invalid UV arc radius, centre or interval") }
+    if real_at(data,p+208) != 0.0 || real_at(data,p+216) != std.f64.HALF_PI { return .None }
+    for offset in [16u64,40,64,72,80,96,104,120] { if real_at(data,p+offset) != 0.0 { return .None } }
+    if real_at(data,p+88) != -1.0 || real_at(data,p+112) != -1.0 { return .None }
+    let x = (real_at(data,p+24),real_at(data,p+32))
+    let y = (real_at(data,p+48),real_at(data,p+56))
+    for i in 0..4 {
+        if x == circle_axis(i) && y == circle_axis(i+1) {
+            let arc = RhinoQuarter { circle: h, index: i }
+            return .Some(ParamCurve { a: circle_point(h,i), b: circle_point(h,i+1), low, high, arc: .Some(arc) })
+        }
+    }
+    .None
+}
