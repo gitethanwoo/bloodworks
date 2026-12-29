@@ -1,0 +1,148 @@
+namespace bw.step
+
+// Degree-three height terms, an offset parameter domain and both axial
+// directions exercise the composition independently of the sample plates.
+priv fn graph_plate(by: f64) -> Brep needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let k = bw.solid.Knots { degree: 3, values: [-2.0,-2.0,-2.0,-2.0,2.0,2.0,2.0,2.0] }
+    let net: Vec<bw.solid.V3> = []
+    for i in 0..4 { for j in 0..4 {
+        let h = 0.25*(i*j).to_f64() + (if i == 3 { 0.5 } else { 0.0 }) + (if j == 3 { 0.25 } else { 0.0 })
+        net.push(v(6.0*i.to_f64()-7.0,6.0*j.to_f64()+3.0,h))
+    } }
+    let s = bw.solid.Nurbs { u: k.clone(), v: k, net }
+    let hole = bw.solid.Spline.circle_uv((0.0,0.0),1.0)?
+    bore_plate(s.trim_bore(hole,v(0.0,0.0,by))?,0.005,"cap")?
+}
+
+// Native import follows the master. Rebuild the 2D splines independently
+// from the actual saved coordinates, weights and knots as a separate check.
+priv fn graph_uv(l: Listing, uv: u64) -> Spline fails { ReadError } {
+    l.want(uv,"PCURVE")?
+    let rep = l.ref_(uv,2)?
+    l.want(rep,"DEFINITIONAL_REPRESENTATION")?
+    let items = l.refs(rep,l.list(rep,1)?)?
+    let space = l.ref_(rep,2)?
+    if items.len() != 1 || !l.is(space,"PARAMETRIC_REPRESENTATION_CONTEXT") || l.count(space,0)? != 2 {
+        fail l.fault(rep,"expected one planar parameter curve")
+    }
+    let id = items[0]
+    let .Some(main) = l.record_of(id,"B_SPLINE_CURVE") else { fail l.fault(id,"missing spline") }
+    let .Some(row) = l.record_of(id,"B_SPLINE_CURVE_WITH_KNOTS") else { fail l.fault(id,"missing knots") }
+    let .Some(rat) = l.record_of(id,"RATIONAL_B_SPLINE_CURVE") else { fail l.fault(id,"missing weights") }
+    let ids = l.refs(id,l.list(id,1,main)?)?
+    let along = l.knots(id,l.count(id,0,main)?,ids.len(),.Some((row,0,1)))?
+    let w = l.weights(id,l.numbers(id,l.list(id,0,rat)?)?,ids.len())?
+    let net: Vec<Heavy> = []
+    for i in 0..ids.len() {
+        l.want(ids[i],"CARTESIAN_POINT")?
+        let xy = l.numbers(ids[i],l.list(ids[i],1)?)?
+        if xy.len() != 2 { fail l.fault(ids[i],"expected two coordinates") }
+        net.push(Heavy { p: v(xy[0],xy[1],0.0).scale(w[i]), w: w[i] })
+    }
+    Spline { along, net }
+}
+
+priv fn check_graph_file(text: str) needs { std.test.Asserts } fails { ReadError } {
+    let l = listing(text)?
+    let mm = Units { mm: 1.0, rad: 1.0 }
+    let caps: Set<u64> = Set.new()
+    let wall = 0u64
+    for e in l.entries {
+        if l.name(e.id) != "ADVANCED_FACE" { continue }
+        let basis = l.ref_(e.id,2)?
+        if l.name(basis) == "CYLINDRICAL_SURFACE" { wall = basis }
+        if l.name(basis) == "B_SPLINE_SURFACE_WITH_KNOTS" { let _ = caps.insert(basis) }
+    }
+    assert caps.len() == 2
+    let (origin,axes) = l.axes(l.ref_(wall,1)?,mm)?
+    let cylinder = Chart.Round { origin, axes, radius: l.size(wall,2,mm)? }
+    let used: Set<u64> = Set.new()
+    let starts: Vec<f64> = []
+    for e in l.entries {
+        if l.name(e.id) != "EDGE_CURVE" { continue }
+        let path = l.ref_(e.id,3)?
+        if l.name(path) != "SURFACE_CURVE" { continue }
+        assert l.ref_(e.id,1)? == l.ref_(e.id,2)? && l.flag(e.id,4)?
+        let point = l.point(l.ref_(l.ref_(e.id,1)?,1)?,mm)?
+        assert l.value(path,3)? is .Word(master) && master == "CURVE_3D"
+        assert l.is(l.ref_(path,1)?,"RATIONAL_B_SPLINE_CURVE")
+        let (.Free(space),true) = l.track(path,mm)? else { assert false; return }
+        let refs = l.refs(path,l.list(path,2)?)?
+        assert refs.len() == 2 && l.ref_(refs[1],1)? == wall
+        let sheet = l.ref_(refs[0],1)?
+        assert caps.contains(sheet) && used.insert(sheet)
+        let cap = l.sheeting(sheet,mm)?
+        let uv = graph_uv(l,refs[0])?
+        let around = graph_uv(l,refs[1])?
+        assert space.along.degree == 12 && uv.along.degree == 2 && around.along.degree == 12
+        let (a,b) = space.along.ends()
+        assert uv.along.ends() == (a,b) && around.along.ends() == (a,b)
+        assert space.at(a).sub(point).length() < 1e-10 && space.at(b).sub(point).length() < 1e-10
+        let first = around.at(a).x
+        let last = around.at(b).x
+        assert ((first-last).abs()-std.f64.TAU).abs() < 1e-12
+        starts.push(first.min(last))
+        for i in 0..=1024 {
+            let t = a+(b-a)*i.to_f64()/1024.0
+            let p = space.at(t)
+            let q = uv.at(t)
+            let z = around.at(t)
+            assert p.sub(cap.at(q.x,q.y).p).length() < 1e-10
+            assert p.sub(cylinder.at(z.x,z.y)).length() < 1e-10
+        }
+    }
+    assert starts.len() == 2 && (starts[0]-starts[1]).abs() < 1e-12
+}
+
+test "graph bore rational export matches both saved surfaces at common parameters" {
+    provide { std.tasks.PoolTasks } {
+        for length in [8.0f64,-8.0] {
+            let b = graph_plate(length)?
+            let old = b.step("cap")
+            assert old == b.step_with_pcurves("cap") && !old.contains("=PCURVE(")
+            let text = b.graph_bore_step("cap")?
+            check_references(text)
+            check_graph_file(text)?
+            assert old == b.step("cap")
+            let model = read(text,0.005)?
+            assert model.notes.is_empty() && model.parts.len() == 1
+            let back = trace(model.parts[0].solid)?
+            assert back.faces.len() == 7 && back.edges.len() == 14 && back.corners.len() == 10
+            check_brep("graph",back,7,1)
+            // The named export needs the original explicit generator.
+            assert (try back.graph_bore_step("uncut")).is_err()
+        }
+    }
+}
+
+test "graph bore rational export refuses a displaced support, reversed rim or mismatched seam" {
+    provide { std.tasks.PoolTasks } {
+        let original = graph_plate(8.0)?
+        let k = [i for i in 0..7 if original.faces[i].surface.kind is .Cylinder { .. }][0]
+        let ring = original.faces[k].loops[0]
+        for mode in 0..6 {
+            let b = original.clone()
+            if mode == 0 || mode == 1 {
+                // Preserve both cap translations in the first case.
+                for face in mut b.faces {
+                    let .Some(patch) = face.surface.patch.clone() else { continue }
+                    if mode == 0 { patch.net[5].x += SAME }
+                    else if face.flipped { patch.net[5].z += SAME }
+                    face.surface.patch = .Some(patch)
+                }
+            } else if mode == 2 {
+                // Both uses change so the incidence still balances.
+                for face in mut b.faces { for loop_ in mut face.loops { for u in mut loop_ {
+                    if u.edge == ring[0].edge { u.forward = !u.forward }
+                } } }
+            } else if mode == 3 {
+                b.faces[k].loops[0][3].forward = true
+            } else if mode == 4 {
+                b.corners[b.start(ring[0])].x += FIT
+            } else {
+                b.faces[k].loops[0][2].edge = b.edges.len()
+            }
+            assert (try b.graph_bore_step("bad")).is_err()
+        }
+    }
+}
