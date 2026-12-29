@@ -1,0 +1,117 @@
+// Pair two rational Bezier graphs in a common frame. Corner matching is
+// only a search heuristic. The bounds below concern the complete nets.
+namespace bw.solid
+
+@derive(Copy)
+priv struct FoldOrder { swap: bool = false, back_u: bool = false, back_v: bool = false }
+
+priv fn FoldOrder.degrees(o: FoldOrder, s: Nurbs) -> (u64,u64) {
+    if o.swap { (s.v.degree,s.u.degree) } else { (s.u.degree,s.v.degree) }
+}
+
+priv fn FoldOrder.index(o: FoldOrder, s: Nurbs, i: u64, j: u64) -> u64 {
+    let (u,v) = if o.swap { (j,i) } else { (i,j) }
+    if o.back_u { u = s.u.degree-u }
+    if o.back_v { v = s.v.degree-v }
+    u*s.v.count()+v
+}
+
+priv fn fold_uv(o: FoldOrder, p: V3) -> V3 {
+    let (u,v) = if o.swap { (p.y,p.x) } else { (p.x,p.y) }
+    v3(if o.back_u { 1.0-u } else { u },if o.back_v { 1.0-v } else { v },0.0)
+}
+
+// Pair the four corners in either direction along either parameter.
+// Prefer the axis of separation at the most distant pair of corners.
+priv fn fold_order(a: Nurbs, b: Nurbs) -> (FoldOrder,V3) {
+    let (best,order,axis) = (1e30f64,FoldOrder {},ORIGIN)
+    for k in 0..8 {
+        let trial = FoldOrder { swap: k >= 4,back_u: (k/2)%2 == 1,back_v: k%2 == 1 }
+        let (m,n) = trial.degrees(b)
+        let (score,way) = (0.0f64,ORIGIN)
+        for i in 0..2 { for j in 0..2 {
+            let q = a.net[i*a.u.degree*a.v.count()+j*a.v.degree].sub(b.net[trial.index(b,i*m,j*n)])
+            score += q.dot(q)
+            if q.dot(q) > way.dot(way) { way = q }
+        } }
+        if score < best { best = score; order = trial; axis = way }
+    }
+    (order,axis)
+}
+
+priv fn fold_axes(a: Nurbs, way: V3) -> Option<(V3,V3,V3)> {
+    let origin = a.net[0]
+    let u = a.net[a.u.degree*a.v.count()].sub(origin)
+    let v = a.net[a.v.degree].sub(origin)
+    let z = if way.length() > TRIM_GAP { way.unit() } else { u.cross(v).unit() }
+    let x = v.cross(z).unit()
+    let y = z.cross(u).unit()
+    if x.dot(u) < 0.0 { x = x.scale(-1.0) }
+    if y.dot(v) < 0.0 { y = y.scale(-1.0) }
+    for axis in [x,y,z] { if !(axis.length() <= 2.0) { return .None } }
+    // The coordinates must determine a point in space uniquely.
+    if !(x.cross(y).dot(z).abs() > 128.0*std.f64.EPSILON) { return .None }
+    .Some((x,y,z))
+}
+
+// Single spans have their original Bezier controls even on non-unit
+// domains. Normalize each weight range to [1/2,1] before projection.
+priv fn fold_net(s: Nurbs, origin: V3, axes: (V3,V3,V3), order: FoldOrder) -> Option<ProjectNet> {
+    let (x,y,z) = axes
+    let top = s.weight(0)
+    for w in s.weights { top = top.max(w) }
+    if !(top > 1e-60 && top < 1e60) { return .None }
+    let (m,n) = order.degrees(s)
+    let net: Vec<Weighted> = []
+    for i in 0..m+1 { for j in 0..n+1 {
+        let k = order.index(s,i,j)
+        if s.weight(k) < 0.5*top { return .None }
+        let w = s.weight(k)/top
+        let d = s.net[k].sub(origin)
+        let p = v3(d.dot(x),d.dot(y),d.dot(z))
+        net.push(Weighted { xyz: p.scale(w),w })
+    } }
+    (try proj_net(m,n,net)).ok()
+}
+
+priv fn fold_difference(p: ProjectPoly, w: ProjectPoly, q: ProjectPoly, v: ProjectPoly) -> ProjectPoly {
+    proj_sum(proj_product(p,v),proj_product(q,w),-1.0)
+}
+
+// For each projected component of A, bound its own derivative from
+// below and the other derivative in absolute value from above. The
+// denominator W² is in [1/4,1], as is the denominator of A-B.
+priv fn fold_dominance(p: ProjectPoly, w: ProjectPoly, u: bool, err: f64) -> f64 {
+    let (low,_) = proj_range(pull_derivative(p,w,u))
+    low-4.0*proj_norm(pull_derivative(p,w,!u))-6.0*err
+}
+
+@derive(Copy)
+priv struct FoldPath { order: FoldOrder, radius: f64, gap: f64 }
+
+// The derivative margin m ensures that an offset of radius r along
+// either axis dominates the drift at matched UVs and any perpendicular
+// offset up to r. Account for the entire resulting height variation.
+priv fn fold_field(a: Nurbs, b: Nurbs) -> Option<(FoldPath,ProjectPoly)> {
+    let (order,way) = fold_order(a,b)
+    let axes = fold_axes(a,way)?
+    let origin = a.net[0]
+    let p = fold_net(a,origin,axes,FoldOrder {})?
+    let q = fold_net(b,origin,axes,order)?
+    let size = 1.0f64
+    for v in a.net { size = size.max(v.sub(origin).length()) }
+    for v in b.net { size = size.max(v.sub(origin).length()) }
+    // Degree at most three per input, at most 16 terms per product
+    // coefficient, then at most 32 half-splits of degree at most six.
+    // Roundoff increases the drift and reduces the derivative margin.
+    let err = 4096.0*std.f64.EPSILON*size
+    let m = fold_dominance(p.x,p.w,true,err).min(fold_dominance(p.y,p.w,false,err))
+    if !(m > 0.0) { return .None }
+    let dx = proj_norm(fold_difference(p.x,p.w,q.x,q.w))
+    let dy = proj_norm(fold_difference(p.y,p.w,q.y,q.w))
+    let radius = 2.0*4.0*(dx.max(dy)+err)/m
+    if !(radius < 0.5) { return .None }
+    let rise = proj_norm(pull_derivative(p.z,p.w,true))+proj_norm(pull_derivative(p.z,p.w,false))
+    let gap = TRIM_GAP*axes.2.length()+4.0*radius*(rise+3.0*err)+2.0*err
+    .Some((FoldPath { order,radius,gap },fold_difference(p.z,p.w,q.z,q.w)))
+}
