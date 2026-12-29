@@ -11,12 +11,21 @@ The [writer](../pkg/step/write_seam.blood) can cut a periodic face open for exch
 | `profile seam` | The same cubic curve defines a surface of revolution and the cut between its two full circular rims. |
 | `profile tip` | The last endpoint of a cubic meridian is on the axis. The file adds one isolated pole. The cut runs to the pole and back along that meridian. |
 | `bore seam` | A cylinder with cross holes gets one generator between its end rims. Each opening remains a separate loop on the same face. |
+| `cone window` | Two circular rims of a cone already start on one generator. Each opening is a closed spline shared with a checked bore and clear of the line. |
 | `mouth seam` | A smaller bore ends at a closed spline on a crossing cylinder. The line through its fixed start reaches a planar section or an already aligned spline at the other end. |
 | `bore turn` | When the two closed splines start at different angles, two straight generators meet a short circular arc inside a clear section of the bore. |
 | `torus meridian` and `torus parallel` | A [whole ring torus](step-tori.md) uses two closed circles sharing one new vertex. A [whole sphere](step-spheres.md) needs only a pole. |
 | `sweep seam` and `sweep divide` | A complete circular cubic sweep with matching named planar caps can split at an existing knot. Each half spans a regular patch, with opposite uses of both shared curves. |
 
 For a cone tip the writer checks clearance from every existing corner and other supporting surface. A freeform neighbour anywhere on that solid prevents this cut. A bore crossing the cone or touching the tip also prevents it. Unsupported shapes retain their original bounds and may still need a seam on import. See [touching boundaries](step-contacts.md) for the separate handling of pinches.
+
+## Cones with side openings
+
+The [writer](../pkg/step/seams/cone_window.blood) keeps both circle starts fixed. Each opening must form one end of a cylindrical bore that already qualified for a straight or three-edge cut. The [bore checks](../pkg/step/seams/cross_cone.blood) bound the fitted curve against both surfaces over every cubic span. The cone checks the sense of the opening and requires its entire control hull to lie between the rim planes and behind the plane tangent along the proposed generator. A shared start, a blocked line or an inconclusive bound leaves the original loops in place.
+
+The [audit](../pkg/io/step_cross.blood) requires both uses of the line on one conical face, a complete circle at each end, and a checked bore on the other side of each spline. Run `blood test --release -k 'cone window'` and `blood test --release -k 'passage'`. On the desk fan stand, Open CASCADE 7.9.3.1 no longer added a seam to the hollow roof. It measured 269255.64708570956 mm³ before and after the change, with identical bounds and zero faulty faces.
+
+The tilted blind and through bores both went from one warning to zero. The larger relative change in measured volume was 2.76 × 10⁻⁷. The hollow vessel retained two warnings on its outer freeform wall, and the stand retained three on the neck and column. Those imports still require review.
 
 ## Turned profiles
 

@@ -1,12 +1,12 @@
-// A cross-bore seam must bound one cylinder. Its closed spline openings must still belong to
-// that face and have opposite uses on the crossing surfaces. Only a complete
-// mouth may end at a cone or, opposite that cone, at a bicubic patch.
+// Every closed spline opening must have an opposite use on a crossing surface.
+// On a cone each opening has to be one end of an independently checked bore.
 namespace bw.io
 
 struct CrossAudit {
     seams: Set<u64>
     mouths: Set<u64>
     turns: Set<u64>
+    windows: Set<u64>
     cylinders: Set<u64>
     cones: Set<u64>
     patches: Set<u64>
@@ -16,7 +16,10 @@ struct CrossAudit {
 }
 
 fn CrossAudit.new() -> CrossAudit {
-    CrossAudit { seams: Set.new(), mouths: Set.new(), turns: Set.new(), cylinders: Set.new(), cones: Set.new(), patches: Set.new(), ellipses: Set.new(), closed: Set.new() }
+    CrossAudit {
+        seams: Set.new(), mouths: Set.new(), turns: Set.new(), windows: Set.new(), cylinders: Set.new(),
+        cones: Set.new(), patches: Set.new(), ellipses: Set.new(), closed: Set.new()
+    }
 }
 
 priv fn cross_cone(body: str) -> bool {
@@ -29,11 +32,13 @@ priv fn cross_cone(body: str) -> bool {
 }
 
 fn CrossAudit.record(mut c: CrossAudit, id: u64, body: str) {
-    if body.starts_with("EDGE_CURVE('bore seam',") || body.starts_with("EDGE_CURVE('mouth seam',") || body.starts_with("EDGE_CURVE('bore turn',") {
+    if body.starts_with("EDGE_CURVE('bore seam',") || body.starts_with("EDGE_CURVE('mouth seam',") ||
+        body.starts_with("EDGE_CURVE('bore turn',") || body.starts_with("EDGE_CURVE('cone window',") {
         if !body.ends_with(",.T.);") { c.broken = true }
         let _ = c.seams.insert(id)
         if body.starts_with("EDGE_CURVE('mouth seam',") { let _ = c.mouths.insert(id) }
         if body.starts_with("EDGE_CURVE('bore turn',") { let _ = c.turns.insert(id) }
+        if body.starts_with("EDGE_CURVE('cone window',") { let _ = c.windows.insert(id) }
     } else if body.starts_with("CYLINDRICAL_SURFACE(") { let _ = c.cylinders.insert(id) }
     else if cross_cone(body) { let _ = c.cones.insert(id) }
     else if body.starts_with("B_SPLINE_SURFACE_WITH_KNOTS('',3,3,((#") && body.ends_with("),.UNSPECIFIED.);") { let _ = c.patches.insert(id) }
@@ -45,6 +50,7 @@ priv struct Crossing {
     owner: Map<(u64, bool), u64>
     alone: Set<(u64, bool)>
     degree: Map<u64, u64>
+    bores: Set<u64>
 }
 
 priv fn CrossAudit.opening(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing, face: u64, use: u64, partner: Option<u64> = .None) -> bool {
@@ -53,7 +59,7 @@ priv fn CrossAudit.opening(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Cross
     let .Some(other) = at.owner.lookup((e, !f)) else { return false }
     let surface = s.faces[other].surface
     if p != q || c.seams.contains(e) || !c.closed.contains(curve) || other == face { return false }
-    if c.cylinders.contains(surface) { return true }
+    if c.cylinders.contains(surface) { return !c.cones.contains(s.faces[face].surface) || at.bores.contains(other) }
     let .Some(opposite) = partner else { return false }
     if !at.alone.contains((e, !f)) || at.degree.lookup(p) != .Some(3) { return false }
     if c.cones.contains(surface) { return true }
@@ -79,6 +85,13 @@ priv fn CrossAudit.boundary(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Cros
         return (c.ellipses.contains(curve) || a.circles.contains(curve)) && s.planes.contains(s.faces[other].surface)
     }
     if !a.circles.contains(curve) { return false }
+    if c.windows.contains(seam) {
+        if ring.len() != 4 { return false }
+        let .Some((last, forward)) = a.uses.lookup(ring[2]) else { return false }
+        let .Some((x, y, arc)) = a.ends.lookup(last) else { return false }
+        return x == to && y == to && arc != curve && a.circles.contains(arc) &&
+            at.owner.lookup((first, !sense)) != .Some(face) && at.owner.lookup((last, !forward)) != .Some(face)
+    }
     let seen: Set<u64> = Set.new()
     for k in 2..ring.len() - 1 {
         let .Some((e, forward)) = a.uses.lookup(ring[k]) else { return false }
@@ -114,7 +127,7 @@ priv fn CrossAudit.turn(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing
 fn CrossAudit.valid(c: CrossAudit, a: SeamAudit, s: SplitAudit) -> bool {
     if c.seams.is_empty() { return true }
     if c.broken || s.loops.len() != a.loops.len() || s.bound.len() != s.loops.len() || s.owner.len() != s.loops.len() { return false }
-    let at = Crossing { owner: Map.new(), alone: Set.new(), degree: Map.new() }
+    let at = Crossing { owner: Map.new(), alone: Set.new(), degree: Map.new(), bores: Set.new() }
     let rings = Vec.filled<Vec<u64>>(s.faces.len(), [])
     for k in 0..a.loops.len() {
         let .Some(bound) = s.bound.lookup(s.loops[k]) else { return false }
@@ -129,14 +142,23 @@ fn CrossAudit.valid(c: CrossAudit, a: SeamAudit, s: SplitAudit) -> bool {
             let to = if f { q } else { p }
             if at.owner.contains((e, f)) || !s.vertices.contains(to) || to != (if sense { x } else { y }) { return false }
             at.owner.insert((e, f), face)
+            if c.turns.contains(e) || c.mouths.contains(e) { let _ = at.bores.insert(face) }
             if ring.len() == 1 { let _ = at.alone.insert((e, f)) }
             if !c.turns.is_empty() || !c.cones.is_empty() { at.degree.insert(to, (at.degree.lookup(to) ?? 0) + 1) }
         }
     }
     if at.owner.len() != a.uses.len() || at.owner.len() != 2 * a.ends.len() { return false }
+    // A plain band cut must not stand in for a punctured cone. That would
+    // skip the ownership checks on the remaining spline loops.
+    for e in a.declared.items_view() {
+        let .Some(face) = at.owner.lookup((e, true)) else { return false }
+        if c.cones.contains(s.faces[face].surface) && rings[face].len() != 1 { return false }
+    }
     for seam in c.seams.items_view() {
         let .Some(face) = at.owner.lookup((seam, true)) else { return false }
-        if !c.cylinders.contains(s.faces[face].surface) { return false }
+        if c.windows.contains(seam) {
+            if !c.cones.contains(s.faces[face].surface) { return false }
+        } else if !c.cylinders.contains(s.faces[face].surface) { return false }
         if c.turns.contains(seam) {
             if rings[face].len() != 1 || !c.turn(a, s, at, face, a.loops[rings[face][0]]) { return false }
             continue
