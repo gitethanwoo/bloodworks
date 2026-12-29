@@ -1,0 +1,108 @@
+/// Distributed support at the housing bore. Integrating rigid insert motion
+/// over a centred band yields diagonal translational and rotational compliance.
+namespace actuator
+
+fn Collar.grip_flex(c: Collar, smooth: bool) -> GripFlex {
+    let length = c.h - c.start
+    let area = 2.0 * PI * c.a * length
+    let k = 0.5 * (c.press + c.shear)
+    let zz = length * length / (if smooth { 20.0 } else { 12.0 })
+    GripFlex {
+        lateral: 1.0 / (area * k), axial: 1.0 / (area * c.shear)
+        tilt: 1.0 / (area * (k * zz + 0.5 * c.shear * c.a * c.a))
+    }
+}
+
+/// Force exerted on the housing, per unit area. Smooth and abrupt bands
+/// have the same integrated translational stiffness.
+fn Collar.bore_traction(c: Collar, smooth: bool, u: bw.solid.V3, angle: bw.solid.V3, n: bw.solid.V3, z: f64) -> bw.solid.V3 {
+    let relative = u.add(angle.cross(n.scale(c.a).add(on_axis(z))))
+    let scaled = 2.0 * z / (c.h - c.start)
+    let weight = if smooth { 1.5 * (1.0 - scaled * scaled) } else { 1.0 }
+    relative.scale(c.shear).add(n.scale((c.press - c.shear) * relative.dot(n))).scale(weight)
+}
+
+/// Recover all six components by three-point Gauss in z and uniform angles.
+/// Check spring work as well as force and moment.
+fn Collar.wall_load(c: Collar, smooth: bool, r: FlexResult, twist: f64) -> (f64, f64) needs { std.test.Asserts } {
+    let half = 0.5 * (c.h - c.start)
+    let (grip, area) = (c.grip_flex(smooth), 4.0 * PI * c.a * half)
+    let u = r.shear.scale(grip.lateral).add(on_axis(r.pull * grip.axial))
+    let bend = point(-r.thread_bend.y, r.thread_bend.x, 0.0)
+    let angle = bend.scale(grip.tilt).add(on_axis(twist / (area * c.shear * c.a * c.a)))
+    let (force, torque, work) = (bw.solid.ORIGIN, bw.solid.ORIGIN, 0.0f64)
+    let (lip, high) = (0.0f64, 0.0f64)
+    let dz = half * 0.6f64.sqrt()
+    for i in 0u64..256 {
+        let n = bw.solid.V3.around(1.0, i, 256, 0.0, 0.0)
+        for (z, w) in [(-dz, 5.0f64), (0.0, 8.0), (dz, 5.0)] {
+            let a = n.scale(c.a).add(on_axis(z))
+            let f = c.bore_traction(smooth, u, angle, n, z).scale(area * w / (256.0 * 18.0))
+            force = force.add(f)
+            torque = torque.add(a.cross(f))
+            work += f.dot(u.add(angle.cross(a)))
+        }
+        for k in 0u64..65 {
+            let z = half * (k.to_f64() / 32.0 - 1.0)
+            let t = c.bore_traction(smooth, u, angle, n, z)
+            high = high.max(t.length())
+            if k == 0 { lip = lip.max(t.length()) }
+        }
+    }
+    assert force.sub(r.shear.add(on_axis(r.pull))).length() < 1e-8
+    assert torque.sub(bend.add(on_axis(twist))).length() < 1e-8
+    assert (work - u.dot(force) - angle.dot(torque)).abs() < 1e-9
+    (lip, high)
+}
+
+/// Integrate curvature and shear strain of a point-loaded beam directly.
+/// This check uses neither the shifted centre nor the condensed stiffness.
+fn FlexResult.verify_motion(r: FlexResult, j: FlexJoint, f: FlexLoad) needs { std.test.Asserts } {
+    let steel = pin_steel()
+    let (l, ei) = (j.span(), steel.youngs_modulus_mpa * j.inertia())
+    let ga = 0.9 * j.area * steel.youngs_modulus_mpa / (2.0 * (1.0 + steel.poisson_ratio))
+    let start = r.thread_bend.scale(j.grip.tilt).sub(r.sf)
+    let tilt = start
+    let offset = r.sf.scale(j.e).add(r.shear.scale(j.grip.lateral)).add(start.scale(l))
+    for sign in [-1.0f64, 1.0] {
+        let z = 0.5 * l * (1.0 + sign / 3.0f64.sqrt())
+        let turn = r.thread_bend.sub(r.shear.scale(z)).scale(0.5 * l / ei)
+        tilt = tilt.add(turn)
+        offset = offset.add(turn.scale(l - z)).add(r.shear.scale(0.5 * l / ga))
+    }
+    assert tilt.sub(r.sh).length() < 1e-11
+    assert (r.h + r.w - (r.pull - j.initial) * (j.grip.axial + l / (steel.youngs_modulus_mpa * j.area))).abs() < 1e-11
+    if j.transfer == .Stick { assert offset.length() < 1e-10 }
+    if j.transfer == .Elastic {
+        let face = bw.fea.Material.petg_cf()
+        let head = bw.fea.Material.al_6061_t6()
+        let u = r.shear.sub(f.v).scale(2.0 * (1.0 + face.poisson_ratio) / (j.face.area() * j.face.k))
+        let v = r.shear.scale(-2.0 * (1.0 + head.poisson_ratio) / (j.head.area() * j.head.k))
+        assert offset.sub(v.sub(u)).length() < 1e-10
+    }
+}
+
+test "fixing flex balances a finite insert band and resolves the imposed traction jump" {
+    let l = Params { first_width: 6.0, second_width: 11.0 }.layout()?
+    let f = face_wrench()
+    for scale in [1.0f64, 0.1] {
+        let c = collar_of(l, scale)?
+        for smooth in [false, true] {
+            for path in [ShearTransfer.Elastic, .Screw, .Stick] {
+                let j = flex_joint(true, path)
+                j.grip = c.grip_flex(smooth)
+                assert j.e == 0.5 * (c.h - c.start)
+                let r = j.solve(f)?
+                let (_, _, twist) = r.balance(j, f)
+                r.verify_motion(j, f)
+                let (lip, high) = c.wall_load(smooth, r, twist)
+                if smooth { assert lip == 0.0 } else { assert lip > 0.0 }
+                if path == .Elastic {
+                    provide { std.sys.SystemStdio } {
+                        r.print(j, f, "scale=$scale smooth=$smooth edge=$lip high=$high")
+                    }
+                }
+            }
+        }
+    }
+}

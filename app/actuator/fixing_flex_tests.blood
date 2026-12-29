@@ -1,0 +1,160 @@
+/// Local transfer of a prescribed fixing reaction. Compression-only foundations
+/// at the machine face and screw head, coupled by an elastic screw.
+namespace actuator
+
+/// A circular hole in a ring or a rectangle centred on the fixing.
+/// The rectangle's half widths are x and y. y = 0 denotes a ring of radius x.
+@derive(Copy)
+struct FixingPad { hole: f64, x: f64, y: f64 = 0.0, k: f64 }
+
+fn FixingPad.area(p: FixingPad) -> f64 {
+    (if p.y == 0.0 { PI * p.x * p.x } else { 4.0 * p.x * p.y }) - PI * p.hole * p.hole
+}
+
+@derive(Copy)
+struct PadLoad {
+    force: f64 = 0.0, first: bw.solid.V3 = bw.solid.ORIGIN, polar: f64 = 0.0
+    peak: f64 = 0.0, closed: f64 = 0.0
+}
+
+/// Opening is positive out of contact on either side. Positive tilt increases
+/// pressure toward +X or +Y. Integrate each compressed radial interval exactly.
+fn FixingPad.contact(p: FixingPad, n: u64, initial: f64, q: Vec<f64>, i: u64, mut jac: Vec<f64>) -> PadLoad {
+    let mid = initial / p.area() - p.k * q[i]
+    let (sx, sy) = (p.k * q[i+1], p.k * q[i+2])
+    let top = if p.y == 0.0 { p.x * (sx * sx + sy * sy).sqrt() } else { sx.abs() * p.x + sy.abs() * p.y }
+    let load = PadLoad { peak: (mid + top).max(0.0) }
+    let corner = if p.y == 0.0 { PI / 4.0 } else { p.y.atan2(p.x) }
+    // Split at the corners of the rectangle. Two Gauss points per angular panel.
+    for (begin, end) in [(0.0f64, corner), (corner, PI / 2.0)] {
+        let step = (end - begin) / n.to_f64()
+        for k in 0..n { for g in [-1.0f64, 1.0] {
+            let t = begin + (k.to_f64() + 0.5 + g * 0.5 / 3.0f64.sqrt()) * step
+            let rim = if p.y == 0.0 { p.x } else { (p.x / t.cos()).min(p.y / t.sin()) }
+            for ax in [-1.0f64, 1.0] { for ay in [-1.0f64, 1.0] {
+                let (x, y) = (ax * t.cos(), ay * t.sin())
+                let slope = sx * x + sy * y
+                let lo = if slope > 0.0 { p.hole.max(-mid / slope) } else { p.hole }
+                let hi = if slope < 0.0 { rim.min(-mid / slope) } else { rim }
+                if lo >= hi || (slope == 0.0 && mid <= 0.0) { continue }
+                let a = 0.5 * step * (hi * hi - lo * lo) / 2.0
+                let b = 0.5 * step * (hi * hi * hi - lo * lo * lo) / 3.0
+                let c = 0.5 * step * (hi.pow(4.0) - lo.pow(4.0)) / 4.0
+                let d = 0.5 * step * (hi.pow(5.0) - lo.pow(5.0)) / 5.0
+                load.force += mid * a + slope * b
+                load.first = load.first.add(point(x, y, 0.0).scale(mid * b + slope * c))
+                load.polar += mid * c + slope * d
+                load.closed += a
+                // Derivative of (-force, first.x, first.y) on the active area.
+                let m = i * 7
+                jac[m] += p.k * a
+                jac[m+1] -= p.k * b * x
+                jac[m+2] -= p.k * b * y
+                jac[m+7] += p.k * c * x * x
+                jac[m+8] += p.k * c * x * y
+                jac[m+14] += p.k * c * y * y
+            } }
+        } }
+    }
+    load
+}
+
+@derive(Copy, Eq)
+enum ShearTransfer { Screw, Face, Stick, Elastic }
+
+/// Compliance of the insert relative to the housing at its centre.
+@derive(Copy)
+struct GripFlex { lateral: f64 = 0.0, axial: f64 = 0.0, tilt: f64 = 0.0 }
+
+/// g above the housing, e below it. The screw spans the two corresponding
+/// planes with no contact along the shank. Tangential compliances are lumped.
+@derive(Copy)
+struct FlexJoint {
+    face: FixingPad, head: FixingPad, g: f64, e: f64, area: f64
+    initial: f64, transfer: ShearTransfer, n: u64 = 32, grip: GripFlex = GripFlex {}
+}
+
+fn FlexJoint.span(j: FlexJoint) -> f64 { j.g + j.e }
+fn FlexJoint.inertia(j: FlexJoint) -> f64 { j.area * j.area / (4.0 * PI) }
+fn FlexJoint.axial(j: FlexJoint) -> f64 { pin_steel().youngs_modulus_mpa * j.area / j.span() }
+fn FlexJoint.bend(j: FlexJoint) -> f64 { pin_steel().youngs_modulus_mpa * j.inertia() / j.span() }
+
+/// Complete the square in bending energy, including the sleeve rotation.
+/// This shifts the centre of rotation and adds lateral compliance.
+fn FlexJoint.shift(j: FlexJoint) -> f64 {
+    let steel = pin_steel()
+    let shear = steel.youngs_modulus_mpa / (2.0 * (1.0 + steel.poisson_ratio))
+    let c = j.span() * j.span() / (12.0 * j.bend()) + j.span() / (0.9 * shear * j.area)
+    c + j.grip.lateral + 0.25 * j.span() * j.span() * j.grip.tilt / (1.0 + j.bend() * j.grip.tilt)
+}
+
+/// Prescribed transverse force, signed axial force and transverse moment at
+/// the machine face. d = (My, -Mx, 0) is conjugate to slope about Y and -X.
+@derive(Copy)
+struct FlexLoad { v: bw.solid.V3, p: f64, d: bw.solid.V3, twist: f64 = 0.0 }
+
+@derive(Copy)
+struct FlexResult {
+    face: PadLoad, head: PadLoad, pull: f64, shear: bw.solid.V3
+    face_bend: bw.solid.V3, thread_bend: bw.solid.V3, head_bend: bw.solid.V3
+    w: f64, h: f64, sf: bw.solid.V3, sh: bw.solid.V3
+}
+
+/// 1 / combined shear compliance, and the fraction of transverse force
+/// entering the screw at zero end tilt.
+fn FlexJoint.side(j: FlexJoint) -> (f64, f64) {
+    if j.transfer == .Screw { return (0.0, 1.0) }
+    if j.transfer == .Face { return (0.0, 0.0) }
+    if j.transfer == .Stick { return (1.0 / j.shift(), 0.0) }
+    let f = 2.0 * (1.0 + bw.fea.Material.petg_cf().poisson_ratio) / (j.face.k * j.face.area())
+    let h = 2.0 * (1.0 + bw.fea.Material.al_6061_t6().poisson_ratio) / (j.head.k * j.head.area())
+    let k = 1.0 / (f + h + j.shift())
+    (k, k * f)
+}
+
+fn FlexJoint.solve(j: FlexJoint, load: FlexLoad) -> FlexResult fails { bw.math.LinearError } {
+    for pad in [j.head, j.face] {
+        if !(pad.k > 0.0 && pad.hole > 0.0 && pad.x > pad.hole && (pad.y == 0.0 || pad.y > pad.hole)
+            && (pad.k * pad.area()).is_finite()) { fail .DimensionMismatch }
+    }
+    for x in [j.initial, j.g, j.e, j.area] { if !(x > 0.0 && x.is_finite()) { fail .DimensionMismatch } }
+    for x in [j.grip.axial, j.grip.lateral, j.grip.tilt] { if !(x >= 0.0 && x.is_finite()) { fail .DimensionMismatch } }
+    if !(j.n >= 4 && j.n <= 512 && load.d.z == 0.0 && load.v.z == 0.0 && load.twist.is_finite() &&
+        load.p.is_finite() && load.v.length().is_finite() && load.d.length().is_finite()) { fail .DimensionMismatch }
+    let (ka, kb) = (1.0 / (1.0 / j.axial() + j.grip.axial), 1.0 / (1.0 / j.bend() + j.grip.tilt))
+    let (ks, fraction) = j.side()
+    let centre = 0.5 * j.span() * kb / j.bend()
+    let (a, b) = (centre - j.e, centre - j.span())
+    let q = Vec.filled<f64>(6, 0.0)
+    for _ in 0..40 {
+        let jac = Vec.filled<f64>(36, 0.0)
+        let face = j.face.contact(j.n, j.initial, q, 0, mut jac)
+        let head = j.head.contact(j.n, j.initial, q, 3, mut jac)
+        let (sf, sh) = (point(q[1], q[2], 0.0), point(q[4], q[5], 0.0))
+        let pull = j.initial + ka * (q[0] + q[3])
+        let shear = load.v.scale(fraction).add(sf.scale(a).add(sh.scale(b)).scale(ks))
+        let bend = sf.add(sh).scale(kb)
+        let face_bend = bend.add(shear.scale(a))
+        let head_bend = bend.add(shear.scale(b))
+        let first = load.d.sub(face_bend).sub(face.first)
+        let last = head_bend.add(head.first)
+        let rhs: Vec<f64> = [load.p + face.force - pull, first.x, first.y, head.force - pull, -last.x, -last.y]
+        if rhs.any({ x => !x.is_finite() }) { fail .NonConvergent }
+        if rhs.all({ x => x.abs() < 1e-8 }) {
+            if !(pull > 0.0 && head.force > 0.0 && face.force > 0.0) { fail .NonConvergent }
+            return FlexResult {
+                face, head, pull, shear, face_bend, head_bend, thread_bend: face_bend.add(shear.scale(j.e))
+                w: q[0], h: q[3], sf, sh
+            }
+        }
+        for k in 0u64..3 {
+            jac[7*k] += if k == 0 { ka } else { kb + a * a * ks }
+            jac[7*k+3] += if k == 0 { ka } else { kb + a * b * ks }
+            jac[7*k+21] += if k == 0 { ka } else { kb + b * b * ks }
+        }
+        for i in 0u64..6 { for k in 0..i { jac[6*i+k] = jac[6*k+i] } }
+        let step = bw.math.solve_dense(6, jac.view_of(), rhs.view_of())?
+        for i in 0u64..6 { q[i] += step[i] }
+    }
+    fail .NonConvergent
+}

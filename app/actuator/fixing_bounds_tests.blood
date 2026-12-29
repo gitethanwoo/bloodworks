@@ -1,0 +1,128 @@
+/// Bounds independent of the spring constants. Common force and moment
+/// conventions with fixing_flex_tests.blood.
+namespace actuator
+
+/// Integral over one disc of max(a*x + b, 0). A circular segment remains.
+fn positive_disc(radius: f64, a: f64, b: f64) -> f64 {
+    let cut = -b / a
+    if cut >= radius { return 0.0 }
+    if cut <= -radius { return PI * radius * radius * b }
+    let chord = (radius * radius - cut * cut).sqrt()
+    let segment = radius * radius * (cut / radius).acos() - cut * chord
+    b * segment + 2.0 * a * chord * chord * chord / 3.0
+}
+
+test "fixing flex bounds transverse transfer and the narrow patch pressure independently" {
+    let j = flex_joint(false, .Elastic)
+    let limit = SCREW_YIELD / SAFETY
+    let four = point(1036.554, -345.077, 0.0)
+    let six = face_wrench()
+    for (v, p, d) in [(six.v.length(), six.p, six.d.length()), (231.59, -60.21, four.length())] {
+        for area in [M4_SECTION, 4.0 * PI] {
+            let radius = (area / PI).sqrt()
+            let section = area * radius / 4.0
+            let shear = 2.0 * section * limit / j.span()
+            let pure = 0.5 * j.span() * v / section
+            let least = (v - shear).max(0.0)
+            // Project the thread moment on the direction of applied moment.
+            // Bound head eccentricity, then allow any compressive face profile.
+            let a = 1.0 + j.e / j.g
+            let b = j.e * j.head.x / j.g - section / area
+            let weight = positive_disc(j.face.x, a, b) - positive_disc(j.face.hole, a, b)
+            let pressure = (a * d - b * p - limit * section) / weight
+            // Check the clipping integral directly on polar cells.
+            let total = 0.0f64
+            for i in 0u64..1024 {
+                let x = (2.0 * PI * (i.to_f64() + 0.5) / 1024.0).cos()
+                for k in 0u64..128 {
+                    let dr = (j.face.x - j.face.hole) / 128.0
+                    let r = j.face.hole + (k.to_f64() + 0.5) * dr
+                    total += (a * r * x + b).max(0.0) * r * dr * 2.0 * PI / 1024.0
+                }
+            }
+            assert (total / weight - 1.0).abs() < 1e-5
+            if area == M4_SECTION {
+                assert pure > limit && least > 23.0 && pressure > 19.0
+            } else { assert pure < limit && least == 0.0 && pressure < 10.0 }
+            provide { std.sys.SystemStdio } {
+                std.sys.Stdio.eprintln("V=$v area=$area W=$section bending=$pure Vlimit=$shear elsewhere=$least p_min=$pressure")
+            }
+        }
+    }
+}
+
+/// Independent Cartesian integration, slicing normal to X and integrating
+/// the positive linear pressure in Y by two Gauss points per retained strip.
+fn FixingPad.cartesian(p: FixingPad, initial: f64, opening: f64, tilt: bw.solid.V3) -> (f64, bw.solid.V3) {
+    let (force, moment) = (0.0f64, bw.solid.ORIGIN)
+    let dx = p.x / 8192.0
+    for i in 0u64..16384 {
+        let x = dx * (i.to_f64() + 0.5) - p.x
+        let outside = if p.y > 0.0 { p.y } else { (p.x * p.x - x * x).sqrt() }
+        let inside = (p.hole * p.hole - x * x).max(0.0).sqrt()
+        for (left, right) in [(-outside, -inside), (inside, outside)] {
+            let a = initial / p.area() + p.k * (tilt.x * x - opening)
+            let b = p.k * tilt.y
+            if (a + b * left).max(a + b * right) <= 0.0 { continue }
+            let lo = if a + b * left < 0.0 { -a / b } else { left }
+            let hi = if a + b * right < 0.0 { -a / b } else { right }
+            for side in [-1.0f64, 1.0] {
+                let y = 0.5 * (hi + lo + side * (hi - lo) / 3.0f64.sqrt())
+                let load = 0.5 * dx * (hi - lo) * (a + b * y)
+                force += load
+                moment = moment.add(point(x, y, 0.0).scale(load))
+            }
+        }
+    }
+    (force, moment)
+}
+
+test "fixing flex partial contact converges against Cartesian pressure integration" {
+    let f = face_wrench()
+    for wide in [false, true] {
+        let j = flex_joint(wide, .Screw)
+        let reference = FlexJoint { n: 256, ..j }.solve(f)?
+        for n in [16u64, 32, 64] {
+            j.n = n
+            let r = j.solve(f)?
+            let (force, moment) = (0.0f64, 0.0f64)
+            for (pad, seat, w, t) in [(j.face, r.face, r.w, r.sf), (j.head, r.head, r.h, r.sh)] {
+                let (c, d) = pad.cartesian(j.initial, w, t)
+                force = force.max((c - seat.force).abs())
+                moment = moment.max(d.sub(seat.first).length())
+            }
+            let stress = (r.tensile(j) - reference.tensile(j)).abs()
+            provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("wide=$wide n=$n error force=$force moment=$moment stress=$stress") }
+            if n >= 32 { assert force < 0.001 && moment < 0.003 && stress < 0.0001 }
+        }
+    }
+}
+
+test "fixing flex refuses invalid contacts and unsupported lost grips" {
+    let j = flex_joint(true, .Elastic)
+    let f = face_wrench()
+    assert (try FlexJoint { initial: 0.0, ..j }.solve(f)) is .Err(_)
+    assert (try FlexJoint { face: FixingPad { hole: 4.0, ..j.face }, ..j }.solve(f)) is .Err(_)
+    assert (try FlexJoint { grip: GripFlex { axial: -0.1 }, ..j }.solve(f)) is .Err(_)
+    assert (try j.solve(FlexLoad { v: on_axis(1.0), ..f })) is .Err(_)
+    assert (try j.solve(FlexLoad { p: std.f64.NAN, ..f })) is .Err(_)
+    assert (try FlexJoint { g: std.f64.INFINITY, ..j }.solve(f)) is .Err(_)
+    // Enough pure tension to lift the whole machine face.
+    assert (try j.solve(FlexLoad { p: 5000.0, v: bw.solid.ORIGIN, d: bw.solid.ORIGIN })) is .Err(_)
+}
+
+test "fixing flex compares a shallow transfer plane and a plain shank" {
+    let f = face_wrench()
+    for depth in [2.025f64, 4.05, 6.075] {
+        for area in [M4_SECTION, 4.0 * PI] {
+            let j = flex_joint(true, .Screw)
+            j.e = depth
+            j.area = area
+            let r = j.solve(f)?
+            r.verify_motion(j, f)
+            let lower = 0.5 * f.v.length() * j.span() * (area / PI).sqrt() / j.inertia()
+            assert r.tensile(j) > lower
+            provide { std.sys.SystemStdio } { r.print(j, f, "e=$depth area=$area") }
+        }
+    }
+}
