@@ -84,3 +84,73 @@ blood build bw.main --release -o ./target/bw
 Both studies should exit 1. The [older results](cascade-results.csv) use
 the earlier time integration. Keep all grids and sensitivity cases in a
 study on one revision and use matching physical windows.
+
+## A spatial advection check
+
+`--set transport=dissipative` selects a two-stage alternative to the default
+`upwind`. In Blood set `CascadeStudy.dissipative` to true and leave `limited`
+false. The alternative prevents the **spatial advection operator** from
+adding kinetic energy on a periodic divergence-free field. It retains the
+same uniform-speed flux in either direction. Individual faces can still
+return energy. The time integration, drive, reset, wall and viscous work
+remain separate terms in the measured balance.
+
+Consider the face between samples `qᵢ` and `qᵢ₊₁`. Let `a, b, c` be the three
+forward differences centred on that face and its two neighbours, with
+`b = qᵢ₊₁ − qᵢ`. Let `L, U, R` be the corresponding signed carrier speeds.
+The momentum flux is
+
+```text
+F = U (qᵢ + qᵢ₊₁)/2
+  + ((L+U) a − (U+R) c)/24
+  + ((|U|+|R|) (c−b) − (|L|+|U|) (b−a))/24
+```
+
+The contribution to spatial energy loss is `−b F` times `dt/h`. The centred
+term vanishes when summed across both axes because the carrier is
+divergence-free. The `a b` and `b c` terms of the second line cancel between
+adjacent faces. Shifting the first difference of the last line by one face
+leaves a sum of `(|L|+|U|) (b−a)²/24` on each periodic line. With constant
+positive speed, the last two lines reduce to `−U (b−a)/6`. Negative speed
+gives the corresponding downstream stencil.
+
+The [regression](../pkg/flow/cascade_dissipation_tests.blood) forms a discrete
+curl of `cos(x+z) + cos(x) − cos(2x+z)/4` plus uniform flow `(1.25, 2.5)`
+on a 128 × 256 periodic grid of pitch 2π. The original variable-speed flux
+adds energy even though both carrier components are positive. The alternative
+matches an independent sum of squared differences for forward, reversed
+and mixed-sign carriers. Both methods meet the same moving-vortex accuracy
+and momentum tests.
+
+```sh
+./target/bw cascade --study --set grid=128 --set pitches=16 --set transport=dissipative --json
+```
+
+On the same 16-passage windows this command also exits 1.
+
+| Transport | 128-cell CL | CD | Mesh CL | Mesh CD | Shift CL | Spacing CD |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Upwind | 0.980374 | 0.096163 | 13.49% | 39.59% | 3.73% | 14.94% |
+| Dissipative | 0.980011 | 0.101567 | 12.01% | 39.59% | 4.21% | 12.03% |
+
+The alternative's half-CFL changes are 0.0141% in lift and 0.0047% in drag.
+Its mesh, shrinking drag increment, shifted lift, shifted between-point
+normal velocity and spacing drag checks still fail. Nonnegative advection
+loss alone does not establish more accurate forces.
+
+## Sensitivity to the nose
+
+One diagnostic run kept the corrected upwind method, the same contour,
+panel count and trailing-edge treatment. It moved the nearest panel
+boundary to the nominal nose and redistributed the other boundaries at
+equal intervals on each skin. At 128 cells the nose originally lay 51.5625
+panels along the 102 skin panels, so the diagnostic assigned 52 panels to
+the first skin and 50 to the second. The periodic translation stayed fixed.
+
+The 16-passage lift and drag changed to 1.031815 and 0.064045. The shifted
+lift sensitivity fell to 1.63% and between-point RMS fell from 0.5805 to
+0.4177 m/s on the unshifted grid. The 64-to-128 drag change rose to 72.43%
+and spacing still changed drag by 8.38%. This large effect at fixed panel
+count is a reason to resolve the nose in future comparisons. The diagnostic
+placement was discarded. Neither these trials nor the energy identity
+validate a physical wall model.

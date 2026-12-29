@@ -9,6 +9,7 @@ struct RowGrid {
     start: f64
     offset: f64
     sharp: bool = false
+    dissipative: bool = false
     around: Vec<Around>
     turns: RowTransform
     axial: RowTransform
@@ -82,6 +83,50 @@ priv fn row_flux(q: [f64], lm: f64, rp: f64, i: u64, before: u64, after: u64, lo
     upstream(q,before,i,lo,after,lm) - upstream(q,i,after,before,hi,rp)
 }
 
+// With first differences a, b and c, the face does work proportional
+// to -b times the flux. Share the coefficient of ab between neighbours
+// so its two contributions cancel, likewise for bc. The remaining loss
+// sums to (|prev|+|speed|)*(b-a)^2/24 over each periodic line.
+// At constant speed the flux reduces to third-order upwind.
+priv fn dissipative_flux(q: [f64], lo: u64, left: u64, right: u64, hi: u64, prev: f64, speed: f64, next: f64) -> f64 {
+    let a = q[left]-q[lo]
+    let b = q[right]-q[left]
+    let c = q[hi]-q[right]
+    let centered = speed*(q[left]+q[right])*0.5
+    let dispersion = (prev+speed)*a-(speed+next)*c
+    let damping = (speed.abs()+next.abs())*(c-b)-(prev.abs()+speed.abs())*(b-a)
+    centered+(dispersion+damping)/24.0
+}
+
+@derive(Copy)
+priv struct RowLine { lo: u64, before: u64, i: u64, after: u64, hi: u64 }
+
+// The dual volume of v averages two pressure cells across pitch, the
+// dual volume of w averages two pressure cells along the axial direction.
+priv fn carrier_speed(g: RowGrid, carrier: [f64], i: u64, pitch: bool) -> f64 {
+    let other = if pitch { g.around[i].tp } else { g.around[i].zp }
+    0.5*(carrier[i]+carrier[other])
+}
+
+priv fn dissipative_line(g: RowGrid, q: [f64], carrier: [f64], pitch: bool, l: RowLine, loss: bool) -> f64 {
+    let left = carrier_speed(g,carrier,l.before,pitch)
+    let right = carrier_speed(g,carrier,l.i,pitch)
+    let next = carrier_speed(g,carrier,l.after,pitch)
+    let outgoing = dissipative_flux(q,l.before,l.i,l.after,l.hi,left,right,next)
+    if loss { return (outgoing-0.5*right*(q[l.i]+q[l.after]))*(q[l.i]-q[l.after]) }
+    let prev = carrier_speed(g,carrier,l.lo,pitch)
+    dissipative_flux(q,l.lo,l.before,l.i,l.after,prev,left,right)-outgoing
+}
+
+priv fn dissipative_transport(g: RowGrid, q: RowField, i: u64, loss: bool) -> (f64,f64) {
+    let a = g.around[i]
+    let x = RowLine { lo: g.around[a.tm].tm, before: a.tm, i, after: a.tp, hi: g.around[a.tp].tp }
+    let z = RowLine { lo: g.around[a.zm].zm, before: a.zm, i, after: a.zp, hi: g.around[a.zp].zp }
+    let v = dissipative_line(g,q.v,q.v,true,x,loss)+dissipative_line(g,q.v,q.w,true,z,loss)
+    let w = dissipative_line(g,q.w,q.v,false,x,loss)+dissipative_line(g,q.w,q.w,false,z,loss)
+    (v,w)
+}
+
 // Euler predictor for a single stage. Signed removal by each spatial
 // operator is minus the old velocity dotted into its increment. The
 // quadratic time-integration remainder is counted once per full step.
@@ -92,16 +137,21 @@ fn row_advance(g: RowGrid, q: RowField, dt: f64, nu: f64, limited: bool, mut nex
     let visc: f64 = 0.0
     for i in 0..g.size {
         let a = g.around[i]
-        let b = g.around[a.tm]
-        let c = g.around[a.tp]
-        let e = g.around[a.zm]
-        let f = g.around[a.zp]
         let v = q.v[i]
         let w = q.w[i]
-        let dv = t*(row_flux(q.v,0.5*(q.v[a.tm]+v),0.5*(q.v[a.tp]+v),i,a.tm,a.tp,b.tm,c.tp,t,limited)
-            + row_flux(q.v,0.5*(q.w[a.zm]+q.w[c.zm]),0.5*(w+q.w[a.tp]),i,a.zm,a.zp,e.zm,f.zp,t,limited))
-        let dw = t*(row_flux(q.w,0.5*(q.v[a.tm]+q.v[b.zp]),0.5*(v+q.v[a.zp]),i,a.tm,a.tp,b.tm,c.tp,t,limited)
-            + row_flux(q.w,0.5*(q.w[a.zm]+w),0.5*(q.w[a.zp]+w),i,a.zm,a.zp,e.zm,f.zp,t,limited))
+        let (x,z) = if g.dissipative { dissipative_transport(g,q,i,false) } else {
+            let b = g.around[a.tm]
+            let c = g.around[a.tp]
+            let e = g.around[a.zm]
+            let f = g.around[a.zp]
+            let u0 = row_flux(q.v,0.5*(q.v[a.tm]+v),0.5*(q.v[a.tp]+v),i,a.tm,a.tp,b.tm,c.tp,t,limited)
+                + row_flux(q.v,0.5*(q.w[a.zm]+q.w[c.zm]),0.5*(w+q.w[a.tp]),i,a.zm,a.zp,e.zm,f.zp,t,limited)
+            let w0 = row_flux(q.w,0.5*(q.v[a.tm]+q.v[b.zp]),0.5*(v+q.v[a.zp]),i,a.tm,a.tp,b.tm,c.tp,t,limited)
+                + row_flux(q.w,0.5*(q.w[a.zm]+w),0.5*(q.w[a.zp]+w),i,a.zm,a.zp,e.zm,f.zp,t,limited)
+            (u0,w0)
+        }
+        let dv = t*x
+        let dw = t*z
         let sv = d*(q.v[a.tm]+q.v[a.tp]+q.v[a.zm]+q.v[a.zp]-4.0*v)
         let sw = d*(q.w[a.tm]+q.w[a.tp]+q.w[a.zm]+q.w[a.zp]-4.0*w)
         next.v[i] = v+dv+sv
@@ -128,6 +178,11 @@ fn row_loss(g: RowGrid, q: RowField, sites: [u64], dt: f64, limited: bool) -> f6
     let t = dt/g.h
     let loss: f64 = 0.0
     for i in sites {
+        if g.dissipative {
+            let (x,z) = dissipative_transport(g,q,i,true)
+            loss += x+z
+            continue
+        }
         let a = g.around[i]
         let b = g.around[a.tp]
         let c = g.around[a.zp]
