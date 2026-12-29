@@ -1,0 +1,162 @@
+namespace bw.flow
+
+priv fn plan_equal(fresh: OpenProjection, reused: OpenProjection, saved: u64) {
+    assert fresh.velocity.len() == reused.velocity.len() && fresh.pressure.len() == reused.pressure.len()
+    for i in 0..fresh.velocity.len() { assert fresh.velocity[i].to_bits() == reused.velocity[i].to_bits() }
+    for i in 0..fresh.pressure.len() { assert fresh.pressure[i].to_bits() == reused.pressure[i].to_bits() }
+    assert fresh.drive.to_bits() == reused.drive.to_bits() && fresh.bulk.to_bits() == reused.bulk.to_bits()
+    assert fresh.residual.to_bits() == reused.residual.to_bits() && fresh.divergence.to_bits() == reused.divergence.to_bits()
+    assert fresh.components == reused.components && fresh.iterations == reused.iterations+saved
+}
+
+// Replay the actual section with prescribed disturbances at each step.
+// The input sequence is independent of momentum transport.
+test "cut projection plan replays changing blade inputs with identical physical diagnostics" {
+    for n in [32u64,64,128] {
+        let s = station_case(n,0.25)
+        let g = open_blade(s)?
+        let plan = open_plan(g)?
+        assert plan.matches(g) && plan.iterations > 0 && plan.mobility > 0.0
+        let q = [if e.axial { s.axial_m_s } else { s.tangential_m_s } for e in g.links]
+        let cold = 0u64
+        let hot = plan.iterations
+        for k in 0..24u64 {
+            for i in 0..q.len() { q[i] += 0.002*((13*i+7*k)%19).to_f64()-0.018 }
+            let target = s.axial_m_s+0.001*(k%5).to_f64()
+            let r = plan.project(q,.Some(target))?
+            let reference = open_project(g,q,.Some(target))?
+            assert r.drive != 0.0
+            plan_equal(reference,r,plan.iterations)
+            project_work(g,q,r)
+            cold += reference.iterations
+            hot += r.iterations
+            q = r.velocity
+        }
+        assert cold-hot == 23*plan.iterations && 4*hot < 3*cold
+        plan_equal(open_project(g,q)?,plan.project(q)?,0)
+    }
+}
+
+// A divergence-free input and a new target need only the cached response.
+// Keep per-call work independent of the pressure iteration count.
+@budget(max_steps: 200000, max_heap_allocs: 8)
+priv fn plan_port_step(plan: OpenPlan, input: [f64], target: f64) -> OpenProjection fails { Error } {
+    plan.project(input,.Some(target))?
+}
+
+test "work limit: cut projection plan reuses the baffle response without stale drive" {
+    let g = project_baffle(8)
+    let plan = open_plan(g)?
+    let q = project_baffle_input(g,1.0)
+    for target in [-0.05f64,0.0,0.03,-0.05] {
+        let r = plan_port_step(plan,q,target)?
+        assert r.iterations == 0
+        plan_equal(open_project(g,q,.Some(target))?,r,if target == 0.0 { 0 } else { plan.iterations })
+    }
+}
+
+test "cut projection plan rejects stale layouts and inconsistent inputs without contaminating retries" {
+    let g = project_baffle(8)
+    let q = project_baffle_input(g,1.0)
+    let plan = open_plan(g)?
+    let reference = open_project(g,q,.Some(0.02))?
+    assert (try plan.project([])) is .Err(.InvalidDrive)
+    assert (try plan.project(q,.Some(std.f64.INFINITY))) is .Err(.InvalidDrive)
+    let bad = q.clone()
+    bad[0] = std.f64.NAN
+    assert (try plan.project(bad)) is .Err(.InvalidDrive)
+    assert (try open_plan(g,std.f64.NAN)) is .Err(.InvalidLimit)
+    assert (try open_plan(g,1e-11,0)) is .Err(.InvalidLimit)
+    assert !plan.matches(open_domain(8,1.0))
+    // A separate geometry owner may change coordinates or ordering
+    // without changing the link count. The original plan owns its grid.
+    let point = g.links[0].centre
+    g.links[0].centre = g.links[1].centre
+    assert !plan.matches(g)
+    g.links[0].centre = point
+    assert plan.matches(g)
+    let a = g.links[0]
+    g.links[0] = g.links[1]
+    g.links[1] = a
+    assert !plan.matches(g)
+    plan_equal(reference,plan.project(q,.Some(0.02))?,plan.iterations)
+    let invalid = plan.clone()
+    invalid.grid = g
+    assert (try invalid.project(q)) is .Err(.InvalidGrid)
+    invalid.grid = plan.grid.clone()
+    invalid.grid.pieces[1].area *= 0.5
+    assert (try invalid.project(q)) is .Err(.InvalidGrid)
+    invalid.grid = plan.grid.clone()
+    invalid.grid.links[1].length *= 0.5
+    assert (try invalid.project(q)) is .Err(.InvalidGrid)
+    invalid.grid = plan.grid.clone()
+    invalid.grid.links[0].b = std.u64.MAX
+    assert (try invalid.project(q)) is .Err(.InvalidGrid)
+    invalid.grid = plan.grid.clone()
+    invalid.limit = plan.iterations-1
+    assert (try invalid.project(q)) is .Err(.InvalidLimit)
+    invalid.limit = plan.limit
+    invalid.response = []
+    assert (try invalid.project(q)) is .Err(.InvalidDrive)
+}
+
+test "cut projection plan enforces both solve budgets and impossible discharge" {
+    let g = project_baffle(8)
+    let q = [(i.to_f64()*0.57).cos() for i in 0..g.links.len()]
+    let target = 0.02f64
+    let full = open_project(g,q,.Some(target))?
+    let exact = open_plan(g,1e-11,full.iterations)?
+    plan_equal(full,exact.project(q,.Some(target))?,exact.iterations)
+    let short = open_plan(g,1e-11,full.iterations-1)?
+    assert (try short.project(q,.Some(target))) is .Err(.Unconverged)
+    assert (try open_project(g,q,.Some(target),1e-11,full.iterations-1)) is .Err(.Unconverged)
+    assert (try open_plan(g,1e-11,exact.iterations-1)) is .Err(.Unconverged)
+    plan_equal(open_project(g,q)?,short.project(q)?,0)
+    let sealed = project_strips(false)
+    let blocked = open_plan(sealed)?
+    let u = Vec.filled(sealed.links.len(),1.0f64)
+    assert blocked.iterations == 0 && blocked.mobility == 0.0
+    assert (try blocked.project(u,.Some(1e-20))) is .Err(.InvalidDrive)
+    plan_equal(open_project(sealed,u,.Some(0.0))?,blocked.project(u,.Some(0.0))?,0)
+}
+
+// Bisect one square with a short vertical wall. Its two fragments connect
+// through the rest of the torus. Their antisymmetric mode vanishes when
+// residuals are summed by square for the periodic transform.
+test "cut projection plan retains modes invisible to the periodic pressure guide" {
+    let g = open_domain(8,1.0)
+    let h = g.h
+    let right = g.pieces.len()
+    g.pieces[0] = OpenPiece { cell: 0, area: 0.5*h*h, centroid: bw.math.Vec2.new(0.25*h,0.5*h) }
+    g.pieces.push(OpenPiece { cell: 0, area: 0.5*h*h, centroid: bw.math.Vec2.new(0.75*h,0.5*h) })
+    let start = bw.math.Vec2.new(0.5*h,0.0)
+    let end = bw.math.Vec2.new(0.5*h,h)
+    g.wall.push(ClosedSide { piece: 0, start, end })
+    g.wall.push(ClosedSide { piece: right, start: end, end: start })
+    let count = g.links.len()
+    for i in 0..count {
+        let e = g.links[i]
+        if !e.axial && e.a == 0 { g.links[i].a = right }
+        if e.axial && (e.a == 0 || e.b == 0) {
+            g.links[i].length *= 0.5
+            g.links[i].centre.x = 0.25*h
+            let a = if e.a == 0 { right } else { e.a }
+            let b = if e.b == 0 { right } else { e.b }
+            g.links.push(OpenLink { a, b, axial: true, length: 0.5*h, centre: bw.math.Vec2.new(0.75*h,e.centre.y) })
+        }
+    }
+    let plan = open_plan(g)?
+    assert plan.system.components == 1 && plan.system.guide.len() == 1
+    let mode = Vec.filled(g.pieces.len(),0.0f64)
+    mode[0] = 1.0
+    mode[right] = -1.0
+    let box = Vec.filled(2*g.n*g.n,0.0f64)
+    let z = Vec.filled(mode.len(),0.0f64)
+    assert project_guide(plan.system,mode,mut box,mut z) == 1.0
+    for value in box { assert value == 0.0 }
+    let input = [mode[e.b]-mode[e.a] for e in g.links]
+    let r = plan.project(input)?
+    for i in 0..mode.len() { assert (r.pressure[i]-h*mode[i]).abs() < 1e-12 }
+    for v in r.velocity { assert v.abs() < 1e-11 }
+    plan_equal(open_project(g,input)?,r,0)
+}
