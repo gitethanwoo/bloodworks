@@ -32,11 +32,22 @@ In a tasks context, call `bw.solid.sew_trimmed(faces,0.001)?` with a vector of `
 
 The mesh tolerance is in mm and defaults to 0.02. The separate seam limit is **0.00001 mm**. Making the mesh coarser cannot close a gap. In particular, two polygonal UV traces of a curved intersection can agree at every sample but depart between samples. Refine the cut or supply more accurate trim edges if the operation refuses that seam.
 
-1. Split edges at patch knots and sketch spans. Map the UV lines, arcs and cubics through each bicubic cell in rational Bézier form. Subdivide until the chord and mesh step limits hold.
+1. Split edges at patch knots and sketch spans. Map the UV lines, arcs and cubics through each bicubic cell in rational Bézier form. Subdivide until the chord and mesh step limits hold. Check for overlapping retained faces before joining nearby corners.
 2. Insert neighboring corners into the shared boundary. Compare each pair of complete mapped spans using a Bernstein bound on the difference of the two rational curves. Different parameter speeds can require further subdivision. The cubic conversion uses up to 0.000001 mm per surface, leaving 0.000008 mm for the mapped pair.
 3. Require two distinct incident faces per edge. Orient the faces consistently and check for crossings of a retained plane as described below. Give adjacent triangulations shared vertex indices. Inspect the closed mesh for crossings, touches, folds, slivers and pinched vertices.
 
 The projection check covers the complete underlying patch along its middle normal. Split a surface first if that projection might fold. The algorithm can also refuse very small features, ill-conditioned knots and dense overlaps. It limits the shell to 100,000 initial boundary spans and 500,000 mesh vertices.
+
+## Overlapping faces
+
+Two retained faces can cover a strip twice even when the shared mesh looks sound. For example, on a 6 mm lid, ending one panel at U = 0.5 and starting the next at U = 0.4999995 duplicates a 0.000003 mm strip. Sewing names both faces in the overlap error. Cut them at a common boundary. An exact shared edge or a matching insert in a hole is valid.
+
+The check handles two cases.
+
+- **Trims of the same surface.** The polynomial surfaces must have matching knots and controls, allowing a swap of U and V. The check accepts degrees through three, up to 128 controls per surface and up to 64 straight trim edges per face including holes. A vertex strictly inside the other retained region, a transverse edge crossing, or a shared span with material on the same side proves positive area in common.
+- **Complete affine plates.** The four straight edges of each plate must retain its whole knot domain. The check requires exact coplanarity of the original corners. In projection, a separating line along any side rules out overlap, including edge or corner contact.
+
+The overlap test uses no seam allowance. The existing edge and mesh checks still run when this limited search finds no proof, including for curved trims and differing parameterizations.
 
 ## Crossings between mesh vertices
 
@@ -51,5 +62,7 @@ This is a limited search. It can miss a dip between samples or a tangency. Other
 Run `blood test --release -k "trim split"` and `blood test --release -k "trim sewing"`. The [geometry tests](../pkg/solid/shape/trim_sew_tests.blood) cover two adjacent notched panels sharing a through-hole, a circular bore with rational walls, a hidden cubic gap, a pinched corner and two skins that cross away from their boundaries.
 
 The [crossing tests](../pkg/solid/shape/trim_cross_tests.blood) use a cubic lid that dips 0.000079 mm below a flat base. They also check a small positive clearance, a tilted and translated shell, and an opening through which the dip can pass.
+
+The [overlap tests](../pkg/solid/shape/trim_overlap_tests.blood) cover adjoining lid panels, reversed inserts in polygonal holes, crossing strips on a saddle, moved and rotated parts, and independent plates with a small offset.
 
 The [STEP test](../pkg/step/trim_sew_tests.blood) uses a saddle at z = 2 + xy/24 mm above a flat base. The plate spans x = ±4 mm and y = ±3 mm, with a centered 2 × 2 mm through-hole. Symmetry cancels the xy term on both rectangles, giving **88 mm³**. Before export and after import, the test checks one body, one hole, 10 faces, 12 loops, 24 edges and 16 vertices. It checks that each edge lies on its two faces and that they traverse it in opposite directions.

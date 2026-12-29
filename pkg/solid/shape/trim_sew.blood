@@ -285,13 +285,18 @@ priv fn trim_probes(f: Trimmed) -> Vec<V3> {
     pts
 }
 
+priv fn trim_axis(n: V3) -> u64 {
+    let axis: u64 = 0
+    for i in 1..3 { if n.along(i).abs() > n.along(axis).abs() { axis = i } }
+    axis
+}
+
 // Orthographic projection along a principal axis is one-to-one on
 // the affine plane. If the entire Bézier hull projects inside its rim,
 // any change of side along a retained path proves a face crossing.
 priv fn trim_crosses_plane(net: Vec<V3>, pts: Vec<V3>, plane: Vec<V3>) -> bool {
     let n = plane[2].sub(plane[0]).cross(plane[1].sub(plane[0]))
-    let axis: u64 = 0
-    for i in 1..3 { if n.along(i).abs() > n.along(axis).abs() { axis = i } }
+    let axis = trim_axis(n)
     let span = n.length()
     if !(span > 0.0) { return false }
     let base = [bw.math.Vec3.new(p.x,p.y,p.z) for p in plane]
@@ -318,6 +323,124 @@ priv fn trim_crosses_plane(net: Vec<V3>, pts: Vec<V3>, plane: Vec<V3>) -> bool {
         if !interior { return false }
     }
     true
+}
+
+// A separating line through either convex rim proves disjoint interiors,
+// even when the two faces have an edge or a corner in common.
+priv fn trim_separated(a: Vec<bw.math.Vec2>, b: Vec<bw.math.Vec2>) -> bool {
+    for i in 0..4 {
+        let (p,q) = (a[i],a[(i+1)%4])
+        let sign = bw.math.orient2d(p,q,a[(i+2)%4])
+        if sign == 0.0 { return true }
+        let inside = false
+        for r in b {
+            let side = bw.math.orient2d(p,q,r)
+            if side != 0.0 && (sign > 0.0) == (side > 0.0) { inside = true; break }
+        }
+        if !inside { return true }
+    }
+    false
+}
+
+// Complete affine plates can have unrelated control nets. Work with
+// their original corners and require exact coplanarity, with no snapping.
+priv fn trim_plates_overlap(a: Vec<V3>, b: Vec<V3>) -> bool {
+    let base = [bw.math.Vec3.new(p.x,p.y,p.z) for p in a]
+    for p in b {
+        if bw.math.orient3d(base[0],base[2],base[1],bw.math.Vec3.new(p.x,p.y,p.z)) != 0.0 { return false }
+    }
+    let axis = trim_axis(a[2].sub(a[0]).cross(a[1].sub(a[0])))
+    let left = [trim_drop(a[i],axis) for i in [0u64,2,3,1]]
+    let right = [trim_drop(b[i],axis) for i in [0u64,2,3,1]]
+    !trim_separated(left,right) && !trim_separated(right,left)
+}
+
+// For two trims of the same polynomial surface use the original UVs.
+// Swapping U and V reverses the surface normal and the loop winding.
+priv fn trim_same_map(a: Nurbs, b: Nurbs, swap: bool) -> bool {
+    if !a.weights.is_empty() || !b.weights.is_empty() || a.net.len() != b.net.len() { return false }
+    if a.u.degree > 3 || a.v.degree > 3 || a.net.len() > 128 { return false }
+    if swap {
+        if a.u.degree != b.v.degree || a.v.degree != b.u.degree || a.u.values != b.v.values || a.v.values != b.u.values { return false }
+    } else if a.u.degree != b.u.degree || a.v.degree != b.v.degree || a.u.values != b.u.values || a.v.values != b.v.values { return false }
+    for i in 0..a.u.count() { for j in 0..a.v.count() {
+        let p = a.net[i*a.v.count()+j]
+        let q = b.net[if swap { j*b.v.count()+i } else { i*b.v.count()+j }]
+        if p.x != q.x || p.y != q.y || p.z != q.z { return false }
+    } }
+    true
+}
+
+priv fn trim_mapped(p: V3, swap: bool) -> bw.math.Vec2 {
+    if swap { bw.math.Vec2.new(p.y,p.x) } else { trim_drop(p,2) }
+}
+
+// A transverse boundary crossing gives an open wedge in both regions.
+// Along collinear edges both faces must retain the same side of a span.
+priv fn trim_common_span(a: bw.math.Vec2, b: bw.math.Vec2, c: bw.math.Vec2, d: bw.math.Vec2) -> bool {
+    let (x,y) = (bw.math.orient2d(a,b,c),bw.math.orient2d(a,b,d))
+    if x == 0.0 && y == 0.0 {
+        let (p,q,r,s) = if a.x != b.x { (a.x,b.x,c.x,d.x) } else { (a.y,b.y,c.y,d.y) }
+        return (p < q) == (r < s) && p.min(q).max(r.min(s)) < p.max(q).min(r.max(s))
+    }
+    if !(x.min(y) < 0.0 && x.max(y) > 0.0) { return false }
+    let (u,v) = (bw.math.orient2d(c,d,a),bw.math.orient2d(c,d,b))
+    u.min(v) < 0.0 && u.max(v) > 0.0
+}
+
+priv fn trim_extent(f: Trimmed) -> (V3,V3) {
+    let low = f.loops[0][0].a
+    let high = low
+    for e in f.loops[0] { low = low.low(e.a); high = high.high(e.a) }
+    (low,high)
+}
+
+priv fn trim_regions_overlap(a: Trimmed, b: Trimmed, swap: bool) -> bool {
+    // Disjoint panels, including panels whose boxes meet only on a
+    // boundary, need no pairwise edge comparisons.
+    let (lo,hi) = trim_extent(a)
+    let (low,high) = trim_extent(b)
+    for i in 0..2 {
+        let j = if swap { 1-i } else { i }
+        if hi.along(i) <= low.along(j) || high.along(j) <= lo.along(i) { return false }
+    }
+    for loop_ in b.loops { for e in loop_ {
+        let p = trim_mapped(e.a,swap)
+        if trim_interior(a,p.x,p.y) { return true }
+    } }
+    for ring in a.loops { for e in ring {
+        let p = trim_mapped(e.a,swap)
+        if trim_interior(b,p.x,p.y) { return true }
+        let (x,y) = (trim_drop(e.a,2),trim_drop(e.b,2))
+        for loop_ in b.loops { for f in loop_ {
+            let (c,d) = (trim_mapped(f.a,swap),trim_mapped(f.b,swap))
+            if (if swap { trim_common_span(x,y,d,c) } else { trim_common_span(x,y,c,d) }) { return true }
+        } }
+    } }
+    false
+}
+
+priv fn trim_small_polygon(f: Trimmed) -> bool {
+    let count: u64 = 0
+    for loop_ in f.loops { for e in loop_ {
+        count += 1
+        if count > 64 || e.kind != .Line { return false }
+    } }
+    true
+}
+
+priv fn trim_overlaps(faces: Vec<(str,Trimmed)>) fails { Error } {
+    let ids = [i for i in 0..faces.len() if trim_small_polygon(faces[i].1)]
+    for j in 1..ids.len() { for i in 0..j {
+        let a = faces[ids[i]].1
+        let b = faces[ids[j]].1
+        let overlap = if trim_complete_plane(a) && trim_complete_plane(b) {
+            trim_plates_overlap(a.surface.net,b.surface.net)
+        } else if trim_same_map(a.surface,b.surface,false) {
+            trim_regions_overlap(a,b,false)
+        } else { trim_same_map(a.surface,b.surface,true) && trim_regions_overlap(a,b,true) }
+        if overlap { fail seam_error("trim sew: retained faces ${faces[ids[i]].0} and ${faces[ids[j]].0} overlap") }
+    } }
 }
 
 priv fn trim_plane_crossings(faces: Vec<(str,Trimmed)>) fails { Error } {
@@ -347,6 +470,7 @@ pub fn sew_trimmed(faces: Vec<(str,Trimmed)>, tolerance: f64 = 0.02) -> Solid ne
         if name.trim().is_empty() || !names.insert(name.clone()) { fail seam_error("trim sew: each face needs a unique, nonempty name") }
         sheets.push(trim_sheet(sheets.len(),name,s,tolerance-1e-5,mut runs)?)
     }
+    trim_overlaps(faces)?
     let (verts,flip) = trim_pair(mut sheets,runs)?
     trim_plane_crossings(faces)?
     let out = Solid { verts,tris: [],face: [],faces: [] }
