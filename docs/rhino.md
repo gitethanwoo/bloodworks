@@ -15,6 +15,25 @@ Start with the summary. For a B-rep, `--json` lists faces with their orientation
 
 A complete read returns 0. Unsupported object classes appear in the list by UUID, give exit code 3 and prevent any output file. A malformed file, unsupported spline representation or unspecified scale gives 4. Check the units in Rhino and save in millimetres when the units are missing or custom. The output path must be new. An empty object table gives an empty result.
 
+## Edit one standalone control point
+
+First inspect the actual file. With `--json --controls`, look for `point_edit.available`. A false value comes with a `reason`. When available, select a control from `objects[OBJECT].points_mm[POINT]`. Both indices start at zero. For a surface, `POINT = uIndex * counts[1] + vIndex`. Use the displayed arrays even if the input came from a different control layout in Rhino.
+
+```sh
+./target/bw rhino open.3dm --json --controls
+./target/bw rhino open.3dm --set-point 1,7,58.42,19.716,-17.78 --out raised.3dm --json
+./target/bw rhino raised.3dm --json --controls
+```
+
+In this example the second object is a 4 × 3 surface. Its control at (2, 1) moves from approximately (58.42, 13.716, −17.78) to (58.42, 19.716, −17.78) mm. Give the **absolute** Cartesian position in Y-up mm even if the archive uses inches. The rational weight stays fixed. Moving a control changes the curve or surface over the support of its basis function. The geometry generally does not pass through the control.
+
+The edit report still describes the input. Its `edited_point` gives `object_index`, `point_index`, `before_mm` and the verified `after_mm`. The new geometry-only file is named by `geometry_only_out`. Keep the original for its document information.
+
+- Give one `--set-point` with one `--out`. The entire object table must consist of standalone open curves or surfaces. A B-rep, even a single trimmed face elsewhere in the file, blocks this operation. Open lines and arcs use the spline conversions described under [Scope](#scope).
+- Clamped end controls interpolate the ends of a curve and the four corners of a surface. To protect closed and periodic geometry, the command rejects even one pair of ends or corners within 10⁻⁶ mm on any object before or after the edit. It also refuses moving the selected point within 10⁻⁶ mm of a neighbour along either control axis.
+- Each coordinate must have magnitude below 100,000 mm. The move must exceed 10⁻⁹ mm. A malformed request, invalid index or blocked position returns 2. An unsupported edit on an otherwise readable closed object or B-rep returns 4. These checks cannot rule out every fold, self-intersection or loss of tangency.
+- Before creating the output, the command decodes the candidate bytes. It checks object order and kind, every degree, knot and weight, and every Cartesian coordinate against the input except for the one requested change. Unweighted coordinates must match exactly. Rational coordinates allow four binary64 machine epsilons of relative error for multiplication by the weight and its reciprocal. The writer creates the new path exclusively and rereads it to check the saved bytes. Use the result only on exit 0. An interrupted disk write can leave a partial new file.
+
 ## Use the geometry directly
 
 In a Blood program with file access, read the bytes, select a surface and use the usual [freeform tools](freeform.md). This example expects a standalone surface as the first object.
@@ -92,7 +111,7 @@ In `bw rhino FILE.3dm --json --controls`, `uv` holds the polygon loops and `circ
 ## Scope
 
 - The reader understands the narrow and wide chunk layouts of versions 2 through 8. It checks record boundaries, file length and CRCs on the geometry leaves it decodes. It does not validate all ancillary data. The writer creates version 3 geometry archives.
-- Standalone 3D NURBS curves and surfaces use positive weights and degrees 1–11. The reader limits each axis to 100,000 controls and each object to a million. The normal kernel size limits apply. Nonclamped domains, including periodic geometry, become clamped through exact knot insertion. The control layout can change and the imported seam can be edited independently on either side.
+- Standalone 3D NURBS curves and surfaces use positive weights and degrees 1–11. The reader limits each axis to 100,000 controls and each object to a million. The normal kernel size limits apply. Nonclamped domains, including periodic geometry, become clamped through exact knot insertion. The control layout can change. The modeler can edit the two sides of an imported seam independently. The CLI point edit refuses closed geometry.
 - Lines become degree-one splines. Arcs and circles become rational quadratic spans with the same locus and domain. The parameter within a span is nonlinear in angle.
 - A supported B-rep contains one trimmed face or one closed shell of at most 256 faces and 4,096 trims. UV edges must be longer than 0.0001 parameter units. The 3D edge degree must be at most 11. Large control nets combined with many trims or knot crossings can require splitting the object. Matching vertices and edge controls must agree within 10⁻⁸ mm. The edge comparison requires matching normalized knot layouts after degree elevation and proportional weights.
 - The reader accepts NURBS and plane surfaces with straight UV trims, the four-arc holes described above and the four rational quadrants of a verified graph bore. It requires one surface per face and one full curve per trim or edge. Spatial edge parameters are normalized during exchange. Other curved UV trims, seams, singular trims, partial curve proxies, open multi-face shells and separate enclosed cavities are outside this path. Meshes, polycurves and block instances remain unsupported. The reader never substitutes the untrimmed surface for a B-rep.
@@ -103,6 +122,14 @@ In `bw rhino FILE.3dm --json --controls`, `uv` holds the polygon loops and `circ
 `blood test --release -k 3DM` runs the in-tree tests. For an external check, the [McNeel openNURBS examples](https://github.com/mcneel/opennurbs/tree/eb92af3ba1806b0a34a99aba0d3bda83e3d46083/example_files) supplied the curves, surfaces and trimmed surface files for V2, V3, V5, V6 and V7. A separate [rhino3dm 8.35.0](https://pypi.org/project/rhino3dm/8.35.0/) process read the input and Bloodworks output. It checked object counts, valid geometry and millimetre units. For each input curve it compared 101 uniformly spaced parameter samples, using McNeel’s own NURBS conversion for arcs. For each surface it compared a 21 × 21 parameter grid. Inch coordinates were multiplied by 25.4.
 
 The same check included a V8 periodic cubic curve and a rational degree 11 × 3 surface with a periodic v axis written in V4 and V8. The largest Euclidean difference over 4,326 standalone samples was below 6 × 10⁻¹⁴ mm. The V6 example surface file was empty in both readers. The two unitless V5 examples were rejected.
+
+### Point edits
+
+The [CLI tests](../app/bw/exchange/rhino_edit_tests.blood) check sample values from the rational basis functions, refusal of mixed topology and closed geometry, source protection and deliberately damaged readbacks. Run `blood test --release -k '3DM point edit'`.
+
+For a separate check, McNeel’s rhino3dm 8.35.0 wrote a V8 inch file containing a rational quadratic curve with nonuniform knots, a rational 4 × 3 surface and a cubic curve with unit weights. Three runs changed one point apiece, including the surface example above. McNeel found all three objects valid in each millimetre output. Degrees, knot vectors and weights agreed exactly. The largest error was below 8 × 10⁻¹⁵ mm for a requested point and 3 × 10⁻¹⁴ mm across the 60 other controls.
+
+For comparison, a second copy of the source geometry received the same edit directly in McNeel’s library. The reference control was stored as `(X, −Z, Y) × weight / 25.4` with its original weight. At 61 parameter values per curve and a 31 × 31 surface grid per run, the maximum distance from this reference over 3,249 samples was below 4.4 × 10⁻¹⁴ mm. Each edited object moved by more than 1 mm at a sampled point. Separate files containing a periodic cubic, a circle or an unsupported point object all blocked output.
 
 ### B-rep checks
 

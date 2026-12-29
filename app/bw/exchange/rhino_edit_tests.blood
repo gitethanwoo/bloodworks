@@ -1,0 +1,128 @@
+namespace bw
+
+priv fn editable_geometry() -> Vec<bw.io.RhinoItem> fails { bw.solid.Error } {
+    let u = bw.solid.Knots.uniform(2,3)?
+    let curve = bw.solid.Spline {
+        knots: u.clone(), weights: [1.0,0.5,1.0]
+        points: [bw.solid.ORIGIN,bw.solid.v3(1.0,2.0,3.0),bw.solid.v3(4.0,0.0,0.0)]
+    }
+    let surface = bw.solid.Nurbs {
+        u, v: bw.solid.Knots.uniform(1,2)?, weights: [1.0,1.0,1.0,0.5,1.0,1.0]
+        net: [bw.solid.ORIGIN,bw.solid.v3(0.0,0.0,4.0),
+            bw.solid.v3(2.0,1.0,0.0),bw.solid.v3(2.0,3.0,4.0),
+            bw.solid.v3(4.0,0.0,0.0),bw.solid.v3(4.0,0.0,4.0)]
+    }
+    [.Curve { curve }, .Surface { surface }]
+}
+
+test "3DM point edit uses the discovered indices and changes one rational control on either geometry" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let data = bw.io.encode_3dm(editable_geometry()?)?
+        std.sys.Fs.write_atomic("in.3dm",data)?
+        assert !ran("rhino in.3dm --json")?.1.contains("point_edit")
+        let flags = "--json --controls"
+        let source = std.json.decode<RhinoReport>(ran("rhino in.3dm $flags")?.1)?
+        let .Some(access) = source.point_edit else { assert false; return }
+        assert access.available && access.index_base == 0 && access.usage.contains("--set-point")
+        assert source.objects[1].counts == [3u64,2] && source.objects[1].points_mm[3] == [2.0,3.0,4.0]
+        let (code,text) = ran("rhino in.3dm $flags --set-point 1,3,2,10,4 --out surf.3dm")?
+        assert code == 0
+        let report = std.json.decode<RhinoReport>(text)?
+        let .Some(edit) = report.edited_point else { assert false; return }
+        assert report.geometry_only_out == "surf.3dm" && edit.object_index == 1 && edit.point_index == 3
+        assert edit.before_mm == report.objects[1].points_mm[3] && edit.after_mm == [2.0,10.0,4.0]
+        let (rc,result) = ran("rhino in.3dm --set-point=0,1,1,5,-3 --out curve.3dm")?
+        assert rc == 0 && result.contains("Verified object 0, point 1")
+        for (path,index,k) in [("curve.3dm",0u64,1u64),("surf.3dm",1,3)] {
+            let out = std.json.decode<RhinoReport>(ran("rhino $path $flags")?.1)?
+            assert out.version == 3 && out.mm_per_unit == 1.0 && out.objects.len() == 2
+            for i in 0..2 {
+                let a = source.objects[i]
+                let b = out.objects[i]
+                assert a.kind == b.kind && a.counts == b.counts && a.degree == b.degree
+                assert a.knots == b.knots && a.weights == b.weights && b.rational
+                for j in 0..a.points_mm.len() {
+                    assert (a.points_mm[j] != b.points_mm[j]) == (index == i && j == k)
+                }
+            }
+        }
+        let .Curve { curve } = bw.io.read_3dm(std.sys.Fs.read("curve.3dm")?)?.items[0] else { assert false; return }
+        // At 1/2 each weighted basis value is 1/4. The point is the mean of all three controls.
+        assert curve.at(0.5)?.sub(bw.solid.v3(5.0/3.0,5.0/3.0,-1.0)).length() < 1e-14
+        let .Surface { surface: a } = bw.io.read_3dm(data)?.items[1] else { assert false; return }
+        let .Surface { surface: b } = bw.io.read_3dm(std.sys.Fs.read("surf.3dm")?)?.items[1] else { assert false; return }
+        // At (1/2,1/2) the changed point contributes (1/8)/(7/8) of its displacement.
+        assert b.at(0.5,0.5)?.p.sub(a.at(0.5,0.5)?.p).sub(bw.solid.V3.Y).length() < 1e-14
+        assert std.sys.Fs.read("in.3dm")? == data
+    }
+}
+
+test "3DM point edit refuses malformed, duplicate, out-of-range, no-op and destructive changes" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let data = bw.io.encode_3dm(editable_geometry()?)?
+        std.sys.Fs.write_atomic("in.3dm",data)?
+        std.sys.Fs.write_atomic("used.3dm",[56u8])?
+        for bad in ["0,1,2,3", "0,1,2,3,4,5", "-1,0,1,2,3", "0,1.5,1,2,3", "2,0,1,2,3", "0,3,1,2,3",
+            "1,6,1,2,3", "1,18446744073709551616,0,1,2", "0,0,NaN,1,2", "1,0,2,1e400,1", "1,0,1,2,-100000",
+            "0,1,1,2,3", "0,1,0,0,0", "0,0,4,0,0", "1,1,0,0,0", "1,5,0,0,0", "1,3,4,0,4"] {
+            assert ran("rhino in.3dm --set-point $bad --out no.3dm")?.0 == CALLED_WRONG
+            assert !std.sys.Fs.exists("no.3dm")?
+        }
+        let command = "rhino in.3dm --set-point 0,1,1,2,4"
+        assert ran(command)?.0 == CALLED_WRONG
+        for suffix in ["--out in.3dm", "--out used.3dm", "--step no.step", "--out no.step",
+            "--out no.3dm --set-point 1,2,3,4,5", "--out no.3dm --out other.3dm", "--out no.3dm --pcurves"] {
+            assert ran("$command $suffix")?.0 == CALLED_WRONG
+        }
+        assert !std.sys.Fs.exists("no.3dm")? && !std.sys.Fs.exists("no.step")? && !std.sys.Fs.exists("other.3dm")?
+        assert std.sys.Fs.read("in.3dm")? == data && std.sys.Fs.read("used.3dm")? == [56u8]
+    }
+}
+
+test "3DM point edit rejects mixed topology, closed curves and periodic surfaces even as bystanders" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let period = bw.solid.PeriodicSurface {
+            u: .Clamped(bw.solid.Knots.uniform(1,2)?), v: .Periodic(bw.solid.Cycle.uniform(3,4)?), net: []
+        }
+        for i in 0..2 { for j in 0..4 { period.net.push(bw.solid.V3.around(2.0,j,4,0.0,i.to_f64())) } }
+        let closed: Vec<bw.io.RhinoItem> = [
+            .Surface { surface: period.clamped()? }
+            .Curve { curve: bw.solid.Spline.circle_uv((4.0,4.0),2.0)? }
+            cli_graph_bore(5.0)?
+        ]
+        for item in closed {
+            let input = editable_geometry()?
+            input.push(item.clone())
+            let data = bw.io.encode_3dm(input)?
+            std.sys.Fs.write_atomic("mix.3dm",data)?
+            let report = std.json.decode<RhinoReport>(ran("rhino mix.3dm --json --controls")?.1)?
+            let .Some(access) = report.point_edit else { assert false; return }
+            assert !access.available && access.reason.contains("object 2")
+            for i in [0u64,2] {
+                assert ran("rhino mix.3dm --set-point $i,1,4,8,1 --out no.3dm")?.0 == BAD_FILE
+                assert !std.sys.Fs.exists("no.3dm")? && std.sys.Fs.read("mix.3dm")? == data
+            }
+        }
+        assert !rhino_point_access([]).available
+        assert !rhino_point_access([.Unsupported { class_id: "unknown" }]).available
+    }
+}
+
+test "3DM point edit readback rejects a lost object, knot, weight or extra changed coordinate" {
+    let input = editable_geometry()?
+    let q = RhinoPointRequest { object: 0, point: 1, to: bw.solid.v3(1.0,9.0,3.0) }
+    let .Curve { curve } = input[0].clone() else { assert false; return }
+    curve.points[1] = q.to
+    let change = bw.io.RhinoItem.Curve { curve }
+    assert q.verify(input,bw.io.encode_3dm([change.clone(),input[1].clone()])?)?.after_mm == [1.0,9.0,3.0]
+    assert (try q.verify(input,bw.io.encode_3dm(input)?)).is_err()
+    assert (try q.verify(input,bw.io.encode_3dm([change.clone()])?)).is_err()
+    for issue in 0..3 {
+        let .Surface { surface } = input[1].clone() else { assert false; return }
+        if issue == 0 { surface.weights[3] += 1e-12 }
+        if issue == 1 { surface.net[4].y += 1e-11 }
+        if issue == 2 { for i in 0..surface.v.values.len() { surface.v.values[i] += 1.0 } }
+        let bad = bw.io.encode_3dm([change.clone(),.Surface { surface }])?
+        assert (try q.verify(input,bad)).is_err()
+    }
+}

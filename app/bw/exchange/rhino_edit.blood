@@ -1,0 +1,167 @@
+/// One Cartesian point in the same clamped, Y-up millimetre arrays as --json --controls.
+namespace bw
+
+@derive(std.Json)
+struct RhinoPointAccess {
+    available: bool
+    usage: str = "--set-point OBJECT,POINT,X,Y,Z --out NEW.3dm"
+    indices: str = "objects[OBJECT].points_mm[POINT]"
+    index_base: u64 = 0
+    @std.Json(omit_empty) reason: str = ""
+}
+
+@derive(std.Json)
+struct RhinoPointResult {
+    object_index: u64, point_index: u64
+    before_mm: Vec<f64>, after_mm: Vec<f64>
+}
+
+struct RhinoPointRequest { object: u64, point: u64, to: bw.solid.V3 }
+
+fn rhino_point_request(args: Args) -> Option<RhinoPointRequest> fails { CommandError } {
+    let .Some(text) = args.last("--set-point") else { return .None }
+    let example = "use --set-point 0,2,10,8,-3 --out raised.3dm"
+    if args.all("--set-point").len() != 1 || !args.has("--out") {
+        fail called_wrong("give one --set-point with --out", example)
+    }
+    let fields = text.split(",")
+    if fields.len() != 5 { fail called_wrong("--set-point needs OBJECT,POINT,X,Y,Z", example) }
+    let object = std.num.parse_u64(fields[0]) catch { _ => fail called_wrong("expected a zero-based object index", example) }
+    let point = std.num.parse_u64(fields[1]) catch { _ => fail called_wrong("expected a zero-based point index", example) }
+    let to = bw.solid.v3(number(fields[2],"X")?,number(fields[3],"Y")?,number(fields[4],"Z")?)
+    if to.x.abs().max(to.y.abs()).max(to.z.abs()) >= 1e5 {
+        fail called_wrong("control outside the NURBS coordinate range", "use absolute coordinates between -100000 and 100000 mm, excluding the limits")
+    }
+    .Some(RhinoPointRequest { object, point, to })
+}
+
+/// End controls interpolate the clamped endpoints. Any closed or periodic axis
+/// joins its corner pairs. Conservatively refuse even a single coincident pair.
+priv fn rhino_point_blocker(items: Vec<bw.io.RhinoItem>) -> str {
+    if items.is_empty() { return "no objects" }
+    for i in 0..items.len() {
+        let corners: Vec<bw.solid.V3> = match items[i] {
+            .Unsupported { .. } => return "object $i is unsupported"
+            .Brep { .. } => return "object $i is a B-rep with topology"
+            .Curve { curve } => [curve.points[0],curve.points[curve.points.len()-1]]
+            .Surface { surface } => {
+                let v = surface.v.count()
+                let n = surface.net.len()
+                [surface.net[0],surface.net[v-1],surface.net[n-v],surface.net[n-1]]
+            }
+        }
+        for j in 0..corners.len() { for k in 0..j {
+            if corners[j].sub(corners[k]).length() <= 1e-6 { return "object $i has coincident ends or corners" }
+        } }
+    }
+    ""
+}
+
+fn rhino_point_access(items: Vec<bw.io.RhinoItem>) -> RhinoPointAccess {
+    let reason = rhino_point_blocker(items)
+    RhinoPointAccess { available: reason.is_empty(), reason }
+}
+
+priv fn RhinoPointRequest.replace(q: RhinoPointRequest, mut points: Vec<bw.solid.V3>, columns: u64) fails { CommandError } {
+    let i = q.point
+    if i >= points.len() {
+        fail called_wrong("point $i outside ${points.len()} controls", "use a zero-based index into points_mm from --json --controls")
+    }
+    if q.to.sub(points[i]).length() <= 1e-9 { fail called_wrong("point would barely change", "move the control by more than 1e-9 mm") }
+    let adjacent = (i >= columns && q.to.sub(points[i-columns]).length() <= 1e-6)
+        || (i+columns < points.len() && q.to.sub(points[i+columns]).length() <= 1e-6)
+        || (i%columns > 0 && q.to.sub(points[i-1]).length() <= 1e-6)
+        || (i%columns+1 < columns && q.to.sub(points[i+1]).length() <= 1e-6)
+    if adjacent { fail called_wrong("would collapse a control polygon edge", "keep adjacent controls more than 1e-6 mm apart") }
+    points[i] = q.to
+}
+
+priv fn RhinoPointRequest.changed(q: RhinoPointRequest, item: bw.io.RhinoItem) -> bw.io.RhinoItem fails { CommandError } {
+    match item.clone() {
+        .Curve { curve } => {
+            q.replace(mut curve.points,1)?
+            .Curve { curve }
+        }
+        .Surface { surface } => {
+            q.replace(mut surface.net,surface.v.count())?
+            .Surface { surface }
+        }
+        _ => fail bad_file("cannot edit this object", "use standalone curves and surfaces")
+    }
+}
+
+/// A double is multiplied by its weight on disk and by the reciprocal on read.
+/// Compare Cartesian coordinates independently so a large X cannot hide a change in Y.
+priv fn rhino_points_match(q: RhinoPointRequest, selected: bool, source: Vec<bw.solid.V3>, back: Vec<bw.solid.V3>, rational: bool) -> bool {
+    if source.len() != back.len() || (selected && q.point >= source.len()) { return false }
+    for i in 0..source.len() {
+        let expected = if selected && q.point == i { q.to } else { source[i] }
+        for axis in 0..3 {
+            let x = expected.along(axis)
+            let y = back[i].along(axis)
+            if x != y && !(rational && (x-y).abs() <= 4.0*std.f64.EPSILON*x.abs()) { return false }
+        }
+    }
+    true
+}
+
+priv fn RhinoPointRequest.matches(q: RhinoPointRequest, selected: bool, a: bw.io.RhinoItem, b: bw.io.RhinoItem) -> bool {
+    if a is .Curve { curve: c } && b is .Curve { curve: d } {
+        return c.knots.degree == d.knots.degree && c.knots.values == d.knots.values && c.weights == d.weights
+            && rhino_points_match(q,selected,c.points,d.points,!c.weights.is_empty())
+    }
+    if a is .Surface { surface: c } && b is .Surface { surface: d } {
+        return c.u.degree == d.u.degree && c.u.values == d.u.values && c.v.degree == d.v.degree && c.v.values == d.v.values
+            && c.weights == d.weights && rhino_points_match(q,selected,c.net,d.net,!c.weights.is_empty())
+    }
+    false
+}
+
+priv fn RhinoPointRequest.point_mm(q: RhinoPointRequest, item: bw.io.RhinoItem) -> Vec<f64> {
+    let p = match item {
+        .Curve { curve } => curve.points[q.point]
+        .Surface { surface } => surface.net[q.point]
+        _ => return []
+    }
+    [p.x,p.y,p.z]
+}
+
+fn RhinoPointRequest.verify(q: RhinoPointRequest, source: Vec<bw.io.RhinoItem>, data: Vec<u8>) -> RhinoPointResult fails { CommandError } {
+    let back = bw.io.read_3dm(data) catch { e => fail bad_file(why(e), "cannot read the edited 3DM") }
+    if back.version != 3 || back.mm_per_unit != 1.0 || source.len() != back.items.len() || q.object >= source.len() {
+        fail bad_file("3DM readback changed the archive layout", "keep the source 3DM")
+    }
+    let reason = rhino_point_blocker(back.items)
+    if !reason.is_empty() { fail called_wrong("edit refused because $reason", "keep the ends and corners apart") }
+    for i in 0..source.len() {
+        if !q.matches(i == q.object,source[i],back.items[i]) {
+            fail bad_file("3DM readback differs at object $i", "keep the source 3DM")
+        }
+    }
+    RhinoPointResult { object_index: q.object, point_index: q.point, before_mm: q.point_mm(source[q.object]), after_mm: q.point_mm(back.items[q.object]) }
+}
+
+fn RhinoPointRequest.save(q: RhinoPointRequest, mut items: Vec<bw.io.RhinoItem>, out: str) -> RhinoPointResult
+    needs { std.sys.Fs } fails { CommandError, std.sys.IoError }
+{
+    let reason = rhino_point_blocker(items)
+    if !reason.is_empty() { fail bad_file("edit refused because $reason", "isolate standalone open curves and surfaces") }
+    if q.object >= items.len() { fail called_wrong("object ${q.object} outside ${items.len()} objects", "use a zero-based index from --json --controls") }
+    // Copy only the selected object. Check against the entire untouched input.
+    let changed = q.changed(items[q.object])?
+    std.mem.swap(mut items[q.object],mut changed)
+    let encoded = try bw.io.encode_3dm(items)
+    std.mem.swap(mut items[q.object],mut changed)
+    let bytes = match encoded {
+        .Ok(data) => data
+        .Err(e) => fail bad_file(why(e), "check the new control and its weight")
+    }
+    let result = q.verify(items,bytes)?
+    // A second writer might claim the name after the CLI's existence check.
+    let fd = std.sys.Fs.open(out,.CreateNew)?
+    let wrote = try std.sys.Fs.write_all(fd,bytes)
+    std.sys.Fs.close(move fd)?
+    wrote?
+    if std.sys.Fs.read(out)? != bytes { fail bad_file("edited file differs from verified bytes", "keep the source 3DM") }
+    result
+}

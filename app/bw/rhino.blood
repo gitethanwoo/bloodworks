@@ -3,13 +3,14 @@ namespace bw
 
 fn rhino_spec() -> CommandSpec {
     CommandSpec {
-        name: "rhino", usage: "bw rhino FILE.3dm [--json] [--controls] [--out NEW.3dm | --step NEW.step [--pcurves]]"
-        about: "Reads Rhino NURBS and trimmed B-reps in Y-up millimetres. Lists unsupported objects and refuses incomplete exports."
+        name: "rhino", usage: "bw rhino FILE.3dm [--json] [--controls] [--out NEW.3dm [--set-point OBJECT,POINT,X,Y,Z] | --step NEW.step [--pcurves]]"
+        about: "Reads Rhino NURBS and trimmed B-reps in Y-up millimetres. Edits standalone control points and refuses incomplete exports."
         flags: [JSON_FLAG, Flag { name: "--controls", help: "include full knots, weights, control points and UV trim loops with --json" },
             Flag { name: "--out", value: "NEW.3dm", help: "write a new geometry-only Rhino 3 archive in mm, without attributes or layers" },
+            Flag { name: "--set-point", value: "OBJECT,POINT,X,Y,Z", help: "with --out, set one Y-up mm control by zero-based objects and points_mm indices from --json --controls. Open curves and surfaces only" },
             Flag { name: "--step", value: "NEW.step", help: "sew a single closed B-rep, check the STEP readback and save it in Y-up mm" },
             Flag { name: "--pcurves", help: "with --step on a graph bore, replace fitted rims with rational cap compositions and write both face curves" }]
-        examples: ["bw rhino hull.3dm", "bw rhino hull.3dm --controls --json", "bw rhino plate.3dm --step checked.step"]
+        examples: ["bw rhino hull.3dm", "bw rhino hull.3dm --controls --json", "bw rhino hull.3dm --set-point 0,2,10,8,-3 --out raised.3dm", "bw rhino plate.3dm --step checked.step"]
         exits: "0 complete, 2 called wrongly, 3 unsupported objects, 4 damaged or unsupported file"
     }
 }
@@ -60,6 +61,8 @@ struct RhinoReport {
     command: str = "rhino", file: str, version: u64, mm_per_unit: f64, up: str = "Y"
     @std.Json(omit_empty) step_volume_mm3: Option<f64> = .None
     objects: Vec<RhinoObject> = [], unsupported: u64 = 0
+    @std.Json(omit_empty) point_edit: Option<RhinoPointAccess> = .None
+    @std.Json(omit_empty) edited_point: Option<RhinoPointResult> = .None
     @std.Json(omit_empty)
     geometry_only_out: str = ""
 }
@@ -121,6 +124,7 @@ fn rhino_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
     if args.all("--out").len() + args.all("--step").len() > 1 { fail called_wrong("choose one output file", spec.usage) }
     if args.has("--controls") && !args.has("--json") { fail called_wrong("--controls needs --json", spec.usage) }
     if args.has("--pcurves") && args.last("--step").is_none() { fail called_wrong("--pcurves needs --step", spec.usage) }
+    let edit = rhino_point_request(args)?
     let data = std.sys.Fs.read(paths[0]) catch { _ => fail called_wrong("cannot read ${paths[0]}", "check the path") }
     let model = bw.io.read_3dm(data) catch { e => fail bad_file(why(e), "check the archive, model units and NURBS support in docs/rhino.md") }
     let report = RhinoReport { file: paths[0].clone(), version: model.version, mm_per_unit: model.mm_per_unit }
@@ -128,12 +132,17 @@ fn rhino_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
         if item is .Unsupported { .. } { report.unsupported += 1 }
         report.objects.push(rhino_info(item, args.has("--controls")))
     }
+    if args.has("--controls") { report.point_edit = .Some(rhino_point_access(model.items)) }
     if args.last("--out") is .Some(out) && report.unsupported == 0 {
         if !out.lower().ends_with(".3dm") || std.sys.Fs.exists(out)? {
             fail called_wrong("expected a new .3dm file", "choose an unused output path")
         }
-        let bytes = bw.io.encode_3dm(model.items) catch { e => fail bad_file(why(e), "check the geometry") }
-        std.sys.Fs.write_atomic(out, bytes)?
+        if edit is .Some(change) {
+            report.edited_point = .Some(change.save(mut model.items, out)?)
+        } else {
+            let bytes = bw.io.encode_3dm(model.items) catch { e => fail bad_file(why(e), "check the geometry") }
+            std.sys.Fs.write_atomic(out, bytes)?
+        }
         report.geometry_only_out = out.clone()
     }
     if args.last("--step") is .Some(out) && report.unsupported == 0 {
@@ -158,6 +167,9 @@ fn rhino_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
             else { text.push("  ${o.kind}  degree ${std.json.encode(o.degree)}  controls ${std.json.encode(o.counts)}  rational ${o.rational}\n") }
         }
         if report.step_volume_mm3 is .Some(volume) { text.push("STEP readback volume $volume mm³\n") }
+        if report.edited_point is .Some(p) {
+            text.push("Verified object ${p.object_index}, point ${p.point_index} from ${std.json.encode(p.before_mm)} to ${std.json.encode(p.after_mm)} mm, Y up\n")
+        }
         if !report.geometry_only_out.is_empty() { text.push("Wrote geometry only to ${report.geometry_only_out}\n") }
         std.sys.Stdio.write_out(text)?
     }
