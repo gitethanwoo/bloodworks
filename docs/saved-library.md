@@ -34,3 +34,21 @@ The path is the library's usual path or `BLOODWORKS_LIBRARY`. Use a closed, curr
 ```sh
 BLOOD_THREADS=2 blood test --release -k 'saved library' app/library
 ```
+## Check the previews in another reader
+
+At `b0d9a9c` we compared the STEP fingerprints of three standard
+parts with the ones returned by `params`. Open CASCADE 7.9.3.1
+transferred each as one valid body, without transfer warnings or
+faulty faces. The [STEP replays](step-oracle.md) passed. All six
+bounds agreed with `bw inspect` within 0.00000001 mm.
+
+| Saved part or preview | Overall size (mm) | Imported volume (mm³) |
+| --- | --- | ---: |
+| M4 × 12 cap screw | 7 × 7 × 16 | 289.146030 |
+| M4 × 14 preview | 7 × 7 × 18 | 314.278771 |
+| 609 bearing preview | 24 × 24 × 7 | 2576.003874 |
+
+The screw length excludes its head. The volume increase of 25.132741 mm³
+agrees with extending a 4 mm cylinder by 2 mm. A plain imported STEP
+with the same dimensions as the longer screw returned no editable keys.
+Check the mating parts before substituting hardware.

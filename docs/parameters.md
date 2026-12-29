@@ -13,7 +13,7 @@ Start the viewer at the repository root with `blood run view.main --release -- s
 | [`actuator.show`](actuator-view.md) | `second_width`, `rear_wall`, `first_width` for the default drive |
 | [`actuator.best.show`](actuator-view.md#open-a-saved-search) | The same keys for the checked result in `target/actuator-search` |
 
-For individual fasteners and bearings, [query the standard sizes](toolbox-sizes.md). Those choices come from a finite catalog and may depend on several dimensions at once.
+For individual fasteners and bearings, [query the standard sizes](toolbox-sizes.md). Those choices come from a finite catalog and may depend on several dimensions at once. For an existing [saved part](saved-library.md), `library params NAME` checks its recipe and can preview a replacement as STEP. A size label on an imported shape does not supply editable dimensions.
 
 ## Resize the sconce or just its wall plate
 

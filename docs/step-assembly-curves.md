@@ -28,3 +28,35 @@ On the five pairs, following the master curves through `SURFACE_CURVE` and renum
 The ten [geometry replays](step-oracle.md) passed. The ten [face-curve replays](step-pcurves.md) still failed. Each optional file had twelve sampled excursions and one excluded lamp pole. An unchanged assembly retains its earlier overlap findings. No interference or acceptance threshold changed.
 
 Run `blood test --release -k "assembly UV"` for mixed parts, repeated names, occurrence colours and positions, a dangling support and a failed second part.
+## Combine the tighter trace and cylinder paths
+
+To repeat the five sconce comparisons, trace the native solid of
+**each occurrence in place**. In the loop building `items` use
+`bw.step.trace_with_tight_splines(solid)?` as the value of `solid`
+in each `bw.step.Item`. Propagate refusals. Then call
+`bw.step.assembly_with_pcurves` once on the complete list. See the
+[drill checks](bore-uv.md) for which openings qualify.
+
+We compared these stages with identical item order, colours and
+placement. Each stage covered 121 component occurrences and 6,532
+nondegenerate edge uses across the same five files.
+
+| Trace and explicit surface paths | Above tolerance per file | Above tolerance in five files | Face replay |
+| --- | ---: | ---: | --- |
+| Ordinary trace, ruled surfaces at `3de08ae` | 12 | 60 | Failed |
+| Tight trace, ruled surfaces at `3de08ae` | 6 | 30 | Failed |
+| Tight trace, ruled surfaces and cylinders with `1c30f71` | 0 | 0 | Incomplete |
+
+The largest sampled gap in the last row was 5.963 × 10⁻⁸ mm or less.
+Each sampling report still excludes one degenerate pole on the lamp.
+Switching on the cylinder paths preserved every reported edge tolerance.
+Two full ellipses per file reversed both in-plane basis vectors, shifting
+the starting parameter by π. Their centres, radii, endpoints and
+traversal directions stayed fixed.
+
+All fifteen geometry replays passed. Each row involved 332 common-volume
+operations with no overlaps. Bounds and topology matched. The arm's
+relative volume change stayed below 1.1 × 10⁻⁹. These comparisons use
+Open CASCADE 7.9.3.1 and retain the original [sampling limits](step-face-audit.md).
+The [blind SOLIDWORKS handoff](solidworks-handoff.md) still identifies
+the original files by their exact bytes.

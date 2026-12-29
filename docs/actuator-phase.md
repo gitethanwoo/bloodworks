@@ -74,5 +74,26 @@ rounded roots, load sharing or other carrier positions.
   planet count divisible by three, and usable involute samples. For
   example, `--set ratio=32` gives an odd planet count.
 
+## Recheck a search winner
+
+Run the [twelve-point search](actuator-roots.md#repeat-the-comparison)
+with the `target/four` command. On revision `762571d` the search built
+four designs and fully checked one. The same 6807 assembly with four
+screws and two 8 mm planet widths won at 1,747.18 g. The STEP and parts
+list were byte-identical to the previous winner, and all 508 findings
+matched and passed. The default quick run passed all 465 findings.
+
+The separate advisory is `disjoint` in both runs. In the full search
+the two required windows end at −0.009822 and start at +0.009822 mm
+around zero. Their gap of 0.019644 mm at the pitch circle is neither a
+tooth penetration depth nor a prescribed extra clearance. The same
+record appears in `report.json` and `search.json`. The only other
+report change clarifies what the pairwise estimate means.
+
+Use the [independent gear checks](gear-witness.md) to examine flank
+contacts and the [reversal study](motor-reversal.md) to assess lost
+motion. Record the actual axes, bush fits and ring freedom before
+treating a measured assembly as comparable.
+
 Run `blood test --release -k "sun phase"` for the controls, including the
 actual flank surfaces, touching intervals and output records.
