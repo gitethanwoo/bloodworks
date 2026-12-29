@@ -1,0 +1,148 @@
+namespace bw.step
+
+// Find a proposal either across the strip (one root) or at an
+// intermediate U knot (possibly several). Prove each span separately.
+priv fn RadialWall.root(f: RadialWall, s: bw.solid.Patch, fixed: f64, lo: f64, hi: f64, across: bool) -> Option<f64> {
+    let (a, b) = (lo, hi)
+    let sign = f.gap(if across { patch_at(s, a, fixed).p } else { patch_at(s, fixed, a).p }) < 0.0
+    for _ in 0..54 {
+        let m = 0.5 * (a + b)
+        let p = if across { patch_at(s, m, fixed).p } else { patch_at(s, fixed, m).p }
+        let g = f.gap(p)
+        if g == 0.0 { return .Some(m) }
+        if (g < 0.0) == sign { a = m } else { b = m }
+    }
+    let m = 0.5 * (a + b)
+    let p = if across { patch_at(s, m, fixed).p } else { patch_at(s, fixed, m).p }
+    if f.gap(p).abs() < 1e-10 { .Some(m) } else { .None }
+}
+
+priv fn RadialWall.along(f: RadialWall, s: bw.solid.Patch, v: f64) -> Option<f64> {
+    let u = f.root(s, v, s.us[0], s.us[s.us.len()-1], true)?
+    for t in s.us {
+        if (t-u).abs() < 1e-11 && f.gap(patch_at(s, t, v).p).abs() < 1e-10 { return .Some(t) }
+    }
+    .Some(u)
+}
+
+fn radial_v(s: bw.solid.Patch, p: bw.solid.V3) -> Option<f64> {
+    let (_, (u, v)) = read_from(s, p, nearest_joint(s, p), std.f64.INFINITY, 1e-13)
+    let x = u.clamp(s.us[0], s.us[s.us.len()-1])
+    let y = v.clamp(s.vs[0], s.vs[s.vs.len()-1])
+    for t in s.vs { if (t-y).abs() < 1e-11 { y = t } }
+    if patch_at(s, x, y).p.sub(p).length() < 1e-9 { .Some(y) } else { .None }
+}
+
+fn RadialWall.breaks(f: RadialWall, s: bw.solid.Patch, lo: f64, hi: f64) -> Option<Vec<f64>> {
+    if !f.transverse(s, lo, hi) { return .None }
+    let a = f.along(s, lo)?
+    let z = f.along(s, hi)?
+    let out: Vec<f64> = [lo]
+    for t in s.vs { if t > lo && t < hi { out.push(t) } }
+    for t in s.us {
+        if t > a.min(z) && t < a.max(z) { out.push(f.root(s, t, lo, hi, false)?) }
+    }
+    out.push(hi)
+    out.sort()
+    for i in 1..out.len() { if !(out[i] - out[i-1] > 1e-7) { return .None } }
+    .Some(out)
+}
+
+struct RadialPath { r: PatchEdge, u: Vec<f64> }
+
+// Hermite interpolation in V, with matching tangents on the surface
+// and in its chart. The spatial ends must stay on the original vertices.
+fn RadialWall.section(f: RadialWall, s: bw.solid.Patch, at: Vec<f64>, a: bw.solid.V3, z: bw.solid.V3) -> Option<RadialPath> {
+    let net: Vec<bw.solid.V3> = []
+    let us: Vec<f64> = []
+    for k in 0..at.len() {
+        let v = at[k]
+        let u = f.along(s, v)?
+        let point = patch_at(s, u, v)
+        let g = f.gradient(point.p)
+        let change = 0.0 - g.dot(point.dv) / g.dot(point.du)
+        let tangent = point.dv.add(point.du.scale(change))
+        let p = point.p
+        if k == 0 || k + 1 == at.len() {
+            p = if k == 0 { a } else { z }
+            if !(p.sub(point.p).length() < 1e-9) { return .None }
+        }
+        if k > 0 {
+            let step = (at[k] - at[k-1]) / 3.0
+            net.push(p.sub(tangent.scale(step)))
+            us.push(u - change * step)
+        }
+        net.push(p)
+        us.push(u)
+        if k + 1 < at.len() {
+            let step = (at[k+1] - at[k]) / 3.0
+            net.push(p.add(tangent.scale(step)))
+            us.push(u + change * step)
+        }
+    }
+    .Some(RadialPath { r: PatchEdge { at: at.clone(), net }, u: us })
+}
+
+// P(U(t),V(t)) has degree at most twelve. The two parameter hulls
+// must lie in one cell. Bound the norm of the difference from the
+// elevated spatial cubic coefficient by coefficient after translation.
+fn RadialPath.support(path: RadialPath, s: bw.solid.Patch, k: u64) -> bool {
+    let m = 3*k
+    let r = path.r
+    let i = piece_before(s.us, 0.5 * (path.u[m] + path.u[m+3]))
+    let j = piece_before(s.vs, 0.5 * (r.at[k] + r.at[k+1]))
+    let u = [(path.u[m+a] - s.us[i]) / (s.us[i+1] - s.us[i]) for a in 0..4]
+    let v = [(r.at[k+a] - s.vs[j]) / (s.vs[j+1] - s.vs[j]) for a in 0..2]
+    for t in u { if !(t >= 0.0 && t <= 1.0) { return false } }
+    for t in v { if !(t >= 0.0 && t <= 1.0) { return false } }
+    let us = graph_basis(u, [1.0, 1.0, 1.0, 1.0])
+    let vs = graph_basis(v, [1.0, 1.0])
+    let diff = Vec.filled<bw.solid.V3>(13, bw.solid.ORIGIN)
+    let base = r.net[m]
+    for a in 0..4 {
+        for b in 0..4 {
+            let d = s.net[(3*i + a)*s.row() + 3*j + b].sub(base)
+            let weights = graph_product(us[a], vs[b])
+            for t in 0..13 { diff[t] = diff[t].add(d.scale(weights[t])) }
+        }
+        let unit = Vec.filled<f64>(4, 0.0)
+        unit[a] = 1.0
+        let weights = graph_product(unit, Vec.filled<f64>(10, 1.0))
+        let d = r.net[m+a].sub(base)
+        for t in 0..13 { diff[t] = diff[t].sub(d.scale(weights[t])) }
+    }
+    for d in diff { if !(d.length() < EDGE_AIM) { return false } }
+    true
+}
+
+fn RadialPath.fits(path: RadialPath, s: bw.solid.Patch) -> bool {
+    for k in 0..path.r.at.len() - 1 { if !path.support(s, k) { return false } }
+    true
+}
+
+fn PatchEdge.radial_cut(r: PatchEdge, s: bw.solid.Patch, wall: bw.solid.Surface,
+    a: bw.solid.V3, z: bw.solid.V3, mut left: u64) -> Option<PatchEdge>
+{
+    let f = radial_wall(wall)?
+    if !radial_grid(s, mut left) { return .None }
+    let first = radial_v(s, a)?
+    let last = radial_v(s, z)?
+    let ts = f.breaks(s, first.min(last), first.max(last))?
+    let (start, finish) = if first < last { (a, z) } else { (z, a) }
+    for count in [1u64, 2, 4, 8, 16, 32, 64] {
+        let pieces = (ts.len() - 1) * count
+        if pieces > EDGE_PIECES || pieces > left { break }
+        left -= pieces
+        let at: Vec<f64> = [ts[0]]
+        for i in 1..ts.len() {
+            for j in 1..count { at.push(ts[i-1] + (ts[i] - ts[i-1]) * j.to_f64() / count.to_f64()) }
+            at.push(ts[i])
+        }
+        let q = f.section(s, at, start, finish)?
+        if !q.r.edge_on(wall) || !q.fits(s) { continue }
+        let piece = if first < last { q.r.clone() } else { q.r.reversed() }
+        if !r.follows_cut(piece, mut left) { return .None }
+        return .Some(piece)
+    }
+    .None
+}
