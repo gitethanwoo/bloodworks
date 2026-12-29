@@ -1,0 +1,287 @@
+namespace bw.flow
+
+// Rebuild every change from the returned transfers. The last two terms
+// measure the carrier defect directly on the links, without node sums.
+priv fn check_piece_transport(g: OpenGrid, speed: [f64], q: [f64], dt: f64, r: PieceTransport) {
+    let delta = Vec.filled(q.len(),0.0f64)
+    let lo = q.to_vec()
+    let hi = q.to_vec()
+    let work: f64 = 0.0
+    let source: f64 = 0.0
+    let energy: f64 = 0.0
+    assert r.flux.len() == speed.len() && r.value.len() == q.len()
+    for k in 0..speed.len() {
+        let e = g.links[k]
+        let a = e.a
+        let b = e.b
+        let volume = dt*e.length*speed[k]
+        delta[a] += volume*q[a]-r.flux[k]
+        delta[b] -= volume*q[b]-r.flux[k]
+        work += (q[a]-q[b])*(r.flux[k]-0.5*volume*(q[a]+q[b]))
+        source += volume*(q[a]-q[b])
+        energy += 0.5*volume*(q[a]*q[a]-q[b]*q[b])
+        if volume == 0.0 { assert r.flux[k] == 0.0; continue }
+        lo[a] = lo[a].min(q[b])
+        lo[b] = lo[b].min(q[a])
+        hi[a] = hi[a].max(q[b])
+        hi[b] = hi[b].max(q[a])
+    }
+    let mass: f64 = 0.0
+    let change: f64 = 0.0
+    let temporal: f64 = 0.0
+    for i in 0..q.len() {
+        let v = r.value[i]
+        let a = g.pieces[i].area
+        assert v >= lo[i]-1e-12 && v <= hi[i]+1e-12
+        assert (a*(v-q[i])-delta[i]).abs() < 1e-13
+        mass += a*(v-q[i])
+        change += 0.5*a*(v*v-q[i]*q[i])
+        temporal += 0.5*a*(v-q[i])*(v-q[i])
+    }
+    assert (mass-source).abs() < 1e-12 && (source-r.defect).abs() < 1e-12
+    assert (energy-r.defect_work).abs() < 1e-12 && (change+r.loss-energy).abs() < 1e-12
+    assert (work-r.spatial).abs() < 1e-12 && (temporal-r.temporal).abs() < 1e-12
+    assert r.loss >= -1e-12 && r.fraction >= 0.0 && r.fraction <= 1.0
+}
+
+test "cut transport preserves uniform flow through both periodic seams" {
+    let g = open_domain(8,1.0)
+    let speed = [if e.axial { -2.0f64 } else { 3.0f64 } for e in g.links]
+    let q = Vec.filled(g.pieces.len(),7.0f64)
+    let rate = transport_rate(g,speed)?
+    assert rate == 40.0
+    let r = transport_step(g,speed,q,1.0/rate,0.0)?
+    assert r.loss == 0.0 && r.defect == 0.0 && r.defect_work == 0.0
+    assert r.fraction == 1.0 && r.limited == 0
+    for u in r.value { assert u == 7.0 }
+    check_piece_transport(g,speed,q,1.0/rate,r)
+    assert (try transport_step(g,speed,q,1.001/rate)) is .Err(.InvalidLimit)
+    for k in 0..speed.len() { speed[k] = 0.0 }
+    q[0] = -1.0
+    let still = transport_step(g,speed,q,4.0)?
+    assert still.rate == 0.0 && still.value == q && still.loss == 0.0
+}
+
+test "cut transport counts opposed intervals on one face separately" {
+    let g = open_domain(4,1.0)
+    let speed = [if e.axial { 0.0f64 } else { 1.0f64 } for e in g.links]
+    let last = g.links.len()
+    // Keep the net flux on face 0. The actual inflow and outflow grow.
+    g.links[0].length = 0.5*g.h
+    g.links[0].centre.y -= 0.25*g.h
+    let top = g.links[0]
+    top.centre.y += 0.5*g.h
+    g.links.push(top)
+    speed[0] = 3.0
+    speed.push(-1.0)
+    let q = Vec.filled(g.pieces.len(),2.0f64)
+    let dt = g.h/2.0
+    let r = transport_step(g,speed,q,dt)?
+    assert r.rate == 1.5/g.h && r.value == q
+    assert r.flux[0] == 3.0*g.h*dt && r.flux[last] == -g.h*dt
+    assert (try transport_step(g,speed,q,g.h)) is .Err(.InvalidLimit)
+    // Stationary axial links must not contribute to slopes or bounds.
+    q[0] = -1.0
+    let a = transport_step(g,speed,q,dt)?
+    q[g.n] = 6.0
+    let b = transport_step(g,speed,q,dt)?
+    for i in 0..g.n { assert a.value[i] == b.value[i] }
+    check_piece_transport(g,speed,q,dt,b)
+}
+
+test "cut transport measures a small projection defect and refuses a biased carrier" {
+    let g = open_domain(8,1.0)
+    let speed = [if e.axial { -0.5f64 } else { 2.0f64 } for e in g.links]
+    let q = Vec.filled(g.pieces.len(),1.0f64)
+    let small = 1.0f64/1073741824.0
+    speed[0] += small
+    assert (try transport_rate(g,speed)) is .Err(.InvalidDrive)
+    let dt = 0.03125f64
+    let flat = transport_step(g,speed,q,dt,0.25*small)?
+    assert flat.value == q && flat.defect == 0.0 && flat.loss == 0.0
+    q[0] = 3.0
+    q[1] = -2.0
+    let r = transport_step(g,speed,q,dt,0.25*small)?
+    assert r.residual == 0.25*small && r.divergence == small/g.h
+    assert r.defect == dt*small*g.h*5.0 && r.defect_work == 0.5*r.defect
+    check_piece_transport(g,speed,q,dt,r)
+    speed[0] += 0.125
+    assert (try transport_step(g,speed,q,dt,1e-10)) is .Err(.InvalidDrive)
+}
+
+test "cut transport fails closed on invalid indices, masses, speeds and controls" {
+    let g = open_domain(4,0.5)
+    let speed = Vec.filled(g.links.len(),1.0f64)
+    let q = Vec.filled(g.pieces.len(),2.0f64)
+    assert (try transport_step(g,speed,q,0.0)) is .Err(.InvalidLimit)
+    assert (try transport_step(g,speed,q,0.01,-1.0)) is .Err(.InvalidLimit)
+    assert (try transport_step(g,speed,[],0.01)) is .Err(.InvalidGrid)
+    assert (try transport_step(g,[],q,0.01)) is .Err(.InvalidGrid)
+    q[0] = std.f64.NAN
+    assert (try transport_step(g,speed,q,0.01)) is .Err(.InvalidDrive)
+    speed[0] = std.f64.INFINITY
+    assert (try transport_rate(g,speed)) is .Err(.InvalidDrive)
+    speed[0] = 1.0
+    g.pieces[0].area = 0.0
+    assert (try transport_rate(g,speed)) is .Err(.InvalidGrid)
+    g.pieces[0].area = g.h*g.h
+    g.links[0].b = 2
+    assert (try transport_rate(g,speed)) is .Err(.InvalidGrid)
+    g.links[0].b = g.pieces.len()
+    assert (try transport_rate(g,speed)) is .Err(.InvalidGrid)
+}
+
+// Two separate periodic ribbons in the same row. Every occupied square
+// has two fragments and each vertical face has two distinct openings.
+priv fn transport_ribbons(n: u64, fraction: f64) -> OpenGrid {
+    let h = 1.0/n.to_f64()
+    let g = OpenGrid { n, h, origin: bw.math.Vec2.zero(), pieces: [], links: [], wall: [] }
+    for j in 0..n {
+        let x = h*j.to_f64()
+        for s in 0..2u64 {
+            let lo = if s == 0 { 0.0 } else { fraction*h }
+            let hi = if s == 0 { fraction*h } else { h }
+            let mid = 0.5*(lo+hi)
+            let i = 2*j+s
+            g.pieces.push(OpenPiece { cell: j, area: h*(hi-lo), centroid: bw.math.Vec2.new(x+0.5*h,mid) })
+            g.links.push(OpenLink {
+                a: i, b: 2*((j+1)%n)+s, axial: false, length: hi-lo, centre: bw.math.Vec2.new(x+h,mid)
+            })
+            g.wall.push(ClosedSide { piece: i, start: bw.math.Vec2.new(x,lo), end: bw.math.Vec2.new(x+h,lo) })
+            g.wall.push(ClosedSide { piece: i, start: bw.math.Vec2.new(x+h,hi), end: bw.math.Vec2.new(x,hi) })
+        }
+    }
+    g
+}
+
+test "cut transport keeps independent counterflows in the same squares and never reads through walls" {
+    let g = transport_ribbons(16,1.0/1048576.0)
+    let speed = [if k%2 == 0 { -1.0f64 } else { 2.0f64 } for k in 0..g.links.len()]
+    let q = [if i%2 == 0 { -4.0f64 } else { 3.0f64 } for i in 0..g.pieces.len()]
+    let dt = 0.5*g.h/2.0
+    assert transport_rate(g,speed)? == 2.0/g.h
+    assert transport_step(g,speed,q,dt)?.value == q
+    let other = q.clone()
+    for j in 0..g.n {
+        q[2*j] = ((13*j)%17).to_f64()/8.0
+        other[2*j] = q[2*j]
+        other[2*j+1] = if j < 8 { -2.0 } else { 4.0 }
+    }
+    for _ in 0..16 {
+        let a = transport_step(g,speed,q,dt)?
+        let b = transport_step(g,speed,other,dt)?
+        check_piece_transport(g,speed,q,dt,a)
+        check_piece_transport(g,speed,other,dt,b)
+        for s in 0..2u64 {
+            let change: f64 = 0.0
+            for j in 0..g.n {
+                assert a.value[2*j] == b.value[2*j] && a.value[2*j+1] == 3.0
+                let i = 2*j+s
+                change += b.value[i]-other[i]
+            }
+            assert change.abs() < 1e-13
+        }
+        q = a.value
+        other = b.value
+    }
+}
+
+// A diamond centred on a grid corner. South and east arms have length
+// epsilon*h. A circulation epsilon*h through all four openings makes the
+// smallest triangle turn over in epsilon*h/2 seconds.
+priv fn transport_diamond(epsilon: f64) -> (OpenGrid,Vec<f64>) {
+    let h = 0.25f64
+    let g = OpenGrid { n: 4, h, origin: bw.math.Vec2.zero(), pieces: [], links: [], wall: [] }
+    let p = bw.math.Vec2.new(h,h)
+    let a = [bw.math.Vec2.new(-0.5*h,0.0),bw.math.Vec2.new(0.0,-epsilon*h),
+             bw.math.Vec2.new(epsilon*h,0.0),bw.math.Vec2.new(0.0,0.5*h)]
+    let cells = [0u64,1,5,4]
+    for i in 0..4u64 {
+        let j = (i+1)%4
+        let centroid = p.add(a[i].add(a[j]).scale(1.0/3.0))
+        g.pieces.push(OpenPiece { cell: cells[i], centroid, area: 0.5*a[i].cross(a[j]) })
+        g.wall.push(ClosedSide { piece: i, start: p.add(a[i]), end: p.add(a[j]) })
+        g.links.push(OpenLink {
+            a: if i < 2 { i } else { j }, b: if i < 2 { j } else { i }, axial: i%2 == 1
+            centre: p.add(a[j].scale(0.5)), length: a[j].norm()
+        })
+    }
+    (g,[1.0,1.0,-2.0*epsilon,-2.0*epsilon])
+}
+
+test "cut transport uses the actual turnover of a tiny triangular piece" {
+    for eps in [0.5f64,1.0/64.0,1.0/1048576.0] {
+        let (g,speed) = transport_diamond(eps)
+        let q = [1.0f64,-4.0,2.0,3.0]
+        let dt = 0.5*eps*g.h
+        assert transport_rate(g,speed)? == 1.0/dt
+        assert (try transport_step(g,speed,q,dt*1.000001)) is .Err(.InvalidLimit)
+        for scale in [0.25f64,0.5,1.0] {
+            let v = transport_step(g,speed,q,scale*dt)?
+            check_piece_transport(g,speed,q,scale*dt,v)
+            assert v.defect == 0.0 && v.defect_work == 0.0
+        }
+    }
+}
+
+// With arm ratio 2:1 the areas are (2,1,2,4)/512 and the volume
+// crossing each opening is 1/512. Outgoing linear trace corrections
+// are (-12,2,1,19)/8. Their bounded update would increase energy.
+test "cut transport bounds energy even when no scalar bound is active" {
+    let (g,speed) = transport_diamond(0.25)
+    let q = [0.0f64,-4.0,-5.0,-4.0]
+    let low = [-2.0f64,0.0,-4.5,-4.25]
+    let high = [-0.0625f64,-1.75,-4.4375,-4.8125]
+    let dt = 1.0f64/32.0
+    let r = transport_step(g,speed,q,dt)?
+    // Initial, donor and high energies in units of 1/262144.
+    let fraction = (33280.0f64-30912.0)/(34584.0-30912.0)
+    assert r.limited == 0 && (r.fraction-fraction).abs() < 1e-13
+    assert r.loss > 0.0 && r.loss < r.donor_loss
+    check_piece_transport(g,speed,q,dt,r)
+    for i in 0..4u64 {
+        assert (r.value[i]-low[i]-fraction*(high[i]-low[i])).abs() < 1e-13
+    }
+    // Use the same frozen speed for a second momentum component.
+    let z = [3.0-2.0*u for u in q]
+    let w = transport_step(g,speed,z,dt)?
+    check_piece_transport(g,speed,z,dt,w)
+    for i in 0..4u64 {
+        let volume = dt*speed[i]*g.links[i].length
+        assert (w.value[i]+2.0*r.value[i]-3.0).abs() < 1e-13
+        assert (w.flux[i]+2.0*r.flux[i]-3.0*volume).abs() < 1e-13
+    }
+    assert (w.loss-4.0*r.loss).abs() < 1e-13
+}
+
+test "cut transport cannot spend another component's energy loss" {
+    let (g,speed) = transport_diamond(0.25)
+    let dt = 1.0f64/32.0
+    let q = [0.0f64,-4.0,-5.0,-4.0]
+    let p = [4.0f64,-16.0,8.0,12.0]
+    let a = transport_step(g,speed,q,dt)?
+    let b = transport_step(g,speed,p,dt)?
+    assert a.fraction < 1.0 && b.fraction == 1.0 && b.loss > a.donor_loss
+    let shift = bw.math.Vec2.new(2.0*g.h,0.0)
+    let both = q.to_vec()
+    for i in 0..4u64 {
+        let piece = g.pieces[i]
+        piece.cell += 2
+        piece.centroid = piece.centroid.add(shift)
+        g.pieces.push(piece)
+        let e = g.links[i]
+        e.a += 4
+        e.b += 4
+        e.centre = e.centre.add(shift)
+        g.links.push(e)
+        let wall = g.wall[i]
+        g.wall.push(ClosedSide { piece: i+4, start: wall.start.add(shift), end: wall.end.add(shift) })
+        both.push(p[i])
+        speed.push(speed[i])
+    }
+    let r = transport_step(g,speed,both,dt)?
+    check_piece_transport(g,speed,both,dt,r)
+    for i in 0..4u64 {
+        assert r.value[i] == a.value[i] && (r.value[i+4]-b.value[i]).abs() < 1e-13
+    }
+}

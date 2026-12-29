@@ -1,0 +1,265 @@
+// Frozen-carrier transport on connected fluid fragments. One scalar call
+// per component. The graph and speeds belong to the projection controls.
+namespace bw.flow
+
+priv struct PieceTransport {
+    value: Vec<f64>
+    flux: Vec<f64> // signed, time integrated, from a to b
+    rate: f64, residual: f64, divergence: f64
+    defect: f64 = 0.0, defect_work: f64 = 0.0
+    spatial: f64 = 0.0, temporal: f64 = 0.0, loss: f64 = 0.0
+    donor_loss: f64 = 0.0
+    limited: u64 = 0
+    fraction: f64 = 1.0 // smallest energy multiplier on any flowing component
+}
+
+@derive(Copy)
+priv struct TransportFaceSum {
+    incoming: f64 = 0.0, outgoing: f64 = 0.0, length: f64 = 0.0
+}
+
+priv struct TransportFlow {
+    sums: Vec<TransportFaceSum>
+    rate: f64 = 0.0, residual: f64 = 0.0, divergence: f64 = 0.0
+}
+
+// No area floor. The first bound limits transport, the second checks the
+// projection in m/s. Always report the unscaled local divergence as well.
+priv fn transport_flow(g: OpenGrid, speed: [f64], tolerance: f64) -> TransportFlow fails { Error } {
+    let n = g.pieces.len()
+    if n == 0 || g.n < 2 || g.n > std.u64.MAX/g.n/2 || !(g.h > 0.0 && g.h.is_finite()) ||
+       speed.len() != g.links.len() { fail .InvalidGrid }
+    if !(tolerance >= 0.0 && tolerance.is_finite()) { fail .InvalidLimit }
+    let flow = TransportFlow { sums: Vec.filled(n,TransportFaceSum {}) }
+    for k in 0..speed.len() {
+        let e = g.links[k]
+        if e.a >= n || e.b >= n || e.a == e.b || !(e.length > 0.0 && e.length.is_finite()) ||
+           !(e.centre.x+e.centre.y).is_finite() { fail .InvalidGrid }
+        let j = g.pieces[e.a].cell%g.n
+        let z = g.pieces[e.a].cell/g.n
+        if z >= 2*g.n { fail .InvalidGrid }
+        let next = if e.axial { j+g.n*((z+1)%(2*g.n)) } else { (j+1)%g.n+g.n*z }
+        if g.pieces[e.b].cell != next { fail .InvalidGrid }
+        let f = speed[k]*e.length
+        if !f.is_finite() { fail .InvalidDrive }
+        let a = if f >= 0.0 { e.a } else { e.b }
+        let b = if f >= 0.0 { e.b } else { e.a }
+        flow.sums[a].outgoing += f.abs()
+        flow.sums[b].incoming += f.abs()
+        flow.sums[a].length += e.length
+        flow.sums[b].length += e.length
+    }
+    for i in 0..n {
+        let p = g.pieces[i]
+        if !(p.area > 0.0 && p.area.is_finite()) || !(p.centroid.x+p.centroid.y).is_finite() ||
+           p.cell/g.n/2 >= g.n { fail .InvalidGrid }
+        let s = flow.sums[i]
+        let net = (s.outgoing-s.incoming).abs()
+        let rate = s.incoming.max(s.outgoing)/p.area
+        if !(rate+s.length+net).is_finite() { fail .Unstable }
+        flow.rate = flow.rate.max(rate)
+        if s.length > 0.0 { flow.residual = flow.residual.max(net/s.length) }
+        flow.divergence = flow.divergence.max(net/p.area)
+    }
+    if flow.residual > tolerance { fail .InvalidDrive }
+    flow
+}
+
+priv fn transport_rate(g: OpenGrid, speed: [f64], tolerance: f64 = 0.0) -> f64 fails { Error } {
+    transport_flow(g,speed,tolerance)?.rate
+}
+
+@derive(Copy)
+priv struct TransportNode {
+    root: u64, count: u64 = 1
+    lower: f64, upper: f64, low: f64
+    xx: f64 = 0.0, xz: f64 = 0.0, zz: f64 = 0.0
+    slope: bw.math.Vec2 = bw.math.Vec2.zero()
+    sweep: bw.math.Vec2 = bw.math.Vec2.zero()
+    plus: f64 = 0.0, minus: f64 = 0.0, correction: f64 = 0.0
+}
+
+priv fn transport_root(nodes: [TransportNode], start: u64) -> u64 {
+    let i = start
+    while nodes[i].root != i { i = nodes[i].root }
+    i
+}
+
+// Unwrap only a seam-spanning link. Local offsets are in grid cells.
+// Cell numbers locate seams but never identify a fluid degree of freedom.
+priv fn transport_offsets(g: OpenGrid, e: OpenLink) -> (bw.math.Vec2,bw.math.Vec2) {
+    let a = g.pieces[e.a]
+    let left = e.centre.sub(a.centroid).scale(1.0/g.h)
+    let right = e.centre.sub(g.pieces[e.b].centroid).scale(1.0/g.h)
+    if e.axial {
+        if a.cell/g.n+1 == 2*g.n { right.y -= 2.0*g.n.to_f64() }
+    } else if a.cell%g.n+1 == g.n { right.x -= g.n.to_f64() }
+    (left,right)
+}
+
+priv fn transport_patch(mut node: TransportNode, d: bw.math.Vec2, dq: f64, other: f64, weight: f64) {
+    node.lower = node.lower.min(other)
+    node.upper = node.upper.max(other)
+    node.xx += weight*d.x*d.x
+    node.xz += weight*d.x*d.y
+    node.zz += weight*d.y*d.y
+    node.slope = node.slope.add(d.scale(weight*dq))
+}
+
+// Least squares on flowing neighbours only. When the directions span a
+// line the rank-one pseudoinverse recovers the slope along that line.
+priv fn transport_slope(p: TransportNode) -> bw.math.Vec2 {
+    let t = p.xx+p.zz
+    if t == 0.0 { return bw.math.Vec2.zero() }
+    let det = p.xx*p.zz-p.xz*p.xz
+    let f = p.slope
+    if det <= 16.0*std.f64.EPSILON*t*t { return f.scale(1.0/t) }
+    bw.math.Vec2.new((p.zz*f.x-p.xz*f.y)/det,(p.xx*f.y-p.xz*f.x)/det)
+}
+
+priv fn transport_nodes(g: OpenGrid, speed: [f64], q: [f64], dt: f64) -> Vec<TransportNode> fails { Error } {
+    let nodes: Vec<TransportNode> = []
+    for i in 0..q.len() {
+        if !q[i].is_finite() { fail .InvalidDrive }
+        nodes.push(TransportNode { root: i, lower: q[i], upper: q[i], low: q[i] })
+    }
+    for k in 0..speed.len() {
+        if speed[k] == 0.0 { continue }
+        let e = g.links[k]
+        let a = e.a
+        let b = e.b
+        let u = transport_root(nodes,a)
+        let v = transport_root(nodes,b)
+        if u != v {
+            if nodes[u].count < nodes[v].count { std.mem.swap(mut u,mut v) }
+            nodes[v].root = u
+            nodes[u].count += nodes[v].count
+        }
+        let (left,right) = transport_offsets(g,e)
+        let d = left.sub(right)
+        transport_patch(mut nodes[a],d,q[b]-q[a],q[b],e.length/g.h)
+        transport_patch(mut nodes[b],d,q[b]-q[a],q[a],e.length/g.h)
+        let amount = dt*(speed[k]*e.length)
+        let wa = amount/g.pieces[a].area
+        let wb = amount/g.pieces[b].area
+        nodes[a].sweep = nodes[a].sweep.add(left.scale(wa))
+        nodes[b].sweep = nodes[b].sweep.sub(right.scale(wb))
+        if amount > 0.0 { nodes[b].low += wb*(q[a]-q[b]) }
+        else { nodes[a].low -= wa*(q[b]-q[a]) }
+    }
+    for i in 0..nodes.len() {
+        let root = transport_root(nodes,i)
+        let slope = transport_slope(nodes[i])
+        nodes[i].root = root
+        nodes[i].slope = slope
+    }
+    nodes
+}
+
+priv fn transport_ratio(room: f64, wanted: f64) -> f64 {
+    if wanted == 0.0 { return 1.0 }
+    (room.max(0.0)/wanted).min(1.0)
+}
+
+// A single conservative correction per opening. Limit total incoming and
+// outgoing corrections at each end against the old patch extrema.
+priv fn transport_corrections(g: OpenGrid, speed: [f64], dt: f64, mut nodes: Vec<TransportNode>) -> Vec<f64> fails { Error } {
+    let corr = Vec.filled(speed.len(),0.0f64)
+    for k in 0..speed.len() {
+        if speed[k] == 0.0 { continue }
+        let e = g.links[k]
+        let (left,right) = transport_offsets(g,e)
+        let donor = if speed[k] > 0.0 { e.a } else { e.b }
+        let offset = if speed[k] > 0.0 { left } else { right }
+        let p = nodes[donor]
+        let c = dt*(speed[k]*e.length)*p.slope.dot(offset.sub(p.sweep.scale(0.5)))
+        if !c.is_finite() { fail .Unstable }
+        corr[k] = c
+        nodes[if c >= 0.0 { e.a } else { e.b }].minus += c.abs()
+        nodes[if c >= 0.0 { e.b } else { e.a }].plus += c.abs()
+    }
+    for i in 0..nodes.len() {
+        let p = nodes[i]
+        let a = g.pieces[i].area
+        nodes[i].plus = transport_ratio(a*(p.upper-p.low),p.plus)
+        nodes[i].minus = transport_ratio(a*(p.low-p.lower),p.minus)
+    }
+    corr
+}
+
+@derive(Copy)
+priv struct TransportEnergy {
+    donor: f64 = 0.0, linear: f64 = 0.0, quadratic: f64 = 0.0, fraction: f64 = 1.0
+}
+
+// Restoring a fraction t of the bounded correction adds t*linear +
+// t²*quadratic to the low-order energy. Convexity bounds this by t times
+// the full increment. Each flowing component uses its own donor loss.
+priv fn transport_energy(g: OpenGrid, speed: [f64], q: [f64], dt: f64, flow: TransportFlow,
+                         mut nodes: Vec<TransportNode>, mut corr: Vec<f64>, mut result: PieceTransport) -> Vec<TransportEnergy> {
+    let work = Vec.filled(nodes.len(),TransportEnergy {})
+    for k in 0..speed.len() {
+        if speed[k] == 0.0 { continue }
+        let e = g.links[k]
+        let a = nodes[e.a]
+        let b = nodes[e.b]
+        let fraction = if corr[k] >= 0.0 { a.minus.min(b.plus) } else { a.plus.min(b.minus) }
+        if fraction < 1.0 && corr[k] != 0.0 { result.limited += 1 }
+        let c = fraction*corr[k]
+        corr[k] = c
+        nodes[e.a].correction -= c/g.pieces[e.a].area
+        nodes[e.b].correction += c/g.pieces[e.b].area
+        work[a.root].linear += c*(b.low-a.low)
+        let jump = if speed[k] >= 0.0 { q[e.a]-b.low } else { q[e.b]-a.low }
+        work[a.root].donor += 0.5*dt*(speed[k].abs()*e.length)*jump*jump
+    }
+    for i in 0..nodes.len() {
+        let p = nodes[i]
+        let area = g.pieces[i].area
+        let diff = p.low-q[i]
+        let stay = area-dt*flow.sums[i].incoming
+        work[p.root].donor += 0.5*stay.max(0.0)*diff*diff
+        work[p.root].quadratic += 0.5*area*p.correction*p.correction
+    }
+    for w in mut work {
+        let gain = w.linear+w.quadratic
+        if gain > w.donor { w.fraction = w.donor/gain }
+        result.donor_loss += w.donor
+        result.fraction = result.fraction.min(w.fraction)
+    }
+    work
+}
+
+priv fn transport_step(g: OpenGrid, speed: [f64], q: [f64], dt: f64, tolerance: f64 = 0.0) -> PieceTransport fails { Error } {
+    let flow = transport_flow(g,speed,tolerance)?
+    if q.len() != g.pieces.len() { fail .InvalidGrid }
+    if !(dt > 0.0 && dt.is_finite()) || (flow.rate > 0.0 && dt > 1.0/flow.rate) { fail .InvalidLimit }
+    let nodes = transport_nodes(g,speed,q,dt)?
+    let corr = transport_corrections(g,speed,dt,mut nodes)?
+    let result = PieceTransport { value: [], flux: [], rate: flow.rate, residual: flow.residual, divergence: flow.divergence }
+    let work = transport_energy(g,speed,q,dt,flow,mut nodes,mut corr,mut result)
+    for k in 0..speed.len() {
+        if speed[k] == 0.0 { result.flux.push(0.0); continue }
+        let e = g.links[k]
+        let f = dt*(speed[k]*e.length)
+        let c = corr[k]*work[nodes[e.a].root].fraction
+        let jump = q[e.a]-q[e.b]
+        let amount = f*(if f >= 0.0 { q[e.a] } else { q[e.b] })+c
+        if !amount.is_finite() { fail .Unstable }
+        result.flux.push(amount)
+        result.spatial += (0.5*f.abs()*jump+c)*jump
+    }
+    for i in 0..nodes.len() {
+        let p = nodes[i]
+        let value = p.low+work[p.root].fraction*p.correction
+        let change = value-q[i]
+        result.value.push(value)
+        result.temporal += 0.5*g.pieces[i].area*change*change
+        let defect = dt*(flow.sums[i].outgoing-flow.sums[i].incoming)*q[i]
+        result.defect += defect
+        result.defect_work += 0.5*defect*q[i]
+    }
+    result.loss = result.spatial-result.temporal
+    if !(result.spatial+result.temporal+result.loss+result.defect+result.defect_work+result.donor_loss).is_finite() { fail .Unstable }
+    result
+}
