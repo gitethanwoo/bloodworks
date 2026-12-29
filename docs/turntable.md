@@ -1,6 +1,25 @@
 # Tabletop turntable for product photography
 
-A 170 mm platter carries a replaceable 166 mm matte white surface on a 12 V direct drive. The rigid unit measures 170 × 170 × 63 mm. It leaves 5 mm per side on a 180 mm square. Allow space behind it for the flexible cable, inline switch and external adapter. Centre a stable product weighing up to 500 g, start the drive and allow six seconds for engagement and acceleration. The target is one steady turn per minute.
+> **R3 HOLD. Do not purchase parts or machine this design.** Both shoulders fall outside the [SKF 61801-2Z abutment limits](https://cdn.skfmediahub.skf.com/api/public/0901d196802809de/pdf_preview_medium/0901d196802809de_pdf_preview_medium.pdf#page=268). The drawings, parts list, inspection worksheets and assembly procedures are for review only. See the [bearing review](turntable-bearing.md).
+
+A 170 mm platter carries a replaceable 166 mm matte white surface on a 12 V direct drive. The rigid unit measures 170 × 170 × 63 mm. It leaves 5 mm per side on a 180 mm square. The flexible cable, inline switch and external adapter need space behind it. The target is one steady turn per minute with a centred product up to 500 g, allowing six seconds for engagement and acceleration.
+
+## Check the hold
+
+```sh
+blood build turntable.main --release -o target/turntable
+target/turntable --release-check
+```
+
+The binary writes one JSON object to stdout and exits **3** for HOLD. R3 has no release path. Both `purchase_allowed` and `machining_allowed` are false. Stop on a missing or invalid response, a command error or any nonzero exit. A successful review export returns 0 when the model checks pass. A successful inspection returns 0 for complete, in-range measurements. Neither authorizes work. A separate `release.json` with the same decision accompanies each packet. Keep it and `HOLD.md` with any detached drawings or STEP files.
+
+| R3 interface | Finished diameter, mm | Reference diameter, mm | Required nominal minimum, mm | Required nominal maximum, mm |
+| --- | --- | --- | --- | --- |
+| Spindle thrust shoulder | 13.88–13.92 | SKF da 14.00–14.70 | 14.020 | 13.955 |
+| Housing relief | 19.08–19.12 | SKF Da ≤19.00 | 19.050 | 18.980 |
+| Outer spacer bore | 19.12–19.16 | Da by analogy only | 19.125 | 18.980 |
+
+Each minimum exceeds its maximum. The calculation keeps the ±0.02 mm diameter tolerances, the 0.10 mm shield clearance and 0.50 mm contact width. It includes radial shifts up to 0.0125 mm at the spindle, 0.015 mm at the housing and 0.0525 mm at the spacer. The spacer needs separate supplier guidance. The two direct SKF conflicts suffice to stop purchase and machining. No adjustment of these diameters alone resolves the conflict with the R3 ring faces. A new design review needs verified uninterrupted face extents, abutment limits, fits and measured support.
 
 ## Export and check
 
@@ -18,9 +37,10 @@ blood test --release -k turntable
 
 | Export | Use |
 | --- | --- |
-| `fabrication.md` and `setup.txt` | Start with the shop sheet. Follow the mounting, wiring, start-up and first article checks. |
-| `turntable.step`, `parts/`, `setting-sleeve.step`, `setting-mandrel.step` | Named, coloured 42-body assembly, 11 custom part designs in assembly coordinates and two removable alignment tools. Make two wire guides. |
-| `bom.csv` | Assembly rows, shop filenames and additional supplies. The motor includes its shaft. Wire bundles and terminations show the space to reserve. |
+| `HOLD.md` and `release.json` | Purchase and machining hold with tolerance checks and the SKF source. |
+| `fabrication.md` and `setup.txt` | Reference mounting, wiring, start-up and first article procedures. |
+| `turntable.step`, `parts/`, `setting-sleeve.step`, `setting-mandrel.step` | Named, coloured 42-body assembly, 11 custom part designs in assembly coordinates and two removable alignment tools. Two wire guides share one file. |
+| `bom.csv` | Assembly rows, shop filenames and additional supplies, each marked HOLD in column four. The motor includes its shaft. Wire bundles and terminations show the space to reserve. |
 | `drive.png` and `wiring.png` | Detail of the bearing stack and an oriented underside view with the cover off. |
 | `turntable.png`, `section.png` and `exploded.png` | Exterior, cutaway and component identification. |
 | `report.txt` and `report.json` | Results of STEP readback, geometry, motion, fits, wire routing and load calculations. |
