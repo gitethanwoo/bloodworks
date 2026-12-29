@@ -49,3 +49,22 @@ python3 -I -B check-poles.py --historic "$ORIGINALS" --combined "$TIGHT_ASSEMBLI
 ```
 
 The check revisits only the selected imports and their pole paths. It verifies the recorded topology and preserves the ordinary-use samples. A missing lift, unsupported trim or unverified vertex stays a gap.
+## Replay the evidence
+
+The [version 2 replay](step-pcurves.md#measure-a-degenerate-pole) reads
+the original STEP bytes and checks both the imported samples and the
+source marker. The 13 historic records replace only their own measurements
+in the aggregate below. The five newer assemblies use different STEP bytes.
+
+| Measurements | Passed | Failed | Incomplete |
+| --- | ---: | ---: | ---: |
+| 365 original paths, version 1 | 318 | 41 | 6 |
+| Of those, 13 paths with poles, version 1 | 0 | 7 | 6 |
+| Same 13 paths, version 2 | 6 | 7 | 0 |
+| 352 unaffected paths plus the 13 new records | 324 | 41 | 0 |
+| Five final sconce assemblies, version 2, separate from original paths | 5 | 0 | 0 |
+
+The version 1 reader returned identical report bytes and exit codes across all
+365 original records before and after the change. Across the 18 version 2
+records, all 16,360 ordinary edge uses and the 228 over-tolerance uses
+retained their earlier results. A completed measurement can still fail.

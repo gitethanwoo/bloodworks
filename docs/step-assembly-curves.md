@@ -41,14 +41,18 @@ We compared these stages with identical item order, colours and
 placement. Each stage covered 121 component occurrences and 6,532
 nondegenerate edge uses across the same five files.
 
-| Trace and explicit surface paths | Above tolerance per file | Above tolerance in five files | Face replay |
+| Trace and explicit surface paths | Above tolerance per file | Above tolerance in five files | Face replay v1 |
 | --- | ---: | ---: | --- |
 | Ordinary trace, ruled surfaces at `3de08ae` | 12 | 60 | Failed |
 | Tight trace, ruled surfaces at `3de08ae` | 6 | 30 | Failed |
 | Tight trace, ruled surfaces and cylinders with `1c30f71` | 0 | 0 | Incomplete |
 
 The largest sampled gap in the last row was 5.963 × 10⁻⁸ mm or less.
-Each sampling report still excludes one degenerate pole on the lamp.
+Each original sampling report excludes one degenerate pole on the lamp.
+Replaying the five final files with [version 2 pole measurements](step-poles.md)
+closed all five gaps in coverage. The largest lamp vertex discrepancy was
+below 2.85 × 10⁻¹⁴ mm. All five final files passed face replay with
+the same 6,532 ordinary edge uses.
 Switching on the cylinder paths preserved every reported edge tolerance.
 Two full ellipses per file reversed both in-plane basis vectors, shifting
 the starting parameter by π. Their centres, radii, endpoints and

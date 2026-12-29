@@ -134,3 +134,30 @@ Two deliberate fallbacks retain four sampled disagreements each. A
 drill blocking the host generator retains one added seam on import.
 A through-drill keeps the existing end treatment. The tighter spatial
 bound alone cannot guarantee how a reader reconstructs either chart.
+## Separate shape error from mismatched parameters
+
+Each assembly below uses the same 31 parts. The direct Blood fan export
+and the independently substituted drum yielded identical STEP bytes.
+The [surface replay](step-pcurves.md) compares 2,764 uses. Of those,
+1,048 belong to the drum.
+
+| Drum in assembly | Above tolerance | Off the whole edge | Near at a different parameter | Unresolved |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary | 175 | 146 | 26 | 3 |
+| Tight trace | 171 | 137 | 31 | 3 |
+| Tight trace with both charts | 161 | 137 | 21 | 3 |
+
+All remaining discrepancies came from the stator (45), rotor (56) and
+stand (60). The [tight tracer](edge-fidelity.md) refused these three
+components. They retained the ordinary trace. No other component changed
+its measured bounds, volume or placement.
+
+A second distance check on stator edges 58, 70 and 82 found admissible
+nearby parameters for all 786 flagged probes in each assembly. The largest
+adjustment was below 5.77 × 10⁻⁸ in the spatial curve parameter. The
+parameters remain ordered between the original endpoints. Both the evaluated
+reader point and an exact evaluation of the stored spline at each checked
+point were within tolerance of the new witness. This moves three uses per
+file from unresolved to near in a separate record. **All three still fail
+at equal parameters.** No tolerance was increased. Probes alone cannot
+bound the entire interval.
