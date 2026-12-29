@@ -1,0 +1,144 @@
+// Open a U-closed bicubic wall between a complete lower border and
+// an upper trim containing both spans beside an existing interior knot.
+namespace bw.step
+
+struct PatchSeam {
+    face: u64, other: u64, base: u64, top: u64, index: u64
+    edge: u64, joint: bw.solid.V3, before: Curve, after: Curve, path: Curve
+}
+
+// At the upper end, the two spans on either side of the chosen joint
+// must already run along the last and first cells of the upper border.
+priv fn lip_matches(lip: PatchEdge, net: Vec<bw.solid.V3>, j: u64) -> bool {
+    for k in 0..4 {
+        if !(net[3 * j + k].sub(lip.net[k]).length() < SWEEP_EPS) { return false }
+        if !(net[3 * j - k].sub(lip.net[lip.net.len() - 1 - k]).length() < SWEEP_EPS) { return false }
+    }
+    true
+}
+
+// Check the entire rim against its mate, including the old implicit
+// endpoint at the double knot. Never realign a marker on another face.
+priv fn Brep.patch_neighbor(b: Brep, beside: Vec<Vec<u64>>, k: u64, u: Use, net: Vec<bw.solid.V3>, lower: bool) -> Option<u64> {
+    let pair = beside[u.edge]
+    if pair.len() != 2 || pair[0] == pair[1] { return .None }
+    let other = if pair[0] == k { pair[1] } else { pair[0] }
+    let f = b.faces[other]
+    let (wall, rise): (Bore, f64) = match f.surface.kind {
+        .Cylinder { origin, axis, radius } => {
+            if !lower || !(radius > FIT && radius.is_finite()) { return .None }
+            (Bore { origin, axis, radius }, 0.0)
+        }
+        .Cone { apex, axis, slope } => {
+            if lower || !(slope > 0.0 && slope.is_finite()) { return .None }
+            for p in net { if !(p.sub(apex).dot(axis) > FIT) { return .None } }
+            (Bore { origin: apex, axis, radius: 0.0 }, slope)
+        }
+        _ => return .None
+    }
+    if !((wall.axis.length() - 1.0).abs() < 1e-12) { return .None }
+    for i in 0..(net.len() - 1) / 3 { if !wall.fits_piece(net, 3 * i, rise) { return .None } }
+    for ring in f.loops { for v in ring {
+        if v.edge == u.edge && v.forward != u.forward && (ring.len() == 1) == lower { return .Some(other) }
+    } }
+    .None
+}
+
+priv fn Brep.patch_ends(b: Brep, k: u64, p: bw.solid.Patch, path: PatchPath, corners: Vec<bw.solid.V3>,
+    seams: Vec<Option<Seam>>, crossings: Vec<Option<CrossSeam>>) -> Option<PatchSeam> {
+    let f = b.faces[k]
+    let border = rims(p)
+    let original_wall = f.surface.patch?
+    let beside = b.faces_beside()
+    let base: Option<u64> = .None
+    let cut: Option<PatchSeam> = .None
+    let budget = PIECES
+    let seen: Set<u64> = Set.new()
+    for n in 0..f.loops.len() {
+        let ring = f.loops[n]
+        if ring.is_empty() { return .None }
+        for i in 0..ring.len() {
+            let u = ring[i]
+            let e = b.edges[u.edge]
+            let .Spline { net: original, at: knots } = e.curve else { return .None }
+            if knots.len() < 2 || knots.len() > budget || original.len() != 3 * knots.len() - 2 { return .None }
+            budget -= knots.len()
+            let end = if u.forward { e.to } else { e.from }
+            if !seen.insert(end) || b.start(ring[(i + 1) % ring.len()]) != end { return .None }
+            if (ring.len() == 1) != (e.from == e.to) { return .None }
+            let at = wall_knots(knots)?
+            let net = original.clone()
+            for x in net { if !(x.length() < 1e6) { return .None } }
+            if !sweep_joints(at, net, 0, 1) { return .None }
+            for j in 1..at.len() - 1 { net[3 * j] = cross_joint(original, at, j) }
+            for id in [e.from, e.to] { if corners[id].sub(b.corners[id]).length() != 0.0 { return .None } }
+            if !(corners[e.from].sub(net[0]).length() < SWEEP_EPS && corners[e.to].sub(net[net.len() - 1]).length() < SWEEP_EPS) { return .None }
+            let lower = ring.len() == 1 && net[0].sub(path.start).length() < SWEEP_EPS
+            if lower {
+                let matches = if u.forward != f.flipped { border[2].same_row(original, knots) }
+                    else { border[2].reversed().same_row(original, knots) }
+                if base.is_some() || !matches { return .None }
+                let other = b.patch_neighbor(beside, k, u, net, true)?
+                if seams[other].is_some() { return .None }
+                if crossings[other] is .Some(x) && (x.turn.is_some() || b.faces[other].loops[x.second][x.at].edge != u.edge) { return .None }
+                for id in 0..b.edges.len() {
+                    if id != u.edge && (b.edges[id].from == e.from || b.edges[id].to == e.from) { return .None }
+                }
+                base = .Some(n)
+            }
+            let split = 0u64
+            if ring.len() > 1 {
+                for j in 1..at.len() - 1 {
+                    if !(net[3 * j].sub(border[0].net[p.row() - 1]).length() < SWEEP_EPS) { continue }
+                    let matches = if u.forward == f.flipped { lip_matches(border[3], net, j) }
+                        else { lip_matches(border[3].reversed(), net, j) }
+                    if cut.is_some() || !matches { return .None }
+                    for old in corners { if !(old.sub(net[3 * j]).length() > FIT) { return .None } }
+                    let other = b.patch_neighbor(beside, k, u, net, false)?
+                    if seams[other].is_some() || crossings[other].is_some() { return .None }
+                    split = j
+                    cut = .Some(PatchSeam {
+                        face: k, other, base: 0, top: n, index: i, edge: u.edge, joint: net[3 * j]
+                        before: .Spline { at: knots[0..j + 1].to_vec(), net: net[0..3 * j + 1].to_vec() }
+                        after: .Spline { at: knots[j..knots.len()].to_vec(), net: net[3 * j..net.len()].to_vec() }
+                        path: .Spline { at: original_wall.vs.clone(), net: border[0].net.clone() }
+                    })
+                }
+            }
+            for j in 0..at.len() - 1 {
+                if lower && (j == 0 || j + 2 == at.len()) { continue }
+                if split != 0 && (j == split || j + 1 == split) { continue }
+                if !path.misses(net, 3 * j) { return .None }
+            }
+        }
+    }
+    let result = cut?
+    result.base = base?
+    .Some(result)
+}
+
+// Deliberately support just one candidate per part. Leave the original
+// rings in place throughout the other seam planners.
+fn Brep.patch_seam(b: Brep, corners: Vec<bw.solid.V3>, seams: Vec<Option<Seam>>, crossings: Vec<Option<CrossSeam>>) -> Option<PatchSeam> {
+    let wall: Option<u64> = .None
+    for k in 0..b.faces.len() {
+        let f = b.faces[k]
+        if !(f.surface.kind is .Free) || f.loops.len() < 2 || f.loops.len() > PIECES / 2 { continue }
+        let .Some(p) = f.surface.patch else { continue }
+        if p.us.len() < 5 || p.vs.len() < 2 || p.us.len() > PIECES || p.vs.len() > PIECES || p.net.len() > 4 * PIECES { continue }
+        if p.net.len() != (3 * p.us.len() - 2) * p.row() || is_closed(p) != (true, false) { continue }
+        let compound = 0u64
+        for ring in f.loops { if ring.len() > 1 { compound += 1 } }
+        if compound != 1 { continue }
+        if wall.is_some() { return .None }
+        wall = .Some(k)
+    }
+    let k = wall?
+    if seams[k].is_some() || crossings[k].is_some() { return .None }
+    let p = b.faces[k].surface.patch?
+    let s = smooth_wall(p)?
+    for i in 0..p.net.len() { if !(s.net[i].sub(p.net[i]).length() < SWEEP_EPS) { return .None } }
+    for j in 0..p.row() { if p.net[j].sub(p.net[p.net.len() - p.row() + j]).length() != 0.0 { return .None } }
+    let path = patch_path(s)?
+    b.patch_ends(k, s, path, corners, seams, crossings)
+}
