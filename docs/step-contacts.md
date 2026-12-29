@@ -35,7 +35,7 @@ blood run bw.contact_samples.main --release -- target/contact-samples
 
 The command writes 179 STEP files and reads each back at 0.01 mm. It checks the body count, tries to recover a second exact volume from the imported facets, then writes `manifest.csv` last. Existing destinations, failed exports or body-count changes cause a nonzero exit. A partial run has no manifest. The command prints the manifest's SHA-256.
 
-For the [measured set](step-contact-results.csv), the manifest SHA-256 is `c9d7b878c8dc5d34dcf0e32c01f29013e9ce9de7a0e622ae020b78b462a639b9`. Its first six columns match the manifest, including each file's SHA-256. These measurements used the integrated writer at `74b47b9`. The command runs Bloodworks only. A changed STEP hash needs a fresh external measurement.
+The first six columns of the [original measurements](step-contact-results.csv) preserve the manifest from the writer at `74b47b9`. Its SHA-256 was `c9d7b878c8dc5d34dcf0e32c01f29013e9ce9de7a0e622ae020b78b462a639b9`. Compare the first five columns for the file bytes and body and shell counts. The sixth column can change when tracing improves, even with identical STEP files. The command runs Bloodworks only. A changed STEP hash needs a fresh external measurement.
 
 The set includes [43 fixed historical placements](../app/bw/contact_samples/placements.blood), analytic controls, short corners and deliberate rigid motions. It covers the successful exports. The original search also recorded 14 historical and seven offset cases that stopped before export. These are outside the 179.
 
@@ -44,9 +44,17 @@ The set includes [43 fixed historical placements](../app/bw/contact_samples/plac
 - The comparison uses 54 closed formulas and 87 numerical section integrals. For the other 38 cases, `source_brep` compares the external result with the original traced volume. All volumes are in mm³.
 - The CSV retains the original Gauss integration results. For the pinched cylinder and cone these differ from the section integrals by about 0.034% and 0.031%. A separate Gauss–Kronrod check at 10⁻⁹ on the same Under files recovered 91.068308615 and 205.050579044 mm³. Cases 28, 29 and 35 also showed integration sensitivity.
 
+## Measuring an imported solid a second time
+
+Each STEP face can declare its own sphere. When two patches of the same sphere meet a cone or a torus, their rims lie on the same intersection curve. Treating the two declarations as independent constraints let the tracer insert corners anywhere along that curve. The [contact search](../pkg/step/touching.blood) now requires exact equality of all three center coordinates and the radius to recognize a repeated sphere. It looks for self-crossings on both rims and keeps the separate faces.
+
+With the same 179 STEP files, this recovered 12 of the original 23 missing measurements at 0.01 mm. Three cone cuts, five rotated tube cuts and four placements of `Case.of(22)` also traced at 0.02, 0.005, 0.002 and 0.001 mm. Each volume agreed with its stored numerical section integral within 10⁻⁹ mm³. This comparison checks those fixtures and the reported digits of the integrals.
+
+The [wall check](../pkg/step/walls.blood) still stops 11 traces at 0.01 mm. In six placements of the two cavities, a circular rim touches the other spherical wall. The other five files have a corner of the cutting block on a curved face away from its edges (`found-693`, `1407`, `1838`, `3226` and `3560`). An imported mesh can have the expected body count even where such a contact leaves zero wall thickness. Detection can depend on the placement of the facets.
+
 ## Regression checks
 
-Run `blood test --release -k 'STEP contact'` for the [writer checks](../pkg/step/contact_write_tests.blood). They inspect the actual file frames and edge uses, compare split curves with the original and read the results back. External measurements are a separate check.
+Run `blood test --release -k 'STEP contact'` for the [writer](../pkg/step/contact_write_tests.blood) and [readback](../pkg/step/contact_read_tests.blood) checks. They inspect the actual file frames and edge uses, compare split curves with the original and read the results back. External measurements are a separate check.
 
 The original 104-file list is unavailable. Among 69 baseline exports reconstructed from [seeded shapes](../pkg/step/touching_random_tests.blood), [pinched bands](../pkg/step/write_tests.blood) and short-edge controls, Open CASCADE 7.9.3.1 rejected eight or reported invalid faces. The same 69 inputs passed its validity and body-count checks after these changes. A reader may still insert periodic seams or natural bounds. Check the retained volume as well as validity.
 
