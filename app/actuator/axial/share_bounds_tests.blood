@@ -1,0 +1,138 @@
+/// Flange equilibrium alone. Four axial screw resultants through their
+/// axes, a single lateral reaction, no separate bending couple in the pins.
+namespace actuator
+
+fn LoadShare.kern(j: LoadShare) -> f64 {
+    let (area, inertia) = shoulder_integrals(j.a, j.b)
+    inertia / (area * j.b)
+}
+
+/// Invert two measured pair totals at a given shear plane. The area
+/// requires the clipped affine face law, but its stiffness cancels.
+/// On X > t the pressure centroid grows with t since A I − S² > 0.
+fn LoadShare.face_fraction(j: LoadShare, left: f64, right: f64) -> f64 fails { bw.solid.Error } {
+    let clamp = left + right
+    let moment = j.demand() - j.x * (left - right)
+    if !(left >= 0.0 && right >= 0.0 && clamp.is_finite() && moment.abs() < j.b * clamp) {
+        fail refusal("no finite compressive shoulder pressure")
+    }
+    let centre = moment.abs() / clamp
+    if centre <= j.kern() { return 1.0 }
+    let (lo, hi) = (-j.b, j.b)
+    for _ in 0u64..56 {
+        let cut = 0.5 * (lo + hi)
+        let cap = share_face(j.a, j.b, 1.0, -cut, 1.0)
+        if !(cap.force > 0.0 && cap.active > 0.0 && cap.active < 1.0) { break }
+        let centroid = cap.moment / cap.force
+        if (centroid - centre).abs() < 1e-10 { return cap.active }
+        if centroid > centre { hi = cut } else { lo = cut }
+    }
+    fail refusal("could not resolve shoulder contact area")
+}
+
+test "seat load share screw readings alone leave the shoulder state uncertain" {
+    provide { std.sys.SystemStdio } {
+        let j = share_joint("6807", 40.0, 40.0)?
+        let z = j.solve()?
+        let left = z.screws.force
+        assert z.screws.active == 0.5 && z.screws.moment < 0.0
+        let lip = j.face_fraction(left, 0.0)?
+        assert (lip - z.flange.active).abs() < 1e-9 && lip < 0.51
+        assert (try j.face_fraction(0.0, 0.0)) is .Err(_)
+        assert (try j.face_fraction(0.0, left)) is .Err(_)
+        assert (try j.face_fraction(left, -1.0)) is .Err(_)
+        let transition = (j.demand() - (j.x + j.kern()) * left) / j.load.force
+        j.lever -= DOWEL_IN_FLANGE
+        assert j.face_fraction(left, 0.0)? == 1.0 && transition > 0.0 && transition < DOWEL_IN_FLANGE
+        // A full face requires at least this much reach from the hub
+        // engagement. Invert the pin pressure bound at that reach.
+        let l = ring_design("6807", 4).layout()?
+        let length = l.hub_end() - l.dowel_low()
+        let arm = l.z.lip - l.hub_end() + transition + length / 2.0
+        let w = (4.0 * arm * arm + length * length).sqrt() - 2.0 * arm
+        assert (share_reach(length, w) - arm).abs() < 1e-10
+        let cap = j.load.force / (2.0 * DOWEL * w)
+        std.sys.Stdio.eprintln("Same $left N pair pull. Lip contact $lip, full from $transition mm, then pin peak ≥ $cap MPa")
+    }
+}
+
+/// C and Q are the clamp and axial moment on the annulus. For all
+/// nonnegative pressure and screw pull, M ≤ Q + x C = ∫(X + x) p dA.
+/// Maximize this at a given pressure cap by loading only X > −x.
+fn LoadShare.bounds(j: LoadShare) needs { std.test.Asserts, std.sys.Stdio } {
+    let (area, _) = shoulder_integrals(j.a, j.b)
+    let (aa, sa, _) = share_cap(j.a, -j.x)
+    let (ab, sb, _) = share_cap(j.b, -j.x)
+    let (patch, first) = (ab - aa, sb - sa)
+    let m = j.demand()
+    let cap = m / (first + j.x * patch)
+    let pull = cap * patch / 2.0
+    let clamp = m / (j.x + j.b)
+    assert pull * 2.0 > clamp && patch < area && cap > clamp / area
+    // Independent polar integral of the positive part and active area.
+    // Integrate φ first at each r, then midpoint quadrature in r.
+    let dr = (j.b - j.a) / 2048.0
+    let (normal, moment) = (0.0f64, 0.0f64)
+    for i in 0u64..2048 {
+        let r = j.a + dr * (i.to_f64() + 0.5)
+        let angle = (-j.x / r).acos()
+        normal += 2.0 * angle * cap * r * dr
+        moment += 2.0 * angle.sin() * cap * r * r * dr
+    }
+    assert (normal - 2.0 * pull).abs() < 1e-7
+    assert (moment + 2.0 * pull * j.x - m).abs() < 1e-6
+    let affine = m / (j.kern() + j.x)
+    let linear_peak = 2.0 * affine / area
+    assert j.kern() > j.x && affine > clamp && linear_peak > cap
+    // Four taut screws, all moment in their differential pull. The
+    // high-side mean reaches its least value when the other pair slackens.
+    let lift = 2.0 * m / (4.0 * (2.0 * j.x))
+    assert (4.0 * lift * j.x - m).abs() < 1e-9
+    assert j.x * (2.0 * lift) < m
+    std.sys.Stdio.eprintln("M $m N mm. Loaded C floors $clamp / $affine N, peaks $cap / $linear_peak MPa, witness $pull N each, screw-only increment $lift N")
+}
+
+test "seat load share pressure and screw bounds with a single shear reaction" {
+    provide { std.sys.SystemStdio } {
+        for name in ["6807", "6808"] {
+            let j = share_joint(name, 4.0, 4.0)?
+            let l = ring_design(name, 4).layout()?
+            let pin_top = l.dowel_low() + DOWEL_LENGTH
+            assert (pin_top - l.z.lip - DOWEL_IN_FLANGE).abs() < SAME_END
+            assert j.x == (if name == "6807" { 5.75 } else { 7.0 })
+            assert (j.demand() - 2100.0).abs() < 1e-9
+            j.bounds()
+            j.lever = l.z.flange_top - pin_top
+            assert (j.demand() - 900.0).abs() < 1e-9
+            j.bounds()
+        }
+    }
+}
+
+/// If a straight rigid pin must stay within both cylindrical holes, its
+/// slope relative to each is limited by diametral play / engagement.
+/// This is necessary only. End contact may itself induce a pin couple.
+fn share_pin(name: str, play: f64) -> f64 fails { bw.solid.Error } {
+    let l = ring_design(name, 4).layout()?
+    let inside = l.hub_end() - l.dowel_low()
+    if !(play >= 0.0 && inside > 0.0 && DOWEL_IN_FLANGE > 0.0) { fail refusal("no free dowel tilt") }
+    play / inside + play / DOWEL_IN_FLANGE
+}
+
+test "seat load share a rigid dowel can exclude otherwise balanced tilts" {
+    let pin = bw.parts.limits(DOWEL, "m6")?
+    let hole = bw.parts.limits(DOWEL, "H7")?
+    let drawn = 2.0 * dowel_hole()? - DOWEL
+    let matched = 0.010
+    assert pin.low <= matched && matched <= pin.high
+    for name in ["6807", "6808"] {
+        let nominal = share_pin(name, drawn)?
+        let selected = share_pin(name, hole.high - matched)?
+        assert (nominal - 0.0018).abs() < 1e-12 && (selected - 0.0006).abs() < 1e-12
+        assert (try share_pin(name, hole.low - pin.high)) is .Err(_)
+        let soft = share_joint(name, 4.0, 4.0)?
+        let stiff = share_joint(name, 40.0, 40.0)?
+        assert soft.solve()?.motion[4] > nominal
+        assert stiff.solve()?.motion[4] < selected
+    }
+}
