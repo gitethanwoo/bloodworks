@@ -1,0 +1,626 @@
+/// Pressure-robust 2nd-order collocated finite-volume time stepper with
+/// L-stable BDF2 implicit viscosity, Choi (1999) time-step-independent
+/// Rhie-Chow face fluxes, conservative Green-Gauss pressure gradients,
+/// weighted sparse-Cholesky preconditioned BiCGSTAB projection, and exact
+/// bulk axial discharge.
+namespace bw.flow
+
+@derive(Copy)
+priv enum FvConvection {
+    /// Skew-symmetric 2nd-order central (zero artificial upwind viscosity).
+    Central
+    /// Second-order linear upwind (exact on all affine velocity fields).
+    LinearUpwind
+    /// Venkatakrishnan-limited 2nd-order linear upwind.
+    LimitedUpwind
+}
+
+priv struct FvDrive {
+    factor: FittedFactor
+    response_u: Vec<bw.math.Vec2>
+    response_p: Vec<f64>
+    response_flux: Vec<f64>
+    discharge: f64
+}
+
+priv struct FvSolver {
+    drive: FvDrive
+    fringe: Vec<f64>
+    inlet: bw.math.Vec2
+    body: bw.math.Vec2
+    nu: f64
+    slip: bool
+    convection: FvConvection
+    upwind_blend: f64
+    fix_discharge: bool
+    sa: bool = false
+}
+
+priv struct FvScratch {
+    conv: Vec<bw.math.Vec2>
+    c_rhs: Vec<bw.math.Vec2>
+    rhs: Vec<bw.math.Vec2>
+    u_star: Vec<bw.math.Vec2>
+    gp_lsq: Vec<bw.math.Vec2>
+    gux_int: Vec<bw.math.Vec2>
+    guy_int: Vec<bw.math.Vec2>
+    gsx: Vec<bw.math.Vec2>
+    gsy: Vec<bw.math.Vec2>
+    gphi: Vec<bw.math.Vec2>
+    gphi_cons: Vec<bw.math.Vec2>
+    h_ax: Vec<bw.math.Vec2>
+    h_r: Vec<bw.math.Vec2>
+    h_z: Vec<bw.math.Vec2>
+    h_p: Vec<bw.math.Vec2>
+    h_dxx: Vec<f64>
+    h_dxy: Vec<f64>
+    h_dyy: Vec<f64>
+    ap_steady: Vec<f64>
+    dc: Vec<f64>
+    df: Vec<f64>
+    flux_star: Vec<f64>
+    dp: Vec<f64>
+    b_r: Vec<f64>
+    b_r0: Vec<f64>
+    b_p: Vec<f64>
+    b_phat: Vec<f64>
+    b_s: Vec<f64>
+    b_shat: Vec<f64>
+    b_t: Vec<f64>
+    b_v: Vec<f64>
+    b_div: Vec<f64>
+    lim_x: Vec<f64>
+    lim_y: Vec<f64>
+    out: Vec<f64>
+}
+
+priv fn fv_make_scratch(nc: u64, nf: u64) -> FvScratch {
+    let zv = bw.math.Vec2.zero()
+    FvScratch {
+        conv: Vec.filled(nc,zv), c_rhs: Vec.filled(nc,zv), rhs: Vec.filled(nc,zv)
+        u_star: Vec.filled(nc,zv), gp_lsq: Vec.filled(nc,zv)
+        gux_int: Vec.filled(nc,zv), guy_int: Vec.filled(nc,zv)
+        gsx: Vec.filled(nc,zv), gsy: Vec.filled(nc,zv)
+        gphi: Vec.filled(nc,zv), gphi_cons: Vec.filled(nc,zv)
+        h_ax: Vec.filled(nc,zv), h_r: Vec.filled(nc,zv)
+        h_z: Vec.filled(nc,zv), h_p: Vec.filled(nc,zv)
+        h_dxx: Vec.filled(nc,0.0f64), h_dxy: Vec.filled(nc,0.0f64), h_dyy: Vec.filled(nc,0.0f64)
+        ap_steady: Vec.filled(nc,0.0f64), dc: Vec.filled(nc,0.0f64), df: Vec.filled(nf,0.0f64)
+        flux_star: Vec.filled(nf,0.0f64), dp: Vec.filled(nc,0.0f64)
+        b_r: Vec.filled(nc,0.0f64), b_r0: Vec.filled(nc,0.0f64), b_p: Vec.filled(nc,0.0f64)
+        b_phat: Vec.filled(nc,0.0f64), b_s: Vec.filled(nc,0.0f64), b_shat: Vec.filled(nc,0.0f64)
+        b_t: Vec.filled(nc,0.0f64), b_v: Vec.filled(nc,0.0f64), b_div: Vec.filled(nc,0.0f64)
+        lim_x: Vec.filled(nc,1.0f64), lim_y: Vec.filled(nc,1.0f64), out: Vec.filled(nc,0.0f64)
+    }
+}
+
+priv struct FvState {
+    u: Vec<bw.math.Vec2>
+    u_prev: Vec<bw.math.Vec2>
+    p: Vec<f64>
+    flux: Vec<f64>
+    flux_prev: Vec<f64>
+    gp: Vec<bw.math.Vec2>
+    gux: Vec<bw.math.Vec2>
+    guy: Vec<bw.math.Vec2>
+    gux_prev: Vec<bw.math.Vec2>
+    guy_prev: Vec<bw.math.Vec2>
+    conv_prev: Vec<bw.math.Vec2>
+    factor_d: FittedFactor
+    df_ref: Vec<f64>
+    has_factor_d: bool = false
+    sa: FvSaState
+    scratch: FvScratch
+    mean_drive: f64 = 0.0
+    dt_prev: f64 = 0.0
+    steps: u64 = 0
+}
+
+priv struct FvStepStats {
+    dt: f64
+    cfl: f64
+    max_div: f64
+    drive: f64
+    pressure_force: bw.math.Vec2
+    viscous_force: bw.math.Vec2
+    viscous_power: f64
+    reset_impulse: bw.math.Vec2
+}
+
+priv fn fv_cut_discharge(g: FvMesh, flux: [f64]) -> f64 {
+    let flow: f64 = 0.0
+    for fi in g.cut {
+        let sign = if g.faces[fi].normal.y >= 0.0 { 1.0 } else { -1.0 }
+        flow += sign*flux[fi]
+    }
+    flow/g.pitch
+}
+
+priv fn fv_apply_pressure_d(g: FvMesh, df: [f64], x: [f64], mut gx: Vec<bw.math.Vec2>, mut y: Vec<f64>) {
+    let nc = g.cells.len()
+    fv_grad_p(g,x,mut gx)
+    for i in 0..nc { y[i] = 0.0 }
+    for fi in 0..g.faces.len() {
+        let f = g.faces[fi]
+        if f.right == std.u64.MAX { continue }
+        let avg_g = gx[f.left].scale(f.alpha).add(gx[f.right].scale(1.0-f.alpha))
+        let val = df[fi]*(f.orth*(x[f.left]-x[f.right])-f.non_orth.dot(avg_g))
+        y[f.left] += val
+        y[f.right] -= val
+    }
+}
+
+priv fn fv_precond_exact(factor: FittedFactor, r: [f64], mut z: Vec<f64>) {
+    let nc = r.len()
+    let sum: f64 = 0.0
+    for i in 0..nc { z[i] = r[i]; sum += r[i] }
+    let mean = sum/nc.to_f64()
+    for i in 0..nc { z[i] -= mean }
+    fitted_solve(factor,mut z)
+}
+
+/// Exact divergence-free projection of a face-flux field using right-preconditioned
+/// BiCGSTAB on the spatially-weighted non-orthogonal pressure operator A_d with
+/// the exact weighted orthogonal Cholesky factor L_d^{-1} as preconditioner.
+priv fn fv_project_flux_d(g: FvMesh, factor: FittedFactor, df: [f64],
+                          mut flux: Vec<f64>, mut phi: Vec<f64>, mut gphi: Vec<bw.math.Vec2>,
+                          mut r: Vec<f64>, mut r0: Vec<f64>, mut p: Vec<f64>, mut phat: Vec<f64>,
+                          mut s: Vec<f64>, mut shat: Vec<f64>, mut t: Vec<f64>,
+                          mut v: Vec<f64>, mut div: Vec<f64>) -> f64 {
+    let nc = g.cells.len()
+    for i in 0..nc { phi[i] = 0.0; r[i] = 0.0 }
+    for fi in 0..g.faces.len() {
+        let f = g.faces[fi]
+        if f.right == std.u64.MAX { continue }
+        r[f.left] -= flux[fi]
+        r[f.right] += flux[fi]
+    }
+    let b_norm_sq: f64 = 0.0
+    for val in r { b_norm_sq += val*val }
+    if b_norm_sq > 1e-60 {
+        let tol_sq = 1e-14*b_norm_sq
+        fv_precond_exact(factor,r,mut phi)
+        fv_apply_pressure_d(g,df,phi,mut gphi,mut v)
+        let r_sq: f64 = 0.0
+        for i in 0..nc {
+            r[i] -= v[i]
+            r_sq += r[i]*r[i]
+        }
+        if r_sq > tol_sq {
+            for i in 0..nc { r0[i] = r[i] }
+            let rho_prev: f64 = 1.0
+            let alpha: f64 = 1.0
+            let omega: f64 = 1.0
+            for iter in 0..40u64 {
+                let rho: f64 = 0.0
+                for i in 0..nc { rho += r0[i]*r[i] }
+                if rho.abs() < 1e-30 { break }
+                if iter == 0 {
+                    for i in 0..nc { p[i] = r[i] }
+                } else {
+                    let beta = (rho/rho_prev)*(alpha/omega)
+                    for i in 0..nc { p[i] = r[i]+beta*(p[i]-omega*v[i]) }
+                }
+                fv_precond_exact(factor,p,mut phat)
+                fv_apply_pressure_d(g,df,phat,mut gphi,mut v)
+                let rv: f64 = 0.0
+                for i in 0..nc { rv += r0[i]*v[i] }
+                if rv.abs() < 1e-30 { break }
+                alpha = rho/rv
+                let s_sq: f64 = 0.0
+                for i in 0..nc {
+                    s[i] = r[i]-alpha*v[i]
+                    s_sq += s[i]*s[i]
+                }
+                if s_sq <= tol_sq {
+                    for i in 0..nc { phi[i] += alpha*phat[i] }
+                    break
+                }
+                fv_precond_exact(factor,s,mut shat)
+                fv_apply_pressure_d(g,df,shat,mut gphi,mut t)
+                let ts: f64 = 0.0
+                let tt: f64 = 0.0
+                for i in 0..nc {
+                    ts += t[i]*s[i]
+                    tt += t[i]*t[i]
+                }
+                omega = if tt > 1e-30 { ts/tt } else { 0.0 }
+                r_sq = 0.0
+                for i in 0..nc {
+                    phi[i] += alpha*phat[i]+omega*shat[i]
+                    r[i] = s[i]-omega*t[i]
+                    r_sq += r[i]*r[i]
+                }
+                rho_prev = rho
+                if r_sq <= tol_sq || omega.abs() < 1e-30 { break }
+            }
+        }
+        fv_grad_p(g,phi,mut gphi)
+        for fi in 0..g.faces.len() {
+            let f = g.faces[fi]
+            if f.right == std.u64.MAX { continue }
+            let avg_g = gphi[f.left].scale(f.alpha).add(gphi[f.right].scale(1.0-f.alpha))
+            flux[fi] -= df[fi]*(f.orth*(phi[f.right]-phi[f.left])+f.non_orth.dot(avg_g))
+        }
+    }
+    for i in 0..nc { div[i] = 0.0 }
+    for fi in 0..g.faces.len() {
+        let f = g.faces[fi]
+        if f.right == std.u64.MAX { continue }
+        div[f.left] += flux[fi]
+        div[f.right] -= flux[fi]
+    }
+    let max_div: f64 = 0.0
+    for i in 0..nc { max_div = max_div.max(div[i].abs()/g.cells[i].area) }
+    max_div
+}
+
+priv fn fv_project_flux(g: FvMesh, factor: FittedFactor, mut flux: Vec<f64>,
+                        mut phi: Vec<f64>, mut gphi: Vec<bw.math.Vec2>) -> f64 {
+    let nc = g.cells.len()
+    let df = Vec.filled(g.faces.len(),1.0f64)
+    let r = Vec.filled(nc,0.0f64)
+    let r0 = Vec.filled(nc,0.0f64)
+    let p = Vec.filled(nc,0.0f64)
+    let phat = Vec.filled(nc,0.0f64)
+    let s = Vec.filled(nc,0.0f64)
+    let shat = Vec.filled(nc,0.0f64)
+    let t = Vec.filled(nc,0.0f64)
+    let v = Vec.filled(nc,0.0f64)
+    let div = Vec.filled(nc,0.0f64)
+    fv_project_flux_d(g,factor,df,mut flux,mut phi,mut gphi,mut r,mut r0,mut p,mut phat,mut s,mut shat,mut t,mut v,mut div)
+}
+
+/// Precompute the exact unit axial body-force response for discharge control.
+priv fn fv_make_drive(g: FvMesh) -> FvDrive fails { Error } {
+    let factor = fv_pressure_factor(g)?
+    let nc = g.cells.len()
+    let nf = g.faces.len()
+    let unit = bw.math.Vec2.new(0.0,1.0)
+    let flux = Vec.filled(nf,0.0f64)
+    for fi in 0..nf {
+        let f = g.faces[fi]
+        if f.right == std.u64.MAX { flux[fi] = 0.0 }
+        else { flux[fi] = unit.dot(f.normal) }
+    }
+    let phi = Vec.filled(nc,0.0f64)
+    let gphi_lsq = Vec.filled(nc,bw.math.Vec2.zero())
+    let gphi = Vec.filled(nc,bw.math.Vec2.zero())
+    let _ = fv_project_flux(g,factor,mut flux,mut phi,mut gphi_lsq)
+    fv_grad_p(g,phi,mut gphi_lsq)
+    fv_grad_p_cons(g,phi,gphi_lsq,mut gphi)
+    let resp_u = [unit.sub(gphi[i]) for i in 0..nc]
+    let discharge = fv_cut_discharge(g,flux)
+    if !(discharge > 0.0 && discharge.is_finite()) { fail .Unconverged }
+    FvDrive { factor, response_u: resp_u, response_p: phi, response_flux: flux, discharge }
+}
+
+priv fn fv_make_solver(g: FvMesh, inlet: bw.math.Vec2, nu: f64, slip: bool,
+                       reset: bool, convection: FvConvection = .Central,
+                       upwind_blend: f64 = 0.0, body: bw.math.Vec2 = bw.math.Vec2.zero(),
+                       fix_discharge: bool = true, sa: bool = false) -> FvSolver fails { Error } {
+    let drive = fv_make_drive(g)?
+    let fringe: Vec<f64> = []
+    for c in g.cells {
+        let t = 2.0*((c.center.y-g.start)/g.pitch-1.5)
+        fringe.push(if !reset || t <= 0.0 { 0.0 } else { (1.0-(std.f64.TAU*t).cos())*10.0*inlet.y/g.pitch })
+    }
+    FvSolver { drive, fringe, inlet, body, nu, slip, convection, upwind_blend, fix_discharge, sa }
+}
+
+priv fn fv_init_state(g: FvMesh, s: FvSolver, u0: [bw.math.Vec2], p0: [f64]) -> FvState {
+    let nc = g.cells.len()
+    let nf = g.faces.len()
+    let u = u0.to_vec()
+    let p = p0.to_vec()
+    let gp = Vec.filled(nc,bw.math.Vec2.zero())
+    let gux = Vec.filled(nc,bw.math.Vec2.zero())
+    let guy = Vec.filled(nc,bw.math.Vec2.zero())
+    fv_grad_u(g,u,s.slip,mut gux,mut guy)
+    let flux = Vec.filled(nf,0.0f64)
+    for fi in 0..nf {
+        let f = g.faces[fi]
+        if f.right == std.u64.MAX { flux[fi] = 0.0 }
+        else { flux[fi] = fv_face_vec(f,u,gux,guy).dot(f.normal) }
+    }
+    let phi = Vec.filled(nc,0.0f64)
+    let _ = fv_project_flux(g,s.drive.factor,mut flux,mut phi,mut gp)
+    if s.fix_discharge {
+        let dv = (s.inlet.y-fv_cut_discharge(g,flux))/s.drive.discharge
+        for fi in 0..nf { flux[fi] += dv*s.drive.response_flux[fi] }
+        for i in 0..nc { u[i] = u[i].add(s.drive.response_u[i].scale(dv)) }
+    }
+    fv_grad_p(g,phi,mut gp)
+    for i in 0..nc { u[i] = u[i].sub(gp[i]) }
+    fv_grad_p(g,p,mut gp)
+    fv_grad_u(g,u,s.slip,mut gux,mut guy)
+    let sa = if s.sa { fv_sa_init(g,s.nu) } else {
+        FvSaState {
+            wall_dist: [], nu_tilde: [], nu_t: Vec.filled(nc,0.0f64), nu_eff: Vec.filled(nc,s.nu)
+            inlet_nt: 0.0, gnt: [], diag: [], rhs: [], diff_c: []
+        }
+    }
+    FvState {
+        u_prev: u.clone(), u, p, flux_prev: flux.clone(), flux, gp
+        gux_prev: gux.clone(), guy_prev: guy.clone(), gux, guy
+        conv_prev: Vec.filled(nc,bw.math.Vec2.zero())
+        factor_d: s.drive.factor.clone(), df_ref: Vec.filled(nf,0.0f64)
+        sa, scratch: fv_make_scratch(nc,nf)
+    }
+}
+
+priv fn fv_convection_term(g: FvMesh, s: FvSolver, u: [bw.math.Vec2], flux: [f64],
+                           gux: [bw.math.Vec2], guy: [bw.math.Vec2],
+                           mut lim_x: Vec<f64>, mut lim_y: Vec<f64>,
+                           mut conv: Vec<bw.math.Vec2>) {
+    let nc = g.cells.len()
+    for i in 0..nc { conv[i] = bw.math.Vec2.zero(); lim_x[i] = 1.0; lim_y[i] = 1.0 }
+    if s.convection is .LimitedUpwind { fv_limit_vec(g,u,gux,guy,mut lim_x,mut lim_y) }
+    let blend = match s.convection {
+        .Central => s.upwind_blend
+        .LinearUpwind => 1.0
+        .LimitedUpwind => 1.0
+    }
+    for fi in 0..g.faces.len() {
+        let f = g.faces[fi]
+        if f.right == std.u64.MAX { continue }
+        let fl = flux[fi]
+        let uc = fv_face_vec(f,u,gux,guy)
+        let uf = if blend <= 0.0 { uc } else {
+            let uu = if fl >= 0.0 {
+                let d = f.d_l
+                bw.math.Vec2.new(u[f.left].x+lim_x[f.left]*gux[f.left].dot(d),
+                                 u[f.left].y+lim_y[f.left]*guy[f.left].dot(d))
+            } else {
+                let d = f.d_l.sub(f.d_lr)
+                bw.math.Vec2.new(u[f.right].x+lim_x[f.right]*gux[f.right].dot(d),
+                                 u[f.right].y+lim_y[f.right]*guy[f.right].dot(d))
+            }
+            uc.scale(1.0-blend).add(uu.scale(blend))
+        }
+        let mf = uf.scale(fl)
+        conv[f.left] = conv[f.left].add(mf)
+        conv[f.right] = conv[f.right].sub(mf)
+    }
+}
+
+priv fn fv_advective_rate(g: FvMesh, flux: [f64], mut out: Vec<f64>) -> f64 {
+    let nc = g.cells.len()
+    for i in 0..nc { out[i] = 0.0 }
+    for fi in 0..g.faces.len() {
+        let f = g.faces[fi]
+        if f.right == std.u64.MAX { continue }
+        let fl = flux[fi]
+        if fl > 0.0 { out[f.left] += fl } else { out[f.right] -= fl }
+    }
+    let peak: f64 = 0.0
+    for i in 0..nc { peak = peak.max(out[i]/g.cells[i].area) }
+    peak
+}
+
+priv fn fv_refresh_factor_d(g: FvMesh, mut st: FvState, full_step: bool, sa: bool) fails { Error } {
+    if !st.has_factor_d || (full_step && (st.steps == 50 || st.steps == 400 || (sa && (st.steps == 1500 || st.steps == 4000)))) {
+        st.factor_d = fv_pressure_factor_d(g,st.scratch.df)?
+        for fi in 0..g.faces.len() { st.df_ref[fi] = st.scratch.df[fi] }
+        st.has_factor_d = true
+    }
+}
+
+/// Advance one 2nd-order incremental pressure-correction step (AB2 convection,
+/// L-stable BDF2 implicit viscosity + sponge, Choi Rhie-Chow + weighted projection).
+priv fn fv_step(g: FvMesh, s: FvSolver, mut st: FvState, until: f64, cfl: f64,
+                fixed_dt: f64 = 0.0) -> FvStepStats fails { Error } {
+    let nc = g.cells.len()
+    let nf = g.faces.len()
+    let peak = fv_advective_rate(g,st.flux,mut st.scratch.out)
+    let dt = if fixed_dt > 0.0 { until.min(fixed_dt) }
+        else if peak > 1e-12 { until.min(cfl/peak) }
+        else { until }
+    if !(dt > 0.0 && dt.is_finite()) { fail .Unstable }
+    if peak*dt > 2.5 { fail .Unstable }
+
+    // 1. Gradients at time level n (conservative Green-Gauss pressure gradient).
+    fv_grad_p(g,st.p,mut st.scratch.gp_lsq)
+    fv_grad_p_cons(g,st.p,st.scratch.gp_lsq,mut st.gp)
+    fv_grad_u(g,st.u,s.slip,mut st.gux,mut st.guy)
+
+    // 2. Conservative 2nd-order convection (AB2 extrapolation to t^{n+1}).
+    fv_convection_term(g,s,st.u,st.flux,st.gux,st.guy,mut st.scratch.lim_x,mut st.scratch.lim_y,mut st.scratch.conv)
+    let use_bdf2 = st.steps > 0 && st.dt_prev > 0.0
+    let c0: f64 = 1.0
+    let c1: f64 = -1.0
+    let c2: f64 = 0.0
+    if !use_bdf2 {
+        for i in 0..nc { st.scratch.c_rhs[i] = st.scratch.conv[i] }
+    } else {
+        let r = dt/st.dt_prev
+        c0 = (1.0+2.0*r)/(1.0+r)
+        c1 = -(1.0+r)
+        c2 = r*r/(1.0+r)
+        for i in 0..nc { st.scratch.c_rhs[i] = st.scratch.conv[i].scale(1.0+r).sub(st.conv_prev[i].scale(r)) }
+    }
+
+    // 3. L-stable 2nd-order BDF2 implicit viscosity + implicit sponge zone with
+    //    exact unconditionally stable (4/3, -1/3) interior-gradient wall shear.
+    let inv_dt = 1.0/dt
+    let mass_rate = c0*inv_dt
+    let total_body = bw.math.Vec2.new(s.body.x,s.body.y+st.mean_drive)
+    for i in 0..nc {
+        let a = g.cells[i].area
+        let hist = st.u[i].scale(-c1*a*inv_dt).add(st.u_prev[i].scale(-c2*a*inv_dt))
+        let sponge = s.inlet.scale(a*s.fringe[i])
+        st.scratch.rhs[i] = hist.sub(st.scratch.c_rhs[i]).add(total_body.sub(st.gp[i]).scale(a)).add(sponge)
+        st.scratch.u_star[i] = st.u[i]
+    }
+    if s.nu > 0.0 {
+        fv_grad_u_int(g,st.u,mut st.scratch.gux_int,mut st.scratch.guy_int)
+        for f in g.faces {
+            if f.right != std.u64.MAX {
+                let a = f.alpha
+                let mu_f = a*st.sa.nu_eff[f.left]+(1.0-a)*st.sa.nu_eff[f.right]
+                let avg_gx = st.gux[f.left].scale(a).add(st.gux[f.right].scale(1.0-a))
+                let avg_gy = st.guy[f.left].scale(a).add(st.guy[f.right].scale(1.0-a))
+                let cross = bw.math.Vec2.new(avg_gx.dot(f.non_orth),avg_gy.dot(f.non_orth)).scale(mu_f)
+                if s.sa {
+                    let nut_f = a*st.sa.nu_t[f.left]+(1.0-a)*st.sa.nu_t[f.right]
+                    let trans = bw.math.Vec2.new(avg_gx.x*f.normal.x+avg_gy.x*f.normal.y,
+                                                 avg_gx.y*f.normal.x+avg_gy.y*f.normal.y).scale(nut_f)
+                    cross = cross.add(trans)
+                }
+                st.scratch.rhs[f.left] = st.scratch.rhs[f.left].add(cross)
+                st.scratch.rhs[f.right] = st.scratch.rhs[f.right].sub(cross)
+            } else if !s.slip {
+                let kv = f.non_orth.sub(f.d_lr.scale((1.0/3.0)*f.orth))
+                let corr = bw.math.Vec2.new(st.scratch.gux_int[f.left].dot(kv),st.scratch.guy_int[f.left].dot(kv)).scale(s.nu)
+                st.scratch.rhs[f.left] = st.scratch.rhs[f.left].add(corr)
+            }
+        }
+    }
+
+    // 4. Solve implicit viscous Helmholtz + sponge for intermediate velocity u*.
+    fv_solve_helmholtz(g,mass_rate,s.fringe,st.sa.nu_eff,s.nu,s.slip,st.scratch.rhs,mut st.scratch.u_star,
+                       mut st.scratch.h_dxx,mut st.scratch.h_dxy,mut st.scratch.h_dyy,
+                       mut st.scratch.h_ax,mut st.scratch.h_r,mut st.scratch.h_z,mut st.scratch.h_p)?
+
+    // Exact sponge impulse over dt: dt * sum_i A_i * sigma_i * (inlet - u*_i).
+    let reset_impulse = bw.math.Vec2.zero()
+    for i in 0..nc {
+        let sig = s.fringe[i]
+        if sig > 0.0 {
+            reset_impulse = reset_impulse.add(s.inlet.sub(st.scratch.u_star[i]).scale(dt*sig*g.cells[i].area))
+        }
+    }
+
+    // 5. Choi (1999) time-step-independent BDF2 Rhie-Chow face flux + consistent
+    //    momentum-diagonal pressure projection.
+    for i in 0..nc { st.scratch.ap_steady[i] = g.cells[i].area*s.fringe[i] }
+    for fi in 0..nf {
+        let f = g.faces[fi]
+        if f.right != std.u64.MAX {
+            let fl = st.flux[fi]
+            if fl > 0.0 { st.scratch.ap_steady[f.left] += fl } else { st.scratch.ap_steady[f.right] -= fl }
+            let mu_f = f.alpha*st.sa.nu_eff[f.left]+(1.0-f.alpha)*st.sa.nu_eff[f.right]
+            let vw = mu_f*f.orth
+            st.scratch.ap_steady[f.left] += vw
+            st.scratch.ap_steady[f.right] += vw
+        } else if !s.slip {
+            st.scratch.ap_steady[f.left] += (4.0/3.0)*s.nu*f.orth
+        } else {
+            st.scratch.ap_steady[f.left] += s.nu*f.orth
+        }
+    }
+    for i in 0..nc {
+        let a = g.cells[i].area
+        st.scratch.dc[i] = a/(a*mass_rate+st.scratch.ap_steady[i])
+    }
+    for fi in 0..nf {
+        let f = g.faces[fi]
+        st.scratch.df[fi] = if f.right != std.u64.MAX {
+            let rl = st.scratch.ap_steady[f.left]/g.cells[f.left].area
+            let rr = st.scratch.ap_steady[f.right]/g.cells[f.right].area
+            1.0/(mass_rate+f.alpha*rl+(1.0-f.alpha)*rr)
+        } else { 0.0 }
+    }
+    let full_step = fixed_dt > 0.0 || peak <= 1e-12 || dt >= 0.9*cfl/peak
+    fv_refresh_factor_d(g,mut st,full_step,s.sa)?
+    fv_grad_u(g,st.scratch.u_star,s.slip,mut st.scratch.gsx,mut st.scratch.gsy)
+    for fi in 0..nf {
+        let f = g.faces[fi]
+        if f.right == std.u64.MAX { st.scratch.flux_star[fi] = 0.0; continue }
+        let uf = fv_face_vec(f,st.scratch.u_star,st.scratch.gsx,st.scratch.gsy)
+        let un_f = fv_face_vec(f,st.u,st.gux,st.guy)
+        let up_f = fv_face_vec(f,st.u_prev,st.gux_prev,st.guy_prev)
+        let avg_gp = st.gp[f.left].scale(f.alpha).add(st.gp[f.right].scale(1.0-f.alpha))
+        let hist_f = (-c1)*(st.flux[fi]-un_f.dot(f.normal))+(-c2)*(st.flux_prev[fi]-up_f.dot(f.normal))
+        let choi = (st.scratch.df[fi]*inv_dt)*hist_f
+        let rc = st.scratch.df[fi]*(avg_gp.dot(f.normal)-f.orth*(st.p[f.right]-st.p[f.left])-f.non_orth.dot(avg_gp))
+        st.scratch.flux_star[fi] = uf.dot(f.normal)+choi+rc
+    }
+    let max_div = fv_project_flux_d(g,st.factor_d,st.scratch.df,mut st.scratch.flux_star,
+                                    mut st.scratch.dp,mut st.scratch.gphi,
+                                    mut st.scratch.b_r,mut st.scratch.b_r0,mut st.scratch.b_p,
+                                    mut st.scratch.b_phat,mut st.scratch.b_s,mut st.scratch.b_shat,
+                                    mut st.scratch.b_t,mut st.scratch.b_v,mut st.scratch.b_div)
+
+    // 6. Enforce exact bulk axial discharge by pre-projected drive superposition.
+    let d_drive: f64 = 0.0
+    if s.fix_discharge {
+        d_drive = (s.inlet.y-fv_cut_discharge(g,st.scratch.flux_star))/s.drive.discharge
+        for fi in 0..nf { st.scratch.flux_star[fi] += d_drive*s.drive.response_flux[fi] }
+        st.mean_drive += d_drive*mass_rate
+    }
+    let drive = st.mean_drive*dt
+
+    // 7. Update cell pressure and cell velocity with consistent d_i * grad_cons(dp).
+    fv_grad_p_cons(g,st.scratch.dp,st.scratch.gphi,mut st.scratch.gphi_cons)
+    let gauge = s.drive.factor.gauge
+    for i in 0..nc {
+        st.u_prev[i] = st.u[i]
+        st.gux_prev[i] = st.gux[i]
+        st.guy_prev[i] = st.guy[i]
+        st.conv_prev[i] = st.scratch.conv[i]
+        st.p[i] += st.scratch.dp[i]
+        st.u[i] = st.scratch.u_star[i].sub(st.scratch.gphi_cons[i].scale(st.scratch.dc[i]))
+        if s.fix_discharge {
+            st.p[i] += d_drive*mass_rate*s.drive.response_p[i]
+            st.u[i] = st.u[i].add(s.drive.response_u[i].scale(d_drive))
+        }
+    }
+    let p_ref = st.p[gauge]
+    for i in 0..nc { st.p[i] -= p_ref }
+    for fi in 0..nf {
+        st.flux_prev[fi] = st.flux[fi]
+        st.flux[fi] = st.scratch.flux_star[fi]
+    }
+    st.dt_prev = dt
+    st.steps += 1
+
+    // Guard against blow-up.
+    for v in st.u { if !(v.x+v.y).is_finite() || v.norm() > 1e4 { fail .Unstable } }
+
+    // 8. Exact 2nd-order wall pressure force, viscous force, turbulence update, and dissipation.
+    fv_grad_p(g,st.p,mut st.scratch.gp_lsq)
+    fv_grad_p_cons(g,st.p,st.scratch.gp_lsq,mut st.gp)
+    fv_grad_u(g,st.u,s.slip,mut st.gux,mut st.guy)
+    if s.sa && !s.slip { fv_sa_step(g,s.fringe,s.nu,dt,st.flux,st.gux,st.guy,mut st.sa) }
+    if s.nu > 0.0 && !s.slip { fv_grad_u_int(g,st.u,mut st.scratch.gux_int,mut st.scratch.guy_int) }
+    let pressure_force = bw.math.Vec2.zero()
+    let viscous_force = bw.math.Vec2.zero()
+    for fi in g.wall {
+        let f = g.faces[fi]
+        let pw = fv_wall_p(g,st.p,st.scratch.gp_lsq,fi)
+        // Normal points from fluid into blade; force ON fluid is -pw * normal.
+        pressure_force = pressure_force.sub(f.normal.scale(pw))
+        if s.nu > 0.0 {
+            let uw = fv_wall_u(st.u[f.left],f.normal,s.slip)
+            if !s.slip {
+                let vf = uw.sub(st.u[f.left]).scale((4.0/3.0)*s.nu*f.orth)
+                let kv = f.non_orth.sub(f.d_lr.scale((1.0/3.0)*f.orth))
+                let corr = bw.math.Vec2.new(st.scratch.gux_int[f.left].dot(kv),st.scratch.guy_int[f.left].dot(kv)).scale(s.nu)
+                viscous_force = viscous_force.add(vf).add(corr)
+            } else {
+                viscous_force = viscous_force.add(uw.sub(st.u[f.left]).scale(s.nu*f.orth))
+            }
+        }
+    }
+    // Include linear background pressure ramp p_bg(z) = -(drive / dt) * z on blade volume:
+    // force on fluid is grad(p_bg) * blade_area = (0, -(drive/dt) * blade_area).
+    if s.fix_discharge && g.is_blade {
+        let fluid_area: f64 = 0.0
+        for c in g.cells { fluid_area += c.area }
+        let blade_area = g.pitch*g.height-fluid_area
+        pressure_force = bw.math.Vec2.new(pressure_force.x,pressure_force.y-(drive*inv_dt)*blade_area)
+    }
+    let viscous_power: f64 = 0.0
+    if s.nu > 0.0 {
+        for i in 0..nc {
+            let ux = st.gux[i].x
+            let uy = st.gux[i].y
+            let vx = st.guy[i].x
+            let vy = st.guy[i].y
+            let sym = 2.0*ux*ux+2.0*vy*vy+(uy+vx)*(uy+vx)
+            viscous_power += g.cells[i].area*st.sa.nu_eff[i]*sym
+        }
+    }
+    FvStepStats { dt, cfl: peak*dt, max_div, drive, pressure_force, viscous_force, viscous_power, reset_impulse }
+}

@@ -1,0 +1,137 @@
+/// 2D cascade driver and mixed-out lift/drag diagnostics for the
+/// pressure-robust 2nd-order body-fitted finite-volume solver.
+namespace bw.flow
+
+priv struct FvCascadeResult {
+    panels: u64
+    cells: u64
+    steps: u64
+    lift: f64
+    drag: f64
+    early_lift: f64
+    early_drag: f64
+    late_lift: f64
+    late_drag: f64
+    pressure_drag: f64
+    viscous_drag: f64
+    drag_power_w_m: f64
+    viscous_power_w_m: f64
+    momentum_residual_n_m: f64
+    max_div_s: f64
+    peak_cfl: f64
+    passage_cl: Vec<f64>
+    passage_cd: Vec<f64>
+}
+
+priv fn fv_mixed_loads(s: FittedStudy, force: bw.math.Vec2, p_force: bw.math.Vec2,
+                       v_force: bw.math.Vec2, chord: f64) -> (f64,f64,f64,f64,f64) {
+    let rho = s.fluid.density_kg_m3
+    let pitch = 0.001*s.pitch_mm
+    let w = s.axial_m_s
+    let u = s.tangential_m_s+0.5*force.x/(rho*w*pitch)
+    let speed = (u*u+w*w).sqrt()
+    let denom = 0.5*rho*speed*speed*speed*chord
+    // Exact same mixed-out sign convention as pkg/flow/reference/loads.blood:
+    // force is force ON THE FLUID.
+    let lift = (u*force.y-w*force.x)/denom
+    let drag = -(u*force.x+w*force.y)/denom
+    let p_drag = -(u*p_force.x+w*p_force.y)/denom
+    let v_drag = -(u*v_force.x+w*v_force.y)/denom
+    let b_cd = 0.5*rho*chord*speed*speed*speed*drag
+    (lift,drag,p_drag,v_drag,b_cd)
+}
+
+priv fn fv_solve_cascade(s: FittedStudy, slip: bool, convection: FvConvection = .Central,
+                         upwind_blend: f64 = 0.0, nu_scale: f64 = 1.0,
+                         sa: bool = false) -> FvCascadeResult fails { Error } {
+    let g = fv_blade_mesh(s)?
+    let chord = row_chord(s.section)?
+    let rho = s.fluid.density_kg_m3
+    let nu = nu_scale*s.fluid.viscosity_pa_s/rho
+    let inlet = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let solver = fv_make_solver(g,inlet,nu,slip,true,convection,upwind_blend,bw.math.Vec2.zero(),true,sa)?
+    let u0 = Vec.filled(g.cells.len(),inlet)
+    let p0 = Vec.filled(g.cells.len(),0.0f64)
+    let st = fv_init_state(g,solver,u0,p0)
+    let pass_time = (0.001*s.pitch_mm)/s.tangential_m_s
+    let half = s.pitches/2
+    let quarter = half/2
+    let max_div: f64 = 0.0
+    let peak_cfl: f64 = 0.0
+    let passage_cl: Vec<f64> = []
+    let passage_cd: Vec<f64> = []
+    let early_p = bw.math.Vec2.zero()
+    let early_v = bw.math.Vec2.zero()
+    let late_p = bw.math.Vec2.zero()
+    let late_v = bw.math.Vec2.zero()
+    let early_t: f64 = 0.0
+    let late_t: f64 = 0.0
+    let visc_w: f64 = 0.0
+    let sum_reset = bw.math.Vec2.zero()
+    let sum_drive: f64 = 0.0
+    let u_window_start = bw.math.Vec2.zero()
+    for k in 0..s.pitches {
+        if k == half {
+            for i in 0..g.cells.len() { u_window_start = u_window_start.add(st.u[i].scale(g.cells[i].area)) }
+        }
+        let left = pass_time
+        let pf = bw.math.Vec2.zero()
+        let vf = bw.math.Vec2.zero()
+        let vp: f64 = 0.0
+        let rst = bw.math.Vec2.zero()
+        let drv: f64 = 0.0
+        while left > 1e-12*pass_time {
+            let r = fv_step(g,solver,mut st,left,s.cfl)?
+            left -= r.dt
+            max_div = max_div.max(r.max_div)
+            peak_cfl = peak_cfl.max(r.cfl)
+            pf = pf.add(r.pressure_force.scale(r.dt))
+            vf = vf.add(r.viscous_force.scale(r.dt))
+            vp += r.viscous_power*r.dt
+            rst = rst.add(r.reset_impulse)
+            drv += r.drive
+            if st.steps > 2_000_000 { fail .Unconverged }
+        }
+        let f_pass = pf.add(vf).scale(rho/pass_time)
+        let (cl,cd,_,_,_) = fv_mixed_loads(s,f_pass,pf.scale(rho/pass_time),vf.scale(rho/pass_time),chord)
+        passage_cl.push(cl)
+        passage_cd.push(cd)
+        if k >= half {
+            visc_w += rho*vp
+            sum_reset = sum_reset.add(rst)
+            sum_drive += drv
+            if k < half+quarter {
+                early_p = early_p.add(pf); early_v = early_v.add(vf); early_t += pass_time
+            } else {
+                late_p = late_p.add(pf); late_v = late_v.add(vf); late_t += pass_time
+            }
+        }
+    }
+    let u_window_end = bw.math.Vec2.zero()
+    for i in 0..g.cells.len() { u_window_end = u_window_end.add(st.u[i].scale(g.cells[i].area)) }
+    let storage = u_window_end.sub(u_window_start)
+    let total_t = early_t+late_t
+    let total_pf = early_p.add(late_p)
+    let total_vf = early_v.add(late_v)
+    // Note: total_pf already includes -(drive/dt)*blade_area*dt = -sum_drive*blade_area,
+    // so fluid momentum balance is storage == (total_pf + total_vf) + sum_reset + (0, total_area * sum_drive).
+    let total_area = g.pitch*g.height
+    let mom_imb = storage.sub(total_pf).sub(total_vf).sub(sum_reset)
+    let mom_res = (rho/total_t)*bw.math.Vec2.new(mom_imb.x,mom_imb.y-total_area*sum_drive).norm()
+    let ep = early_p.scale(rho/early_t)
+    let ev = early_v.scale(rho/early_t)
+    let lp = late_p.scale(rho/late_t)
+    let lv = late_v.scale(rho/late_t)
+    let mp = total_pf.scale(rho/total_t)
+    let mv = total_vf.scale(rho/total_t)
+    let (early_lift,early_drag,_,_,_) = fv_mixed_loads(s,ep.add(ev),ep,ev,chord)
+    let (late_lift,late_drag,_,_,_) = fv_mixed_loads(s,lp.add(lv),lp,lv,chord)
+    let (lift,drag,pressure_drag,viscous_drag,drag_power_w_m) = fv_mixed_loads(s,mp.add(mv),mp,mv,chord)
+    FvCascadeResult {
+        panels: s.panels, cells: g.cells.len(), steps: st.steps
+        lift, drag, early_lift, early_drag, late_lift, late_drag
+        pressure_drag, viscous_drag, drag_power_w_m
+        viscous_power_w_m: visc_w/total_t, momentum_residual_n_m: mom_res, max_div_s: max_div, peak_cfl
+        passage_cl, passage_cd
+    }
+}

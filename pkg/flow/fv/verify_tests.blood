@@ -1,0 +1,125 @@
+/// Analytic and manufactured verification benchmarks for the pressure-robust
+/// 2nd-order body-fitted finite-volume solver.
+namespace bw.flow
+
+test "fv straight channel constant acceleration is pressure-robust to machine precision" {
+    // Exact same setup as docs/cascade-gradient.md where CR1/P0 had 2.78%
+    // pressure error, 0.12 m/s RMS velocity error, and 1.16 W/m upwind loss.
+    let p_len = 0.13194689
+    let w = 9.45662
+    let rho = 1.204
+    let nu = 1.81e-5/rho
+    let acc = w*w/p_len
+    let g = fv_channel_mesh(8,8,p_len,p_len)?
+    let solver = fv_make_solver(g,bw.math.Vec2.new(0.0,w),nu,true,false,.Central,0.0,bw.math.Vec2.new(acc,0.0),true)?
+    let u0 = Vec.filled(g.cells.len(),bw.math.Vec2.new(0.0,w))
+    let p0 = [acc*c.center.x for c in g.cells]
+    let st = fv_init_state(g,solver,u0,p0)
+    let exact_fx = -rho*p_len*w*w
+    let dt = 0.0005
+    for _ in 0..40u64 {
+        let r = fv_step(g,solver,mut st,dt,0.5,dt)?
+        assert r.max_div < 1e-11
+        let fx = rho*r.pressure_force.x
+        let rel_err = ((fx-exact_fx)/exact_fx).abs()
+        assert rel_err < 1e-11
+        assert r.viscous_power < 1e-12
+    }
+    let rms: f64 = 0.0
+    for u in st.u { rms += u.sub(bw.math.Vec2.new(0.0,w)).norm_sq() }
+    rms = (rms/st.u.len().to_f64()).sqrt()
+    assert rms < 1e-11
+}
+
+test "fv curved blade hydrostatic balance recovers exact buoyancy force to roundoff" {
+    // On the graded curved blade mesh, CR1/P0 had 56-57% wall force error on
+    // a linear hydrostatic pressure field. Extrapolated LSQ pressure is exact.
+    let s = fitted_case(32)
+    let g = fv_blade_mesh(s)?
+    let fluid_area: f64 = 0.0
+    for c in g.cells { fluid_area += c.area }
+    let blade_area = g.pitch*g.height-fluid_area
+    let grad = bw.math.Vec2.new(17.5,-9.25)
+    let p = [grad.dot(c.center) for c in g.cells]
+    let gp = Vec.filled(g.cells.len(),bw.math.Vec2.zero())
+    fv_grad_p(g,p,mut gp)
+    let force = bw.math.Vec2.zero()
+    for fi in g.wall {
+        let f = g.faces[fi]
+        let pw = fv_wall_p(g,p,gp,fi)
+        force = force.sub(f.normal.scale(pw))
+    }
+    // Integral of -p n dS around fluid boundary of blade = +grad * blade_area.
+    // Wait: fluid normal points INTO blade, so -sum(p n_into_blade) = +sum(p n_out_of_blade) = +grad * blade_area.
+    let exact = grad.scale(blade_area)
+    assert force.sub(exact).norm()/exact.norm() < 1e-11
+}
+
+test "fv Poiseuille laminar channel converges at second order in velocity and wall shear" {
+    let w_len = 1.0
+    let nu = 0.02
+    let u_mean = 1.0
+    // Exact Poiseuille profile u_z(x) = 6 u_mean x (1 - x), dpdz = -12 nu u_mean,
+    // total viscous drag on fluid from both walls = -12 nu u_mean * w_len.
+    let exact_shear = -12.0*nu*u_mean*w_len
+    let prev_u_err = 1.0f64
+    let prev_s_err = 1.0f64
+    for n in [8u64,16,32] {
+        let g = fv_channel_mesh(n,4,w_len,w_len)?
+        let solver = fv_make_solver(g,bw.math.Vec2.new(0.0,u_mean),nu,false,false,.Central,0.0,bw.math.Vec2.zero(),true)?
+        let u0 = [bw.math.Vec2.new(0.0,6.0*u_mean*c.center.x*(w_len-c.center.x)) for c in g.cells]
+        let p0 = Vec.filled(g.cells.len(),0.0f64)
+        let st = fv_init_state(g,solver,u0,p0)
+        let dt = 0.05
+        let last_shear: f64 = 0.0
+        for _ in 0..80u64 {
+            let r = fv_step(g,solver,mut st,dt,0.5,dt)?
+            last_shear = r.viscous_force.y
+        }
+        let u_err: f64 = 0.0
+        for i in 0..g.cells.len() {
+            let x = g.cells[i].center.x
+            let exact = 6.0*u_mean*x*(w_len-x)
+            u_err = u_err.max((st.u[i].y-exact).abs())
+        }
+        let s_err = ((last_shear-exact_shear)/exact_shear).abs()
+        if n > 8 {
+            assert u_err < 0.30*prev_u_err
+            assert s_err < 0.30*prev_s_err
+        }
+        prev_u_err = u_err
+        prev_s_err = s_err
+    }
+    assert prev_u_err < 0.005 && prev_s_err < 0.005
+}
+
+test "fv Taylor-Green vortex converges at second order with low numerical dissipation" {
+    let l = std.f64.TAU
+    let nu = 0.05
+    let t_end = 0.25
+    let prev_err = 1.0f64
+    for n in [12u64,24] {
+        let g = fv_periodic_box(n,n,l,l)?
+        let solver = fv_make_solver(g,bw.math.Vec2.zero(),nu,false,false,.Central,0.0,bw.math.Vec2.zero(),false)?
+        let u0 = [bw.math.Vec2.new(-c.center.x.cos()*c.center.y.sin(),c.center.x.sin()*c.center.y.cos()) for c in g.cells]
+        let p0 = [-0.25*((2.0*c.center.x).cos()+(2.0*c.center.y).cos()) for c in g.cells]
+        let st = fv_init_state(g,solver,u0,p0)
+        let steps = 40u64*(n/12)
+        let dt = t_end/steps.to_f64()
+        for _ in 0..steps {
+            let r = fv_step(g,solver,mut st,dt,0.5,dt)?
+            assert r.max_div < 1e-11
+        }
+        let decay = (-2.0*nu*t_end).exp()
+        let err_sq: f64 = 0.0
+        for i in 0..g.cells.len() {
+            let c = g.cells[i].center
+            let ex = bw.math.Vec2.new(-c.x.cos()*c.y.sin()*decay,c.x.sin()*c.y.cos()*decay)
+            err_sq += st.u[i].sub(ex).norm_sq()*g.cells[i].area
+        }
+        let l2 = (err_sq/(l*l)).sqrt()
+        if n > 12 { assert l2 < 0.30*prev_err }
+        prev_err = l2
+    }
+    assert prev_err < 0.01
+}

@@ -1,0 +1,522 @@
+/// Body-fitted orthogonal quad O-grid and polygonal finite-volume meshes for
+/// 2D periodic cascades and straight-channel verification controls.
+namespace bw.flow
+
+@derive(Copy)
+priv struct FvCellFace {
+    face: u64
+    sign: f64
+}
+
+@derive(Copy)
+priv struct FvLsq {
+    a: f64
+    b: f64
+    c: f64
+}
+
+@derive(Copy)
+priv struct FvCell {
+    area: f64
+    center: bw.math.Vec2
+    first_face: u64
+    face_count: u64
+}
+
+priv struct FvFace {
+    left: u64
+    right: u64 = std.u64.MAX
+    // Outward from left cell, magnitude equals face length.
+    normal: bw.math.Vec2
+    center: bw.math.Vec2
+    // Unwrapped vector from left centroid to right centroid (or wall midpoint).
+    d_lr: bw.math.Vec2
+    // Vector from left centroid to face midpoint (used during assembly).
+    d_l: bw.math.Vec2
+    // Over-relaxed orthogonal conductance |S|^2 / (S · d_lr).
+    orth: f64 = 0.0
+    // Non-orthogonal face vector k = S - orth * d_lr (satisfies k · d_lr = 0).
+    non_orth: bw.math.Vec2 = bw.math.Vec2.zero()
+    // Face-plane interpolation weight on left cell, and exact skewness offset.
+    alpha: f64 = 0.5
+    skew: bw.math.Vec2 = bw.math.Vec2.zero()
+}
+
+priv struct FvMesh {
+    cells: Vec<FvCell> = []
+    lsq_p: Vec<FvLsq> = []
+    lsq_u: Vec<FvLsq> = []
+    cell_faces: Vec<FvCellFace> = []
+    faces: Vec<FvFace> = []
+    wall: Vec<u64> = []
+    // One periodic cross section with outward normals in +z.
+    cut: Vec<u64> = []
+    pitch: f64
+    start: f64
+    center: f64
+    height: f64
+    is_blade: bool = true
+}
+
+priv struct FvBuilder {
+    mesh: FvMesh
+    open: Map<(u64,u64),u64> = []
+    incident: Vec<Vec<FvCellFace>> = []
+}
+
+priv fn fv_edge_key(i: u64, j: u64) -> (u64,u64) { if i < j { (i,j) } else { (j,i) } }
+
+priv fn fv_add_face(mut b: FvBuilder, cell: u64, cell_center: bw.math.Vec2,
+                    p: FittedVertex, q: FittedVertex) fails { Error } {
+    let key = fv_edge_key(p.id,q.id)
+    let d = q.point.sub(p.point)
+    let normal = bw.math.Vec2.new(d.y,-d.x)
+    let mid = p.point.add(q.point).scale(0.5)
+    let dl = mid.sub(cell_center)
+    if b.open.lookup(key) is .Some(i) {
+        let f = b.mesh.faces[i]
+        if f.right != std.u64.MAX || f.normal.add(normal).norm() > 1e-11*b.mesh.pitch { fail .InvalidGrid }
+        // Exact periodic-unwrapped vector from left centroid to right centroid.
+        let d_lr = f.d_l.sub(dl)
+        let sn = f.normal.norm_sq()
+        let sd = f.normal.dot(d_lr)
+        if !(sd > 1e-9*sn.sqrt()*d_lr.norm()) { fail .InvalidGrid }
+        let orth = sn/sd
+        let non_orth = f.normal.sub(d_lr.scale(orth))
+        let h_l = f.d_l.dot(f.normal)
+        let h_r = -dl.dot(f.normal)
+        let alpha = if h_l+h_r > 0.0 { (h_r/(h_l+h_r)).max(0.05).min(0.95) } else { 0.5 }
+        let skew = f.d_l.sub(d_lr.scale(1.0-alpha))
+        b.mesh.faces[i].right = cell
+        b.mesh.faces[i].d_lr = d_lr
+        b.mesh.faces[i].orth = orth
+        b.mesh.faces[i].non_orth = non_orth
+        b.mesh.faces[i].alpha = alpha
+        b.mesh.faces[i].skew = skew
+        b.incident[cell].push(FvCellFace { face: i, sign: -1.0 })
+        return
+    }
+    let i = b.mesh.faces.len()
+    b.open.insert(key,i)
+    let sn = normal.norm_sq()
+    let sd = normal.dot(dl)
+    if !(sd > 1e-9*sn.sqrt()*dl.norm()) { fail .InvalidGrid }
+    let orth = sn/sd
+    let non_orth = normal.sub(dl.scale(orth))
+    b.mesh.faces.push(FvFace {
+        left: cell, normal, center: mid, d_lr: dl, d_l: dl, orth, non_orth, alpha: 0.0, skew: bw.math.Vec2.zero()
+    })
+    b.incident[cell].push(FvCellFace { face: i, sign: 1.0 })
+}
+
+priv fn fv_polygon(mut b: FvBuilder, verts: [FittedVertex]) fails { Error } {
+    let m = verts.len()
+    if m < 3 { fail .InvalidGrid }
+    let p0 = verts[0].point
+    let area: f64 = 0.0
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    for i in 1..m-1 {
+        let a = verts[i].point.sub(p0)
+        let c = verts[i+1].point.sub(p0)
+        let tri = 0.5*a.cross(c)
+        if !(tri > 0.0 && tri.is_finite()) { fail .InvalidGrid }
+        area += tri
+        let tc = p0.add(verts[i].point).add(verts[i+1].point).scale(1.0/3.0)
+        cx += tri*tc.x
+        cy += tri*tc.y
+    }
+    let center = bw.math.Vec2.new(cx/area,cy/area)
+    let cell = b.mesh.cells.len()
+    b.mesh.cells.push(FvCell { area, center, first_face: 0, face_count: 0 })
+    b.incident.push([])
+    for i in 0..m {
+        fv_add_face(mut b,cell,center,verts[i],verts[(i+1)%m])?
+    }
+}
+
+priv fn fv_quad_strip(mut b: FvBuilder, inner: [FittedVertex], outer: [FittedVertex]) fails { Error } {
+    let n = inner.len()
+    if outer.len() != n { fail .InvalidGrid }
+    for i in 0..n {
+        let p = inner[i]
+        let q = inner[(i+1)%n]
+        let r = outer[(i+1)%n]
+        let s = outer[i]
+        if bw.math.orient2d(p.point,q.point,r.point) > 0.0 &&
+           bw.math.orient2d(q.point,r.point,s.point) > 0.0 &&
+           bw.math.orient2d(r.point,s.point,p.point) > 0.0 &&
+           bw.math.orient2d(s.point,p.point,q.point) > 0.0 {
+            fv_polygon(mut b,[p,q,r,s])?
+        } else {
+            // Fall back to two triangles only if a quad is non-convex.
+            if bw.math.orient2d(p.point,q.point,r.point) > 0.0 && bw.math.orient2d(r.point,s.point,p.point) > 0.0 {
+                fv_polygon(mut b,[p,q,r])?
+                fv_polygon(mut b,[r,s,p])?
+            } else {
+                fv_polygon(mut b,[q,r,s])?
+                fv_polygon(mut b,[s,p,q])?
+            }
+        }
+    }
+}
+
+priv fn fv_invert_lsq(a: f64, b: f64, c: f64) -> FvLsq fails { Error } {
+    let det = a*c-b*b
+    let tr = a+c
+    if !(det > 1e-12*tr*tr && det.is_finite()) { fail .InvalidGrid }
+    FvLsq { a: c/det, b: -b/det, c: a/det }
+}
+
+priv fn fv_finish(mut b: FvBuilder, expected_area: f64) fails { Error } {
+    let nc = b.mesh.cells.len()
+    let total: f64 = 0.0
+    for i in 0..nc {
+        total += b.mesh.cells[i].area
+        b.mesh.cells[i].first_face = b.mesh.cell_faces.len()
+        b.mesh.cells[i].face_count = b.incident[i].len()
+        for cf in b.incident[i] { b.mesh.cell_faces.push(cf) }
+    }
+    if !(expected_area > 0.0 && (total-expected_area).abs() < 1e-10*expected_area) { fail .InvalidGrid }
+    // Precompute weighted least-squares inverse matrices for both pressure
+    // (interior neighbors only, exact under any wall normal pressure gradient)
+    // and velocity (including wall faces for exact Dirichlet wall shear).
+    let pa = Vec.filled(nc,0.0f64)
+    let pb = Vec.filled(nc,0.0f64)
+    let pc = Vec.filled(nc,0.0f64)
+    let ua = Vec.filled(nc,0.0f64)
+    let ub = Vec.filled(nc,0.0f64)
+    let uc = Vec.filled(nc,0.0f64)
+    for f in b.mesh.faces {
+        let d = f.d_lr
+        let d2 = d.norm_sq()
+        let wp = 1.0/d2
+        let wu = 1.0/(d2*d2.sqrt())
+        ua[f.left] += wu*d.x*d.x; ub[f.left] += wu*d.x*d.y; uc[f.left] += wu*d.y*d.y
+        if f.right != std.u64.MAX {
+            pa[f.left] += wp*d.x*d.x; pb[f.left] += wp*d.x*d.y; pc[f.left] += wp*d.y*d.y
+            pa[f.right] += wp*d.x*d.x; pb[f.right] += wp*d.x*d.y; pc[f.right] += wp*d.y*d.y
+            ua[f.right] += wu*d.x*d.x; ub[f.right] += wu*d.x*d.y; uc[f.right] += wu*d.y*d.y
+        }
+    }
+    for i in 0..nc {
+        b.mesh.lsq_p.push(fv_invert_lsq(pa[i],pb[i],pc[i])?)
+        b.mesh.lsq_u.push(fv_invert_lsq(ua[i],ub[i],uc[i])?)
+    }
+}
+
+// Compute unit outward normals from a clockwise ring into the fluid.
+priv fn fv_ring_normals(ring: [FittedVertex], smooth_passes: u64) -> Vec<bw.math.Vec2> {
+    let n = ring.len()
+    let out: Vec<bw.math.Vec2> = []
+    for i in 0..n {
+        let prev = ring[(i+n-1)%n].point
+        let curr = ring[i].point
+        let next = ring[(i+1)%n].point
+        let d0 = curr.sub(prev)
+        let d1 = next.sub(curr)
+        let n0 = bw.math.Vec2.new(-d0.y,d0.x)
+        let n1 = bw.math.Vec2.new(-d1.y,d1.x)
+        let u0 = if n0.norm() > 0.0 { n0.scale(1.0/n0.norm()) } else { bw.math.Vec2.zero() }
+        let u1 = if n1.norm() > 0.0 { n1.scale(1.0/n1.norm()) } else { bw.math.Vec2.zero() }
+        let avg = u0.add(u1)
+        out.push(if avg.norm() > 0.0 { avg.scale(1.0/avg.norm()) } else { u0 })
+    }
+    for _ in 0..smooth_passes {
+        let next_n: Vec<bw.math.Vec2> = []
+        for i in 0..n {
+            let v = out[(i+n-1)%n].scale(0.25).add(out[i].scale(0.5)).add(out[(i+1)%n].scale(0.25))
+            next_n.push(v.scale(1.0/v.norm()))
+        }
+        out = next_n
+    }
+    out
+}
+
+// Extrude orthogonal boundary-layer quad rings from the blade wall, smoothly
+// blending from true wall normals at the surface to fanned outer rays at the
+// collar perimeter so rays stay orthogonal in the boundary layer and never cross.
+priv fn fv_collar_rings(mut b: FvBuilder, wall: [FittedVertex], radial: [bw.math.Vec2],
+                        h: u64, collar_thickness: f64) -> (Vec<FittedVertex>,u64) fails { Error } {
+    let nw = wall.len()
+    let layers = h/2
+    let previous = wall.to_vec()
+    let id = nw
+    let r_prev: f64 = 0.0
+    let denom = (3.5f64).exp()-1.0
+    for k in 1..=layers {
+        let f = ((7.0*k.to_f64()/h.to_f64()).exp()-1.0)/denom
+        let r_curr = collar_thickness*f
+        let dr = r_curr-r_prev
+        r_prev = r_curr
+        // Keep the first layer purely orthogonal to the wall; blend gently
+        // toward radial rays as distance grows so concave pressure side stays valid.
+        let smooth = if k <= 2 { 0u64 } else { 1u64 }
+        let local_n = fv_ring_normals(previous,smooth)
+        let blend = (f*f).min(1.0)
+        let ring: Vec<FittedVertex> = []
+        for i in 0..nw {
+            let dir = local_n[i].scale(1.0-blend).add(radial[i].scale(blend))
+            let len = dir.norm()
+            if !(len > 0.1) { fail .InvalidGrid }
+            ring.push(FittedVertex { id: id+i, point: previous[i].point.add(dir.scale(dr/len)) })
+        }
+        fv_quad_strip(mut b,previous,ring)?
+        id += nw
+        previous = ring
+    }
+    (previous,id)
+}
+
+priv fn fv_blade_skin(points: [bw.math.Vec2], h: u64) -> Vec<FittedVertex> {
+    let last = points.len()-1
+    let distance: Vec<f64> = [0.0]
+    for i in 1..=last { distance.push(distance[i-1]+points[i].sub(points[i-1]).norm()) }
+    let x = [p.x for p in points]
+    let z = [p.y for p in points]
+    let middle = distance[last/2]
+    let wall: Vec<FittedVertex> = []
+    for i in 0..2*h+h/8 {
+        let p = if i >= 2*h {
+            points[last].add(points[0].sub(points[last]).scale((i-2*h).to_f64()/(h/8).to_f64()))
+        } else {
+            let t = (i%h).to_f64()/h.to_f64()
+            let a = 0.16*t+0.42*(1.0-(std.f64.PI*t).cos())
+            let d = if i < h { a*middle } else { middle+a*(distance[last]-middle) }
+            let (u,_) = skin_point(distance,x,d)
+            let (w,_) = skin_point(distance,z,d)
+            bw.math.Vec2.new(u,w)
+        }
+        wall.push(FittedVertex { id: i, point: p })
+    }
+    wall
+}
+
+priv fn fv_outer_rect(pitch: f64, start: f64, center: f64, nx: u64, nz: u64, offset: u64) -> Vec<FittedVertex> {
+    let ring: Vec<FittedVertex> = []
+    let total = 2*nx+2*nz
+    for i in 0..total {
+        let (j,k) = if i < nx { (nx-i,0u64) }
+            else if i < nx+nz { (0u64,i-nx) }
+            else if i < 2*nx+nz { (i-nx-nz,nz) }
+            else { (nx,total-i) }
+        let x = center+pitch*(j.to_f64()/nx.to_f64()-0.5)
+        let z = start+2.0*pitch*k.to_f64()/nz.to_f64()
+        ring.push(FittedVertex { id: offset+j%nx+nx*(k%nz), point: bw.math.Vec2.new(x,z) })
+    }
+    ring
+}
+
+priv fn fv_unwrap_clockwise(ring: [FittedVertex], origin: bw.math.Vec2) -> (Vec<f64>,Vec<f64>) {
+    let n = ring.len()
+    let ang: Vec<f64> = []
+    let rad: Vec<f64> = []
+    for i in 0..n {
+        let d = ring[i].point.sub(origin)
+        let r = d.norm()
+        let a = d.y.atan2(d.x)
+        if i > 0 {
+            let prev = ang[i-1]
+            while a > prev { a -= std.f64.TAU }
+            while a <= prev-std.f64.TAU { a += std.f64.TAU }
+        }
+        ang.push(a)
+        rad.push(r)
+    }
+    (ang,rad)
+}
+
+priv fn fv_rect_ray(origin: bw.math.Vec2, center: f64, pitch: f64, start: f64, a: f64) -> f64 {
+    let ca = a.cos()
+    let sa = a.sin()
+    let tx = if ca > 1e-12 { (center+0.5*pitch-origin.x)/ca }
+        else if ca < -1e-12 { (center-0.5*pitch-origin.x)/ca }
+        else { std.f64.MAX }
+    let tz = if sa > 1e-12 { (start+2.0*pitch-origin.y)/sa }
+        else if sa < -1e-12 { (start-origin.y)/sa }
+        else { std.f64.MAX }
+    tx.min(tz)
+}
+
+priv fn fv_poly_ray(origin: bw.math.Vec2, ring: [FittedVertex], a: f64) -> f64 {
+    let dir = bw.math.Vec2.new(a.cos(),a.sin())
+    let n = ring.len()
+    let best = std.f64.MAX
+    for i in 0..n {
+        let p = ring[i].point.sub(origin)
+        let q = ring[(i+1)%n].point.sub(origin)
+        let e = q.sub(p)
+        let denom = dir.cross(e)
+        if denom.abs() < 1e-14 { continue }
+        let t = p.cross(e)/denom
+        let u = p.cross(dir)/denom
+        if t > 0.0 && u >= -1e-9 && u <= 1.0+1e-9 { best = best.min(t) }
+    }
+    best
+}
+
+/// Build an orthogonal 100%-quad body-fitted O-grid cascade mesh for a blade section.
+priv fn fv_blade_mesh(s: FittedStudy) -> FvMesh fails { Error } {
+    let h = s.panels
+    if h < 16 || h > 256 || h%16 != 0 { fail .InvalidGrid }
+    let pitch = 0.001*s.pitch_mm
+    let chord = row_chord(s.section)?
+    if !(pitch > 1.8*chord && pitch < 4.0*chord && pitch.is_finite()) { fail .InvalidGrid }
+    let pts = [fitted_point(s.section,i) for i in 0..s.section.arc_mm.len()]
+    let low = pts[0].x
+    let high = low
+    let nose = pts[0].y
+    for p in pts {
+        if !(p.x+p.y).is_finite() { fail .InvalidMask }
+        low = low.min(p.x); high = high.max(p.x); nose = nose.min(p.y)
+    }
+    let wall = fv_blade_skin(pts,h)
+    let fan = fitted_directions(wall,h)
+    let nw = wall.len()
+    let center = 0.5*(low+high)
+    let start = nose-0.75*pitch
+    let origin = bw.math.Vec2.new(center,0.5*(wall[0].point.y+wall[h].point.y))
+    let nx = 3*h/8
+    let nz = 11*h/16
+    let layers = 3*h/8
+    let rect_offset = nw*(1+h/2+layers)
+    let rectangle = fv_outer_rect(pitch,start,center,nx,nz,rect_offset)
+    // Align outer periodic rectangle to the fanned blade wall before extruding
+    // the collar so rays naturally turn toward their outer rectangle targets.
+    let best_shift: u64 = 0
+    let best_cost = std.f64.MAX
+    for sh in 0..nw {
+        let cost: f64 = 0.0
+        for i in 0..nw {
+            let u1 = rectangle[(i+sh)%nw].point.sub(origin)
+            let d = fan[i].sub(u1.scale(1.0/u1.norm()))
+            cost += d.norm_sq()
+        }
+        if cost < best_cost { best_cost = cost; best_shift = sh }
+    }
+    let aligned = [rectangle[(i+best_shift)%nw] for i in 0..nw]
+    let radial: Vec<bw.math.Vec2> = []
+    for i in 0..nw {
+        let d = aligned[i].point.sub(wall[i].point)
+        radial.push(d.scale(1.0/d.norm()))
+    }
+    let b = FvBuilder { mesh: FvMesh { pitch, start, center, height: 2.0*pitch, is_blade: true } }
+    let (collar,id) = fv_collar_rings(mut b,wall,radial,h,0.145*pitch)?
+    for i in 0..nw {
+        let p = collar[i].point
+        let q = collar[(i+1)%nw].point
+        if bw.math.orient2d(origin,p,q) >= 0.0 { fail .InvalidGrid }
+    }
+    let (a0,_) = fv_unwrap_clockwise(collar,origin)
+    let (a1,_) = fv_unwrap_clockwise(aligned,origin)
+    let mean_diff: f64 = 0.0
+    for i in 0..nw { mean_diff += a1[i]-a0[i] }
+    mean_diff /= nw.to_f64()
+    let turns = (mean_diff/std.f64.TAU).round()
+    for i in 0..nw { a1[i] -= turns*std.f64.TAU }
+    // Interpolate rays smoothly from collar to outer periodic rectangle without
+    // circumferential drift, using gentle radial stretching so cell sizes transition smoothly.
+    let previous = collar.clone()
+    for k in 1..=layers {
+        let frac = k.to_f64()/(layers+1).to_f64()
+        let t = 0.6*frac+0.4*frac*frac
+        let ring: Vec<FittedVertex> = []
+        for i in 0..nw {
+            let a = (1.0-frac)*a0[i]+frac*a1[i]
+            let r_in = fv_poly_ray(origin,collar,a)
+            let r_out = fv_rect_ray(origin,center,pitch,start,a)
+            let r = (1.0-t)*r_in+t*r_out
+            ring.push(FittedVertex { id, point: origin.add(bw.math.Vec2.new(r*a.cos(),r*a.sin())) })
+            id += 1
+        }
+        fv_quad_strip(mut b,previous,ring)?
+        previous = ring
+    }
+    fv_quad_strip(mut b,previous,aligned)?
+    // Collect wall faces and periodic axial cut.
+    let blade_area: f64 = 0.0
+    for i in 0..wall.len() {
+        let p = wall[i]
+        let q = wall[(i+1)%wall.len()]
+        let .Some(fi) = b.open.lookup(fv_edge_key(p.id,q.id)) else { fail .InvalidGrid }
+        if b.mesh.faces[fi].right != std.u64.MAX { fail .InvalidGrid }
+        b.mesh.wall.push(fi)
+        blade_area += 0.5*p.point.sub(wall[0].point).cross(q.point.sub(wall[0].point))
+    }
+    for i in 0..nx {
+        let .Some(fi) = b.open.lookup(fv_edge_key(rectangle[i].id,rectangle[(i+1)%nw].id)) else { fail .InvalidGrid }
+        b.mesh.cut.push(fi)
+    }
+    let exposed: u64 = 0
+    for f in b.mesh.faces { if f.right == std.u64.MAX { exposed += 1 } }
+    if exposed != wall.len() { fail .InvalidGrid }
+    fv_finish(mut b,pitch*2.0*pitch+blade_area)?
+    b.mesh
+}
+
+priv fn fv_ch_vid(nx: u64, nz: u64, i: u64, j: u64) -> u64 { i+(nx+1)*(j%nz) }
+
+priv fn fv_box_vid(nx: u64, nz: u64, i: u64, j: u64) -> u64 { (i%nx)+nx*(j%nz) }
+
+/// Build an exact orthogonal periodic-in-z straight channel mesh with walls at
+/// x = 0 and x = width, height = length.
+priv fn fv_channel_mesh(nx: u64, nz: u64, width: f64, length: f64) -> FvMesh fails { Error } {
+    if nx < 2 || nz < 2 { fail .InvalidGrid }
+    let dx = width/nx.to_f64()
+    let dz = length/nz.to_f64()
+    let b = FvBuilder { mesh: FvMesh { pitch: width, start: 0.0, center: 0.5*width, height: length, is_blade: false } }
+    for j in 0..nz {
+        let z0 = j.to_f64()*dz
+        let z1 = (j+1).to_f64()*dz
+        for i in 0..nx {
+            let x0 = i.to_f64()*dx
+            let x1 = (i+1).to_f64()*dx
+            fv_polygon(mut b,[
+                FittedVertex { id: fv_ch_vid(nx,nz,i,j), point: bw.math.Vec2.new(x0,z0) }
+                FittedVertex { id: fv_ch_vid(nx,nz,i+1,j), point: bw.math.Vec2.new(x1,z0) }
+                FittedVertex { id: fv_ch_vid(nx,nz,i+1,j+1), point: bw.math.Vec2.new(x1,z1) }
+                FittedVertex { id: fv_ch_vid(nx,nz,i,j+1), point: bw.math.Vec2.new(x0,z1) }
+            ])?
+        }
+    }
+    for j in 0..nz {
+        let .Some(fl) = b.open.lookup(fv_edge_key(fv_ch_vid(nx,nz,0,j),fv_ch_vid(nx,nz,0,j+1))) else { fail .InvalidGrid }
+        let .Some(fr) = b.open.lookup(fv_edge_key(fv_ch_vid(nx,nz,nx,j),fv_ch_vid(nx,nz,nx,j+1))) else { fail .InvalidGrid }
+        b.mesh.wall.push(fl)
+        b.mesh.wall.push(fr)
+    }
+    for i in 0..nx {
+        let .Some(fc) = b.open.lookup(fv_edge_key(fv_ch_vid(nx,nz,i,0),fv_ch_vid(nx,nz,i+1,0))) else { fail .InvalidGrid }
+        b.mesh.cut.push(fc)
+    }
+    fv_finish(mut b,width*length)?
+    b.mesh
+}
+
+/// Build a doubly periodic orthogonal box mesh of side (width, length).
+priv fn fv_periodic_box(nx: u64, nz: u64, width: f64, length: f64) -> FvMesh fails { Error } {
+    if nx < 3 || nz < 3 { fail .InvalidGrid }
+    let dx = width/nx.to_f64()
+    let dz = length/nz.to_f64()
+    let b = FvBuilder { mesh: FvMesh { pitch: width, start: 0.0, center: 0.5*width, height: length, is_blade: false } }
+    for j in 0..nz {
+        let z0 = j.to_f64()*dz
+        let z1 = (j+1).to_f64()*dz
+        for i in 0..nx {
+            let x0 = i.to_f64()*dx
+            let x1 = (i+1).to_f64()*dx
+            fv_polygon(mut b,[
+                FittedVertex { id: fv_box_vid(nx,nz,i,j), point: bw.math.Vec2.new(x0,z0) }
+                FittedVertex { id: fv_box_vid(nx,nz,i+1,j), point: bw.math.Vec2.new(x1,z0) }
+                FittedVertex { id: fv_box_vid(nx,nz,i+1,j+1), point: bw.math.Vec2.new(x1,z1) }
+                FittedVertex { id: fv_box_vid(nx,nz,i,j+1), point: bw.math.Vec2.new(x0,z1) }
+            ])?
+        }
+    }
+    for i in 0..nx {
+        let .Some(fc) = b.open.lookup(fv_edge_key(fv_box_vid(nx,nz,i,0),fv_box_vid(nx,nz,i+1,0))) else { fail .InvalidGrid }
+        b.mesh.cut.push(fc)
+    }
+    fv_finish(mut b,width*length)?
+    b.mesh
+}
