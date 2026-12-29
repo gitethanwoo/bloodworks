@@ -51,9 +51,12 @@ fn section_of(s: bw.solid.Patch, plane: bw.solid.SurfaceKind, along_u: bool) -> 
     .Some(PatchEdge { at: if along_u { s.vs.clone() } else { s.us.clone() }, net })
 }
 
-/// The part of a patch's edge or section that runs through these points, from the first to the last. None when they lie elsewhere, or
-/// when it is not on both surfaces.
-fn rim_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>) -> Option<Curve> needs { std.tasks.Tasks } {
+enum RimMatch { Missing, One(Curve), Ambiguous }
+
+/// A complete ring must go once around a closed rim. Two different rims
+/// can both pass the loose interior test at tangency. Never pick by order.
+fn rim_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>, ring: bool) -> RimMatch needs { std.tasks.Tasks } {
+    let found: Option<PatchEdge> = .None
     for s in on {
         let .Some(patch) = all[s].patch.clone() else { continue }
         let edges = rims(patch)
@@ -62,6 +65,7 @@ fn rim_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>) 
             if section_of(patch, all[other].kind, along_u) is .Some(section) { edges.push(section) }
         }
         for rim in edges {
+            if ring && !rim.closes() { continue }
             let .Some(run) = rim.run(all, on, pts) else { continue }
             let (from, to) = (run[0], run[run.len() - 1])
             // On the way from the first to the last, and in that order.
@@ -69,6 +73,8 @@ fn rim_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>) 
             if !along || (to - from).abs() < 1e-12 { continue }
             // Past the start of an edge that closes, the way goes on in the next round.
             let round_ = rim.at[rim.at.len() - 1] - rim.at[0]
+            if ring && to != from + round_ && to != from - round_ { return .Ambiguous }
+            if ring && from > rim.at[0] && from < rim.at[rim.at.len() - 1] && !rim.smooth_join() { continue }
             let back = if from.min(to) < rim.at[0] { round_ } else { 0.0 }
             let whole = if from.max(to) + back > rim.at[rim.at.len() - 1] { rim.twice() } else { rim }
             let part = whole.part(from.min(to) + back, from.max(to) + back)
@@ -77,10 +83,36 @@ fn rim_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>) 
             part.net[0] = pts[0]
             part.net[part.net.len() - 1] = pts[pts.len() - 1]
             let c = Curve.Spline { at: part.at.clone(), net: part.net.clone() }
-            if spline_fits(c, all, on) { return .Some(c) }
+            if !spline_fits(c, all, on) { continue }
+            if !ring { return .One(c) }
+            if found is .Some(first) {
+                if !first.follows(part) || !part.follows(first) { return .Ambiguous }
+            } else { found = .Some(part) }
         }
     }
-    .None
+    let .Some(part) = found else { return .Missing }
+    .One(.Spline { at: part.at.clone(), net: part.net.clone() })
+}
+
+/// Moving a ring's origin turns the old join into an interior knot. The
+/// STEP writer drops the joint control there, assuming a smooth cubic.
+fn PatchEdge.smooth_join(r: PatchEdge) -> bool {
+    let last = r.at.len() - 1
+    let before = r.at[last] - r.at[last - 1]
+    let after = r.at[1] - r.at[0]
+    let a = r.net[r.net.len() - 2].sub(r.net[0])
+    let b = r.net[1].sub(r.net[0])
+    a.scale(after).add(b.scale(before)).length() <= SAME * (before + after)
+}
+
+/// Two adjacent patches may each describe the same physical rim.
+fn PatchEdge.follows(r: PatchEdge, other: PatchEdge) -> bool {
+    for k in 0..r.at.len() - 1 {
+        for f in [0.0f64, 0.25, 0.5, 0.75] {
+            if other.place(r.at(k, f).0).1 > FIT { return false }
+        }
+    }
+    true
 }
 
 /// Where these points are along the edge of a patch, or None when one of them is not on it. On an edge that closes, the numbers go on
@@ -140,11 +172,11 @@ fn PatchEdge.place(r: PatchEdge, p: bw.solid.V3) -> (f64, f64) {
         let step = p.sub(at).dot(way) / way.dot(way).max(1e-300)
         f += step
         // Over the end of a piece and on into the next.
-        if f > 1.0 && k + 2 < r.at.len() {
-            k += 1
+        if f > 1.0 && (k + 2 < r.at.len() || r.closes()) {
+            k = (k + 1) % (r.at.len() - 1)
             f = 0.0
-        } else if f < 0.0 && k > 0 {
-            k -= 1
+        } else if f < 0.0 && (k > 0 || r.closes()) {
+            k = if k > 0 { k - 1 } else { r.at.len() - 2 }
             f = 1.0
         }
         f = f.clamp(0.0, 1.0)
