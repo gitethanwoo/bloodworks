@@ -176,7 +176,7 @@ painted.push(() => {
   const r = rig(); gl.depthMask(true);
   paintPart(ghost, { up: modelAxes([0, 1, 0]), key: modelAxes([-.25, .7, .1]), colour: goal.why ? [.85, .2, .15] : [.24, .52, .95], solidity: .8 }, matrix(r), r.eye, goal.part.shift);
 });
-async function place(order) { const { name } = await (await send('place', order)).json(); return { ...order, name }; }
+async function place(order) { const saved = await (await send('place', order)).json(); return { ...order, ...saved }; }
 const taken = name => send('remove', { name }).then(a => a.json());
 async function put(g) {
   if (!g || g.why) return;
