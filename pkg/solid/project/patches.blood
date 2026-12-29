@@ -1,0 +1,147 @@
+// Extract one rational Bezier patch for each nonempty knot rectangle. Keeping
+// the original degrees also permits creases without bicubic approximation.
+namespace bw.solid
+
+priv struct ProjectTile { lo: V3, hi: V3, net: ProjectNet }
+priv struct ProjectSource { a: f64, b: f64, net: ProjectNet }
+
+priv fn proj_weights(weights: Vec<f64>) -> f64 fails { Error } {
+    if weights.is_empty() { return 1.0 }
+    let (lo,hi) = (weights[0],weights[0])
+    for w in weights { lo = lo.min(w); hi = hi.max(w) }
+    if !(lo >= 1e-60 && hi < 1e60 && lo/hi >= 1e-8) {
+        fail shapes_bad("projection: rescale weights or split the model to reduce the weight range")
+    }
+    1.0/hi
+}
+
+priv fn proj_spans(k: Knots) -> Vec<u64> fails { Error } {
+    let spans: Vec<u64> = []
+    for i in k.degree..k.count() {
+        let (a,b) = (k.values[i],k.values[i+1])
+        if b == a { continue }
+        if !(b-a > 1e-11*(k.high()-k.low()).max(a.abs()).max(b.abs()) && b-a > 1e-50 && b-a < 1e50) {
+            fail shapes_bad("projection: rescale the knot domain or split at a narrow span")
+        }
+        spans.push(i)
+    }
+    spans
+}
+
+// Row i of the local extraction matrix is the blossom with i arguments at
+// the right endpoint. Use the shared basis recurrence on the selected span.
+priv fn proj_rows(k: Knots, span: u64) -> Vec<Vec<f64>> {
+    let a = k.values[span]
+    let args = Vec.filled<f64>(k.degree,a)
+    let rows: Vec<Vec<f64>> = []
+    for i in 0..k.degree+1 {
+        if i > 0 { args[k.degree-i] = k.values[span+1] }
+        let b = k.basis(a,span,args)
+        rows.push([b[j].value for j in 0..k.degree+1])
+    }
+    rows
+}
+
+priv fn proj_sources(c: Spline) -> Vec<ProjectSource> fails { Error } {
+    c.check()?
+    let scale = proj_weights(c.weights)?
+    let spans = proj_spans(c.knots)?
+    if spans.len() > 4096 { fail shapes_bad("projection: split the source curve at a knot") }
+    let out: Vec<ProjectSource> = []
+    for i in spans {
+        let ctrl: Vec<Weighted> = []
+        for row in proj_rows(c.knots,i) {
+            let h = Weighted {}
+            for j in 0..row.len() {
+                let at = i-c.knots.degree+j
+                let f = row[j]*(if c.weights.is_empty() { 1.0f64 } else { c.weights[at]*scale })
+                h.xyz = h.xyz.add(c.points[at].scale(f))
+                h.w += f
+            }
+            ctrl.push(h)
+        }
+        out.push(ProjectSource { a: c.knots.values[i], b: c.knots.values[i+1], net: proj_net(c.knots.degree,0,ctrl)? })
+    }
+    out
+}
+
+priv fn proj_tiles(s: Nurbs) -> Vec<ProjectTile> fails { Error } {
+    s.check()?
+    let scale = proj_weights(s.weights)?
+    let (us,vs) = (proj_spans(s.u)?,proj_spans(s.v)?)
+    let (m,n) = (s.u.degree,s.v.degree)
+    if us.len()*vs.len()*(m+1)*(n+1) > 24000 { fail shapes_bad("projection: split a large surface at a knot") }
+    let out: Vec<ProjectTile> = []
+    for i in us {
+        let u = proj_rows(s.u,i)
+        for j in vs {
+            let v = proj_rows(s.v,j)
+            let ctrl: Vec<Weighted> = []
+            for a in u { for b in v {
+                let h = Weighted {}
+                for k in 0..m+1 { for l in 0..n+1 {
+                    let at = (i-m+k)*s.v.count()+j-n+l
+                    let f = a[k]*b[l]*(s.weight(at)*scale)
+                    h.xyz = h.xyz.add(s.net[at].scale(f))
+                    h.w += f
+                } }
+                ctrl.push(h)
+            } }
+            out.push(ProjectTile {
+                lo: v3(s.u.values[i],s.v.values[j],0.0), hi: v3(s.u.values[i+1],s.v.values[j+1],0.0)
+                net: proj_net(m,n,ctrl)?
+            })
+        }
+    }
+    out
+}
+
+priv fn proj_line(a: V3, b: V3) -> ProjectNet fails { Error } {
+    proj_net(1,0,[Weighted { xyz: a,w: 1.0 },Weighted { xyz: b,w: 1.0 }])?
+}
+
+// Polynomials W^p B_i^p((X/W-a)/(b-a)). The denominator W^p cancels
+// when the mapped curve is dehomogenized. The recurrence includes binomials.
+priv fn proj_substitute(x: ProjectPoly, w: ProjectPoly, a: f64, b: f64, p: u64) -> Vec<ProjectPoly> {
+    let u = proj_scale(proj_sum(x,w,-a),1.0/(b-a))
+    let left = proj_sum(w,u,-1.0)
+    let rows: Vec<ProjectPoly> = [ProjectPoly { m: 0,n: 0,c: [1.0] }]
+    for d in 0..p {
+        let next: Vec<ProjectPoly> = [proj_product(rows[0],left)]
+        for i in 1..d+1 { next.push(proj_sum(proj_product(rows[i-1],u),proj_product(rows[i],left))) }
+        next.push(proj_product(rows[d],u))
+        rows = next
+    }
+    rows
+}
+
+// Exact rational composition along a UV line, circular arc or cubic segment
+// confined to one tile. Used both for the rim search and for chord bounds.
+priv fn proj_map(tile: ProjectTile, uv: ProjectNet) -> ProjectNet fails { Error } {
+    let (m,n) = (tile.net.w.m,tile.net.w.n)
+    let u = proj_substitute(uv.x,uv.w,tile.lo.x,tile.hi.x,m)
+    let v = proj_substitute(uv.y,uv.w,tile.lo.y,tile.hi.y,n)
+    let d = uv.w.m*(m+n)
+    let ctrl = Vec.filled<Weighted>(d+1,Weighted {})
+    for i in 0..m+1 { for j in 0..n+1 {
+        let k = i*(n+1)+j
+        let p = v3(tile.net.x.c[k],tile.net.y.c[k],tile.net.z.c[k])
+        let f = proj_product(u[i],v[j])
+        for l in 0..d+1 {
+            ctrl[l].xyz = ctrl[l].xyz.add(p.scale(f.c[l]))
+            ctrl[l].w += tile.net.w.c[k]*f.c[l]
+        }
+    } }
+    proj_net(d,0,ctrl)?
+}
+
+priv fn proj_tile_at(s: Nurbs, tiles: Vec<ProjectTile>, uv: V3) -> u64 fails { Error } {
+    let (u,v) = (uv.x.clamp(s.u.low(),s.u.high()),uv.y.clamp(s.v.low(),s.v.high()))
+    let at = std.slice.partition_point(tiles,{ q => q.hi.x <= u && u < s.u.high() })
+    let start = if u == s.u.high() { std.slice.partition_point(tiles,{ q => q.hi.x < u }) } else { at }
+    for i in start..tiles.len() {
+        if tiles[i].lo.x > u { break }
+        if v >= tiles[i].lo.y && v <= tiles[i].hi.y { return i }
+    }
+    fail Error.Stuck { message: "projection: could not locate a parameter on the surface" }
+}

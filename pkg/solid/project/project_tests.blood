@@ -1,0 +1,122 @@
+namespace bw.solid
+
+priv fn proj_test_line(a: V3,b: V3) -> Spline fails { Error } {
+    Spline { knots: Knots.uniform(1,2)?,points: [a,b] }
+}
+
+priv fn proj_test_unique(p: Projection) -> ProjectionCurve needs { std.test.Asserts } {
+    assert !p.ambiguous && !p.uncertain && p.spans.len() == 1
+    assert p.spans[0].kind == .Single && p.spans[0].curves.len() == 1
+    p.spans[0].curves[0].clone()
+}
+
+test "projection clips a nonunit oblique ray on both domain edges and respects forward direction" {
+    let s = proj_flat()?
+    let c = proj_test_line(v3(-3.0,3.0,2.0),v3(11.0,4.0,2.0))?
+    c.knots.values = [-2.0,-2.0,5.0,5.0]
+    let d = v3(1.0,1.0,-2.0)
+    let p = s.project(c,d)?
+    assert !p.ambiguous && !p.uncertain && p.spans.len() == 3
+    assert p.spans[0].kind == .Miss && p.spans[2].kind == .Miss
+    let path = p.spans[1]
+    assert path.kind == .Single && (path.start+1.0).abs() < 1e-11 && (path.end-4.0).abs() < 1e-11
+    for q in path.curves[0].points {
+        assert q.p.sub(c.at(q.t)?.add(d)).length() < 1e-10 && (q.distance_mm-6.0f64.sqrt()).abs() < 1e-10
+        assert q.p.sub(s.at(q.u,q.v)?.p).length() < 1e-10
+    }
+    let back = s.project(c,d.scale(-1.0))?
+    assert !back.uncertain && back.spans.len() == 1 && back.spans[0].kind == .Miss
+}
+
+test "projection and pull report both branches of a fold across changed knot layouts" {
+    let s = proj_bowl()?
+    let c = proj_test_line(v3(-3.0,-0.8,1.0),v3(-3.0,0.8,1.0))?
+    let n = proj_test_line(v3(0.0,-0.8,1.5),v3(0.0,0.8,1.5))?
+    for face in [s.clone(),s.insert(.U,0.11)?.insert(.U,0.75)?.insert(.V,0.37)?] {
+        for p in [face.project(c,V3.X,0.01)?,face.pull(n,0.01)?] {
+            assert p.ambiguous && !p.uncertain && p.spans.len() == 1
+            let span = p.spans[0]
+            assert span.kind == .Multiple && span.curves.len() == 2
+            assert span.curves[0].points[0].p.x*span.curves[1].points[0].p.x < 0.0
+            for path in span.curves {
+                let sign = path.points[0].p.x
+                assert path.points[0].t == 0.0 && path.points[path.points.len()-1].t == 1.0
+                for q in path.points {
+                    assert (q.p.x.abs()-1.0).abs() < 1e-9 && (q.p.z-1.0).abs() < 1e-9
+                    assert q.p.x*sign > 0.0 && (q.p.y+0.8-1.6*q.t).abs() < 1e-10
+                }
+            }
+        }
+    }
+}
+
+test "projection does not bridge an off-centre hole narrower than the requested chord tolerance" {
+    let s = proj_flat()?
+    let face = s.trim(Sketch.rect(width: 1.0,depth: 1.0,at: (0.5,0.5))
+        .hole(Sketch.circle(radius: 0.0007,at: (0.2731,0.5))))?
+    let c = proj_test_line(v3(0.0,5.0,2.0),v3(10.0,5.0,2.0))?
+    let projection = face.project(c,V3.Z.scale(-1.0),0.02)?
+    assert !projection.uncertain && projection.spans.len() == 3
+    let gap = projection.spans[1]
+    assert gap.kind == .Miss && (gap.start-0.2724).abs() < 1e-10 && (gap.end-0.2738).abs() < 1e-10
+    for i in [0u64,2] {
+        let span = projection.spans[i]
+        assert span.kind == .Single
+        for q in span.curves[0].points { assert face.contains(q.u,q.v) }
+    }
+}
+
+test "projection pull follows the retained circular rim between stations" {
+    let f = proj_disk()?
+    let c = proj_test_line(v3(5.85,5.2,2.0),v3(5.2,5.85,2.0))?
+    let path = proj_test_unique(f.pull(c,0.001)?)
+    for i in 0..101 {
+        let t = i.to_f64()/100.0
+        let (u,v) = path.uv_at(t)?
+        let q = f.at(u,v)?.get()?.p
+        let p = c.at(t)?.sub(v3(5.0,5.0,2.0))
+        assert q.sub(v3(5.0,5.0,0.0)).sub(p.unit().scale(2.0)).length() < 0.001
+    }
+}
+
+priv fn proj_test_sleeve() -> PeriodicSurface fails { Error } {
+    let s = PeriodicSurface { u: .Periodic(Cycle.uniform(2,4)?),v: .Clamped(Knots.uniform(1,2)?),net: [] }
+    for (x,y) in [(4.0f64,-4.0f64),(4.0,4.0),(-4.0,4.0),(-4.0,-4.0)] {
+        s.net.push(v3(x,y,0.0))
+        s.net.push(v3(x,y,3.0))
+    }
+    s
+}
+
+test "projection and pull continue across a periodic seam with one hit" {
+    let s = proj_test_sleeve()?
+    let a = proj_test_line(v3(0.0,-2.0,1.5),v3(0.0,2.0,1.5))?
+    let b = proj_test_line(v3(6.0,-2.0,1.5),v3(6.0,2.0,1.5))?
+    for (result,pull) in [(s.project(a,V3.X,0.003)?,false),(s.pull(b,0.003)?,true)] {
+        let path = proj_test_unique(result)
+        assert path.points[0].u < 1.0 && path.points[path.points.len()-1].u > 1.0
+        for q in path.points {
+            let hit = s.at(q.u,q.v)?
+            assert hit.p.sub(q.p).length() < 1e-10 && q.p.x > 3.0
+            assert (q.v-0.5).abs() < 1e-10
+            if pull { assert q.p.sub(b.at(q.t)?).dot(hit.du).abs() < 1e-8 }
+            else { assert (q.p.y-a.at(q.t)?.y).abs() < 1e-9 }
+        }
+        let (u,v) = path.uv_at(0.5)?
+        assert s.at(u,v)?.p.sub(v3(4.0,0.0,1.5)).length() < 1e-10
+    }
+}
+
+test "projection example splits the shadow and pulls the same line around the upper rim" {
+    let face = proj_disk()?
+    let line = proj_test_line(v3(1.0,6.0,3.0),v3(9.0,6.0,3.0))?
+    let shadow = face.project(line,V3.Z.scale(-1.0),0.005)?
+    let nearest = proj_test_unique(face.pull(line,0.005)?)
+    assert shadow.spans.len() == 3 && shadow.spans[1].kind == .Miss
+    assert (shadow.spans[1].start-0.5+3.0f64.sqrt()/8.0).abs() < 1e-10
+    assert (shadow.spans[1].end-0.5-3.0f64.sqrt()/8.0).abs() < 1e-10
+    let (u,v) = nearest.uv_at(0.5)?
+    let q = face.at(u,v)?.get()?.p
+    assert q.sub(v3(5.0,7.0,0.0)).length() < 1e-10
+    assert (q.sub(line.at(0.5)?).length()-10.0f64.sqrt()).abs() < 1e-10
+}

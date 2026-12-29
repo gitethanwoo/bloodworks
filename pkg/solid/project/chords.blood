@@ -1,0 +1,147 @@
+// Bound the geometry between stations, including knot crossings and trim
+// segments. Nearest-distance error and positional chord error are distinct.
+namespace bw.solid
+
+priv struct ProjectRoute { uv: ProjectNet, next: Option<(f64,ProjectNet)> = .None }
+priv struct ProjectLink { a: ProjectionPoint,b: ProjectionPoint,route: ProjectRoute }
+
+priv fn proj_unwrap(x: f64, low: f64, period: f64) -> f64 {
+    if period == 0.0 { 0.0 } else { -period*((x-low)/period).floor() }
+}
+
+priv fn proj_breaks(k: Knots, a: f64, b: f64, period: f64, mut cuts: Vec<f64>) {
+    if a == b { return }
+    let offsets: Vec<f64> = if period == 0.0 { [0.0] } else { [-period,0.0,period] }
+    for offset in offsets {
+        let start = std.slice.partition_point(k.values,{ x => x+offset <= a.min(b) })
+        for i in start..k.values.len() {
+            let at = k.values[i]+offset
+            if at >= a.max(b) { break }
+            if i == 0 || k.values[i] != k.values[i-1] { cuts.push((at-a)/(b-a)) }
+        }
+    }
+}
+
+priv fn proj_line_gap(s: ProjectTarget, a: V3, b: V3, p: V3, q: V3) -> f64 fails { Error } {
+    let cuts: Vec<f64> = [0.0,1.0]
+    proj_breaks(s.surface.u,a.x,b.x,s.period.x,mut cuts)
+    proj_breaks(s.surface.v,a.y,b.y,s.period.y,mut cuts)
+    cuts.sort_by { l,r => shapes_order(l,r) }
+    let d = b.sub(a)
+    let delta = q.sub(p)
+    let max_gap = 0.0f64
+    for i in 1..cuts.len() {
+        let (l,r) = (cuts[i-1],cuts[i])
+        if r <= l { continue }
+        let m = a.add(d.scale(0.5*(l+r)))
+        let shift = v3(proj_unwrap(m.x,s.surface.u.low(),s.period.x),proj_unwrap(m.y,s.surface.v.low(),s.period.y),0.0)
+        let tile = proj_tile_at(s.surface,s.tiles,m.add(shift))?
+        let uv = proj_line(a.add(d.scale(l)).add(shift),a.add(d.scale(r)).add(shift))?
+        let h = proj_map(s.tiles[tile],uv)?
+        let gap = proj_chord(h,p.add(delta.scale(l)),p.add(delta.scale(r)))?
+        max_gap = max_gap.max(gap)
+    }
+    max_gap
+}
+
+// Subdivide a straight UV link at every trim crossing. Testing a midpoint
+// alone could bridge a tiny off-centre hole even with zero XYZ chord error.
+priv fn proj_inside(s: ProjectTarget, a: V3, b: V3) -> bool fails { Error } {
+    let .Some(face) = s.trim else { return true }
+    let d = b.sub(a)
+    if d.dot(d) == 0.0 { return face.contains(a.x,a.y) }
+    let normal = v3(-d.y,d.x,0.0)
+    let cuts: Vec<f64> = [0.0,1.0]
+    for edge in s.rims {
+        if edge.previous.is_none() { continue }
+        let h = edge.uv
+        let eq = proj_ray_field(h,a,normal)
+        if proj_norm(eq) <= 1e-14*d.length() { continue }
+        let (lo,hi) = proj_range(eq)
+        if lo > 0.0 || hi < 0.0 { continue }
+        for t in proj_edge_roots(eq)? {
+            let u = proj_value(h,t).sub(a).dot(d)/d.dot(d)
+            if u > 0.0 && u < 1.0 { cuts.push(u) }
+        }
+    }
+    cuts.sort_by { x,y => shapes_order(x,y) }
+    for i in 1..cuts.len() {
+        let uv = a.add(d.scale((cuts[i]+cuts[i-1])*0.5))
+        if !face.contains(uv.x,uv.y) { return false }
+    }
+    true
+}
+
+priv fn proj_segment(h: ProjectNet, a: f64, b: f64) -> ProjectNet {
+    let part = proj_slice(h,a.min(b),a.max(b))
+    if a > b { part.x.c.reverse(); part.y.c.reverse(); part.z.c.reverse(); part.w.c.reverse() }
+    part
+}
+
+priv fn proj_rim_position(s: ProjectTarget, i: u64, p: ProjectFoot) -> Option<f64> {
+    if p.rim is .Some(q) && q.0 == i { return .Some(q.1) }
+    let uv = proj_uv(p.point)
+    for x in [0.0f64,1.0] {
+        if proj_value(s.rims[i].uv,x).sub(uv).length() <= 2e-12 { return .Some(x) }
+    }
+    .None
+}
+
+// On a hole the chord between two boundary feet may lie entirely outside
+// the face. Follow the rational rim itself instead of interpolating their UVs.
+priv fn proj_route(s: ProjectTarget, a: ProjectFoot, b: ProjectFoot) -> Option<(ProjectRoute,f64)> fails { Error } {
+    for endpoint in [a.rim,b.rim] {
+        let .Some(q) = endpoint else { continue }
+        let i = q.0
+        if s.rims[i].previous.is_none() { continue }
+        let .Some(l) = proj_rim_position(s,i,a) else { continue }
+        let .Some(r) = proj_rim_position(s,i,b) else { continue }
+        let xyz = proj_segment(s.rims[i].xyz,l,r)
+        let route = ProjectRoute { uv: proj_segment(s.rims[i].uv,l,r) }
+        return .Some((route,proj_chord(xyz,a.point.p,b.point.p)?))
+    }
+    if a.rim is .Some(x) && b.rim is .Some(y) {
+        let left = s.rims[x.0]
+        let right = s.rims[y.0]
+        let forward = right.previous == .Some(x.0)
+        if forward || left.previous == .Some(y.0) {
+            let (l,r) = if forward { (1.0f64,0.0f64) } else { (0.0f64,1.0f64) }
+            let joint = proj_value(left.xyz,l)
+            let (p,q) = (a.point.p,b.point.p)
+            let (d,e) = (p.sub(joint).length(),q.sub(joint).length())
+            if d > 0.0 && e > 0.0 {
+                let t = d/(d+e)
+                let chord = p.add(q.sub(p).scale(t))
+                let gap = proj_chord(proj_segment(left.xyz,x.1,l),p,chord)?
+                let other = proj_chord(proj_segment(right.xyz,r,y.1),chord,q)?
+                let route = ProjectRoute { uv: proj_segment(left.uv,x.1,l),next: .Some((t,proj_segment(right.uv,r,y.1))) }
+                return .Some((route,gap.max(other)))
+            }
+        }
+    }
+    let start = proj_uv(a.point)
+    let end = start.add(proj_step(start,proj_uv(b.point),s.period))
+    if !proj_inside(s,start,end)? { return .None }
+    .Some((ProjectRoute { uv: proj_line(start,end)? },proj_line_gap(s,start,end,a.point.p,b.point.p)?))
+}
+
+// For any fixed surface point Z and affine source P, |P-Z|² equals the
+// interpolation of the endpoint squares minus t(1-t)|dP|². Minimize over Z
+// and subtract that lower bound from the candidate link's squared distance.
+priv fn pull_excess(a: ProjectionPoint, b: ProjectionPoint, dp: V3) -> f64 {
+    let e = dp.sub(b.p.sub(a.p))
+    let w = dp.dot(dp)*0.25
+    let extra = (w-e.dot(e)*0.25).max(0.0)
+    let d = a.distance_mm.min(b.distance_mm)
+    let low = (d*d-w).max(0.0)
+    let diff = (low+extra).sqrt()-low.sqrt()
+    diff.min(a.distance_mm.max(b.distance_mm))
+}
+
+priv fn proj_link(s: ProjectTarget, a: ProjectFoot, m: ProjectFoot, b: ProjectFoot, dp: V3, gap: f64, tolerance: f64) -> Option<ProjectLink> fails { Error } {
+    if m.point.p.sub(a.point.p.add(b.point.p).scale(0.5)).length() > tolerance*0.5 { return .None }
+    let .Some((route,sag)) = proj_route(s,a,b)? else { return .None }
+    let cost = if s.ray.is_some() { sag+gap } else { sag+2.0*gap+pull_excess(a.point,b.point,dp) }
+    if !(cost+3e-9 <= tolerance) { return .None }
+    .Some(ProjectLink { a: a.point,b: b.point,route })
+}

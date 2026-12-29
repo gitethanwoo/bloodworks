@@ -1,0 +1,154 @@
+// Trace in source order. Avoid guessing a bridge when a branch disappears,
+// two nearest sheets exchange places or an interval cannot be certified.
+namespace bw.solid
+
+priv struct ProjectTrace { result: Projection = Projection {}, count: u64 = 0, barriers: Vec<ProjectBarrier> = [] }
+
+priv fn proj_assign(s: ProjectTarget, middle: ProjectSample, end: ProjectSample) -> Option<Vec<u64>> {
+    if middle.hits.len() > end.hits.len() { return .None }
+    let ids: Vec<u64> = []
+    for hit in middle.hits {
+        let best = 1e30f64
+        let choice: Option<u64> = .None
+        for i in 0..end.hits.len() {
+            let p = end.hits[i].point
+            let d = proj_step(proj_uv(hit.point),proj_uv(p),s.period)
+            let score = (d.x/(s.surface.u.high()-s.surface.u.low())).hypot(d.y/(s.surface.v.high()-s.surface.v.low()))
+            if score < best { best = score; choice = .Some(i) }
+        }
+        let .Some(i) = choice else { return .None }
+        if ids.contains(i) { return .None }
+        ids.push(i)
+    }
+    .Some(ids)
+}
+
+priv fn proj_links(s: ProjectTarget, source: ProjectNet, a: ProjectSample, m: ProjectSample, b: ProjectSample, tol: f64) -> Option<Vec<ProjectLink>> fails { Error } {
+    let .Some(left) = proj_assign(s,m,a) else { return .None }
+    let .Some(right) = proj_assign(s,m,b) else { return .None }
+    let links: Vec<ProjectLink> = []
+    let gap = proj_chord(source,a.p,b.p)?
+    if !m.hits.is_empty() && gap > tol { return .None }
+    for i in 0..m.hits.len() {
+        let link = proj_link(s,a.hits[left[i]],m.hits[i],b.hits[right[i]],b.p.sub(a.p),gap,tol)?
+        let .Some(q) = link else { return .None }
+        links.push(q)
+    }
+    .Some(links)
+}
+
+priv fn proj_join(s: ProjectTarget, span: ProjectionSpan, links: Vec<ProjectLink>) -> Option<Vec<u64>> {
+    let ids: Vec<u64> = []
+    for curve in span.curves {
+        let last = curve.points[curve.points.len()-1]
+        let found: Option<u64> = .None
+        for i in 0..links.len() {
+            if proj_same(s,last,links[i].a) { found = .Some(i); break }
+        }
+        let .Some(i) = found else { return .None }
+        if ids.contains(i) { return .None }
+        ids.push(i)
+    }
+    .Some(ids)
+}
+
+priv fn proj_extend(s: ProjectTarget, mut curve: ProjectionCurve, link: ProjectLink) {
+    let last = proj_uv(curve.points[curve.points.len()-1])
+    let start = proj_uv(link.a)
+    let shift = last.sub(start).sub(proj_step(start,last,s.period))
+    let end = start.add(proj_step(start,proj_uv(link.b),s.period)).add(shift)
+    let q = link.b
+    q.u = end.x
+    q.v = end.y
+    let h = link.route.clone()
+    if shift.x != 0.0 { h.uv.x = proj_sum(h.uv.x,h.uv.w,shift.x) }
+    if shift.y != 0.0 { h.uv.y = proj_sum(h.uv.y,h.uv.w,shift.y) }
+    curve.routes.push(h)
+    curve.points.push(q)
+}
+
+priv fn proj_record(s: ProjectTarget, mut out: Projection, a: f64, b: f64, kind: ProjectionKind, links: Vec<ProjectLink>) {
+    let n = out.spans.len()
+    if kind == .Uncertain { out.uncertain = true }
+    if n > 0 && out.spans[n-1].kind == kind && out.spans[n-1].curves.len() == links.len() {
+        if proj_join(s,out.spans[n-1],links) is .Some(ids) {
+            out.spans[n-1].end = b
+            for i in 0..ids.len() { proj_extend(s,mut out.spans[n-1].curves[i],links[ids[i]]) }
+            return
+        }
+    }
+    let curves: Vec<ProjectionCurve> = []
+    for link in links {
+        let curve = ProjectionCurve { points: [link.a],routes: [] }
+        proj_extend(s,mut curve,link)
+        curves.push(curve)
+    }
+    out.spans.push(ProjectionSpan { start: a,end: b,kind,curves })
+}
+
+priv fn proj_interval(s: ProjectTarget, h: ProjectNet, a: ProjectSample, b: ProjectSample, tol: f64, depth: u64, mut trace: ProjectTrace) fails { Error } {
+    trace.count += 1
+    if trace.count > 100000 || trace.count*(s.tiles.len()+s.rims.len()) > 2000000 {
+        fail proj_uncertain("too many curve stations")
+    }
+    let t = a.t+(b.t-a.t)*0.5
+    if !(a.t < t && t < b.t) { fail proj_uncertain("the source parameter interval is too narrow") }
+    let m = proj_sample(s,proj_value(h,0.5),t)?
+    if a.hits.len() > 1 || m.hits.len() > 1 || b.hits.len() > 1 { trace.result.ambiguous = true }
+    if !proj_doubt(trace.barriers,s.ray,h) {
+        if proj_links(s,h,a,m,b,tol)? is .Some(links) {
+            let kind: ProjectionKind = if links.is_empty() { ProjectionKind.Miss } else if links.len() == 1 { .Single } else { .Multiple }
+            proj_record(s,mut trace.result,a.t,b.t,kind,links)
+            return
+        }
+    }
+    let bounds = proj_box(h)
+    if depth >= 28 || (depth >= 8 && bounds.high.sub(bounds.low).length() < 0.01*tol) {
+        proj_record(s,mut trace.result,a.t,b.t,.Uncertain,[])
+        return
+    }
+    proj_interval(s,proj_slice(h,0.0,0.5),a,m,tol,depth+1,mut trace)?
+    proj_interval(s,proj_slice(h,0.5,1.0),m,b,tol,depth+1,mut trace)?
+}
+
+// A ray touching a corner at a single parameter has no polyline. Check
+// every knot and rim event against the assembled paths before reporting a
+// miss. An unresolved interval already carries its own diagnostic.
+priv fn proj_accounted(s: ProjectTarget, p: Projection, q: ProjectionPoint) -> bool {
+    let start = std.slice.partition_point(p.spans,{ span => span.end < q.t })
+    for i in start..p.spans.len() {
+        let span = p.spans[i]
+        if span.start > q.t { break }
+        if span.kind == .Uncertain { return true }
+        for curve in span.curves {
+            let j = std.slice.partition_point(curve.points,{ point => point.t < q.t })
+            if j < curve.points.len() && curve.points[j].t == q.t && proj_same(s,q,curve.points[j]) { return true }
+        }
+    }
+    false
+}
+
+priv fn proj_trace(s: ProjectTarget, c: Spline, tolerance: f64) -> Projection fails { Error } {
+    shapes_need([shapes_tolerance_fault("projection",tolerance)])?
+    let trace = ProjectTrace {}
+    let contacts: Vec<ProjectionPoint> = []
+    if s.ray is .Some(ray) { for tile in s.tiles { trace.barriers.push(proj_barrier(tile.net,ray)) } }
+    for source in proj_sources(c)? {
+        let cuts = proj_events(s,source.net)?
+        let left = proj_sample(s,proj_value(source.net,0.0),source.a)?
+        if s.ray.is_some() { for h in left.hits { contacts.push(h.point) } }
+        for i in 1..cuts.len() {
+            let t = if cuts[i] == 1.0 { source.b } else { source.a+(source.b-source.a)*cuts[i] }
+            let right = proj_sample(s,proj_value(source.net,cuts[i]),t)?
+            if s.ray.is_some() { for h in right.hits { contacts.push(h.point) } }
+            if contacts.len() > 100000 { fail proj_uncertain("too many boundary contacts") }
+            let part = proj_slice(source.net,cuts[i-1],cuts[i])
+            proj_interval(s,part,left,right,tolerance,0,mut trace)?
+            left = right
+        }
+    }
+    for q in contacts {
+        if !proj_accounted(s,trace.result,q) { fail proj_uncertain("isolated boundary contact at t = ${q.t}") }
+    }
+    trace.result
+}
