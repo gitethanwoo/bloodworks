@@ -1,0 +1,122 @@
+/// Sensitivity examples for a removable cap. No supplier or process capability is assumed.
+namespace fan
+
+@derive(Copy)
+priv struct CapLands {
+    shaft: f64
+    pilot: f64
+    hub: f64
+    skirt: f64
+    between: f64
+    arm: f64
+}
+
+/// Take the four diameters and both transfer distances from the actual local solids.
+priv fn cap_lands(bell: bw.solid.Solid, rotor: bw.solid.Solid, tool: bw.solid.Solid) -> CapLands needs { std.tasks.Tasks, bw.reuse.Shelf } fails { bw.solid.Error } {
+    let axis = ThreadAxis { from: bw.solid.ORIGIN, into: bw.solid.V3.Z }
+    let (_, shaft) = axis.round(bell, "shaft side")?
+    let (neck, pilot) = axis.round(tool, "cap shaft bore")?
+    let (rim, hub) = axis.round(rotor, "hub outside")?
+    let (lip, skirt) = axis.round(tool, "cap rim bore")?
+    let from = 0.5 * (neck.low + neck.high)
+    let to = 0.5 * (rim.low.max(lip.low) + rim.high.min(lip.high))
+    let centre = weighed("rotor", rotor)?.centre
+    CapLands {
+        shaft: 2.0 * shaft, pilot: 2.0 * pilot, hub: 2.0 * hub, skirt: 2.0 * skirt
+        between: (from - to).abs(), arm: (to - centre.z).abs()
+    }
+}
+
+/// All displacements radial except the size ranges. Slopes are transverse mm per axial mm.
+/// These deliberately tight numbers are inputs to a thought experiment, never inspection limits.
+@derive(Copy)
+priv struct CentringTrial {
+    size: f64 = 0.0005
+    orbit: f64 = 0.001
+    free: f64 = 0.001
+    slope: f64 = 0.00005
+}
+
+priv fn CentringTrial.bound(t: CentringTrial, g: CapLands) -> bw.kin.StackReport fails { bw.kin.Error } {
+    let s = bw.kin.Stack.new()
+    s.size("shaft", g.shaft, g.shaft - t.size, g.shaft + t.size)
+    s.size("pilot", g.pilot, g.pilot - t.size, g.pilot + t.size)
+    s.size("hub", g.hub, g.hub - t.size, g.hub + t.size)
+    s.size("skirt", g.skirt, g.skirt - t.size, g.skirt + t.size)
+    s.size("shaft orbit", 0.0, 0.0, t.orbit)
+    s.size("cap bore offset", 0.0, 0.0, 0.0005)
+    s.size("cap slope", 0.0, 0.0, 0.00005)
+    s.size("rim offset", 0.0, 0.0, 0.0005)
+    s.size("shift at rim on tightening and release", 0.0, 0.0, 0.0005)
+    s.size("mounted rotor slope", 0.0, 0.0, t.slope)
+    s.size("free rotor centre", 0.0, 0.0, t.free)
+    // Add magnitudes from the rotation axis to the rotor's own centre of mass after withdrawal.
+    // The sum bounds displacement whatever the directions, conditional on seating both guides.
+    s.check({ z => {
+        let inner = z.get("pilot")? - z.get("shaft")?
+        let outer = z.get("skirt")? - z.get("hub")?
+        if inner <= 0.0 || outer <= 0.0 { .None } else {
+            let cap = z.get("shaft orbit")? + inner * 0.5 + z.get("cap bore offset")? + g.between * z.get("cap slope")?
+            let rim = cap + outer * 0.5 + z.get("rim offset")? + z.get("shift at rim on tightening and release")?
+            .Some(rim + g.arm * z.get("mounted rotor slope")? + z.get("free rotor centre")?)
+        }
+    } }, most: .Some(0.010), samples: 100, tries: 5000)?
+}
+
+test "fan centring stack needs measured shaft motion, tight sliding fits and free rotor margin" {
+    provide { std.tasks.PoolTasks, bw.reuse.Memory.Empty, bw.reuse.Shelf.Empty } {
+        let p = Params {}
+        let g = cap_lands(p.motor_bell()?, p.rotor()?, CentreCap {}.shape(p)?)?
+        assert (g.between - 2.0).abs() < 1e-9 && g.arm > 0.0 && g.arm < 12.0
+        let trial = CentringTrial {}
+        let r = trial.bound(g)?
+        assert r.is_exact() && r.holds() && r.unbuilt.is_none()
+        assert (r.nominal - 0.004).abs() < 1e-9
+        // At four opposing diameter limits there is 0.0025 radial play on each guide.
+        let hand = 2.0 * 0.0025 + 0.001 + 3.0 * 0.0005 + 2.0 * 0.00005 + g.arm * 0.00005 + 0.001
+        assert (r.highest.value - hand).abs() < 1e-9 && hand < 0.0092
+        let full = CentringTrial { free: 0.010 }.bound(g)?
+        assert full.is_exact() && !full.holds() && (full.highest.value - hand - 0.009).abs() < 1e-9
+        let tipped = CentringTrial { slope: 0.0005 }.bound(g)?
+        assert tipped.is_exact() && !tipped.holds() && (tipped.highest.value - hand - 0.00045 * g.arm).abs() < 1e-9
+        // Suppose the shaft centre describes a 0.020 radius circle. Even perfect
+        // cancellation by every other bounded term could not put this rotor within 0.010.
+        let bad = CentringTrial { orbit: 0.020 }
+        let shifted = bad.bound(g)?
+        assert shifted.is_exact() && !shifted.holds()
+        let rest = shifted.highest.value - bad.orbit
+        assert (rest - (hand - trial.orbit)).abs() < 1e-9 && bad.orbit - rest > 0.0118
+        let broad = CentringTrial { size: 0.003 }
+        let jam = broad.bound(g)?
+        assert jam.unbuilt.is_some() && !jam.holds()
+        // Even resizing both bores cannot guarantee both sliding and 0.010 interchangeable
+        // worst-case location at this spread. Each nominal gap must exceed twice the variation.
+        let min_nominal = 2.0 * broad.size
+        let play_per_fit = 0.5 * (min_nominal + 2.0 * broad.size)
+        assert 2.0 * play_per_fit > 0.010
+    }
+}
+
+test "fan centring stack loose guides slide and all screws seat with a 0.012 shift" {
+    provide { std.tasks.PoolTasks, bw.reuse.Memory.Empty, bw.reuse.Shelf.Empty } {
+        let p = Params {}
+        let back = bw.solid.V3.Z.scale(-1.0)
+        let bell = p.motor_bell()?
+        let rotor = p.rotor()?.moved(bw.solid.V3.X.scale(0.012))?
+        let loose = CentreCap { shaft_bore: 3.014, rim_bore: 35.014 }.shape(p)?
+        let cap = loose.moved(bw.solid.V3.X.scale(0.006))?
+        let c = weighed("rotor", rotor)?.centre
+        assert (c.x * c.x + c.y * c.y).sqrt() > 0.010
+        assert rotor.insertion(back, [bell], .None, 1e-6)?.seats
+        let screws: Vec<bw.solid.Solid> = [p.piece(.HubScrew(k))?.solid.clone() for k in 0..3]
+        for screw in screws {
+            assert screw.insertion(back, [rotor, bell, cap], .None, 1e-6)?.seats
+            assert screw.clearance(rotor, 1e-6)?.state == .Touching
+        }
+        let path = cap.insertion(back, [rotor, bell, screws[0], screws[1], screws[2]], .None, 1e-6)?
+        assert path.starts_clear && path.seats
+        assert cap.clearance(rotor, 1e-6)?.state == .Touching
+        let close = CentreCap {}.shape(p)?.moved(bw.solid.V3.X.scale(0.006))?
+        assert !close.insertion(back, [rotor, bell], .None, 1e-6)?.seats
+    }
+}
