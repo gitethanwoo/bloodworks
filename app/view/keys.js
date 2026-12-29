@@ -40,3 +40,8 @@ addEventListener('keydown', e => {
   } else return;
   e.preventDefault();
 });
+
+/** Opens the page of the part that is picked at its print sheet, or that of the whole design. */
+const sheet = () => open(`/pages/index.html#${picked ? `part=${encodeURIComponent(picked.part)}` : 'sheet'}`, 'sheets');
+document.getElementById('drawing').addEventListener('click', sheet);
+addEventListener('keydown', e => { if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') { e.preventDefault(); sheet(); } });
