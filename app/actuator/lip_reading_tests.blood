@@ -1,0 +1,85 @@
+namespace actuator
+
+fn lip_zero() -> bw.fea.Stress {
+    bw.fea.Stress { xx: 0.0, yy: 0.0, zz: 0.0, xy: 0.0, yz: 0.0, zx: 0.0 }
+}
+
+/// Integrate σ:ε directly through the compliance law.
+fn LipModuli.density(m: LipModuli, s: bw.fea.Stress) -> f64 {
+    let p = s.xx + s.yy + s.zz
+    let q = s.xx * s.xx + s.yy * s.yy + s.zz * s.zz + 2.0 * (s.xy * s.xy + s.yz * s.yz + s.zx * s.zx)
+    (q - m.lambda * p * p / (3.0 * m.lambda + 2.0 * m.mu)) / (2.0 * m.mu)
+}
+
+/// Lump ∫N_i σ dV and divide by ∫N_i dV at each node. Retain the
+/// unaveraged quadrature maximum near the original junction separately.
+struct LipStress { nodal: Vec<bw.fea.Stress>, local: f64, all: f64, place: bw.solid.V3 }
+
+fn LipGrid.reading(g: LipGrid, s: LipSolution, origin: bw.solid.V3) -> LipStress
+    needs { std.test.Asserts }
+    fails { bw.math.LinearError }
+{
+    let out = LipStress { nodal: Vec.filled(g.nodes.len(), lip_zero()), local: 0.0, all: 0.0, place: origin }
+    let weight = Vec.filled<f64>(g.nodes.len(), 0.0)
+    let work = 0.0f64
+    let rule = lip_gauss()
+    for e in 0..g.groups.len() / 8 {
+        let at = 8 * e
+        let nodes = g.groups[at..at + 8]
+        for b in rule {
+            let j = g.jacobian(at, b)?
+            let stress = s.stress(nodes, j.gradient(b))
+            let vm = stress.von_mises()
+            let p = bw.solid.ORIGIN
+            work += s.elastic.density(stress) * j.det / 8.0
+            for i in 0u64..8 {
+                let id = nodes[i]
+                let w = b.shape[i] * j.det / 8.0
+                weight[id] += w
+                out.nodal[id] = out.nodal[id].add(stress.scale(w))
+                p = p.add(g.nodes[id].scale(b.shape[i]))
+            }
+            if vm > out.all { out.all = vm; out.place = p }
+            if p.sub(origin).length() <= 0.3 { out.local = out.local.max(vm) }
+        }
+    }
+    assert (work - s.work).abs() < 1e-7 * work + 1e-12
+    for i in 0..weight.len() {
+        assert weight[i] > 0.0
+        out.nodal[i] = out.nodal[i].scale(1.0 / weight[i])
+    }
+    out
+}
+
+/// Invert the isoparametric map on the original shape. Evaluate both
+/// the recovered stress and the direct gradient of displacement.
+fn LipGrid.sample(g: LipGrid, s: LipSolution, field: LipStress, p: bw.solid.V3) -> (bw.fea.Stress, bw.fea.Stress)
+    fails { bw.math.LinearError }
+{
+    for e in 0..g.groups.len() / 8 {
+        let at = 8 * e
+        let nodes = g.groups[at..at + 8]
+        let (lo, hi) = (g.nodes[nodes[0]], g.nodes[nodes[0]])
+        for i in 1u64..8 {
+            lo = lo.low(g.nodes[nodes[i]])
+            hi = hi.high(g.nodes[nodes[i]])
+        }
+        if !lip_inside(p, lo, hi, 1e-11) { continue }
+        let local = point(0.5, 0.5, 0.5)
+        for _ in 0..12 {
+            let b = lip_basis(local)
+            let d = p
+            for i in 0u64..8 { d = d.sub(g.nodes[nodes[i]].scale(b.shape[i])) }
+            let j = g.jacobian(at, b)?
+            if d.length() < 1e-11 {
+                if !lip_inside(local, bw.solid.ORIGIN, point(1.0, 1.0, 1.0), 1e-9) { break }
+                let r = lip_zero()
+                for i in 0u64..8 { r = r.add(field.nodal[nodes[i]].scale(b.shape[i])) }
+                return (r, s.stress(nodes, j.gradient(b)))
+            }
+            local = local.add(point(d.dot(j.a), d.dot(j.b), d.dot(j.c)))
+            if !lip_inside(local, bw.solid.ORIGIN, point(1.0, 1.0, 1.0), 0.5) { break }
+        }
+    }
+    fail .NonConvergent
+}

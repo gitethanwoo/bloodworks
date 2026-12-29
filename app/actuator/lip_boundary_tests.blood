@@ -1,0 +1,118 @@
+/// Keep a small window of the whole-housing quadratic displacement
+/// field for repeated queries at the cuts of the local mesh.
+namespace actuator
+
+struct LipTet {
+    low: bw.solid.V3, high: bw.solid.V3
+    points: [bw.solid.V3; 10], motion: [bw.solid.V3; 10]
+}
+
+fn lip_inside(p: bw.solid.V3, low: bw.solid.V3, high: bw.solid.V3, extra: f64) -> bool {
+    p.x >= low.x - extra && p.y >= low.y - extra && p.z >= low.z - extra &&
+        p.x <= high.x + extra && p.y <= high.y + extra && p.z <= high.z + extra
+}
+
+fn lip_window(m: bw.tet.TetMesh, r: bw.fea.StressResult, at: bw.solid.V3) -> Vec<LipTet> needs { std.test.Asserts } {
+    let edges: Map<u64, u64> = Map.new()
+    let cells: Vec<LipTet> = []
+    for tet in m.tets {
+        let ids = [tet.a, tet.b, tet.c, tet.d, 0u64, 0, 0, 0, 0, 0]
+        let (low, high) = (r.nodes[tet.a], r.nodes[tet.a])
+        for j in 1u64..4 {
+            low = low.low(r.nodes[ids[j]])
+            high = high.high(r.nodes[ids[j]])
+        }
+        // Quadratic edge nodes are numbered on first encounter.
+        // The six Bézier controls bound even a bowed tetrahedron.
+        for j in 0u64..6 {
+            let (a, b) = bw.tet.EDGES[j]
+            let key = bw.tet.edge_key(ids[a], ids[b])
+            let node = edges.lookup(key) ?? (m.nodes.len() + edges.len())
+            edges.insert(key, node)
+            ids[j + 4] = node
+            let mid = r.nodes[ids[a]].add(r.nodes[ids[b]]).scale(0.5)
+            let c = r.nodes[node].scale(2.0).sub(mid)
+            low = low.low(c)
+            high = high.high(c)
+        }
+        if !lip_inside(at, low, high, 2.0) { continue }
+        let cell = LipTet { low, high, points: [bw.solid.ORIGIN; 10], motion: [bw.solid.ORIGIN; 10] }
+        for i in 0u64..10 {
+            cell.points[i] = r.nodes[ids[i]]
+            cell.motion[i] = r.moved[ids[i]]
+        }
+        cells.push(cell)
+    }
+    assert edges.len() + m.nodes.len() == r.nodes.len() && !cells.is_empty()
+    cells
+}
+
+fn lip_quadratic(x: [bw.solid.V3; 10], l: [f64; 4]) -> bw.solid.V3 {
+    let v = bw.solid.ORIGIN
+    for i in 0u64..4 { v = v.add(x[i].scale((2.0 * l[i] - 1.0) * l[i])) }
+    for i in 0u64..6 {
+        let (a, b) = bw.tet.EDGES[i]
+        v = v.add(x[4 + i].scale(4.0 * l[a] * l[b]))
+    }
+    v
+}
+
+fn lip_motion(cells: Vec<LipTet>, p: bw.solid.V3) -> Option<bw.solid.V3> {
+    for c in cells {
+        if !lip_inside(p, c.low, c.high, 1e-10) { continue }
+        let l = [0.25f64; 4]
+        for _ in 0..12 {
+            let e = p.sub(lip_quadratic(c.points, l))
+            if e.length() < 1e-11 {
+                if l[0].min(l[1]).min(l[2]).min(l[3]) >= -1e-10 { return .Some(lip_quadratic(c.motion, l)) }
+                break
+            }
+            let t = bw.tet.tangent_tet(c.points, l)
+            let (a, b, d) = (t[1].sub(t[0]), t[2].sub(t[0]), t[3].sub(t[0]))
+            let det = a.cross(b).dot(d)
+            if !(det > 0.0) { break }
+            l[1] += e.dot(b.cross(d)) / det
+            l[2] += e.dot(d.cross(a)) / det
+            l[3] += e.dot(a.cross(b)) / det
+            l[0] = 1.0 - l[1] - l[2] - l[3]
+        }
+    }
+    .None
+}
+
+/// A point on a true cylinder can miss the quadratic skin. Only use
+/// two interior samples in that case. This preserves affine motion.
+fn lip_cut_motion(cells: Vec<LipTet>, p: bw.solid.V3) -> (bw.solid.V3, f64) fails { bw.solid.Error } {
+    if lip_motion(cells, p) is .Some(u) { return (u, 0.0) }
+    for step in [1e-5f64, 1e-4, 1e-3, 0.005] {
+        let d = point(1.0, -1.0, 1.0).unit().scale(step)
+        let .Some(a) = lip_motion(cells, p.add(d)) else { continue }
+        let .Some(b) = lip_motion(cells, p.add(d.scale(2.0))) else { continue }
+        return (a.scale(2.0).sub(b), step)
+    }
+    fail refusal("no nearby housing displacement at ${p.text()}")
+}
+
+fn lip_housing(s: Actuator, options: bw.tet.TetMesh.Options) -> Vec<LipTet>
+    needs { std.tasks.Tasks, std.sys.Stdio, std.test.Asserts }
+    fails { bw.solid.Error, bw.tet.TetMesh.Error, bw.fea.StressError }
+{
+    let m = bw.tet.TetMesh.fill(s.housing_body()?, options)?
+    if m.tets.len() > 280000 { fail refusal("lip study exceeds its whole-housing mesh budget") }
+    let r = bw.fea.solve_stress_parallel(m, s.housing_study(s.params.loads(s.layout)?)?)?
+    let at = lip_point(s.layout, 0, -1.0)
+    let moment = reaction_moment(r, on_axis(s.layout.z.flange_top))
+    assert r.reaction.sub(point(-200.0, 0.0, 0.0)).length() < 1e-6
+    assert moment.sub(point(0.0, 0.0, 15000.0)).length() < 1.0
+    let cells = lip_window(m, r, at)
+    std.sys.Stdio.eprintln("housing tets ${m.tets.len()} nodes ${r.nodes.len()} moment ${moment.text()} window ${cells.len()}")
+    for (label, p) in housing_probes(s.layout)? {
+        if (!label.starts_with("lip-") && label != "shallow-0.125") || at.sub(p).length() > 1.1 { continue }
+        let .Some(q) = r.at(m, p)? else { fail refusal("no whole-body probe") }
+        let .Some(u) = lip_motion(cells, p) else { fail refusal("missing transfer probe") }
+        assert u.sub(q.moved).length() < 1e-10
+        std.sys.Stdio.eprintln("housing $label vm ${q.stress.von_mises()} zz ${q.stress.zz}")
+    }
+    assert (try lip_cut_motion(cells, at.add(point(-0.3, 0.3, -0.5)))) is .Err(_)
+    cells
+}
