@@ -1,0 +1,102 @@
+/// Checks a planar face divided where a spline hole touches its rim. The extra face and two edges must undo to one cut.
+namespace bw.io
+
+priv struct SplitFace { label: str, surface: u64, forward: bool }
+
+struct SplitAudit {
+    joins: Set<u64>
+    rims: Set<u64>
+    vertices: Set<u64>
+    splines: Set<u64>
+    planes: Set<u64>
+    loops: Vec<u64>
+    bound: Map<u64, u64>
+    owner: Map<u64, u64>
+    faces: Vec<SplitFace>
+    broken: bool = false
+}
+
+fn SplitAudit.new() -> SplitAudit {
+    SplitAudit {
+        joins: Set.new(), rims: Set.new(), vertices: Set.new(), splines: Set.new(), planes: Set.new(),
+        loops: [], bound: Map.new(), owner: Map.new(), faces: []
+    }
+}
+
+fn SplitAudit.record(mut s: SplitAudit, id: u64, body: str, refs: [u64]) {
+    if body.starts_with("EDGE_CURVE('split',") || body.starts_with("EDGE_CURVE('split rim',") {
+        if !body.ends_with(",.T.);") { s.broken = true }
+        if body.starts_with("EDGE_CURVE('split',") { let _ = s.joins.insert(id) } else { let _ = s.rims.insert(id) }
+    } else if body.starts_with("VERTEX_POINT(") { let _ = s.vertices.insert(id) }
+    else if body.starts_with("B_SPLINE_CURVE_WITH_KNOTS(") { let _ = s.splines.insert(id) }
+    else if body.starts_with("PLANE(") { let _ = s.planes.insert(id) }
+    else if body.starts_with("EDGE_LOOP(") { s.loops.push(id) }
+    else if body.starts_with("FACE_BOUND(") && refs.len() == 1 && body.ends_with(",.T.);") {
+        if s.bound.contains(refs[0]) { s.broken = true }
+        s.bound.insert(refs[0], id)
+    } else if body.starts_with("ADVANCED_FACE(") && refs.len() >= 2 {
+        let end = body.len()
+        while end > 0 && body.byte(end - 1) != '\'' { end -= 1 }
+        if end == 0 || !(body.ends_with(",.T.);") || body.ends_with(",.F.);")) { s.broken = true }
+        for k in 0..refs.len() - 1 {
+            if s.owner.contains(refs[k]) { s.broken = true }
+            s.owner.insert(refs[k], s.faces.len())
+        }
+        s.faces.push(SplitFace { label: body[0..end].clone(), surface: refs[refs.len() - 1], forward: body.ends_with(",.T.);") })
+    }
+}
+
+/// A side of the cut belongs to a plane. At the new knot it meets one spline half. The other use of that half belongs to the hole.
+@derive(Copy)
+priv struct Half { face: u64, marked: bool, pinch: u64, hole: u64 }
+
+priv fn SplitAudit.half(s: SplitAudit, a: SeamAudit, at: Map<(u64, bool), (u64, u64)>, faces: Vec<u64>, cut: u64, forward: bool, knot: u64) -> Option<Half> {
+    let .Some((k, i)) = at.lookup((cut, forward)) else { return .None }
+    let ring = a.loops[k]
+    if ring.len() < 3 || !s.planes.contains(s.faces[faces[k]].surface) { return .None }
+    let j = if forward { (i + ring.len() - 1) % ring.len() } else { (i + 1) % ring.len() }
+    let .Some((rim, sense)) = a.uses.lookup(ring[j]) else { return .None }
+    let .Some((p, q, curve)) = a.ends.lookup(rim) else { return .None }
+    let marked = s.rims.contains(rim)
+    if !s.splines.contains(curve) || p == q || (if marked { p } else { q }) != knot { return .None }
+    let .Some((hole, _)) = at.lookup((rim, !sense)) else { return .None }
+    .Some(Half { face: faces[k], marked, pinch: if marked { q } else { p }, hole })
+}
+
+fn SplitAudit.valid(s: SplitAudit, a: SeamAudit) -> bool {
+    if s.broken || s.joins.len() != s.rims.len() { return false }
+    if s.joins.is_empty() { return true }
+    let at: Map<(u64, bool), (u64, u64)> = Map.new()
+    let faces: Vec<u64> = []
+    let degree: Map<u64, u64> = Map.new()
+    for k in 0..a.loops.len() {
+        let .Some(bound) = s.bound.lookup(s.loops[k]) else { return false }
+        let .Some(face) = s.owner.lookup(bound) else { return false }
+        faces.push(face)
+        let ring = a.loops[k]
+        for i in 0..ring.len() {
+            let .Some((e, f)) = a.uses.lookup(ring[i]) else { return false }
+            let .Some((p, q, _)) = a.ends.lookup(e) else { return false }
+            let .Some((next, sense)) = a.uses.lookup(ring[(i + 1) % ring.len()]) else { return false }
+            let .Some((r, t, _)) = a.ends.lookup(next) else { return false }
+            let to = if f { q } else { p }
+            if !s.vertices.contains(to) || at.contains((e, f)) || to != (if sense { r } else { t }) { return false }
+            at.insert((e, f), (k, i))
+            degree.insert(to, (degree.lookup(to) ?? 0) + 1)
+        }
+    }
+    if at.len() != 2 * a.ends.len() { return false }
+    for cut in s.joins.items_view() {
+        let .Some((knot, outer, line)) = a.ends.lookup(cut) else { return false }
+        if knot == outer || !a.lines.contains(line) || degree.lookup(knot) != .Some(3) { return false }
+        let .Some(x) = s.half(a, at, faces, cut, true, knot) else { return false }
+        let .Some(y) = s.half(a, at, faces, cut, false, knot) else { return false }
+        // Exactly three edges meet here. The two reverse uses on the hole must therefore walk one after the other.
+        if x.marked == y.marked || x.pinch != y.pinch || x.pinch == outer || x.hole != y.hole { return false }
+        if x.face == y.face || faces[x.hole] == x.face || faces[x.hole] == y.face { return false }
+        let left = s.faces[x.face]
+        let right = s.faces[y.face]
+        if left.label != right.label || left.forward != right.forward { return false }
+    }
+    true
+}
