@@ -1,0 +1,127 @@
+/// Standard recipes only. These queries do not open, seed or upgrade a saved library.
+namespace library
+
+@derive(std.Json)
+struct SizeFamily { family: str, keys: Vec<str>, count: u64 }
+
+@derive(std.Json)
+struct SizeIndex {
+    scope: str = "standard_recipes", toolbox: i64 = TOOLBOX, unit: str = "mm"
+    families: Vec<SizeFamily> = []
+}
+
+@derive(std.Json)
+struct SizeRecipe { number: str, call: str, audit: Audit }
+
+@derive(std.Json)
+struct SizeChoice {
+    values: Vec<f64>, name: str, supplier_verified: bool
+    @std.Json(omit_empty)
+    recipe: Option<SizeRecipe> = .None
+}
+
+@derive(std.Json)
+struct SizeTable {
+    scope: str = "standard_recipes", toolbox: i64 = TOOLBOX, unit: str = "mm"
+    family: str, keys: Vec<str> = [], choices: Vec<SizeChoice> = []
+}
+
+fn size_index() -> SizeIndex {
+    let out = SizeIndex {}
+    let index: Map<str, u64> = Map.new()
+    for w in toolbox() {
+        let d = w.dimensions()
+        if (try index.get(d.family)).ok() is .Some(n) {
+            out.families[n].count += 1
+        } else {
+            index.insert(d.family.clone(), out.families.len())
+            out.families.push(SizeFamily { family: d.family.clone(), keys: d.keys.clone(), count: 1 })
+        }
+    }
+    out
+}
+
+/// Strip only redundant decimal zeros. Converting input to f64 first could accept a near miss by rounding.
+fn exact_mm(text: str) -> str fails { Error } {
+    let bad = refused("Use a positive decimal in mm, e.g. 4 or 2.5")
+    if text.is_empty() || text.starts_with(".") || text.ends_with(".") { fail bad }
+    let decimal = false
+    for k in 0..text.len {
+        if !decimal && text.byte(k) == 46 { decimal = true }
+        else if !std.text.is_ascii_digit(text.byte(k)) { fail bad }
+    }
+    let end = text.len
+    if decimal {
+        while text.byte(end - 1) == 48 { end -= 1 }
+        if text.byte(end - 1) == 46 { end -= 1 }
+    }
+    if end == 1 && text.byte(0) == 48 || end > 1 && text.byte(0) == 48 && text.byte(1) != 46 { fail bad }
+    text[0..end].clone()
+}
+
+/// A name must identify a row of this very family, even if the edit will replace all its fields.
+fn SizeTable.select(t: SizeTable, args: Vec<str>) -> SizeChoice fails { Error } {
+    let from: Vec<str> = []
+    let k = 0u64
+    if !args.is_empty() && args[0] == "--from" {
+        if args.len() < 2 { fail refused("Supply the exact recipe name after --from") }
+        let rows = [r.values.clone() for r in t.choices if r.name == args[1]]
+        if rows.len() != 1 { fail refused("No unique recipe named ${args[1]} in ${t.family}") }
+        from = [short(x) for x in rows[0]]
+        k = 2
+    }
+    let edits: Map<str, str> = Map.new()
+    while k < args.len() {
+        if args[k] != "--set" || k + 1 >= args.len() { fail refused("Use [--from NAME] followed by --set KEY=MM for each edit") }
+        let change = args[k + 1].split("=")
+        if change.len() != 2 || !t.keys.contains(change[0]) { fail refused("Choose a key from ${std.text.join(t.keys, ", ")} and give KEY=MM") }
+        if edits.contains(change[0]) { fail refused("Set ${change[0]} only once") }
+        edits.insert(change[0].clone(), exact_mm(change[1])?)
+        k += 2
+    }
+    let target: Vec<str> = []
+    for j in 0..t.keys.len() {
+        if (try edits.get(t.keys[j])).ok() is .Some(value) { target.push(value.clone()) }
+        else if !from.is_empty() { target.push(from[j].clone()) }
+        else { fail refused("Supply ${t.keys[j]} or start from a named recipe with --from") }
+    }
+    let found = [r.clone() for r in t.choices if [short(x) for x in r.values] == target]
+    if found.len() != 1 { fail refused("No unique ${t.family} recipe for ${std.text.join(target, " × ")} mm. List choices with library sizes ${t.family}") }
+    found[0].clone()
+}
+
+fn size_table(family: str, args: Vec<str>) -> SizeTable fails { Error, bw.solid.Error } {
+    let out = SizeTable { family: family.clone() }
+    for w in toolbox() {
+        let d = w.dimensions()
+        if d.family != family { continue }
+        if out.keys.is_empty() { out.keys = d.keys.clone() }
+        if out.keys != d.keys { fail refused("Inconsistent keys in $family") }
+        let i = standard_item(w)?
+        let row = SizeChoice { values: d.values.clone(), name: i.name.clone(), supplier_verified: (try i.supplier()).is_ok() }
+        if !args.is_empty() { row.recipe = .Some(SizeRecipe { number: i.number.clone(), call: i.call.clone(), audit: audit(i) }) }
+        out.choices.push(row)
+    }
+    if out.choices.is_empty() { fail refused("Unknown family $family. List families with library sizes") }
+    if !args.is_empty() { out.choices = [out.select(args)?] }
+    out
+}
+
+@derive(std.Json)
+struct SizeError { error: str }
+
+fn size_command(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let error = try {
+        let reply = if args.is_empty() { std.json.encode(size_index()) }
+            else { std.json.encode(size_table(args[0], args.slice(1, args.len()))?) }
+        std.sys.Stdio.write_out("$reply\n")?
+        return 0
+    } catch {
+        Error.Refused { why } => why
+        bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => message
+        bw.solid.Error.Empty => "The recipe has no body"
+        std.sys.IoError { .. } => "Cannot write the size reply"
+    }
+    std.sys.Stdio.eprintln(std.json.encode(SizeError { error }))
+    1
+}
