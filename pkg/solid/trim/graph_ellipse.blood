@@ -1,0 +1,150 @@
+/// Elliptic through openings in translated graph plates.
+namespace bw.solid
+
+/// A Bézier graph with a rational opening that projects to a noncircular
+/// ellipse along the translation. The two caps share one UV coordinate system.
+pub struct GraphEllipse {
+    priv chart: Trimmed
+    priv hole: Spline
+    priv centre: V3
+    priv radii: V3
+    priv frame: EllipseFrame
+    priv by: V3
+    priv u_normal: V3
+    priv v_normal: V3
+    priv flip: bool
+    priv area: f64
+}
+
+// A signed parallelepiped volume. Keep both halves of every subtraction
+// before taking the triple product, including on a translated support.
+priv fn graph_determinant(origin: V3, x: V3, y: V3, d: V3) -> f64 {
+    let sum: Vec<f64> = []
+    for i in 0..3 {
+        let (a,b) = bw.math.two_diff(x.along(i),origin.along(i))
+        let term = ellipse_product([b,a],bore_cross(y,origin,d,i))
+        sum = bw.math.expansion_sum(sum.view_of(),term.view_of())
+    }
+    bw.math.expansion_estimate(sum.view_of())
+}
+
+/// Cut a noncircular elliptic opening through one graph cell and its
+/// translate. The two cap degrees must sum to at most five for the ruled walls.
+pub fn Nurbs.trim_graph_ellipse(s: Nurbs, hole: Spline, by: V3) -> GraphEllipse fails { Error } {
+    graph_cell(s,by)?
+    if s.u.degree+s.v.degree > 5 {
+        fail shapes_bad("graph ellipse: the lifted wall needs degree 12, maximum 11")
+    }
+    let (centre,frame) = ellipse_frame(hole)?
+    let radii = EllipseFrame.check(frame,s,centre,true)?
+    let (u,v) = graph_grid(s,by,radii)?
+    let (x,y) = (s.net[s.u.degree*s.v.count()],s.net[s.v.degree])
+    let (du,dv) = (s.u.high()-s.u.low(),s.v.high()-s.v.low())
+    let det = graph_determinant(s.net[0],x,y,by)
+    if !(det.abs() > 0.0) { fail shapes_bad("graph ellipse: projection collapses the cap") }
+    let (aa,bb,circle) = ellipse_products(frame,x,y,by,du,dv,s.net[0])
+    if circle { fail shapes_bad("graph ellipse: use trim_bore for a circular section") }
+
+    // Projected Jacobian is constant. The Frobenius norm bounds the
+    // longer semiaxis above, so product/norm is a lower bound on the shorter.
+    let area = det.abs()/by.length()
+    let product = area*frame.det/(du*dv)
+    let norm = (aa+bb).sqrt()/(du*dv*by.length())
+    if !(product/norm > SHAPES_TINY*(1.0+1e-12)) {
+        fail shapes_bad("graph ellipse: cannot separate the sides of a narrow opening")
+    }
+    // Each coordinate row norm gives the maximum UV excursion. Its
+    // physical support is that fraction of the parallelogram altitude.
+    bore_clear(s.u,centre.x,frame.a.x,frame.b.x,radii.x/du*det.abs()/v.length())?
+    bore_clear(s.v,centre.y,frame.a.y,frame.b.y,radii.y/dv*det.abs()/u.length())?
+    let sign = if det < 0.0 { -1.0f64 } else { 1.0 }
+    GraphEllipse { chart: graph_rectangle(s)?, hole: hole.clone(), centre, radii, frame, by,
+        u_normal: u.unit().scale(sign), v_normal: v.unit().scale(sign), flip: det < 0.0,
+        area: area-std.f64.PI*product }
+}
+
+/// Original weighted quadrants, including their knots and parameterization.
+pub fn GraphEllipse.opening(t: GraphEllipse) -> Spline { t.hole.clone() }
+
+/// The complete original surface before trimming.
+pub fn GraphEllipse.untrim(t: GraphEllipse) -> Nurbs { t.chart.untrim() }
+
+/// Signed displacement from the first cap to the second.
+pub fn GraphEllipse.translation(t: GraphEllipse) -> V3 { t.by }
+
+/// Retained area in mm² viewed along the translation. Multiply by the
+/// translation length for the volume in mm³.
+pub fn GraphEllipse.projected_area(t: GraphEllipse) -> f64 { t.area }
+
+/// Membership in the original knot domain, including both boundaries.
+pub fn GraphEllipse.contains(t: GraphEllipse, u: f64, v: f64) -> bool {
+    ellipse_contains(t.chart.surface,t.centre,t.radii,.Some(t.frame.clone()),u,v)
+}
+
+/// Point and derivatives on the first cap, absent inside the hole.
+pub fn GraphEllipse.at(t: GraphEllipse, u: f64, v: f64) -> Option<PatchSpot> fails { Error } {
+    if t.contains(u,v) { .Some(t.chart.surface.at(u,v)?) } else { .None }
+}
+
+/// Open mesh of the retained cap, oriented along du cross dv.
+pub fn GraphEllipse.mesh(t: GraphEllipse, tolerance: f64 = 0.02) -> Mesh fails { Error } {
+    graph_cap_mesh(t.chart,t.hole,t.by,t.flip,true,tolerance,"trim")?.1
+}
+
+/// One rational ruled wall, indexed 0–3 in clockwise opening order.
+/// Both parameters range over [0,1]. U uses quadrant weights (1,1,2)
+/// before lifting and V advances along the translation.
+pub fn GraphEllipse.wall(t: GraphEllipse, index: u64) -> Nurbs fails { Error } {
+    if index >= 4 { fail shapes_bad("graph ellipse: select a wall from 0 through 3") }
+    let s = t.chart.surface
+    let uv = graph_quarter(t.hole,2*index)
+    let u = trim_basis(uv,0,s.u.low(),s.u.high(),s.u.degree)
+    let v = trim_basis(uv,1,s.v.low(),s.v.high(),s.v.degree)
+    let net = trim_image(u,v,s.net,s.v.count(),0)?
+    let low = Spline { knots: Knots.uniform(net.len()-1,net.len())?, points: [trim_point(p) for p in net],
+        weights: [p.w for p in net] }
+    let high = low.clone()
+    for p in mut high.points { p = p.add(t.by) }
+    Nurbs.loft([low,high])?
+}
+
+// For the chosen positive weights the parameter is tan(angle/2).
+// Recover it from each actual UV vertex and check both incident caps,
+// including the end shared with the next wall.
+priv fn GraphEllipse.check_rim(t: GraphEllipse, i: u64, rings: ShapesRings, cap: Mesh, wall: Patch) fails { Error } {
+    let ids = rings.loops[1]
+    for j in 0..ids.len() {
+        let id = ids[j]
+        if rings.edge[id] != 4+i && rings.edge[ids[(j+ids.len()-1)%ids.len()]] != 4+i { continue }
+        let q = ellipse_local(t.frame,rings.pts[id],t.centre)
+        for _ in 0..i { q = v3(-q.y,q.x,0.0) }
+        let a = (-q.y/(1.0+q.x)).clamp(0.0,1.0)
+        let low = cap.verts[id]
+        if !(wall.at(a,0.0).p.sub(low).length() < 1e-8 &&
+            wall.at(a,1.0).p.sub(low.add(t.by)).length() < 1e-8) {
+            fail shapes_bad("graph ellipse: rescale the cap for accurate wall coordinates")
+        }
+    }
+}
+
+/// Two translated caps, four outer planes and four ruled elliptic walls.
+/// Each wall keeps a bounded bicubic fit of its rational surface.
+pub fn GraphEllipse.solid(t: GraphEllipse, tolerance: f64 = 0.02, name: str = "trim") -> Solid fails { Error } {
+    let (p,cap,rings,sides) = graph_cap_mesh(t.chart,t.hole,t.by,t.flip,true,tolerance,name)?
+    let centre = p.at(t.centre.x,t.centre.y).p
+    for i in 0..4 {
+        let wall = graph_wall(t.wall(i)?)?
+        // The sum of the projected endpoint radii sees one entire
+        // conjugate quarter under an affine map, even after a shear.
+        let radial = wall.at(0.0,0.0).p.sub(centre).add(wall.at(1.0,0.0).p.sub(centre))
+        let way = radial.cross(t.by).cross(t.by)
+        wall.check_projection(if t.flip { way.scale(-1.0) } else { way })?
+        t.check_rim(i,rings,cap,wall)?
+        sides.push(Surface { name: "$name ellipse ${i+1}", kind: .Free, patch: .Some(wall) })
+    }
+    let planar = trim_affine(t.chart.surface)
+    let out = trim_shell(move p,cap,rings,sides,t.by,name,t.flip,planar)?
+    if out.faces[1].patch is .Some(high) { high.check_projection(if t.flip { t.by.scale(-1.0) } else { t.by })? }
+    graph_planes(t.chart.surface,t.u_normal,t.v_normal,mut out)?
+    out
+}
