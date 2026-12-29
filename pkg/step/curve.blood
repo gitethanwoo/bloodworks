@@ -20,6 +20,18 @@ fn curve_between(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>
     if !ring && is_line(all, on, pts) { return .Some(.Line) }
     if ring_axis(all[on[0]].kind, all[on[1]].kind) is .Some((origin, axis)) {
         if circle_about(all, on, pts, origin, axis) is .Some(c) { return .Some(c) }
+        // A full perpendicular section of a cylinder is a circle. A mesh
+        // sample can already satisfy MEET before it reaches the tighter
+        // circle fit. Project those interior samples and repeat that fit
+        // with its original limit, keeping the shared corner fixed.
+        if ring && square_section(all[on[0]].kind, all[on[1]].kind) {
+            let fixed = pts.clone()
+            for i in 1..pts.len() - 1 {
+                let p = pulled(all, on, pts[i], 1e-10)
+                if p.sub(pts[i]).length() <= MEET { fixed[i] = p }
+            }
+            if circle_about(all, on, fixed, origin, axis) is .Some(c) { return .Some(c) }
+        }
     }
     if slanted(all[on[0]].kind, all[on[1]].kind) is .Some((centre, axis, long, short)) {
         let c = Curve.Ellipse { centre, axis: axis.scale(turning(pts, centre, axis)), long, short }
@@ -27,6 +39,11 @@ fn curve_between(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>
     }
     if !ring { if rim_through(all, on, pts) is .Some(c) { return .Some(c) } }
     spline_through(all, on, pts, ring)
+}
+
+fn square_section(a: bw.solid.SurfaceKind, b: bw.solid.SurfaceKind) -> bool {
+    let (.Cylinder { axis, .. }, .Plane { normal, .. }) | (.Plane { normal, .. }, .Cylinder { axis, .. }) = (a, b) else { return false }
+    axis.cross(normal).length() < 1e-12
 }
 
 /// Whether the points, and the places halfway between them, are on one straight line and on both surfaces.
@@ -244,8 +261,8 @@ fn spline_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3
         // Every second joint is one of the last round, at the very same distance.
         let places: Vec<u64> = [k for k in 0..pieces + 1]
         let joints = std.tasks.par_map_dynamic(places, 4, { k => if k % 2 == 0 && !before.is_empty() { before[k / 2] } else { joint_at(all, on, pts, run, run[run.len() - 1] * k.to_f64() / pieces.to_f64(), k, pieces) } })
-        let c = spline_of(all, on, joints, ring)
-        if spline_fits(c, all, on) { return .Some(c) }
+        let (c, limit) = spline_of(all, on, joints, ring)
+        if spline_fits(c, all, on, limit) { return .Some(c) }
         before = joints
         pieces *= 2
     }
@@ -256,8 +273,8 @@ fn spline_through(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3
             for m in 1..split + 1 { ends.push(run[k - 1] + (run[k] - run[k - 1]) * m.to_f64() / split.to_f64()) }
         }
         if ends.len() < 2 { break }
-        let c = spline_of(all, on, [joint_at(all, on, pts, run, ends[k], k, ends.len() - 1) for k in 0..ends.len()], ring)
-        if spline_fits(c, all, on) { return .Some(c) }
+        let (c, limit) = spline_of(all, on, [joint_at(all, on, pts, run, ends[k], k, ends.len() - 1) for k in 0..ends.len()], ring)
+        if spline_fits(c, all, on, limit) { return .Some(c) }
     }
     .None
 }
@@ -276,7 +293,7 @@ fn joint_at(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>, run
 }
 
 /// Cubic pieces that end at these places on the seam.
-fn spline_of(all: Vec<bw.solid.Surface>, on: Vec<u64>, joints: Vec<bw.solid.V3>, ring: bool) -> Curve needs { std.tasks.Tasks } {
+fn spline_of(all: Vec<bw.solid.Surface>, on: Vec<u64>, joints: Vec<bw.solid.V3>, ring: bool) -> (Curve, f64) needs { std.tasks.Tasks } {
     let pieces = joints.len() - 1
     // Which way the seam runs at each joint: along both surfaces, or where they only touch, towards its neighbours.
     let places: Vec<u64> = [k for k in 0..pieces + 1]
@@ -288,6 +305,15 @@ fn spline_of(all: Vec<bw.solid.Surface>, on: Vec<u64>, joints: Vec<bw.solid.V3>,
         if both.length() < 3e-4 { chord } else { both.unit().scale(if both.dot(chord) < 0.0 { -1.0 } else { 1.0 }) }
     } }
     if ring { ways[pieces] = ways[0] }
+    let limit = FIT
+    for k in [0u64, pieces] {
+        let aim = if k == 0 { joints[1].sub(joints[0]) } else { joints[k].sub(joints[k - 1]) }
+        if contact_tangent(all[on[0]].kind, all[on[1]].kind, joints[k], aim) is .Some(t) {
+            ways[k] = t
+            // At a shallow crossing a small surface error can hide a much larger error along the surface.
+            limit = exact(all, on)
+        }
+    }
     let at: Vec<f64> = [0.0]
     let net: Vec<bw.solid.V3> = [joints[0]]
     for k in 0..pieces {
@@ -301,7 +327,7 @@ fn spline_of(all: Vec<bw.solid.Surface>, on: Vec<u64>, joints: Vec<bw.solid.V3>,
         net.push(joints[k + 1].sub(ways[k + 1].scale(handle)))
         net.push(joints[k + 1])
     }
-    Curve.Spline { at, net }
+    (Curve.Spline { at, net }, limit)
 }
 
 /// Points a quarter, half and three quarters along every piece.
@@ -320,10 +346,33 @@ fn Curve.samples(c: Curve) -> Vec<bw.solid.V3> {
     out
 }
 
-fn spline_fits(c: Curve, all: Vec<bw.solid.Surface>, on: Vec<u64>) -> bool needs { std.tasks.Tasks } {
+fn spline_fits(c: Curve, all: Vec<bw.solid.Surface>, on: Vec<u64>, limit: f64 = FIT) -> bool needs { std.tasks.Tasks } {
     let ps = c.samples()
     // One that does not fit mostly shows it in its first pieces.
-    for k in 0..std.num.min(ps.len(), 6) { if stray(all, on, ps[k]) > FIT { return false } }
-    for far in std.tasks.par_map_dynamic(ps, 16, { p => stray(all, on, p) }) { if far > FIT { return false } }
+    for k in 0..std.num.min(ps.len(), 6) { if stray(all, on, ps[k]) > limit { return false } }
+    for far in std.tasks.par_map_dynamic(ps, 16, { p => stray(all, on, p) }) { if far > limit { return false } }
     true
+}
+
+// At an isolated contact a sphere and a ring have two crossing intersection curves.
+// Their tangents are the directions of equal normal curvature. Pick the branch on
+// this end of the edge, independently of the one returning to the same corner.
+fn contact_tangent(one: bw.solid.SurfaceKind, other: bw.solid.SurfaceKind, p: bw.solid.V3, chord: bw.solid.V3) -> Option<bw.solid.V3> {
+    let (.Sphere { centre: ball, radius: s }, .Torus { centre, spin, radius }) | (.Torus { centre, spin, radius }, .Sphere { centre: ball, radius: s }) = (one, other) else { return .None }
+    if (p.sub(ball).length() - s).abs() > TOUCH { return .None }
+    let (axis, n) = (spin.unit(), p.sub(ball).unit())
+    let (_, r, out) = about(centre, axis, p)
+    let reach = p.sub(centre.add(out.scale(spin.length())))
+    if (reach.length() - radius).abs() > TOUCH { return .None }
+    let normal = reach.unit()
+    if r < 1e-12 || normal.cross(n).length() > 1e-8 { return .None }
+    let k = normal.dot(n) / s
+    let (a, b) = (normal.dot(out) / r - k, 1.0 / radius - k)
+    if a * b >= 0.0 { return .None }
+    // In the azimuth and section directions, a dx² + b dy² = 0.
+    let x = axis.cross(out)
+    let y = normal.cross(x)
+    let tx = x.scale(if x.dot(chord) < 0.0 { 0.0 - b.abs().sqrt() } else { b.abs().sqrt() })
+    let ty = y.scale(if y.dot(chord) < 0.0 { 0.0 - a.abs().sqrt() } else { a.abs().sqrt() })
+    .Some(tx.add(ty).unit())
 }

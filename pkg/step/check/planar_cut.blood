@@ -1,0 +1,127 @@
+// Where a spline hole touches its flat's outer rim, a STEP reader can reverse
+// the flat and add the cavity to the solid. Divide that flat in the file only.
+namespace bw.step
+
+struct PlaneCut { face: u64, hole: Use, rim: Vec<Use>, joint: u64, target: u64 }
+
+// Only two loops, with a closed spline for the hole. The audited face has at
+// most one shared corner. Start the outer walk at that corner.
+fn Brep.plane_cuts(b: Brep) -> Vec<PlaneCut> fails { bw.solid.Error } {
+    let cuts: Vec<PlaneCut> = []
+    for k in 0..b.faces.len() {
+        let f = b.faces[k]
+        if f.loops.len() != 2 { continue }
+        let .Plane { normal, .. } = f.surface.kind else { continue }
+        let up = if f.flipped { normal.scale(-1.0) } else { normal }
+        for i in 0..2 {
+            if f.loops[i].len() != 1 { continue }
+            let hole = f.loops[i][0]
+            let edge = b.edges[hole.edge]
+            if edge.from != edge.to || !(edge.curve is .Spline { .. }) { continue }
+            let outside = f.loops[1 - i]
+            let (.Some(start), _) = b.meet_at(outside, f.loops[i]) else { continue }
+            let at = b.corners[edge.from]
+            // The signed area integrand of a cubic has degree at most five.
+            let area = 0.0f64
+            for (p, step) in edge.steps(at, at) { area += p.sub(at).cross(step).dot(up) }
+            if (area > 0.0) == hole.forward { continue }
+            let rim = [outside[(start + j) % outside.len()] for j in 0..outside.len()]
+            let .Some((joint, target)) = b.connector(hole, rim, up) else {
+                fail stuck("the spline hole touches the rim of \"${f.surface.name}\" near ${spot(at)}. There is no clear line to divide the flat for STEP. Move the hole away from the rim")
+            }
+            cuts.push(PlaneCut { face: k, hole, rim, joint, target })
+            break
+        }
+    }
+    cuts
+}
+
+// Go from a joint on the far side of the hole to a corner of the outer rim.
+// A supporting line at the joint keeps the entire spline on the other side
+// from the connector, by the convex hull property of each Bézier piece.
+fn Brep.connector(b: Brep, hole: Use, rim: Vec<Use>, up: bw.solid.V3) -> Option<(u64, u64)> {
+    let .Spline { at, net } = b.edges[hole.edge].curve else { return .None }
+    let n = at.len() - 1
+    for offset in 0..n {
+        let j = if offset % 2 == 0 { n / 2 + offset / 2 } else { n / 2 - (offset + 1) / 2 }
+        if j == 0 || j >= n { continue }
+        let p = net[j * 3]
+        let way = net[j * 3 + 1].sub(p)
+        let left = up.cross(way).unit().scale(if hole.forward { 1.0 } else { -1.0 })
+        if (for c in net { if c.sub(p).dot(left) > 1e-10 { break true } } else { false }) { continue }
+        for t in 1..rim.len() {
+            let q = b.corners[b.start(rim[t])]
+            if q.sub(p).dot(left) <= FIT { continue }
+            if (for u in rim { if !b.inside_rim(u, up, p, q) { break false } } else { true }) { return .Some((j, t)) }
+        }
+    }
+    .None
+}
+
+// The whole connector except possibly q must lie strictly inside every
+// supporting half-plane or disk. Reject concave arcs and unsupported rims.
+fn Brep.inside_rim(b: Brep, u: Use, up: bw.solid.V3, p: bw.solid.V3, q: bw.solid.V3) -> bool {
+    let e = b.edges[u.edge]
+    let sense = if u.forward { 1.0f64 } else { -1.0f64 }
+    match e.curve {
+        .Line => {
+            let a = b.corners[e.from]
+            let left = up.cross(b.corners[e.to].sub(a)).unit().scale(sense)
+            p.sub(a).dot(left) > FIT && q.sub(a).dot(left) >= -1e-10
+        }
+        .Circle { centre, axis, radius } => {
+            sense * axis.dot(up) > 1.0 - 1e-10 && p.sub(centre).length() < radius - FIT && q.sub(centre).length() <= radius + 1e-10
+        }
+        .Ellipse { centre, axis, long, short } => {
+            let across = axis.cross(long).unit()
+            let x = long.unit().scale(short / long.length())
+            let a = p.sub(centre)
+            let d = q.sub(centre)
+            sense * axis.dot(up) > 1.0 - 1e-10 && a.dot(x).hypot(a.dot(across)) < short - FIT && d.dot(x).hypot(d.dot(across)) <= short + 1e-10
+        }
+        .Spline { .. } => false
+    }
+}
+
+// Split the original cubic chain exactly at an existing knot. Both faces
+// sharing the curve must use the same two pieces, in opposite order.
+fn Brep.divide_flat(mut b: Brep, cut: PlaneCut) {
+    let e = cut.hole.edge
+    let .Spline { at, net } = b.edges[e].curve.clone() else { return }
+    let (j, old) = (cut.joint, b.edges[e].from)
+    let mid = b.corners.len()
+    b.corners.push(net[3 * j])
+    b.edges[e] = Edge { from: old, to: mid, curve: .Spline { at: [at[i] for i in 0..j + 1], net: [net[i] for i in 0..3 * j + 1] } }
+    let next = b.edges.len()
+    b.edges.push(Edge { from: mid, to: old, curve: .Spline { at: [at[i] for i in j..at.len()], net: [net[i] for i in 3 * j..net.len()] } })
+    for f in mut b.faces {
+        for l in mut f.loops {
+            let uses: Vec<Use> = []
+            for u in l {
+                if u.edge == e && !u.forward { uses.push(Use { edge: next, forward: false }) }
+                uses.push(u)
+                if u.edge == e && u.forward { uses.push(Use { edge: next, forward: true }) }
+            }
+            l = uses
+        }
+    }
+    let start = Use { edge: if cut.hole.forward { e } else { next }, forward: cut.hole.forward }
+    let end = Use { edge: if cut.hole.forward { next } else { e }, forward: cut.hole.forward }
+    let line = b.edges.len()
+    let to = b.start(cut.rim[cut.target])
+    b.edges.push(Edge { from: mid, to, curve: .Line })
+    let a = [cut.rim[k] for k in 0..cut.target]
+    a.push(Use { edge: line, forward: false })
+    a.push(end)
+    let d: Vec<Use> = [start, Use { edge: line, forward: true }]
+    for k in cut.target..cut.rim.len() { d.push(cut.rim[k]) }
+    b.faces[cut.face].loops = [a]
+    let added = b.faces.len()
+    let surface = b.faces[cut.face].surface.clone()
+    let flipped = b.faces[cut.face].flipped
+    b.faces.push(Face { surface, flipped, loops: [d], facets: [] })
+    for l in mut b.lumps {
+        if l.outer.contains(cut.face) { l.outer.push(added) }
+        for h in mut l.hollows { if h.contains(cut.face) { h.push(added) } }
+    }
+}
