@@ -79,4 +79,34 @@ The sconce exporter writes the STEP file even when its separate photo comparison
 
 The arm probe changes by less than 0.1% in von Mises stress between the last two meshes. The peak beyond 15 mm changes by about 4%. The full peak remains at the edge of the fixed bore. Neither maximum is established by the stability of one point.
 
-The [command tests](../app/bw/loads/case_tests.blood) compare a pulled bar with force divided by area, Hooke's law, Poisson contraction, superposed loads and equilibrium. The [query tests](../pkg/fea/query_tests.blood) cover pure bending, curved edges and places outside the mesh.
+## Try a specific cast brass
+
+The [arm design](../app/sconce/wall_parts.blood) calls for a brass casting with a wire channel. Its grade and casting process are unspecified. For this example alone, assume UNS C87860 silicon brass in the as-sand-cast condition M01, at 20 °C. Select `brass_c87860_m01` explicitly. The commands reject `brass` and `brass_c87860` because they leave the condition open.
+
+The [Copper Development Association profile for C87860](https://alloys.copper.org/alloy/C87860) gives an M01 **minimum** 0.2% offset yield of 20.3 ksi (about 140 MPa). The solver compares against that minimum. The typical value is 26.1 ksi (about 180 MPa). Permanent-mold M05 has different strengths.
+
+The same profile lists alloy-wide properties of 15,200 ksi in tension for Young's modulus (104.8 GPa), Poisson's ratio 0.33 and density 0.3 lb/in³ (rounded to 8,300 kg/m³, consistent with specific gravity 8.3). The [NIST conversion factors](https://www.nist.gov/pml/special-publication-811/nist-guide-si-appendix-b-conversion-factors/nist-guide-si-appendix-b8) give 6.894757 MPa per ksi and 27,679.9 kg/m³ per lb/in³. The solver uses the converted modulus and minimum yield without further rounding.
+
+Use the same exported STEP arm, fixed bore and 100 N downward force as above.
+
+```sh
+arm=target/sconce/step/arm.step
+./target/bw inspect "$arm" --material brass_c87860_m01 --json
+./target/bw pick "$arm" 0,4,90 --hold "spigot bore side" \
+  --push "arm seat=0,-100,0" --material brass_c87860_m01 --mesh 12 --clear-of 15 --json
+./target/bw verify "$arm" --hold "spigot bore side" \
+  --push "arm seat=0,-100,0" --material brass_c87860_m01 --mesh 12 --clear-of 15 --json
+```
+
+| Mesh mm | Tetrahedra | Point σzz MPa | Point von Mises MPa | Point uy mm | Clear peak MPa | Full peak MPa |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 65,641 | −0.585282 | 0.628971 | −0.00056280 | 0.781319 | 3.04832 |
+| 12 | 88,135 | −0.584517 | 0.629463 | −0.00056324 | 0.748769 | 3.26153 |
+
+Both materials have Poisson's ratio 0.33. For this homogeneous linear model with prescribed forces and zero support motion, stress stays the same and displacement scales inversely with Young's modulus. On both meshes the brass displacement is 65.74% of the aluminum value, as predicted by 68.9 / 104.8.
+
+`inspect` estimates a mass of 1.80 kg from the faceted arm. This solve omits self-weight, casting defects and the actual mounting contact. The peak lies at the fixed bore edge, so `verify` returns `INCOMPLETE` (exit 3). These results describe the assumed case only. The actual alloy, condition and support need independent confirmation.
+
+## Regression tests
+
+The [command tests](../app/bw/loads/case_tests.blood) compare a pulled bar with force divided by area, Hooke's law, Poisson contraction, superposed loads and equilibrium. A 150 MPa bar load checks that M01 flags yield between its minimum and typical values. The [query tests](../pkg/fea/query_tests.blood) cover pure bending, curved edges and places outside the mesh.
