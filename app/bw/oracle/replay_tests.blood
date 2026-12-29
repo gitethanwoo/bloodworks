@@ -1,0 +1,272 @@
+/// Two boxes with known dimensions, at a separation of 2 mm. The external measurements
+/// below are analytic fixtures in reverse order, never evidence of a live CAD import.
+namespace bw
+
+priv fn boxes() -> str needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let a = bw.solid.Solid.block(width: 2.0, depth: 3.0, height: 4.0, at: bw.solid.v3(1.0, 1.5, 0.0))?
+    let b = bw.solid.Solid.block(width: 4.0, depth: 3.0, height: 3.0, at: bw.solid.v3(6.0, 1.5, 0.0))?
+    bw.step.assembly("fixture", [bw.step.Item { name: "A", solid: bw.step.trace(a)? }, bw.step.Item { name: "B", solid: bw.step.trace(b)? }])
+}
+
+priv fn observed(text: str) -> StepMeasurements {
+    let a = MeasuredComponent {
+        name: "A", bodies: .Some(1), volume_mm3: .Some(24.0), bounds_mm: .Some([0.0, 0.0, 0.0, 2.0, 3.0, 4.0])
+        translation_mm: .Some([0.0, 0.0, 0.0]), rotation: .Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+    }
+    let b = a.clone()
+    b.name = "B"
+    b.volume_mm3 = .Some(36.0)
+    b.bounds_mm = .Some([4.0, 0.0, 0.0, 8.0, 3.0, 3.0])
+    StepMeasurements {
+        schema: MEASUREMENT_SCHEMA, kernel: "analytic fixture", version: "1"
+        step_sha256: std.text.to_hex(std.crypto.sha256(std.bytes.of_str(text)).to_vec())
+        imported: true, errors: .Some([]), warnings: .Some([]), faulty_faces: .Some(0), component_count: .Some(2), body_count: .Some(2)
+        components: .Some([b, a]), interference: .Some(MeasuredInterference { complete: true, pairs: [] })
+    }
+}
+
+priv fn replay_call(args: Vec<str>) -> (u8, str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    std.sys.Stdio.Capture.clear_stdout()
+    let code = provide { std.sys.Process.Test } { oracle_command(args)? }
+    (code, std.sys.Stdio.Capture.stdout_text()?)
+}
+
+priv fn replayed(args: Vec<str>, exit: u8) -> StepOracleReport
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let (code, text) = replay_call(args)?
+    if code != exit { std.test.fail_msg("expected $exit, got $code with $text") }
+    let report = std.json.decode<StepOracleReport>(text)?
+    assert report.passed == (exit == 0)
+    report
+}
+
+priv fn has_result(report: StepOracleReport, check: str, status: str, name: str = "") -> bool {
+    report.checks.any({ c => c.check == check && c.status == status && c.component == name })
+}
+
+test "STEP oracle replay follows the exported path and binds the import to exact bytes" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        std.sys.write_text("two boxes.step", text)?
+        std.sys.write_text("report.json", "{\"artifacts\":{\"step\":\"two boxes.step\"}}")?
+        std.sys.write_text("observed.json", std.json.encode(observed(text)))?
+        let args: Vec<str> = ["report.json", "--replay", "observed.json"]
+        let good = replayed(args, 0)?
+        assert good.source == "replay" && good.verdict == "PASSED" && good.reference.file == "two boxes.step"
+        assert good.reference.component_count == 2 && good.reference.body_count == 2
+        assert good.measurements is .Some(m) && m.kernel == "analytic fixture"
+        assert good.checks.all({ c => c.status == "PASSED" })
+        assert has_result(good, "volume_mm3", "PASSED", "A") && has_result(good, "rotation", "PASSED", "B")
+        assert has_result(good, "interference", "PASSED")
+        let direct = replayed(["--step=two boxes.step", "--replay=observed.json"], 0)?
+        assert std.json.encode(good) == std.json.encode(direct)
+        let report = std.sys.Fs.read_text("report.json")?
+        for broken in ["$report trailing", "$report$report", report.replace("\"step\":", "\"step\":\"two boxes.step\",\"st\\u0065p\":")] {
+            std.sys.write_text("broken.json", broken)?
+            assert replay_call(["broken.json", "--replay", "observed.json"])?.0 == 4
+        }
+        std.sys.write_text("two boxes.step", "$text\n")?
+        let stale = replayed(args, 1)?
+        assert has_result(stale, "step_sha256", "FAILED") && has_result(stale, "import", "SKIPPED")
+        assert !stale.checks.any({ c => c.status == "PASSED" })
+    }
+}
+
+test "STEP oracle distinguishes no replay, missing capability and a failed import" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        std.sys.write_text("a.step", text)?
+        let skipped = replayed(["--step", "a.step"], 3)?
+        assert skipped.source == "none" && skipped.checks.all({ c => c.status == "SKIPPED" })
+        let live = replayed(["--step", "a.step", "--live"], 3)?
+        assert live.source == "live" && live.checks.all({ c => c.status == "UNAVAILABLE" })
+        let sample = observed(text)
+        let partial = "{\"schema\":\"$MEASUREMENT_SCHEMA\",\"kernel\":\"fixture\",\"version\":\"1\",\"step_sha256\":\"${sample.step_sha256}\",\"imported\":true}"
+        let args: Vec<str> = ["--step", "a.step", "--replay", "observed.json"]
+        std.sys.write_text("observed.json", partial)?
+        let absent = replayed(args, 3)?
+        assert has_result(absent, "import", "PASSED")
+        for key in ["diagnostics", "faulty_faces", "body_count", "bounds_mm", "rotation", "volume_mm3", "interference"] {
+            assert has_result(absent, key, "UNAVAILABLE")
+        }
+        sample.imported = false
+        sample.errors = .Some(["could not sew faces"])
+        std.sys.write_text("observed.json", std.json.encode(sample))?
+        let refused = replayed(args, 1)?
+        assert has_result(refused, "import", "FAILED") && has_result(refused, "body_count", "SKIPPED")
+        assert refused.measurements is .Some(m) && m.errors == .Some(["could not sew faces"])
+    }
+}
+
+priv fn replay_checked(reference: StepReference, observed: StepMeasurements, exit: u8) -> StepOracleReport needs { std.test.Asserts } {
+    let report = StepOracleReport { source: "replay", reference: reference.clone(), measurements: .Some(observed.clone()) }
+    let code = report.close()
+    if code != exit { std.test.fail_msg("expected $exit, got $code for ${std.json.encode(report)}") }
+    assert report.passed == (exit == 0)
+    report
+}
+
+test "STEP oracle checks named poses, all six bounds, volumes and counts even if sums match" {
+    provide { std.tasks.PoolTasks } {
+        let text = boxes()?
+        let ref = step_reference("a.step", std.bytes.of_str(text))?
+        let sample = observed(text)
+        let parts = sample.components ?? []
+        parts[0].bodies = .Some(2)
+        parts[0].translation_mm = .Some([0.0, 0.0, -0.002])
+        parts[1].rotation = .Some([-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0])
+        parts[1].bounds_mm = .Some([0.0, -0.02, 0.0, 2.0, 2.98, 4.0])
+        parts[0].volume_mm3 = .Some(35.9)
+        parts[1].volume_mm3 = .Some(24.1)
+        sample.components = .Some(parts)
+        sample.component_count = .Some(1)
+        sample.body_count = .Some(3)
+        sample.faulty_faces = .Some(1)
+        sample.errors = .Some(["fault at A"])
+        let r = replay_checked(ref, sample, 1)
+        for key in ["diagnostics", "faulty_faces", "component_count", "body_count"] { assert has_result(r, key, "FAILED") }
+        for key in ["bodies", "translation_mm", "volume_mm3"] { assert has_result(r, key, "FAILED", "B") }
+        for key in ["bounds_mm", "rotation", "volume_mm3"] { assert has_result(r, key, "FAILED", "A") }
+    }
+}
+
+test "STEP oracle refuses incomplete interference searches and flags overlaps even in partial results" {
+    provide { std.tasks.PoolTasks } {
+        let text = boxes()?
+        let ref = step_reference("a.step", std.bytes.of_str(text))?
+        let sample = observed(text)
+        sample.interference = .Some(MeasuredInterference { complete: false, pairs: [] })
+        assert has_result(replay_checked(ref, sample, 3), "interference", "UNAVAILABLE")
+        for complete in [true, false] {
+            sample.interference = .Some(MeasuredInterference { complete, pairs: [MeasuredOverlap { first: "A", second: "B", volume_mm3: 1e-10 }] })
+            assert has_result(replay_checked(ref, sample, 1), "interference", "FAILED", "A")
+        }
+        sample.interference = .Some(MeasuredInterference { complete: true, pairs: [MeasuredOverlap { first: "A", second: "A", volume_mm3: 0.0 }] })
+        assert has_result(replay_checked(ref, sample, 1), "interference", "FAILED", "A")
+    }
+}
+
+test "STEP oracle never infers a clean import, identity pose or volume from missing evidence" {
+    provide { std.tasks.PoolTasks } {
+        let text = boxes()?
+        let ref = step_reference("a.step", std.bytes.of_str(text))?
+        let sample = observed(text)
+        sample.warnings = .Some(["one shell repaired"])
+        assert has_result(replay_checked(ref, sample, 3), "diagnostics", "UNAVAILABLE")
+        sample.warnings = .Some([])
+        let parts = sample.components ?? []
+        parts[0].rotation = .None
+        parts[1].volume_mm3 = .None
+        sample.components = .Some(parts.clone())
+        let missing = replay_checked(ref, sample, 3)
+        assert has_result(missing, "rotation", "UNAVAILABLE", "B") && has_result(missing, "volume_mm3", "UNAVAILABLE", "A")
+        parts[0].rotation = .Some([])
+        parts[1].volume_mm3 = .Some(0.0)
+        sample.components = .Some(parts.clone())
+        let invalid = replay_checked(ref, sample, 1)
+        assert has_result(invalid, "rotation", "FAILED", "B") && has_result(invalid, "volume_mm3", "FAILED", "A")
+        for name in ["B", "unknown"] {
+            parts[1].name = name.clone()
+            sample.components = .Some(parts.clone())
+            let bad_names = replay_checked(ref, sample, 1)
+            assert has_result(bad_names, "components", "FAILED", name) && has_result(bad_names, "components", "FAILED", "A")
+        }
+    }
+}
+
+test "STEP oracle strict relative volume threshold and uncertainty on either side" {
+    provide { std.tasks.PoolTasks } {
+        let text = boxes()?
+        let ref = step_reference("a.step", std.bytes.of_str(text))?
+        ref.components[0].volume_mm3 = .Some(10000.0)
+        ref.components[0].doubt_mm3 = .Some(0.0)
+        let sample = observed(text)
+        let parts = sample.components.clone() ?? []
+        for x in [9999.0f64, 10001.0] {
+            parts[1].volume_mm3 = .Some(x)
+            sample.components = .Some(parts.clone())
+            assert has_result(replay_checked(ref, sample, 1), "volume_mm3", "FAILED", "A")
+        }
+        for x in [9999.1f64, 10000.9] {
+            parts[1].volume_mm3 = .Some(x)
+            sample.components = .Some(parts.clone())
+            assert has_result(replay_checked(ref, sample, 0), "volume_mm3", "PASSED", "A")
+            let uncertain = ref.clone()
+            uncertain.components[0].doubt_mm3 = .Some(0.12)
+            assert has_result(replay_checked(uncertain, sample, 3), "volume_mm3", "UNAVAILABLE", "A")
+        }
+        ref.components[0].volume_mm3 = .None
+        assert has_result(replay_checked(ref, sample, 3), "volume_mm3", "UNAVAILABLE", "A")
+    }
+}
+
+test "STEP oracle rejects malformed evidence, contradictory flags and ambiguous fields" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        std.sys.write_text("a.step", text)?
+        let good = std.json.encode(observed(text))
+        for invalid in [
+            good.replace(MEASUREMENT_SCHEMA, "wrong-schema"), good.replace("analytic fixture", ""), good.replace("\"version\":\"1\"", "\"version\":\"\"")
+            good.replace("\"faulty_faces\":0", "\"faulty_faces\":2,\"faulty_faces\":0")
+            good.replace("\"bodies\":1", "\"bod\\u0069es\":0,\"bodies\":1")
+            good.replace("\"complete\":true", "\"complete\":false,\"complete\":true")
+            good.replace("\"imported\":true", "\"unknown\":true,\"imported\":true")
+            good.replace("\"volume_mm3\":24.0", "\"volume_mm3\":1e999"), "$good trailing", "{}"
+        ] {
+            std.sys.write_text("observed.json", invalid)?
+            let (code, result) = replay_call(["--step", "a.step", "--replay", "observed.json"])?
+            if code != 4 { std.test.fail_msg("expected unreadable file for $invalid, got $result") }
+            assert std.json.decode<ErrorReport>(result)?.command == "oracle"
+        }
+        for bad in [
+            "--step", "--step a.step --step a.step", "--step a.step report.json", "--step a.step --replay observed.json --live"
+            "--step a.step --sw-mcp-dir here", "--replay observed.json", "--live --live report.json", "--step a.step --unknown"
+        ] { assert replay_call(bad.split(" "))?.0 == 2 }
+        assert replay_call(["--step", "missing.step"])?.0 == 4
+        assert replay_call(["--step", "observed.json"])?.0 == 4
+        assert replay_call(["observed.json", "--replay", "observed.json"])?.0 == 4
+    }
+}
+
+test "STEP oracle keeps the bracket's optional live reconstruction separate from STEP import" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert bracket_command(["--out-dir", "bracket"])? == 0
+        let (code, local) = replay_call(["bracket/report.json"])?
+        assert code == 0 && local.contains("\"status\": \"SKIPPED\"") && local.contains("\"ok\": null")
+        // Process.Test returns success with no bytes. That is no live result.
+        let (code, empty) = replay_call(["bracket/report.json", "--live"])?
+        assert code == 3 && empty.contains("\"status\": \"UNAVAILABLE\"") && empty.contains("\"step_import\": \"SKIPPED\"")
+        let file = std.sys.Fs.read("bracket/bracket.step")?
+        let digest = std.text.to_hex(std.crypto.sha256(file).to_vec())
+        let sample = "{\"schema\":\"$MEASUREMENT_SCHEMA\",\"kernel\":\"analytic fixture\",\"version\":\"1\",\"step_sha256\":\"$digest\",\"imported\":true,\"errors\":[],\"warnings\":[],\"faulty_faces\":0,\"component_count\":1,\"body_count\":1,\"components\":[{\"name\":\"m1_l_bracket\",\"bodies\":1,\"volume_mm3\":52800,\"bounds_mm\":[0,0,0,50,80,60],\"translation_mm\":[0,0,0],\"rotation\":[1,0,0,0,1,0,0,0,1]}]}"
+        std.sys.write_text("analytic.json", sample)?
+        let r = replayed(["bracket/report.json", "--replay", "analytic.json"], 0)?
+        assert has_result(r, "interference", "SKIPPED") && has_result(r, "volume_mm3", "PASSED", "m1_l_bracket")
+    }
+}
+
+test "STEP oracle counts two cylindrical bodies in one component and weighs true faces" {
+    provide { std.tasks.PoolTasks } {
+        let pin = bw.solid.Solid.cylinder(radius: 5.0, height: 10.0, tolerance: 0.05)?
+        let pair = bw.solid.Solid.row(pin, count: 2, step: bw.solid.v3(20.0, 0.0, 0.0))?
+        let text = bw.step.trace(pair)?.step("pins")
+        let ref = step_reference("pins.step", std.bytes.of_str(text))?
+        assert ref.component_count == 1 && ref.body_count == 2
+        let volume = 500.0 * std.f64.PI
+        assert ref.components[0].volume_mm3 is .Some(measured) && (measured / volume - 1.0).abs() < 1e-6
+        let sample = observed(text)
+        sample.component_count = .Some(1)
+        sample.interference = .None
+        sample.components = .Some([MeasuredComponent {
+            name: "pins", bodies: .Some(2), volume_mm3: .Some(volume), bounds_mm: .Some([-5.0, -5.0, 0.0, 25.0, 5.0, 10.0])
+            translation_mm: .Some([0.0, 0.0, 0.0]), rotation: .Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        }])
+        let r = replay_checked(ref, sample, 0)
+        assert has_result(r, "volume_mm3", "PASSED", "pins") && has_result(r, "bodies", "PASSED", "pins")
+    }
+}
