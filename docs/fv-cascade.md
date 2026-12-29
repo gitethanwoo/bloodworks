@@ -45,21 +45,23 @@ Changes are relative to the finer grid. The Milestone 3 limits are 2% in lift, 5
 
 Loads are constant to four digits from the tenth passage. Half CFL at `H = 64` over eight passages changes lift and drag by less than 0.001%.
 
-This table is from the time stepper. The steady solver reaches the same loads and adds `H = 128`:
+That table is from the time stepper, on the grid before its rays were smoothed outward (see "Against measured blades"). On that grid the steady solver matched it within 0.05% at all four sizes. On the present grid the steady solver gives:
 
-| Mesh | Cells | Rounds | Time, one core | `C_L` | `C_D` | Lift and drag from the time stepper |
-|---|---|---|---|---|---|---|
-| `H = 32` | 2,244 | 201 | 0.3 s | `1.1085` | `0.03572` | -0.01%, +0.05% |
-| `H = 48` | 4,998 | 269 | 0.8 s | `1.1339` | `0.03007` | 0.00%, +0.01% |
-| `H = 64` | 8,840 | 412 | 2.2 s | `1.1405` | `0.02884` | 0.00%, -0.01% |
-| `H = 96` | 19,788 | 784 | 9.6 s | `1.1458` | `0.02820` | -0.01%, +0.04% |
-| `H = 128` | 35,088 | 1,309 | 28 s | `1.1476` | `0.02800` | not yet compared |
+| Mesh | Cells | Rounds | Time, one core | `C_L` | `C_D` |
+|---|---|---|---|---|---|
+| `H = 32` | 2,244 | 200 | 0.3 s | `1.1062` | `0.03572` |
+| `H = 48` | 4,998 | 275 | 0.8 s | `1.1299` | `0.03001` |
+| `H = 64` | 8,840 | 428 | 2.2 s | `1.1387` | `0.02878` |
+| `H = 96` | 19,788 | 799 | 9.6 s | `1.1400` | `0.02810` |
+| `H = 128` | 35,088 | 1,304 | 28 s | `1.1404` | `0.02790` |
 
-**The full doubling from `H = 64` to `128` changes lift by 0.62% and drag by 3.0%, within both limits.** The doubling before it, `H = 48` to `96`, changes them by 1.05% and 6.7%.
+The time stepper was run again on this grid at `H = 32`: `1.1063` and `0.03570` after 54,184 steps, within 0.02% in lift and 0.05% in drag.
+
+**The full doubling from `H = 64` to `128` changes lift by 0.15% and drag by 3.2%, within both limits.** The doubling before it, `H = 48` to `96`, changes them by 0.89% and 6.8%.
 
 ### The steady solver
 
-[`steady.blood`](../pkg/flow/fv/steady.blood) solves the same discrete equations with no time history. Each cell takes its own pseudo-step, and upwind transport and viscosity are implicit. It stops when the momentum imbalance of all cells adds up to `1e-6` of the inlet momentum. The loads do not depend on the pseudo-step: half of it gives the same five digits at `H = 64` and `96`. Steps above CFL 5 are refused, because a few cells at the nose bounce at 10 and more. It is only for the turbulent case. A flow that never comes to rest, such as the laminar wake, fails as unconverged and needs the time stepper.
+[`steady.blood`](../pkg/flow/fv/steady.blood) solves the same discrete equations with no time history. Each cell takes its own pseudo-step, and upwind transport and viscosity are implicit. It stops when the momentum imbalance of all cells adds up to `1e-6` of the inlet momentum. The loads do not depend on the pseudo-step: half of it gives the same five digits at `H = 64` and `96`. Steps above CFL 5 are refused, because a few cells at the nose bounce at 10 and more. Some blades bounce there at 5 too, with the loads already steady to six digits, so when the imbalance stops falling the solver halves its own step. It is only for the turbulent case. A flow that never comes to rest, such as the laminar wake, fails as unconverged and needs the time stepper.
 
 What made it slow or wrong before:
 
@@ -74,7 +76,51 @@ What set the drag error:
 
 Unlimited transport is refused with the turbulence model. On thin cells at the blunt trailing corner, `.Central` and `.LinearUpwind` extrapolate many layers past the face and grow without bound at any time step.
 
-This is one two-dimensional section, turbulent from the nose, in steady flow. It has not been compared with a measured blade.
+This is one two-dimensional section, turbulent from the nose, in steady flow.
+
+### Against measured blades
+
+Herrig, Emery and Erwin tested NACA 65-series blade rows in a low-speed cascade tunnel ([NACA RM L51G31](https://ntrs.nasa.gov/citations/19930092353), 1951). Three of their rows are close to this fan: 63.5 mm chord, two chords apart, Reynolds number about 200,000. [`measured_tests.blood`](../pkg/flow/fv/measured_tests.blood) builds the blades from the report's tables I and II. The measured values are read off figures 47, 48 and 22, to about 0.2 degrees, 0.01 in lift and 0.0005 in drag. Coefficients use the inlet dynamic pressure, as the report does. All runs are at `H = 64`.
+
+| Row | Attack | Turning, measured | Ours | `C_L`, measured | Ours | `C_D`, measured | Ours |
+|---|---|---|---|---|---|---|---|
+| 65-(12)10, 60° | 1.3° | 4.6° | 5.3° | `0.503` | `0.572` | `0.0162` | `0.0173` |
+| 65-(12)10, 60° | 3.3° | 5.8° | 6.7° | `0.624` | `0.687` | `0.0167` | `0.0168` |
+| 65-(12)10, 60° | 5.3° | 7.3° | 7.9° | `0.705` | `0.785` | `0.0121` | `0.0173` |
+| 65-(12)10, 60° | 7.3° | 8.3° | 9.1° | `0.807` | `0.871` | `0.0135` | `0.0183` |
+| 65-(12)10, 60° | 9.2° | 9.5° | 10.2° | `0.886` | `0.943` | `0.0156` | `0.0197` |
+| 65-(12)10, 60° | 11.2° | 10.8° | 11.3° | `0.970` | `1.007` | `0.0143` | `0.0220` |
+| 65-(12)10, 60° | 13.2° | 12.0° | 12.2° | `1.059` | `1.052` | `0.0134` | `0.0260` |
+| 65-(12)10, 60° | 15.1° | 12.7° | 12.6° | `1.113` | `1.067` | `0.0208` | `0.0330` |
+| 65-(12)10, 60° | 17.1° | 12.4° | 12.9° | `1.066` | `1.066` | `0.0518` | `0.0442` |
+| 65-(12)10, 45° | 3.4° | 6.8° | 8.1° | `0.582` | `0.645` | `0.0192` | `0.0172` |
+| 65-(12)10, 45° | 5.4° | 8.6° | 9.6° | `0.668` | `0.744` | `0.0154` | `0.0174` |
+| 65-(12)10, 45° | 7.3° | 9.6° | 10.9° | `0.754` | `0.830` | `0.0149` | `0.0179` |
+| 65-(12)10, 45° | 9.4° | 11.1° | 12.4° | `0.841` | `0.917` | `0.0164` | `0.0190` |
+| 65-(12)10, 45° | 11.4° | 12.7° | 13.7° | `0.936` | `0.992` | `0.0164` | `0.0203` |
+| 65-(12)10, 45° | 13.4° | 14.0° | 15.0° | `1.016` | `1.060` | `0.0150` | `0.0222` |
+| 65-(12)10, 45° | 15.5° | 15.4° | 16.2° | `1.087` | `1.120` | `0.0171` | `0.0255` |
+| 65-(12)10, 45° | 17.6° | 15.8° | 17.1° | `1.100` | `1.163` | `0.0235` | `0.0312` |
+| 65-410, 60° | 2.1° | 1.9° | 2.7° | `0.188` | `0.315` | `0.0066` | `0.0139` |
+| 65-410, 60° | 4.0° | 2.8° | 3.9° | `0.374` | `0.441` | `0.0103` | `0.0140` |
+| 65-410, 60° | 6.0° | 4.2° | 5.2° | `0.479` | `0.560` | `0.0087` | `0.0144` |
+| 65-410, 60° | 7.8° | 5.5° | 6.3° | `0.592` | `0.655` | `0.0100` | `0.0154` |
+| 65-410, 60° | 9.8° | 6.3° | 7.4° | `0.683` | `0.747` | `0.0126` | `0.0172` |
+| 65-410, 60° | 13.0° | 7.4° | 9.0° | `0.744` | `0.852` | `0.0302` | `0.0244` |
+| 65-410, 60° | 15.1° | 8.2° | 9.4° | `0.746` | `0.866` | `0.0462` | `0.0369` |
+
+Over the 24 points:
+
+- **Turning** is 0.9 degrees high on average and 1.6 at worst. The report claims half a degree.
+- **Lift** is 10% high at the median. It is within 6% from 11 degrees up on the 65-(12)10 blade, and 68% high at the lowest angle on the 65-410, where lift is small. The report claims about 5%.
+- **Drag** is 35% high at the median, from 20% low to 110% high. The report says its own drag near design moved by as much as 30% with roughness and Reynolds number, and is not reliable enough to design from.
+- **Stall** comes on more gently than measured. Drag is high just before it and low once in it.
+
+At `H = 96` four of these points move by at most 0.1 degrees, 0.7% in lift and 4.3% in drag, so the grid is not the cause. The air reaches the blade within 0.1 degrees of the set angle. Turning stays below the frictionless answer in every case tested.
+
+The likely cause is that the tested blades kept laminar flow, with separation bubbles, over much of the convex side, and this model is turbulent from the nose. That is not proven: the few points tested with a roughened nose turned the air no further. A transition model would show it. Until then, expect lift and turning to be somewhat high and drag to be about a third high near design.
+
+The first try could not grid 27 of 72 such blades. Rays from the hollow side crossed near the thin tail. Smoothing that grows outward fixed all of them. The laminar and free-slip tables below are from the earlier grid.
 
 ### 2. Model-Free Laminar No-Slip (`Re_c = 1,322`, `nu_scale = 100`, pure `.Central` zero upwind)
 
