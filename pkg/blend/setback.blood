@@ -1,0 +1,114 @@
+/// A corner with setbacks uses one ball where all the roundings meet. Beyond
+/// the tangency circle each edge returns to its own radius at a given distance.
+namespace bw.blend
+
+/// Set back the ordinary fillet along every edge at a vertex. Choose all three
+/// or more straight sharp edges meeting there, each of constant radius. One ball
+/// of the corner radius must touch all their supporting planes.
+pub struct Setback {
+    /// Original vertex, in mm.
+    pub at: bw.solid.V3
+    /// Radius of the common tangent sphere, in mm.
+    pub radius: f64
+    /// Distance from the vertex along the original edge to the ordinary fillet, in mm.
+    pub distance: f64
+    /// Optional distances for individual edges, named by their two faces in either order.
+    pub along: Vec<(str, str, f64)> = []
+}
+
+@derive(Copy)
+struct Transition { at_start: bool, at: f64, radius: f64 }
+
+priv fn setback_distances(w: Work, j: Junction, o: Setback, what: str) -> Vec<f64> fails { bw.solid.Error } {
+    let out = Vec.filled<f64>(j.arms.len(), o.distance)
+    let used = Vec.filled<bool>(j.arms.len(), false)
+    for (left, right, distance) in o.along {
+        let matches = w.between(left, right)
+        let found: Vec<u64> = [i for i in 0..j.arms.len() if matches.contains(j.arms[i].edge)]
+        if found.len() != 1 { fail refused("$what: \"$left\" and \"$right\" must name one edge at this vertex") }
+        let i = found[0]
+        if used[i] { fail refused("$what: two distances for ${w.what(j.arms[i].edge)}") }
+        used[i] = true
+        out[i] = distance
+    }
+    out
+}
+
+/// Sufficient bounds on the whole quintic, even for a short transition between
+/// samples. In distance along the straight edge the centre is C = P + a*r,
+/// with a perpendicular to the edge. At contact X, the second derivative of
+/// (|X-C|² - r²)/2 is at least 1 - (1+|a|)*r*|r''|. Keep this positive so the
+/// neighbouring balls cannot fold the envelope at X. Also bound the slip.
+priv fn check_transition(w: Work, a: Arm, length: f64, corner: f64, ordinary: f64) fails { bw.solid.Error } {
+    let seam = w.seams[a.edge]
+    let p = w.brep.corners[w.brep.edges[a.edge].from]
+    let cosine = w.skin.out(seam.left, p).dot(w.skin.out(seam.right, p))
+    let shift = (2.0 / (1.0 + cosine)).sqrt()
+    let change = (corner - ordinary).abs()
+    let slope = 1.875 * change / length
+    let bend = (10.0 / 3.0f64.sqrt()) * change / (length * length)
+    if !(slope < 0.9 && (1.0 + shift) * corner.max(ordinary) * bend < 1.0) {
+        fail refused("${w.what(a.edge)}: too little room for a smooth setback, increase the distance or reduce the change of radius")
+    }
+}
+
+fn Work.set_back(mut w: Work, mut picks: Vec<Pick>, requests: Vec<Setback>) fails { bw.solid.Error } {
+    let pick_of: Map<u64, u64> = Map.new()
+    for k in 0..picks.len() { pick_of.insert(picks[k].edge, k) }
+    for o in requests {
+        let what = "${w.name} setback at ${o.at.text()}"
+        if !(o.radius >= 0.01 && o.radius <= 1e5 && o.distance > 0.0 && o.distance.is_finite()) {
+            fail refused("$what: use a radius from 0.01 to 100000 mm and a positive finite distance")
+        }
+        let near: Vec<u64> = [c for c in 0..w.brep.corners.len() if w.brep.corners[c].sub(o.at).length() <= CLOSE]
+        if near.len() != 1 { fail refused("$what: specify one original vertex") }
+        let corner = near[0]
+        if w.junctions.contains(corner) { fail refused("$what: two setbacks at one vertex") }
+        let arms: Vec<Arm> = [Arm { edge, at_start } for (edge, at_start) in w.edges_at(corner)]
+        if arms.len() < 3 { fail refused("$what: choose a junction of at least three edges") }
+        let j = planar_junction(w, corner, arms, o.radius)?
+        let distances = setback_distances(w, j, o, what)?
+        let changed = false
+        for i in 0..j.arms.len() {
+            let a = j.arms[i]
+            let .Some(k) = pick_of.lookup(a.edge) else { fail refused("$what: select all incident edges, including ${w.what(a.edge)}") }
+            let base = picks[k].marks[0].1
+            for m in picks[k].marks {
+                if m.1 != base { fail refused("$what: give ${w.what(a.edge)} a constant radius before its setback") }
+            }
+            changed = changed || (base - o.radius).abs() > 1e-9
+            let e = w.brep.edges[a.edge]
+            let length = w.brep.corners[e.to].sub(w.brep.corners[e.from]).length()
+            let run = (j.stations[i] - a.end()).abs() * length
+            let d = distances[i]
+            let clearance = CLOSE.max(1e-6 * length)
+            if !(d > run + clearance && d < length - clearance) {
+                fail refused("${w.what(a.edge)}: setback of $d mm must be beyond the tangent circle at $run mm and within the $length mm edge")
+            }
+            check_transition(w, a, d - run, o.radius, base)?
+            let at = if a.at_start { d / length } else { 1.0 - d / length }
+            let ends = w.setbacks.get_cloned(a.edge) ?? []
+            for other in ends {
+                let gap = if a.at_start { other.at - at } else { at - other.at }
+                if gap * length <= clearance { fail refused("${w.what(a.edge)}: the setbacks at opposite ends overlap") }
+            }
+            ends.push(Transition { at_start: a.at_start, at, radius: o.radius })
+            w.setbacks.insert(a.edge, ends)
+        }
+        if !changed { fail refused("$what: choose a corner radius different from at least one edge radius") }
+        w.junctions.insert(corner, j)
+    }
+    // Delay changing the picks until both ends have been checked against the
+    // ordinary radius. Work.hold adds the exact start of each transition.
+    for p in mut picks {
+        let .Some(ends) = w.setbacks.get_cloned(p.edge) else { continue }
+        let base = p.marks[0].1
+        p.marks = [(0.0, base), (1.0, base)]
+        for t in ends {
+            if t.radius == base { continue }
+            p.marks[if t.at_start { 0u64 } else { 1u64 }] = (if t.at_start { 0.0 } else { 1.0 }, t.radius)
+            p.marks.push((t.at, base))
+        }
+        p.marks.sort_by { x, y => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }
+    }
+}

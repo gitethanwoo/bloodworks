@@ -1,0 +1,163 @@
+namespace bw.blend
+
+/// Tangent lines to a 9 mm incircle, ordered by the bearing of their normals.
+/// Unevenly spaced bearings give both unequal edge lengths and unequal angles.
+priv fn tangent_ring(degrees: Vec<f64>) -> Vec<bw.solid.V3> {
+    let ring: Vec<bw.solid.V3> = []
+    for i in 0..degrees.len() {
+        let a = degrees[i]*std.f64.PI/180.0
+        let b = (if i+1 == degrees.len() { degrees[0]+360.0 } else { degrees[i+1] })*std.f64.PI/180.0
+        let r = 9.0/((b-a)*0.5).cos()
+        let (s, c) = ((a+b)*0.5).sin_cos()
+        ring.push(bw.solid.v3(r*c, r*s, 0.0))
+    }
+    ring
+}
+
+priv fn pyramid(ring: Vec<bw.solid.V3>) -> bw.solid.Solid {
+    let n = ring.len()
+    let tip = bw.solid.v3(0.0, 0.0, 12.0)
+    let out = bw.solid.Solid { verts: ring.clone(), tris: [], face: [], faces: [] }
+    out.verts.push(tip)
+    out.faces.push(bw.solid.Surface { name: "base", kind: .Plane { normal: bw.solid.v3(0.0, 0.0, -1.0), offset: 0.0 } })
+    for i in 1..n-1 {
+        out.tris.push(bw.solid.Tri { a: 0, b: i+1, c: i })
+        out.face.push(0)
+    }
+    for i in 0..n {
+        let j = (i+1)%n
+        let normal = ring[j].sub(ring[i]).cross(tip.sub(ring[i])).unit()
+        out.faces.push(bw.solid.Surface { name: "side $i", kind: .Plane { normal, offset: tip.dot(normal) } })
+        out.tris.push(bw.solid.Tri { a: i, b: j, c: n })
+        out.face.push(i+1)
+    }
+    out
+}
+
+/// The inner offset of the pyramid is similar with inradius reduced by r.
+/// Add one prism per face, circular sectors along its edges, and the corner
+/// sectors which together make a complete sphere (Steiner's formula).
+priv fn pyramid_volume(degrees: Vec<f64>, r: f64) -> f64 {
+    let p = std.f64.PI
+    let (perimeter, turns) = (0.0f64, 0.0f64)
+    for i in 0..degrees.len() {
+        let next = if i+1 == degrees.len() { degrees[0]+360.0 } else { degrees[i+1] }
+        let gap = (next-degrees[i])*p/180.0
+        perimeter += 18.0*(gap*0.5).tan()
+        let side = (9.0/(gap*0.5).cos()).hypot(12.0)
+        turns += side*(0.36+0.64*gap.cos()).acos()
+    }
+    turns += perimeter*(-0.6f64).acos()
+    let scale = 1.0-r/4.5
+    let volume = 18.0*perimeter
+    let area = 12.0*perimeter
+    scale*scale*scale*volume + scale*scale*r*area + 0.5*scale*r*r*turns + 4.0*p*r*r*r/3.0
+}
+
+/// Both sides of the seam must have the same directed normal throughout.
+fn junction_contact(b: bw.step.Brep, edge: u64) {
+    let incident: Vec<u64> = []
+    for k in 0..b.faces.len() { for loop_ in b.faces[k].loops { for u in loop_ { if u.edge == edge { incident.push(k) } } } }
+    assert incident.len() == 2 && incident[0] != incident[1]
+    let (f, g) = (b.faces[incident[0]].clone(), b.faces[incident[1]].clone())
+    let e = b.edges[edge]
+    for t in [0.0f64, 0.19, 0.5, 0.81, 1.0] {
+        let (p, _) = e.spot(b.corners[e.from], b.corners[e.to], t)
+        let (x, y) = (bw.step.reading(f.surface, p), bw.step.reading(g.surface, p))
+        assert x.off.abs() < bw.step.FIT && y.off.abs() < bw.step.FIT
+        assert (x.way.dot(y.way) > 0.0) == (f.flipped == g.flipped)
+        assert x.way.cross(y.way).length() < 1e-4
+    }
+}
+
+fn junction_apex(b: bw.step.Brep, n: u64, centre_: bw.solid.V3, radius_: f64, flipped: bool) {
+    let apex: u64 = 0
+    for f in b.faces {
+        if f.surface.kind is .Sphere { centre, radius } && centre.sub(centre_).length() < 1e-8 {
+            apex += 1
+            assert f.flipped == flipped && f.loops.len() == 1 && f.loops[0].len() == n
+            near(radius, radius_, 1e-10)
+            for u in f.loops[0] { junction_contact(b, u.edge) }
+        }
+    }
+    assert apex == 1
+}
+
+priv fn junction_topology(s: bw.solid.Solid, n: u64) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let b = bw.step.trace(s)?
+    assert b.faces.len() == 4*n+2 && b.edges.len() == 8*n && b.corners.len() == 4*n
+    junction_apex(b, n, v(0.0, 0.0, 12.0-1.25*15.0/9.0), 1.25, false)
+    for e in b.edges { assert e.curve is .Line | .Circle { .. } }
+}
+
+test "junction sphere for four, five and six planar edges agrees with Steiner volume through STEP" {
+    provide { std.tasks.PoolTasks } {
+        let cases: Vec<Vec<f64>> = [[0.0, 90.0, 180.0, 270.0], [3.0, 58.0, 139.0, 203.0, 289.0], [0.0, 60.0, 120.0, 180.0, 240.0, 300.0]]
+        for bearings in cases {
+            let p = pyramid(tangent_ring(bearings))
+            assert p.inspect().sound
+            let want = pyramid_volume(bearings, 1.25)
+            let soft = fillet(p, all: true, radius: 1.25, tolerance: 0.001) catch { e => { std.test.fail_msg("$e"); return } }
+            let got = proven(soft, kinds(soft))?
+            if (got-want).abs() > want*1e-4 { std.test.fail_msg("direct got $got want $want"); return }
+            junction_topology(soft, bearings.len())?
+            let text = bw.step.trace(soft)?.step("rounded pyramid")
+            let back = bw.step.read(text, 0.0005) catch { e => { std.test.fail_msg("$e"); return } }
+            assert back.parts.len() == 1
+            let h = back.parts[0].solid.inspect()
+            assert h.sound && h.bodies == 1 && h.touches == 0 && h.holes == .Some(0)
+            if (h.volume-want).abs() > want*1e-4 { std.test.fail_msg("STEP got ${h.volume} want $want"); return }
+            junction_topology(back.parts[0].solid, bearings.len())?
+        }
+    }
+}
+
+test "junction in a recessed pyramid complements the same rounding on the outside" {
+    provide { std.tasks.PoolTasks } {
+        let point = pyramid(tangent_ring([3.0, 58.0, 139.0, 203.0, 289.0]))
+        let box = bw.solid.Solid.block(width: 30.0, depth: 30.0, height: 16.0)?
+        let edges: Vec<(str, str)> = [("side 2", "side 1"), ("side 0", "side 4"), ("side 2", "side 3"), ("side 0", "side 1"), ("side 3", "side 4")]
+        let outer = fillet(point, edges: edges.clone(), radius: 1.25, tolerance: 0.001) catch { e => { std.test.fail_msg("$e"); return } }
+        let inner = fillet(box.cut(point)?, edges: edges, radius: 1.25, tolerance: 0.001) catch { e => { std.test.fail_msg("$e"); return } }
+        junction_apex(bw.step.trace(inner)?, 5, v(0.0, 0.0, 12.0-1.25*15.0/9.0), 1.25, true)
+        near(proven(outer, kinds(outer))?+proven(inner, kinds(inner))?, 14400.0, 0.001)
+    }
+}
+
+test "junction refuses a non-tangential pyramid, a partial selection and a ball that consumes a face" {
+    provide { std.tasks.PoolTasks } {
+        let ring = tangent_ring([0.0, 90.0, 180.0, 270.0])
+        let p = pyramid(ring)
+        for q in mut ring { q.x *= 1.1 }
+        why(try fillet(pyramid(ring), all: true, radius: 1.0), "no common ball")
+        why(try fillet(p, edges: [("side 0", "side 1")], radius: 1.0), "4 edges meet")
+        let bad = try fillet(p, all: true, radius: 4.6)
+        assert bad.is_err()
+    }
+}
+
+test "junction is independent of the part axes, position and orientation" {
+    provide { std.tasks.PoolTasks } {
+        let bearings: Vec<f64> = [14.0, 59.0, 112.0, 154.0, 226.0, 283.0, 315.0]
+        let p = pyramid(tangent_ring(bearings))
+        let turn = p.mirrored(normal: v(0.3, -0.7, 0.2))?.rotated(axis: v(2.0, 1.0, -3.0), degrees: 114.0)?.moved(v(250.0, 40.0, -85.0))?
+        let s = fillet(turn, all: true, radius: 1.25, tolerance: 0.001) catch { e => { std.test.fail_msg("$e"); return } }
+        let want = pyramid_volume(bearings, 1.25)
+        near(proven(s, kinds(s))?, want, want*1e-4)
+        let b = bw.step.trace(s)?
+        assert b.faces.len() == 30 && b.edges.len() == 56 && b.corners.len() == 28
+    }
+}
+
+test "junction distinguishes equal endpoint radii from unequal radii even with coarse facets" {
+    provide { std.tasks.PoolTasks } {
+        let p = pyramid(tangent_ring([0.0, 90.0, 180.0, 270.0]))
+        let equal = fillet(p, all: true, radius: 1.0, tolerance: 0.2)?
+        assert bw.step.trace(equal)?.faces.len() == 18
+        let edges: Vec<Sized> = [even("side 0", "side 1", 1.0), even("side 1", "side 2", 1.0), even("side 2", "side 3", 1.00001), even("side 3", "side 0", 1.0)]
+        why(try fillet_sized(p, edges: edges, tolerance: 0.2), "one radius at the junction")
+        let ring = tangent_ring([0.0, 90.0, 180.0, 270.0])
+        for q in mut ring { q.x *= 1.00001 }
+        why(try fillet(pyramid(ring), all: true, radius: 1.0, tolerance: 0.2), "no common ball")
+    }
+}

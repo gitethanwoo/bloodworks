@@ -1,0 +1,234 @@
+/// Four or more straight fillets sharing a spherical cap. The sharp edges must
+/// surround one vertex and their supporting planes must admit one tangent ball.
+namespace bw.blend
+
+/// The faces and departing arms are in cyclic order. Arm i joins face i to
+/// the following face. The pole points from the ball centre to the old vertex.
+priv struct Junction {
+    arms: Vec<Arm>
+    faces: Vec<u64>
+    stations: Vec<f64>
+    centre: bw.solid.V3
+    pole: bw.solid.V3
+    radius: f64
+    convex: bool
+}
+
+priv fn departing(w: Work, a: Arm) -> (u64, u64) {
+    let s = w.seams[a.edge]
+    if a.at_start { (s.left, s.right) } else { (s.right, s.left) }
+}
+
+/// Use incidence, independent of the order the caller gave the edges.
+priv fn ordered_arms(w: Work, arms: Vec<Arm>, where_: str) -> Vec<Arm> fails { bw.solid.Error } {
+    let leaving: Map<u64, u64> = Map.new()
+    for i in 0..arms.len() {
+        let (f, g) = departing(w, arms[i])
+        if f == g || leaving.contains(f) { fail refused("$where_: the incident faces do not form one ring") }
+        leaving.insert(f, i)
+    }
+    let out: Vec<Arm> = []
+    let face = departing(w, arms[0]).0
+    for _ in arms {
+        let .Some(i) = leaving.remove(face) else { fail refused("$where_: the incident faces do not form one ring") }
+        out.push(arms[i])
+        face = departing(w, arms[i]).1
+    }
+    if face != departing(w, arms[0]).0 { fail refused("$where_: open ring of faces") }
+    out
+}
+
+/// Solve with three independent normals. Checking every offset afterwards
+/// distinguishes a common ball from a least-squares fit that leaves gaps.
+priv fn ball_offset(normals: Vec<bw.solid.V3>, r: f64) -> Option<bw.solid.V3> {
+    let first = normals[0]
+    let second = normals[1]
+    for n in normals {
+        if first.cross(n).length() > first.cross(second).length() { second = n }
+    }
+    let axis = first.cross(second)
+    let third = normals[2]
+    for n in normals { if axis.dot(n).abs() > axis.dot(third).abs() { third = n } }
+    meeting(first, -r, second, -r, third, -r)
+}
+
+/// The foot on each edge must lie ahead of the old vertex, and the
+/// normal polygon must go exactly once around its pole in one direction.
+priv fn planar_junction(w: Work, corner: u64, incident: Vec<Arm>, radius: f64) -> Junction fails { bw.solid.Error } {
+    let at = w.brep.corners[corner]
+    let where_ = "${w.name} at ${at.text()}"
+    let arms = ordered_arms(w, incident, where_)?
+    let convex = w.seams[arms[0].edge].convex
+    let faces: Vec<u64> = []
+    let normals: Vec<bw.solid.V3> = []
+    for a in arms {
+        let (f, _) = departing(w, a)
+        if w.seams[a.edge].convex != convex || w.seams[a.edge].smooth {
+            fail refused("$where_: the junction needs either all outer or all inner sharp edges")
+        }
+        if !(w.brep.edges[a.edge].curve is .Line) || !(w.skin.on[f].kind is .Plane { .. }) {
+            fail refused("$where_: the junction needs straight edges and planar faces, check \"${w.title(f)}\"")
+        }
+        faces.push(f)
+        normals.push(w.skin.out(f, at).scale(if convex { 1.0 } else { -1.0 }))
+    }
+    let .Some(offset) = ball_offset(normals, radius) else { fail refused("$where_: no unique ball touches these planes") }
+    let centre = at.add(offset)
+    let pole = offset.unit().scale(-1.0)
+    let stations: Vec<f64> = []
+    let sweep = 0.0f64
+    for i in 0..arms.len() {
+        let f = faces[i]
+        let foot = centre.add(normals[i].scale(radius))
+        if !(bw.step.reading(w.skin.on[f], foot).off.abs() <= 1e-8) {
+            fail refused("$where_: no common ball of radius $radius mm touches all ${faces.len()} planes, check \"${w.title(f)}\"")
+        }
+        let a = arms[i]
+        let e = w.brep.edges[a.edge]
+        let length = w.brep.corners[e.from].sub(w.brep.corners[e.to]).length()
+        let run = offset.dot(w.leaves(a.edge, a.at_start))
+        if !(run > CLOSE && run < length-CLOSE) { fail refused("$where_: junction reaches outside ${w.what(a.edge)}, use a smaller radius") }
+        stations.push(if a.at_start { run/length } else { 1.0-run/length })
+        let x = pole.cross(normals[i])
+        let y = pole.cross(normals[(i+1)%arms.len()])
+        let turn = x.cross(y).dot(pole).atan2(x.dot(y))
+        if !(turn.abs() > 1e-9 && turn.abs() < std.f64.PI-1e-9) || turn*sweep < 0.0 {
+            fail refused("$where_: the tangent arcs do not surround a spherical cap")
+        }
+        sweep += turn
+    }
+    if !((sweep.abs()-std.f64.TAU).abs() < 1e-8) { fail refused("$where_: the tangent arcs wind more than once") }
+    Junction { arms, faces, stations, centre, pole, radius, convex }
+}
+
+/// A diagonal can span two steps. Projecting all three vertices onto
+/// any one of their radii then puts the entire triangle within tolerance.
+priv fn cap_step(radius: f64, tolerance: f64) -> f64 {
+    0.5*(1.0-(tolerance/radius).min(0.5)).acos()
+}
+
+fn Work.prepare_junction(mut w: Work, corner: u64, arms: Vec<Arm>) fails { bw.solid.Error } {
+    let .Some(first) = w.bend_of.lookup(arms[0].edge) else { fail refused("${w.name}: missing rounding at junction") }
+    let radius = w.bends[first].roll.size(arms[0].end())
+    let j = if w.junctions.get_cloned(corner) is .Some(plan) { plan } else { planar_junction(w, corner, arms, radius)? }
+    for i in 0..j.arms.len() {
+        let arm = j.arms[i]
+        let .Some(k) = w.bend_of.lookup(arm.edge) else { fail refused("${w.name}: missing rounding at junction") }
+        if (w.bends[k].roll.size(arm.end())-radius).abs() > 1e-9 {
+            fail refused("${w.name} at ${w.brep.corners[corner].text()}: use one radius at the junction or specify a setback")
+        }
+        w.hold_until(corner, k, arm.end(), j.stations[i])?
+        let b = w.bends[k].ball(j.stations[i])?
+        if !(b.centre.sub(j.centre).length() <= 1e-8 && b.slip.abs() <= 1e-9) {
+            fail refused("${w.bends[k].what}: the rolling ball misses the junction")
+        }
+        w.across = std.num.max(w.across, (b.turn()/cap_step(radius, w.tolerance)).ceil().to_u64())
+    }
+    w.junctions.insert(corner, j)
+}
+
+/// Put one vertex on each plane and use the very same arc vertices on
+/// the cap and the strip running out along that edge.
+fn Work.close_junction(mut w: Work, j: Junction) fails { bw.solid.Error } {
+    let names = ["\"${w.title(f)}\"" for f in j.faces]
+    let name = "${w.name} at the corner of ${std.text.join(names, ", ")}"
+    let step = cap_step(j.radius, w.tolerance)
+    let angle = j.pole.dot(w.skin.out(j.faces[0], j.centre)).abs().clamp(0.0, 1.0).acos()
+    if (angle/step).ceil()*w.across.to_f64()*j.faces.len().to_f64() > 500000.0 {
+        fail refused("$name: too many facets on the spherical junction, increase tolerance")
+    }
+    let feet: Vec<u64> = []
+    for f in j.faces {
+        let r = bw.step.reading(w.skin.on[f], j.centre)
+        feet.push(w.skin.insert(f, j.centre.sub(r.way.scale(r.off)), name)?)
+    }
+    let ring: Vec<Vec<u64>> = []
+    for i in 0..j.arms.len() {
+        let a = j.arms[i]
+        let .Some(bend) = w.bend_of.lookup(a.edge) else { fail refused("$name: missing rounding at junction") }
+        let (x, y) = (feet[i], feet[(i+1)%feet.len()])
+        let level = w.level(j.stations[i])
+        let row = if a.at_start { w.row(bend, level, x, y)? } else { w.row(bend, level, y, x)? }
+        w.set_end(bend, a.at_start, w.bare(level, row))
+        ring.push(if a.at_start { row } else { reversed(row) })
+    }
+    w.caps.push(Cap { name, centre: j.centre, radius: j.radius, convex: j.convex, arcs: ring, pole: .Some(j.pole) })
+}
+
+/// Walk in concentric rings from the pole to the edge arcs. On a hemisphere,
+/// shrinking all polar angles by the same factor cannot increase distances.
+fn Work.fill_junction(mut w: Work, cap: Cap, pole: bw.solid.V3, home: u64, mut out: Vec<Fresh>) fails { bw.solid.Error } {
+    let rim: Vec<u64> = []
+    let rays: Vec<(bw.solid.V3, f64)> = []
+    let widest = 0.0f64
+    for arc in cap.arcs { for k in 0..w.across {
+        let d = w.skin.verts[arc[k]].sub(cap.centre)
+        let angle = pole.cross(d).length().atan2(pole.dot(d))
+        if !(angle > 0.0 && angle < std.f64.PI*0.5) { fail refused("${cap.name}: arc leaves the hemisphere") }
+        widest = widest.max(angle)
+        rim.push(arc[k])
+        rays.push((d.sub(pole.scale(pole.dot(d))).unit(), angle))
+    } }
+    let count = (widest/cap_step(cap.radius, w.tolerance)).ceil().to_u64()
+    if count*rim.len() > 500000 { fail refused("${cap.name}: too many facets on the spherical junction, increase tolerance") }
+    let top = w.skin.add(cap.centre.add(pole.scale(cap.radius)))
+    let turn = pole.dot(rays[0].0.cross(rays[1].0))
+    let flip = (turn > 0.0) != cap.convex
+    let last = Vec.filled<u64>(rim.len(), top)
+    for k in 1..count+1 {
+        let row: Vec<u64> = []
+        if k == count { row = rim.clone() }
+        else {
+            let t = k.to_f64()/count.to_f64()
+            for (x, a) in rays {
+                let (s, c) = (t*a).sin_cos()
+                row.push(w.skin.add(cap.centre.add(pole.scale(c*cap.radius)).add(x.scale(s*cap.radius))))
+            }
+        }
+        for i in 0..rim.len() {
+            let n = (i+1)%rim.len()
+            let (u, v) = if flip { (n, i) } else { (i, n) }
+            out.push(Fresh { a: last[u], b: row[u], c: row[v], home })
+            if k > 1 { out.push(Fresh { a: last[u], b: row[v], c: last[v], home }) }
+        }
+        last = row
+    }
+}
+
+/// Trace must recover the same cap with one tangent edge per incoming
+/// fillet. Check both ends and the middle of the actual exported curves.
+fn Work.check_junctions(w: Work, b: bw.step.Brep) fails { bw.solid.Error } {
+    let left = Vec.filled<u64>(b.edges.len(), b.faces.len())
+    let right = left.clone()
+    for k in 0..b.faces.len() {
+        for ring in b.faces[k].loops { for u in ring {
+            if u.forward { left[u.edge] = k } else { right[u.edge] = k }
+        } }
+    }
+    for c in w.caps {
+        if c.pole is .None { continue }
+        let bad = "${c.name}: the spherical junction lost an edge or its tangency"
+        let found: Vec<u64> = []
+        for k in 0..b.faces.len() {
+            if b.faces[k].surface.kind is .Sphere { centre, radius } && (radius - c.radius).abs() < 1e-8 && centre.sub(c.centre).length() < 1e-8 {
+                found.push(k)
+            }
+        }
+        if found.len() != 1 { fail refused(bad) }
+        let f = b.faces[found[0]]
+        if f.flipped == c.convex || f.loops.len() != 1 || f.loops[0].len() != c.arcs.len() { fail refused(bad) }
+        for u in f.loops[0] {
+            let k = if u.forward { right[u.edge] } else { left[u.edge] }
+            if k >= b.faces.len() || k == found[0] { fail refused(bad) }
+            let g = b.faces[k]
+            let e = b.edges[u.edge]
+            for t in [0.0f64, 0.5, 1.0] {
+                let (p, _) = e.spot(b.corners[e.from], b.corners[e.to], t)
+                let (s, r) = (bw.step.reading(f.surface, p), bw.step.reading(g.surface, p))
+                if !(s.off.abs() < bw.step.FIT && r.off.abs() < bw.step.FIT && s.way.cross(r.way).length() < 1e-4 && (s.way.dot(r.way) > 0.0) == (f.flipped == g.flipped)) {
+                    fail refused(bad)
+                }
+            }
+        }
+    }
+}
