@@ -1,0 +1,102 @@
+// Open a complete swept bar in the file only. Split each rim at its own
+// opposite knot and the patch on its middle isocurve. This gives two
+// ordinary open bicubic faces with the original name and no periodic flag.
+namespace bw.step
+
+const SWEEP_EDGES: [str; 6] = ["sweep start", "sweep end", "sweep start split", "sweep end split", "sweep seam", "sweep divide"]
+const SWEEP_FROM: [u64; 6] = [0, 1, 2, 3, 0, 2]
+const SWEEP_TO: [u64; 6] = [2, 3, 0, 1, 1, 3]
+
+/// The first two faces are the end planes. Edges 0 and 2 run around
+/// the start, 1 and 3 around the end. Both cuts run from start to end.
+fn sweep_loop(face: u64, flipped: bool) -> Vec<Use> {
+    let ids: Vec<u64> = match face {
+        0 => [2, 0]
+        1 => [1, 3]
+        2 => [0, 5, 1, 4]
+        _ => [2, 4, 3, 5]
+    }
+    let ring: Vec<Use> = []
+    for j in 0..ids.len() {
+        let i = if flipped { ids.len() - 1 - j } else { j }
+        let forward = face == 1 || (face >= 2 && i < 2)
+        ring.push(Use { edge: ids[i], forward: forward != flipped })
+    }
+    ring
+}
+
+fn sweep_patch(p: bw.solid.Patch, high: bool) -> bw.solid.Patch {
+    let spans = (p.us.len() - 1) / 2
+    let first = if high { spans } else { 0u64 }
+    let width = p.row()
+    bw.solid.Patch {
+        us: [p.us[i] for i in first..first + spans + 1], vs: p.vs.clone()
+        net: [p.net[i] for i in 3 * first * width..(3 * (first + spans) + 1) * width]
+    }
+}
+
+/// Keep the original spline. If its parameter runs backwards, reflect
+/// its knots as well as the order of the controls, without fitting.
+fn Brep.sweep_rim(b: Brep, p: bw.solid.Patch, end: u64) -> Option<PatchEdge> {
+    let cap = b.faces[end]
+    if cap.loops.len() != 1 || cap.loops[0].len() != 1 { return .None }
+    let u = cap.loops[0][0]
+    let e = b.edges[u.edge]
+    if e.from != e.to { return .None }
+    let .Spline { at, net } = e.curve else { return .None }
+    let v = end * (p.row() - 1)
+    if !(b.corners[e.from].sub(p.net[v]).length() < SWEEP_EPS) { return .None }
+    let forward = (end == 1) != b.faces[2].flipped
+    let r = if forward == u.forward {
+        PatchEdge { at: at.clone(), net: net.clone() }
+    } else {
+        PatchEdge { at: [-at[at.len() - 1 - i] for i in 0..at.len()], net: [net[net.len() - 1 - i] for i in 0..net.len()] }
+    }
+    if !matching_rim(r, p, v, cap.surface) { return .None }
+    let normal = p.net[v].sub(p.net[(p.net.len() - p.row()) / 2 + v]).cross(p.net[p.row() + v].sub(p.net[v])).unit()
+    let out = reading(cap.surface, p.net[v]).way
+    if (normal.dot(out) > 0.0) != (forward != cap.flipped) { return .None }
+    .Some(r)
+}
+
+fn Brep.open_sweep(b: Brep) -> Option<Brep> {
+    if b.faces.len() != 3 || b.edges.len() != 2 || b.corners.len() != 2 || b.lumps.len() != 1 { return .None }
+    let shell = b.lumps[0]
+    if !shell.hollows.is_empty() || shell.outer.len() != 3 { return .None }
+    for i in 0..3 {
+        // The STEP reader substitutes an entity-specific name for unnamed faces.
+        let label = b.faces[i].surface.name
+        if !shell.outer.contains(i) || label == "" || label == "NONE" || label.trim() != label { return .None }
+    }
+    let side = b.faces[2]
+    if !(side.surface.kind is .Free) || side.loops.len() != 2 || side.loops[0].len() != 1 || side.loops[1].len() != 1 { return .None }
+    let .Some(p) = side.surface.patch else { return .None }
+    if !circular_sweep(p, side.flipped) { return .None }
+    let ends = [b.sweep_rim(p, 0)?, b.sweep_rim(p, 1)?]
+    for i in 0..2 {
+        let u = b.faces[i].loops[0][0]
+        if !(for ring in side.loops { if ring[0].edge == u.edge && ring[0].forward != u.forward { break true } } else { false }) { return .None }
+    }
+    if b.faces[0].loops[0][0].edge == b.faces[1].loops[0][0].edge || b.edges[0].from == b.edges[1].from { return .None }
+    let out = Brep { corners: [], edges: [], faces: b.faces.clone(), lumps: b.lumps.clone(), moved: b.moved }
+    for i in 0..4 {
+        let r = ends[i % 2]
+        let half = (r.at.len() - 1) / 2
+        let first = if i < 2 { 0u64 } else { half }
+        let curve = Curve.Spline { at: [r.at[k] for k in first..first + half + 1], net: [r.net[k] for k in 3 * first..3 * (first + half) + 1] }
+        out.corners.push(r.net[3 * first])
+        out.edges.push(Edge { from: SWEEP_FROM[i], to: SWEEP_TO[i], curve })
+    }
+    for i in 4..6 {
+        let offset = (i - 4) * ((p.net.len() - p.row()) / 2)
+        let curve = Curve.Spline { at: p.vs.clone(), net: [p.net[offset + k] for k in 0..p.row()] }
+        out.edges.push(Edge { from: SWEEP_FROM[i], to: SWEEP_TO[i], curve })
+    }
+    out.faces.push(side.clone())
+    out.lumps[0].outer = [0, 1, 2, 3]
+    for i in 0..4 {
+        out.faces[i].loops = [sweep_loop(i, side.flipped)]
+        if i >= 2 { out.faces[i].surface.patch = .Some(sweep_patch(p, i == 3)) }
+    }
+    .Some(out)
+}

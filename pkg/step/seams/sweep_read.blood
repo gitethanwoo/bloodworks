@@ -1,0 +1,133 @@
+// Recognise only the six labelled edges of a complete split circular
+// sweep. Ordinary STEP meshing, edge agreement and error handling have
+// already run. Rejoining changes the face ownership of the same triangles.
+namespace bw.step
+
+priv fn sweep_knots(k: Knots, at: Vec<f64>) -> bool {
+    if k.degree != 3 || at.len() < 2 || k.knots.len() != 2 * at.len() + 4 { return false }
+    let j: u64 = 0
+    for i in 0..at.len() {
+        for _ in 0..(if i == 0 || i + 1 == at.len() { 4u64 } else { 2u64 }) {
+            if !((k.knots[j] - at[i]).abs() < 1e-12) { return false }
+            j += 1
+        }
+    }
+    true
+}
+
+/// Only a clamped non-rational cubic chain with double interior knots.
+/// Put each omitted joint back between its two handles.
+priv fn sweep_controls(r: Rim) -> Option<PatchEdge> {
+    let .Free(s) = r.track else { return .None }
+    let at = s.along.joints()
+    if !r.ahead || !sweep_knots(s.along, at) || s.net.len() != at.len() * 2 { return .None }
+    let net: Vec<bw.solid.V3> = []
+    for i in 0..s.net.len() {
+        if s.net[i].w != 1.0 { return .None }
+        if i > 1 && i % 2 == 1 && i + 1 < s.net.len() {
+            let k = i / 2
+            let t = (at[k] - at[k - 1]) / (at[k + 1] - at[k - 1])
+            let a = s.net[i - 1].p
+            net.push(a.add(s.net[i].p.sub(a).scale(t)))
+        }
+        net.push(s.net[i].p)
+    }
+    .Some(PatchEdge { at, net })
+}
+
+/// Compare the actual stored knots and controls, before any fitting by the
+/// general reader. A higher-degree or rational approximation is ineligible.
+fn Listing.sweep_surface(l: Listing, face: u64, u: Units, p: bw.solid.Patch) -> bool fails { ReadError } {
+    let on = l.ref_(face, 2)?
+    if l.name(on) != "B_SPLINE_SURFACE_WITH_KNOTS" || l.flag(on, 5)? || l.flag(on, 6)? || l.flag(on, 7)? { return false }
+    let s = l.sheeting(on, u)?
+    if s.weighted || !sweep_knots(s.u, p.us) || !sweep_knots(s.v, p.vs) { return false }
+    let k: u64 = 0
+    let columns = kept(p.row())
+    for i in kept(p.net.len() / p.row()) { for j in columns {
+        if k >= s.net.len() || !(p.net[i * p.row() + j].sub(s.net[k].p).length() < SWEEP_EPS) { return false }
+        k += 1
+    } }
+    k == s.net.len()
+}
+
+/// Both curves must be the full boundary rows of both halves. The check
+/// includes every spine knot and control point, even away from the rims.
+priv fn sweep_join(a: bw.solid.Patch, b: bw.solid.Patch, edges: Vec<PatchEdge>, flipped: bool) -> Option<bw.solid.Patch> {
+    if a.us.len() != b.us.len() || a.vs != b.vs || a.us[a.us.len() - 1] != b.us[0] { return .None }
+    let n = a.row()
+    for end in 0..2 {
+        let seam = edges[4 + end]
+        if seam.at != a.vs || seam.net.len() != n { return .None }
+        let i = end * (a.net.len() - n)
+        let j = (1 - end) * (b.net.len() - n)
+        for k in 0..n {
+            if !(a.net[i + k].sub(seam.net[k]).length() < SWEEP_EPS && b.net[j + k].sub(seam.net[k]).length() < SWEEP_EPS) { return .None }
+        }
+    }
+    let p = bw.solid.Patch { us: a.us.clone(), vs: a.vs.clone(), net: a.net.clone() }
+    for k in 1..b.us.len() { p.us.push(b.us[k]) }
+    for i in n..b.net.len() { p.net.push(b.net[i]) }
+    if !circular_sweep(p, flipped) { return .None }
+    .Some(p)
+}
+
+fn Listing.sweep_original(l: Listing, h: Hull, u: Units) -> Option<bw.solid.Patch> fails { ReadError } {
+    if h.sides.len() != 4 || h.rims.len() != 6 || h.corners.len() != 4 { return .None }
+    let (.Some(a), .Some(b)) = (h.sides[2].patch.clone(), h.sides[3].patch.clone()) else { return .None }
+    if h.sides[2].name != h.sides[3].name || h.sides[2].outward != h.sides[3].outward { return .None }
+    let flipped = !h.sides[2].outward
+    let edges: Vec<PatchEdge> = []
+    let keys: Vec<u64> = []
+    for label in SWEEP_EDGES {
+        let .Some(k) = h.rims.find_index({ r => l.label(r.entity) == label }) else { return .None }
+        let r = h.rims[k]
+        let .Text(raw) = l.value(r.entity, 0)? else { return .None }
+        if raw != label { return .None }
+        let curve = l.ref_(r.entity, 3)?
+        if l.name(curve) != "B_SPLINE_CURVE_WITH_KNOTS" || l.flag(curve, 4)? || l.flag(curve, 5)? { return .None }
+        let .Some(e) = sweep_controls(r) else { return .None }
+        if !(e.net[0].sub(h.corners[r.from]).length() < SWEEP_EPS && e.net[e.net.len() - 1].sub(h.corners[r.to]).length() < SWEEP_EPS) { return .None }
+        edges.push(e)
+        keys.push(k)
+    }
+    for i in 0..6 {
+        let r = h.rims[keys[i]]
+        if r.from != h.rims[keys[SWEEP_FROM[i]]].from || r.to != h.rims[keys[SWEEP_TO[i]]].from { return .None }
+    }
+    for i in 0..4 {
+        let f = h.sides[i]
+        let .Text(raw) = l.value(f.entity, 0)? else { return .None }
+        if raw != f.name || l.name(f.entity) != "ADVANCED_FACE" || l.flag(f.entity, 3)? != f.outward { return .None }
+        let bounds = l.refs(f.entity, l.list(f.entity, 1)?)?
+        if bounds.len() != 1 || l.name(bounds[0]) != "FACE_BOUND" || !l.flag(bounds[0], 2)? { return .None }
+        let loop_ = l.ref_(bounds[0], 1)?
+        let uses = l.refs(loop_, l.list(loop_, 1)?)?
+        let ring = sweep_loop(i, flipped)
+        if ring.len() != f.uses.len() || ring.len() != uses.len() { return .None }
+        for k in 0..ring.len() {
+            if keys[ring[k].edge] != f.uses[k].edge || ring[k].forward != f.uses[k].forward { return .None }
+            if l.ref_(uses[k], 3)? != h.rims[f.uses[k].edge].entity || l.flag(uses[k], 4)? != ring[k].forward { return .None }
+        }
+    }
+    if !l.sweep_surface(h.sides[2].entity, u, a)? || !l.sweep_surface(h.sides[3].entity, u, b)? { return .None }
+    let .Some(p) = sweep_join(a, b, edges, flipped) else { return .None }
+    for i in 0..2 {
+        let r = edges[i].clone()
+        let next = edges[i + 2]
+        if r.at.len() != next.at.len() || r.at[r.at.len() - 1] != next.at[0] { return .None }
+        for j in 1..next.at.len() { r.at.push(next.at[j]) }
+        for j in 1..next.net.len() { r.net.push(next.net[j]) }
+        let end = bw.solid.Surface { name: h.sides[i].name.clone(), kind: h.sides[i].kind }
+        if !matching_rim(r, p, i * (p.row() - 1), end) { return .None }
+    }
+    .Some(p)
+}
+
+fn Listing.rejoin_sweeps(l: Listing, h: Hull, u: Units, mut part: bw.solid.Solid) {
+    if (try l.sweep_original(h, u)) is .Ok(.Some(p)) {
+        part.faces[2].patch = .Some(p)
+        part.faces.truncate(3)
+        for k in mut part.face { if k == 3 { k = 2 } }
+    }
+}
