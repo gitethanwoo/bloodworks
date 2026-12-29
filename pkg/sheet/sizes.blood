@@ -1,0 +1,328 @@
+/// Which sizes a drawing gives. They are read from the true faces of the part, never from the picture.
+namespace bw.sheet
+
+@derive(Copy, Eq)
+enum Edge { Top, Bottom, Left, Right }
+
+/// A distance between two places of a view, straight across for one above or below it and straight up for one beside it.
+struct Span { a: Spot, b: Spot, side: Edge, text: str }
+
+fn Edge.is_flat(e: Edge) -> bool { e == .Top || e == .Bottom }
+/// Where it starts and ends along the side that it is on.
+fn Span.ends(s: Span) -> (f64, f64) { if s.side.is_flat() { (s.a.x.min(s.b.x), s.a.x.max(s.b.x)) } else { (s.a.y.min(s.b.y), s.a.y.max(s.b.y)) } }
+fn order(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Words with a line to what they are about.
+struct Callout { at: Spot, lines: Vec<str> }
+
+/// One view with all that is said about it, in millimetres of the part.
+struct View {
+    look: Look, eye: Eye, title: str = "", spans: Vec<Span> = [], callouts: Vec<Callout> = [], hidden: bool = true
+    /// Middle lines, and circles on which holes lie.
+    middles: Vec<(Spot, Spot)> = [], rings: Vec<(Spot, f64)> = []
+    /// Where another view cuts this one, with the way that view looks.
+    cut_at: Option<(Spot, Spot)> = .None, has_angles: bool = false
+}
+
+/// Round faces on one axis with one radius. `hollow` is a hole, and one that is not `full` is a rounded edge.
+@derive(Copy)
+struct Bore { at: bw.solid.V3, axis: bw.solid.V3, radius: f64, low: f64, high: f64, hollow: bool, full: bool }
+
+/// Sizes and places that differ by less are the same.
+const SAME: f64 = 0.02
+const MOST_STEPS: u64 = 5
+const MOST_CALLOUTS: u64 = 7
+
+/// A size as a drawing gives it: 12, 4.5, 0.75.
+fn said(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, (x * 100.0).round() / 100.0, 2)
+    s
+}
+
+/// A size that was taken from the facets of a free curve, and is no better known than this.
+fn about(x: f64) -> str { said((x * 10.0).round() / 10.0) }
+
+fn off_axis(at: bw.solid.V3, axis: bw.solid.V3, p: bw.solid.V3) -> f64 { p.sub(at).cross(axis).length() }
+
+/// The axis that a part is turned about: that of its largest circle, if the part reaches equally far from it all round.
+fn Subject.spindle(s: Subject) -> Option<(bw.solid.V3, bw.solid.V3)> {
+    let (best, found): (f64, Option<(bw.solid.V3, bw.solid.V3)>) = (0.0, .None)
+    for e in s.brep.edges { if e.curve is .Circle { centre, axis, radius } { if radius > best { best = radius; found = .Some((centre, axis.unit())) } } }
+    for f in s.brep.faces { if f.surface.kind is .Cylinder { origin, axis, radius } { if radius > best + SAME { best = radius; found = .Some((origin, axis.unit())) } } }
+    let .Some((at, axis)) = found else { return .None }
+    let widest: f64 = 0.0
+    for v in s.solid.verts { widest = widest.max(off_axis(at, axis, v)) }
+    let eye = Eye.of(axis, if axis.y.abs() > 0.9 { bw.solid.V3.Z } else { bw.solid.V3.Y })
+    for k in 0..24 {
+        let turn = std.f64.TAU * k.to_f64() / 24.0
+        let way = eye.right.scale(turn.cos()).add(eye.up.scale(turn.sin()))
+        let reach: f64 = 0.0
+        for v in s.solid.verts { reach = reach.max(v.sub(at).dot(way)) }
+        if reach < 0.985 * widest { return .None }
+    }
+    // Along the way that the axes of space run, so that a view is not upside down.
+    let sign = if axis.x + axis.y + axis.z < 0.0 { -1.0 } else { 1.0 }
+    .Some((at, axis.scale(sign)))
+}
+
+fn Subject.bores(s: Subject) -> Vec<Bore> {
+    let out: Vec<(Bore, f64)> = []
+    for f in s.brep.faces {
+        let .Cylinder { origin, axis, radius } = f.surface.kind else { continue }
+        let way = axis.unit()
+        if way.x + way.y + way.z < -1e-9 { way = way.scale(-1.0) }
+        let at = origin.sub(way.scale(origin.dot(way)))
+        let (low, high, area) = (1e300f64, -1e300f64, 0.0f64)
+        for t in f.facets {
+            let c = s.solid.tris[t]
+            let (p, q, r) = (s.solid.verts[c.a], s.solid.verts[c.b], s.solid.verts[c.c])
+            for v in [p, q, r] { low = low.min(v.dot(way)); high = high.max(v.dot(way)) }
+            area += 0.5 * q.sub(p).cross(r.sub(p)).length()
+        }
+        let is_new = true
+        for k in 0..out.len() {
+            let (b, sum) = out[k]
+            if b.hollow != f.flipped || (b.radius - radius).abs() > SAME || b.axis.cross(way).length() > 1e-6 || off_axis(b.at, b.axis, at) > SAME || low > b.high + SAME || high < b.low - SAME { continue }
+            out[k] = (Bore { at: b.at, axis: b.axis, radius: b.radius, low: b.low.min(low), high: b.high.max(high), hollow: b.hollow, full: false }, sum + area)
+            is_new = false
+            break
+        }
+        if is_new { out.push((Bore { at, axis: way, radius, low, high, hollow: f.flipped, full: false }, area)) }
+    }
+    [Bore { at: b.at, axis: b.axis, radius: b.radius, low: b.low, high: b.high, hollow: b.hollow, full: area > 0.6 * std.f64.TAU * b.radius * (b.high - b.low) } for (b, area) in out]
+}
+
+/// A hole as it is drilled: all bores on one axis, and in words.
+struct Hole { at: bw.solid.V3, axis: bw.solid.V3, radius: f64, words: Vec<str> }
+
+fn Subject.holes(s: Subject, bores: Vec<Bore>) -> Vec<Hole> {
+    let left = [b for b in bores if b.hollow && b.full]
+    left.sort_by { a, b => order(a.radius, b.radius) }
+    let out: Vec<Hole> = []
+    let used = Vec.filled<bool>(left.len(), false)
+    for i in 0..left.len() {
+        if used[i] { continue }
+        let b = left[i]
+        let words: Vec<str> = []
+        let eye = Eye.of(b.axis, if b.axis.y.abs() > 0.9 { bw.solid.V3.Z } else { bw.solid.V3.Y })
+        let through = true
+        let (spot, _) = eye.see(b.at)
+        for t in s.solid.tris { if over(eye.see(s.solid.verts[t.a]).0, eye.see(s.solid.verts[t.b]).0, eye.see(s.solid.verts[t.c]).0, spot) { through = false; break } }
+        words.push(if through { "Ø${said(2.0 * b.radius)} THRU" } else { "Ø${said(2.0 * b.radius)} × ${said(b.high - b.low)} DEEP" })
+        for j in i..left.len() {
+            let c = left[j]
+            if used[j] || c.axis.cross(b.axis).length() > 1e-6 || off_axis(b.at, b.axis, c.at) > SAME { continue }
+            used[j] = true
+            if j > i && c.radius > b.radius + SAME { words.push("CBORE Ø${said(2.0 * c.radius)} × ${said(c.high - c.low)}") }
+        }
+        for f in s.brep.faces {
+            let .Cone { apex, axis, slope } = f.surface.kind else { continue }
+            if !f.flipped || axis.unit().cross(b.axis).length() > 1e-6 || off_axis(b.at, b.axis, apex) > SAME { continue }
+            let (wide, narrow) = (0.0f64, 1e300f64)
+            for t in f.facets { for v in [s.solid.tris[t].a, s.solid.tris[t].b, s.solid.tris[t].c] { let r = off_axis(b.at, b.axis, s.solid.verts[v]); wide = wide.max(r); narrow = narrow.min(r) } }
+            // It widens the mouth of this hole, and is not the wall of something larger.
+            if wide > b.radius + SAME && (narrow - b.radius).abs() < SAME && wide < 4.0 * b.radius { words.push("CSK Ø${said(2.0 * wide)} × ${said(2.0 * (slope * axis.length()).abs().atan() * 180.0 / std.f64.PI)}°") }
+        }
+        out.push(Hole { at: b.at, axis: b.axis, radius: b.radius, words })
+    }
+    out
+}
+
+fn over(a: Spot, b: Spot, c: Spot, p: Spot) -> bool {
+    let whole = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if whole.abs() < 1e-9 { return false }
+    let v = ((p.x - a.x) * (c.y - a.y) - (p.y - a.y) * (c.x - a.x)) / whole
+    let w = ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / whole
+    v >= 0.0 && w >= 0.0 && v + w <= 1.0
+}
+
+/// Whether the mouth of a hole is seen in this view.
+fn View.sees(v: View, h: Hole) -> bool {
+    if h.axis.cross(v.eye.out).length() > 1e-6 { return false }
+    let c = v.eye.see(h.at).0
+    for l in v.look.seen { for p in l { if (p.sub(c).length() - h.radius).abs() < 0.5 * SAME { return true } } }
+    false
+}
+
+/// Adds the holes that this view looks into: each kind once with its count, and where they are. With `behind` it is those of the far side,
+/// which no view looks into: they are drawn hidden, and the words say so.
+fn View.note_holes(mut v: View, holes: Vec<Hole>, spindle: Option<bw.solid.V3>, places: bool, behind: bool = false) {
+    let mine = [h.clone() for h in holes if if behind { h.axis.cross(v.eye.out).length() < 1e-6 } else { v.sees(h) }]
+    let used = Vec.filled<bool>(mine.len(), false)
+    let spots = [v.eye.see(h.at).0 for h in mine]
+    for i in 0..mine.len() {
+        if used[i] { continue }
+        let same = [k for k in i..mine.len() if mine[k].words == mine[i].words]
+        for k in same { used[k] = true }
+        let r = mine[i].radius
+        for k in same { for (dx, dy) in [(1.0f64, 0.0f64), (0.0f64, 1.0f64)] { v.middles.push((spot(spots[k].x - dx * r, spots[k].y - dy * r), spot(spots[k].x + dx * r, spots[k].y + dy * r))) } }
+        let lines = mine[i].words.clone()
+        if same.len() > 1 { lines[0] = "${same.len()}× ${lines[0]}" }
+        if behind {
+            lines.push("FAR SIDE")
+            for k in same { v.look.hidden.push([spot(spots[k].x + r * (j.to_f64() * std.f64.TAU / 48.0).cos(), spots[k].y + r * (j.to_f64() * std.f64.TAU / 48.0).sin()) for j in 0..49]) }
+        }
+        if spindle is .Some(at) {
+            let c = v.eye.see(at).0
+            let reach = spots[i].sub(c).length()
+            let is_ring = reach > SAME
+            for k in same { if (spots[k].sub(c).length() - reach).abs() > SAME { is_ring = false } }
+            if is_ring {
+                let turns: Vec<f64> = [((spots[k].y - c.y).atan2(spots[k].x - c.x) * 180.0 / std.f64.PI + 360.0 + 1e-6) % 360.0 for k in same]
+                turns.sort_by { a, b => order(a, b) }
+                let is_even = same.len() > 2
+                for j in 1..turns.len() { if (turns[j] - turns[j - 1] - 360.0 / turns.len().to_f64()).abs() > 0.01 { is_even = false } }
+                let at_angles = ""
+                for j in 0..(if is_even { 1 } else { turns.len() }) { at_angles.push("${if j > 0 { ", " } else { "" }}${said(turns[j])}°") }
+                lines.push("ON Ø${said(2.0 * reach)} AT $at_angles")
+                if is_even { lines.push("EQUALLY SPACED") }
+                v.has_angles = true
+                v.rings.push((c, reach))
+            }
+        }
+        // The one that is nearest to where the words go.
+        let best = same[0]
+        for k in same { if spots[k].y > spots[best].y + SAME || (spots[k].y - spots[best].y).abs() <= SAME && spots[k].x < spots[best].x { best = k } }
+        v.callouts.push(Callout { at: spot(spots[best].x - 0.7071 * r, spots[best].y + 0.7071 * r), lines })
+    }
+    if places {
+        v.steps([s.x for s in spots], spots, .Top)
+        v.steps([s.y for s in spots], spots, .Right)
+    }
+}
+
+/// Distances for some places along one side: between a pair that lies evenly about the middle, or else from the left or lower end.
+fn View.steps(mut v: View, at: Vec<f64>, from: Vec<Spot>, side: Edge) {
+    let flat = side == .Top || side == .Bottom
+    let (low, high) = if flat { (v.look.area.left, v.look.area.right) } else { (v.look.area.top, v.look.area.bottom) }
+    let row: Vec<u64> = [k for k in 0..at.len()]
+    row.sort_by { a, b => order(at[a], at[b]) }
+    let own: Vec<u64> = []
+    for k in row { if at[k] > low + SAME && at[k] < high - SAME && (own.is_empty() || at[k] > at[own[own.len() - 1]] + SAME) { own.push(k) } }
+    let zero = if flat { spot(low, v.look.area.top) } else { spot(v.look.area.right, low) }
+    let done = Vec.filled<bool>(own.len(), false)
+    let count: u64 = 0
+    for i in 0..own.len() {
+        if done[i] || count >= MOST_STEPS { continue }
+        count += 1
+        done[i] = true
+        let (a, p) = (at[own[i]], from[own[i]])
+        let twin: Option<u64> = .None
+        for j in i + 1..own.len() { if !done[j] && (a + at[own[j]] - low - high).abs() < SAME { twin = .Some(j) } }
+        if twin is .Some(j) {
+            done[j] = true
+            v.span(p, from[own[j]], side)
+        } else { v.span(zero, p, side) }
+    }
+}
+
+/// One distance, unless this view has it already.
+fn View.span(mut v: View, a: Spot, b: Spot, side: Edge, before: str = "") {
+    let flat = side == .Top || side == .Bottom
+    let long = if flat { (b.x - a.x).abs() } else { (b.y - a.y).abs() }
+    if long < SAME { return }
+    let new = Span { a, b, side, text: "$before${said(long)}" }
+    let (low, high) = new.ends()
+    for s in v.spans { if (s.side == .Top || s.side == .Bottom) == flat { let (l, h) = s.ends(); if (l - low).abs() < SAME && (h - high).abs() < SAME { return } } }
+    v.spans.push(new)
+}
+
+/// The rounded edges that this view sees as arcs, the most frequent first.
+fn View.note_rounds(mut v: View, bores: Vec<Bore>) {
+    let kinds: Vec<(f64, u64, Spot)> = []
+    for b in bores {
+        if b.full || b.axis.cross(v.eye.out).length() > 1e-6 || b.radius < 0.2 { continue }
+        let (c, _) = v.eye.see(b.at)
+        // An arc that is really there on the side where it is looked for.
+        let on: Option<Spot> = .None
+        for l in v.look.seen { for p in l { if (p.sub(c).length() - b.radius).abs() < 1e-3 { on = .Some(l[l.len() / 2]) } } }
+        let .Some(at) = on else { continue }
+        if (at.sub(c).length() - b.radius).abs() > 0.05 { continue }
+        let is_new = true
+        for k in 0..kinds.len() { if (kinds[k].0 - b.radius).abs() < SAME { kinds[k] = (kinds[k].0, kinds[k].1 + 1, kinds[k].2); is_new = false } }
+        if is_new { kinds.push((b.radius, 1, at)) }
+    }
+    kinds.sort_by { a, b => b.1.cmp(a.1) }
+    for k in 0..std.num.min(3, kinds.len()) { if v.callouts.len() < MOST_CALLOUTS { v.callouts.push(Callout { at: kinds[k].2, lines: ["${if kinds[k].1 > 1 { "${kinds[k].1}× " } else { "" }}R${said(kinds[k].0)}"] }) } }
+}
+
+/// Flat faces that are seen from their edge, the largest first: each by the end of its line that is nearest to where the size goes, above or
+/// below for places across and at the right for heights. A face whose line is hidden gets no size here.
+fn View.ledges(v: View, s: Subject, flat: bool) -> Vec<Spot> {
+    let way = if flat { v.eye.right } else { v.eye.up }
+    let all: Vec<(f64, Spot)> = []
+    let lines = v.look.seen.clone()
+    for l in v.look.cut { lines.push(l.clone()) }
+    for f in s.brep.faces {
+        let .Plane { normal, .. } = f.surface.kind else { continue }
+        if normal.unit().cross(way).length() > 1e-6 { continue }
+        let area: f64 = 0.0
+        for t in f.facets {
+            let c = s.solid.tris[t]
+            area += 0.5 * s.solid.verts[c.b].sub(s.solid.verts[c.a]).cross(s.solid.verts[c.c].sub(s.solid.verts[c.a])).length()
+        }
+        let at = s.solid.verts[s.solid.tris[f.facets[0]].a].dot(way)
+        let best: Option<Spot> = .None
+        for l in lines {
+            for i in 1..l.len() {
+                let (p, q) = (l[i - 1], l[i])
+                if p.sub(q).length() < 0.2 || ((if flat { p.x } else { p.y }) - at).abs() > 0.5 * SAME || ((if flat { q.x } else { q.y }) - at).abs() > 0.5 * SAME { continue }
+                for e in [p, q] { if !(best is .Some(b) && (if flat { b.y <= e.y } else { b.x >= e.x })) { best = .Some(e) } }
+            }
+        }
+        if best is .Some(b) { all.push((area, b)) }
+    }
+    all.sort_by { a, b => order(b.0, a.0) }
+    [all[k].1 for k in 0..std.num.min(2 * MOST_STEPS, all.len())]
+}
+
+/// Leaves out what another view on the same heights says already.
+fn View.without(mut v: View, o: View) {
+    v.spans = [s.clone() for s in v.spans if s.side.is_flat() || !o.has(s)]
+}
+
+fn View.has(v: View, s: Span) -> bool {
+    for o in v.spans { if o.side.is_flat() == s.side.is_flat() && (o.ends().0 - s.ends().0).abs() < SAME && (o.ends().1 - s.ends().1).abs() < SAME { return true } }
+    false
+}
+
+/// Rods that stand on a part, off its axis.
+fn Subject.studs(s: Subject, bores: Vec<Bore>, at: bw.solid.V3, axis: bw.solid.V3) -> Vec<Hole> {
+    [Hole { at: b.at, axis: b.axis, radius: b.radius, words: ["STUD Ø${said(2.0 * b.radius)}"] } for b in bores if !b.hollow && b.full && (off_axis(at, axis, b.at) > SAME && b.axis.cross(axis).length() < 1e-6)]
+}
+
+/// The wall of a blown or spun part, taken where it is widest: there it stands square to the view.
+fn View.note_wall(mut v: View, s: Subject) {
+    let is_free = false
+    for f in s.brep.faces { if f.surface.kind is .Free { is_free = true } }
+    if !is_free { return }
+    let tip = spot(1e300, 0.0)
+    for l in v.look.cut { for p in l { if p.x < tip.x { tip = p } } }
+    let next: f64 = 1e300
+    for l in v.look.cut {
+        for i in 0..l.len() {
+            let (p, q) = (l[i], l[(i + 1) % l.len()])
+            if (p.y <= tip.y) == (q.y <= tip.y) { continue }
+            let x = p.x + (q.x - p.x) * (tip.y - p.y) / (q.y - p.y)
+            if x > tip.x + 0.1 { next = next.min(x) }
+        }
+    }
+    if next < tip.x + 0.08 * v.look.area.wide() { v.callouts.push(Callout { at: tip, lines: ["WALL ${about(next - tip.x)}"] }) }
+}
+
+/// The rounded edges of a turned part, as they are seen in its cut.
+fn View.note_bends(mut v: View, s: Subject) {
+    let known: Vec<f64> = []
+    for f in s.brep.faces {
+        let .Torus { centre, spin, radius: small } = f.surface.kind else { continue }
+        if small < 0.2 || [k for k in known if (k - small).abs() < SAME].len() > 0 || v.callouts.len() >= MOST_CALLOUTS { continue }
+        // The middle of the arc on the left, where there is most room for words.
+        let c = v.eye.see(centre.sub((if v.eye.right.cross(spin).length() > 0.5 { v.eye.right } else { v.eye.up }).scale(spin.length()))).0
+        let on: Vec<Spot> = []
+        for l in v.look.cut { for p in l { if (p.sub(c).length() - small).abs() < 5e-3 { on.push(p) } } }
+        if on.len() < 3 { continue }
+        known.push(small)
+        v.callouts.push(Callout { at: on[on.len() / 2], lines: ["R${said(small)}"] })
+    }
+}

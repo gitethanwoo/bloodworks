@@ -1,0 +1,288 @@
+/// What is seen of a solid from one side: its edges and outlines, each as far as nothing lies in front of it, and the rest as hidden.
+///
+/// The edges are those of the true faces. Where a round face turns away from the eye there is no edge, so its outline is found from the true
+/// direction of the surface. Whether something lies in front is asked of the facets.
+namespace bw.sheet
+
+/// The way a view looks: `right` and `up` on the paper, and `out` towards the eye.
+@derive(Copy)
+pub struct Eye { pub right: bw.solid.V3, pub up: bw.solid.V3, pub out: bw.solid.V3 }
+
+pub fn Eye.of(out: bw.solid.V3, up: bw.solid.V3) -> Eye {
+    let o = out.unit()
+    let u = up.sub(o.scale(up.dot(o))).unit()
+    Eye { right: u.cross(o), up: u, out: o }
+}
+
+/// A place in a view, in millimetres of the part, with y up. The third number is how near it is to the eye.
+fn Eye.see(e: Eye, p: bw.solid.V3) -> (Spot, f64) { (spot(p.dot(e.right), p.dot(e.up)), p.dot(e.out)) }
+
+/// `soft` are edges between faces that run into each other smoothly.
+pub struct Look { pub seen: Vec<Vec<Spot>>, pub hidden: Vec<Vec<Spot>>, pub soft: Vec<Vec<Spot>>, pub cut: Vec<Vec<Spot>>, pub area: Area }
+
+/// A solid with its true faces and edges, ready to be looked at from many sides.
+pub struct Subject { pub solid: bw.solid.Solid, pub brep: bw.step.Brep, pub rows: Vec<Vec<bw.solid.V3>>, pub between: Vec<Vec<u64>>, group: Vec<u64> }
+
+/// A part that is moved, as in a view that takes the whole apart.
+pub struct Shifted { pub subject: Subject, pub by: bw.solid.V3 }
+
+/// How far off a line it is asked whether something lies in front of it, so that its own facets do not count.
+const CLEAR: f64 = 0.03
+/// Two faces that turn by less than this, as a sine, run into each other smoothly.
+const SMOOTH: f64 = 0.06
+
+pub fn Subject.of(solid: bw.solid.Solid) -> Subject needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let brep = bw.step.trace(solid)?
+    let between = Vec.filled<Vec<u64>>(brep.edges.len(), [])
+    let group = Vec.filled<u64>(solid.tris.len(), 0)
+    for k in 0..brep.faces.len() {
+        for l in brep.faces[k].loops { for u in l { between[u.edge].push(k) } }
+        for t in brep.faces[k].facets { group[t] = k }
+    }
+    let rows = [bw.show.row_of(solid, brep, e) for e in brep.edges]
+    Subject { solid: solid.clone(), brep, rows, between, group }
+}
+
+/// Whether the two faces of an edge run into each other smoothly there.
+fn Subject.is_soft(s: Subject, k: u64) -> bool {
+    if s.between[k].len() != 2 { return false }
+    let p = s.rows[k][s.rows[k].len() / 2]
+    let (a, b) = (s.facing(s.between[k][0], p), s.facing(s.between[k][1], p))
+    a.cross(b).length() < SMOOTH && a.dot(b) > 0.0
+}
+
+/// Which way a face looks at a place, out of the metal.
+fn Subject.facing(s: Subject, face: u64, p: bw.solid.V3) -> bw.solid.V3 {
+    let f = s.brep.faces[face]
+    let way = bw.step.reading(f.surface, p).way.unit()
+    if f.flipped { way.scale(-1.0) } else { way }
+}
+
+@derive(Copy)
+struct Flat { a: Spot, b: Spot, c: Spot, da: f64, db: f64, dc: f64 }
+
+/// The facets as the eye has them, sorted into a grid. With a cut, only what lies behind it counts, and the cut itself covers what is
+/// behind it.
+struct Screen { flats: Vec<Flat>, cells: Vec<Vec<u64>>, across: u64, down: u64, from: Spot, cell: f64, cut: Option<f64>, loops: Vec<Vec<Spot>> }
+
+fn Screen.of(all: Vec<Shifted>, eye: Eye, cut: Option<f64>, loops: Vec<Vec<Spot>>) -> Screen {
+    let area = NOWHERE
+    let tris: u64 = 0
+    for s in all {
+        for v in s.subject.solid.verts { area = area.with(eye.see(v.add(s.by)).0) }
+        tris += s.subject.solid.tris.len()
+    }
+    let count = 1.0 + tris.to_f64().sqrt()
+    let cell = (area.wide().max(area.high()) / count.min(220.0)).max(1e-3)
+    let (across, down) = ((area.wide() / cell).to_u64() + 1, (area.high() / cell).to_u64() + 1)
+    let out = Screen { flats: [], cells: Vec.filled<Vec<u64>>(across * down, []), across, down, from: spot(area.left, area.top), cell, cut, loops: loops.clone() }
+    for s in all { out.add(s, eye) }
+    out
+}
+
+fn Screen.add(mut out: Screen, s: Shifted, eye: Eye) {
+    let seen = [eye.see(v.add(s.by)) for v in s.subject.solid.verts]
+    for t in s.subject.solid.tris {
+        let ((a, da), (b, db), (c, dc)) = (seen[t.a], seen[t.b], seen[t.c])
+        // One that is seen from its edge covers nothing.
+        if ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() < 1e-10 { continue }
+        let k = out.flats.len()
+        out.flats.push(Flat { a, b, c, da, db, dc })
+        let (x0, y0) = out.cell_of(spot(a.x.min(b.x).min(c.x), a.y.min(b.y).min(c.y)))
+        let (x1, y1) = out.cell_of(spot(a.x.max(b.x).max(c.x), a.y.max(b.y).max(c.y)))
+        for y in y0..y1 + 1 { for x in x0..x1 + 1 { out.cells[y * out.across + x].push(k) } }
+    }
+}
+
+fn Screen.cell_of(s: Screen, p: Spot) -> (u64, u64) {
+    let (x, y) = (((p.x - s.from.x) / s.cell).max(0.0).to_u64(), ((p.y - s.from.y) / s.cell).max(0.0).to_u64())
+    (std.num.min(x, s.across - 1), std.num.min(y, s.down - 1))
+}
+
+/// Whether anything lies in front of a place.
+fn Screen.covers(s: Screen, p: Spot, near: f64) -> bool {
+    if s.cut is .Some(z) { if near < z - CLEAR && inside(s.loops, p) { return true } }
+    let (x, y) = s.cell_of(p)
+    for k in s.cells[y * s.across + x] {
+        let f = s.flats[k]
+        let whole = (f.b.x - f.a.x) * (f.c.y - f.a.y) - (f.b.y - f.a.y) * (f.c.x - f.a.x)
+        let v = ((p.x - f.a.x) * (f.c.y - f.a.y) - (p.y - f.a.y) * (f.c.x - f.a.x)) / whole
+        let w = ((f.b.x - f.a.x) * (p.y - f.a.y) - (f.b.y - f.a.y) * (p.x - f.a.x)) / whole
+        if v < 0.0 || w < 0.0 || v + w > 1.0 { continue }
+        let depth = f.da + v * (f.db - f.da) + w * (f.dc - f.da)
+        if depth > near + CLEAR && !(if s.cut is .Some(z) { depth > z } else { false }) { return true }
+    }
+    false
+}
+
+/// Whether a place lies inside closed lines, counted by crossings.
+fn inside(loops: Vec<Vec<Spot>>, p: Spot) -> bool {
+    let is_in = false
+    for l in loops {
+        for i in 0..l.len() {
+            let (a, b) = (l[i], l[(i + 1) % l.len()])
+            if (a.y <= p.y) != (b.y <= p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) { is_in = !is_in }
+        }
+    }
+    is_in
+}
+
+/// A line in space with the way out of the metal at each of its points.
+struct Thread { points: Vec<bw.solid.V3>, ways: Vec<bw.solid.V3>, soft: bool }
+
+/// The outlines of round faces: where the surface is seen from its edge.
+fn Subject.outlines(s: Subject, eye: Eye) -> Vec<Thread> {
+    let out: Vec<Thread> = []
+    for k in 0..s.brep.faces.len() {
+        let f = s.brep.faces[k]
+        if f.surface.kind is .Plane { .. } { continue }
+        let turn: Map<u64, f64> = Map.new()
+        let bits: Vec<(u64, u64)> = []
+        let places: Map<u64, bw.solid.V3> = Map.new()
+        for t in f.facets {
+            let c = s.solid.tris[t]
+            let ends: Vec<u64> = []
+            for (i, j) in [(c.a, c.b), (c.b, c.c), (c.c, c.a)] {
+                let (low, high) = if i < j { (i, j) } else { (j, i) }
+                for v in [low, high] { if !turn.contains(v) { turn.insert(v, s.facing(k, s.solid.verts[v]).dot(eye.out)) } }
+                let (g, h) = (turn.get(low) ?? 0.0, turn.get(high) ?? 0.0)
+                // A face that is seen from its edge all over has no outline of its own.
+                if (g >= 1e-7) == (h >= 1e-7) { continue }
+                let key = low * s.solid.verts.len() + high
+                if !places.contains(key) { places.insert(key, s.solid.verts[low].add(s.solid.verts[high].sub(s.solid.verts[low]).scale((g / (g - h)).max(0.0).min(1.0)))) }
+                ends.push(key)
+            }
+            if ends.len() == 2 { bits.push((ends[0], ends[1])) }
+        }
+        for chain in chained(bits) {
+            let points = [places.get(e) ?? bw.solid.ORIGIN for e in chain]
+            out.push(Thread { points: points.clone(), ways: [s.facing(k, p) for p in points], soft: false })
+        }
+    }
+    out
+}
+
+/// Puts pieces that share an end into rows.
+fn chained(bits: Vec<(u64, u64)>) -> Vec<Vec<u64>> {
+    let at: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..bits.len() {
+        for e in [bits[i].0, bits[i].1] {
+            let list = at.get(e) ?? []
+            list.push(i)
+            at.insert(e, list)
+        }
+    }
+    let used = Vec.filled<bool>(bits.len(), false)
+    let out: Vec<Vec<u64>> = []
+    // Open rows first, from their ends; what is left then runs round.
+    for only_ends in [true, false] {
+        for i in 0..bits.len() {
+            if used[i] { continue }
+            let first: Option<u64> = if (at.get(bits[i].0) ?? []).len() == 1 { Option<u64>.Some(bits[i].0) } else if (at.get(bits[i].1) ?? []).len() == 1 { Option<u64>.Some(bits[i].1) } else if only_ends { Option<u64>.None } else { Option<u64>.Some(bits[i].0) }
+            let .Some(e) = first else { continue }
+            let row: Vec<u64> = [e]
+            let here = e
+            let go_on = true
+            while go_on {
+                go_on = false
+                for j in at.get(here) ?? [] {
+                    if used[j] { continue }
+                    used[j] = true
+                    here = if bits[j].0 == here { bits[j].1 } else { bits[j].0 }
+                    row.push(here)
+                    go_on = true
+                    break
+                }
+            }
+            out.push(row)
+        }
+    }
+    out
+}
+
+/// The part seen by an eye, or its inside where a plane through `cut` square to the view takes the front away. `fine` is how closely a line is
+/// looked at, in millimetres of the part.
+pub fn Subject.look(s: Subject, eye: Eye, fine: f64, cut: Option<bw.solid.V3> = .None) -> Look fails { bw.solid.Error } {
+    let (plane, loops): (Option<f64>, Vec<Vec<Spot>>) = (.None, [])
+    if cut is .Some(at) {
+        plane = .Some(at.dot(eye.out))
+        let section = bw.solid.section([s.solid], at, eye.out)?
+        for l in section.loops { loops.push([eye.see(section.place(p)).0 for p in l.points]) }
+    }
+    let screen = Screen.of([Shifted { subject: s.clone(), by: bw.solid.ORIGIN }], eye, plane, loops)
+    let out = s.against(screen, eye, bw.solid.ORIGIN, fine)
+    out.cut = loops.clone()
+    for l in loops { for p in l { out.area = out.area.with(p) } }
+    out
+}
+
+/// Several parts seen together. Each hides what is behind it.
+pub fn together(all: Vec<Shifted>, eye: Eye, fine: f64) -> Vec<Look> needs { std.tasks.Tasks } {
+    let screen = Screen.of(all, eye, .None, [])
+    std.tasks.par_map_dynamic(all, 1, { s => s.subject.against(screen, eye, s.by, fine) })
+}
+
+fn Subject.against(s: Subject, screen: Screen, eye: Eye, by: bw.solid.V3, fine: f64) -> Look {
+    let out = Look { seen: [], hidden: [], soft: [], cut: [], area: NOWHERE }
+    let threads = s.outlines(eye)
+    for k in 0..s.rows.len() {
+        let (row, faces) = (s.rows[k].clone(), s.between[k].clone())
+        let ways: Vec<bw.solid.V3> = []
+        for p in row {
+            let sum = bw.solid.ORIGIN
+            for f in faces { sum = sum.add(s.facing(f, p)) }
+            ways.push(if sum.length() > 1e-6 { sum.unit() } else { bw.solid.ORIGIN })
+        }
+        threads.push(Thread { points: row.clone(), ways, soft: s.is_soft(k) })
+    }
+    for t in threads { out.follow(screen, eye, t, by, fine) }
+    out
+}
+
+/// Walks a line and sorts its stretches into what is seen and what is not.
+fn Look.follow(mut l: Look, screen: Screen, eye: Eye, t: Thread, by: bw.solid.V3, fine: f64) {
+    // 0 is taken away by the cut, 1 is hidden and 2 is seen.
+    let (state, run): (u64, Vec<Spot>) = (0, [])
+    for i in 1..t.points.len() {
+        let (a, b) = (t.points[i - 1].add(by), t.points[i].add(by))
+        let steps = (b.sub(a).length() / fine).ceil().max(1.0).min(4000.0)
+        for k in 0..steps.to_u64() {
+            let (from, to) = (k.to_f64() / steps, (k.to_f64() + 1.0) / steps)
+            let mid = 0.5 * (from + to)
+            let (p, near) = eye.see(a.add(b.sub(a).scale(mid)))
+            let (off, nearer) = eye.see(t.ways[i - 1].add(t.ways[i]).scale(0.5 * CLEAR))
+            let now: u64 = if screen.cut is .Some(z) && near > z + 1e-6 { 0 } else if screen.covers(p.add(off), near + nearer) { 1 } else { 2 }
+            if now != state {
+                l.keep(state, run, t.soft)
+                run = [eye.see(a.add(b.sub(a).scale(from))).0]
+                state = now
+            }
+            run.push(eye.see(a.add(b.sub(a).scale(to))).0)
+        }
+    }
+    l.keep(state, run, t.soft)
+}
+
+fn Look.keep(mut l: Look, state: u64, run: Vec<Spot>, soft: bool) {
+    if state == 0 || run.len() < 2 { return }
+    let points = straightened(run)
+    // A line that is looked at along itself is a point.
+    if points.len() < 2 || points.len() == 2 && points[0].sub(points[1]).length() < 1e-4 { return }
+    if !soft { for p in points { l.area = l.area.with(p) } }
+    if soft { if state == 2 { l.soft.push(points) } } else if state == 2 { l.seen.push(points) } else { l.hidden.push(points) }
+}
+
+/// Without the points that lie on the line between their neighbours.
+fn straightened(run: Vec<Spot>) -> Vec<Spot> {
+    let out: Vec<Spot> = [run[0]]
+    for i in 1..run.len() {
+        if i + 1 < run.len() {
+            let (a, b, c) = (out[out.len() - 1], run[i], run[i + 1])
+            let (u, v) = (b.sub(a), c.sub(a))
+            let l = v.length()
+            if l > 1e-9 && (u.x * v.y - u.y * v.x).abs() / l < 5e-4 && u.dot(v) > 0.0 && u.length() <= l { continue }
+        }
+        if run[i].sub(out[out.len() - 1]).length() > 1e-7 { out.push(run[i]) }
+    }
+    out
+}

@@ -1,0 +1,232 @@
+/// The drawing of a whole design: taken apart in the order in which it is put together, with a balloon for every kind of part and the list
+/// of parts above the title block.
+namespace bw.sheet
+
+/// One line of the parts list: parts with one number, or with one name where they have none. `which` are their places in the design.
+pub struct Kind { pub name: str, pub facts: bw.show.Facts, pub which: Vec<u64>, pub link: str }
+
+/// "plate screw 2" is the second "plate screw".
+fn plain_name(name: str) -> str {
+    let words = name.split(" ")
+    if words.len() < 2 { return name.clone() }
+    let last = words[words.len() - 1]
+    for b in std.bytes.of_str(last) { if !std.text.is_ascii_digit(b) { return name.clone() } }
+    name[0..name.len - last.len - 1].clone()
+}
+
+/// Letters, digits and dashes, for a folder or an address.
+pub fn slug(text: str) -> str {
+    let out = ""
+    for c in text.lower().chars() {
+        let code = c.to_u64()
+        if code >= 97 && code <= 122 || code >= 48 && code <= 57 { out.push_char(c) } else if out != "" && !out.ends_with("-") { out.push("-") }
+    }
+    if out.ends_with("-") { out[0..out.len - 1].clone() } else if out == "" { "part" } else { out }
+}
+
+/// The kinds of part in a design, in the order in which they are put together.
+pub fn kinds(pieces: Vec<bw.show.Piece>) -> Vec<Kind> {
+    let out: Vec<Kind> = []
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        let is_new = true
+        for k in 0..out.len() {
+            if (if p.facts.number != "" { out[k].facts.number == p.facts.number } else { out[k].facts.number == "" && out[k].name == plain_name(p.name) }) { out[k].which.push(i); is_new = false; break }
+        }
+        if is_new { out.push(Kind { name: plain_name(p.name), facts: p.facts.clone(), which: [i], link: "" }) }
+    }
+    for k in 0..out.len() {
+        if out[k].which.len() == 1 { out[k].name = pieces[out[k].which[0]].name.clone() }
+        let link = slug(if out[k].facts.number != "" { "${out[k].facts.number} ${out[k].name}" } else { out[k].name })
+        for j in 0..k { if out[j].link == link { link = "$link-${k + 1}" } }
+        out[k].link = link
+    }
+    out
+}
+
+@derive(Copy)
+struct Reach { low: bw.solid.V3, high: bw.solid.V3 }
+
+/// How far a part goes along a direction.
+fn Reach.along(r: Reach, out: bw.solid.V3) -> (f64, f64) {
+    let (a, b) = (bw.solid.v3(r.low.x * out.x, r.low.y * out.y, r.low.z * out.z), bw.solid.v3(r.high.x * out.x, r.high.y * out.y, r.high.z * out.z))
+    (a.x.min(b.x) + a.y.min(b.y) + a.z.min(b.z), a.x.max(b.x) + a.y.max(b.y) + a.z.max(b.z))
+}
+
+fn Reach.beside(r: Reach, o: Reach, out: bw.solid.V3) -> bool {
+    out.x.abs() < 0.5 && (r.low.x > o.high.x || r.high.x < o.low.x) || out.y.abs() < 0.5 && (r.low.y > o.high.y || r.high.y < o.low.y) || out.z.abs() < 0.5 && (r.low.z > o.high.z || r.high.z < o.low.z)
+}
+
+/// One direction from which parts come: how far out it reaches, and which parts went in last.
+struct Lane { out: bw.solid.V3, end: f64, last: Vec<u64>, by: bw.solid.V3 }
+
+/// How far each part goes when the design is taken apart, `gap` beyond what was put in before it. The live viewer does the same (`plan` in
+/// app/view/page.html).
+fn apart(pieces: Vec<bw.show.Piece>, gap: f64) -> Vec<bw.solid.V3> {
+    let reach: Vec<Reach> = []
+    for p in pieces {
+        let r = Reach { low: bw.solid.v3(1e300, 1e300, 1e300), high: bw.solid.v3(-1e300, -1e300, -1e300) }
+        for v in p.solid.verts { r.low = r.low.low(v); r.high = r.high.high(v) }
+        reach.push(r)
+    }
+    let out = Vec.filled<bw.solid.V3>(pieces.len(), bw.solid.ORIGIN)
+    let lanes: Vec<Lane> = []
+    for i in 0..pieces.len() {
+        let .Some(home) = pieces[i].way else { continue }
+        let way = home.unit().scale(-1.0)
+        let (near, far) = reach[i].along(way)
+        let k = lanes.len()
+        for j in 0..lanes.len() { if lanes[j].out.sub(way).length() < 1e-6 { k = j } }
+        if k == lanes.len() {
+            let end: f64 = -1e300
+            for j in 0..pieces.len() { if pieces[j].way is .None { end = end.max(reach[j].along(way).1) } }
+            lanes.push(Lane { out: way, end: if end < -1e299 { far } else { end }, last: [], by: bw.solid.ORIGIN })
+        }
+        // Screws of one set go together.
+        let is_set = !lanes[k].last.is_empty()
+        for j in lanes[k].last { if !reach[i].beside(reach[j], way) || (reach[j].along(way).0 - near).abs() >= gap { is_set = false } }
+        if is_set { lanes[k].last.push(i) } else {
+            lanes[k].last = [i]
+            lanes[k].by = way.scale((lanes[k].end + gap - near).max(0.0))
+        }
+        out[i] = lanes[k].by
+        lanes[k].end = lanes[k].end.max(far + lanes[k].by.dot(way))
+    }
+    out
+}
+
+const ROW: f64 = 6.5
+const MOST_ROWS: u64 = 30
+const BALL: f64 = 4.6
+
+fn area_of_looks(looks: Vec<Look>) -> Area {
+    let a = NOWHERE
+    for l in looks { for r in l.seen { for p in r { a = a.with(p) } } }
+    a
+}
+
+fn fit_in(a: Area, room: Area, most: f64) -> Put {
+    let k = (room.wide() / a.wide().max(1e-6)).min(room.high() / a.high().max(1e-6)).min(most)
+    Put { scale: k, at: spot(room.mid().x - 0.5 * (a.left + a.right) * k, room.mid().y + 0.5 * (a.top + a.bottom) * k) }
+}
+
+/// The sheet of the whole design. Its rows and balloons lead to the pages of the parts.
+pub fn whole(pieces: Vec<bw.show.Piece>, subjects: Vec<Subject>, list: Vec<Kind>, t: Titles) -> Sheet needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if list.len() > MOST_ROWS { fail bw.solid.Error.BadInput { message: "a parts list of ${list.len()} lines does not fit on one sheet" } }
+    let b = Board.of()
+    b.block(t, "Not to scale", "Assembly")
+    let eye = Eye.of(bw.solid.v3(1.0, 0.75, 1.3), bw.solid.V3.Y)
+    let ways = apart(pieces, 14.0)
+    let size = bw.solid.ORIGIN
+    let (low, high) = (bw.solid.v3(1e300, 1e300, 1e300), bw.solid.v3(-1e300, -1e300, -1e300))
+    for p in pieces { for v in p.solid.verts { low = low.low(v); high = high.high(v) } }
+    size = high.sub(low)
+    let fine = (size.length() / 500.0).max(0.05)
+    let views = std.tasks.par_map_dynamic([true, false], 1) { is_apart => together([Shifted { subject: subjects[i].clone(), by: if is_apart { ways[i] } else { bw.solid.ORIGIN } } for i in 0..subjects.len()], eye, fine) }
+    let top = BLOCK.top - ROW * (list.len().to_f64() + 1.0)
+    // Put together, over the parts list where there is room for it, and taken apart on the left.
+    let left = Area { left: FRAME.left + 24.0, top: FRAME.top + 10.0, right: 222.0 - 24.0, bottom: FRAME.bottom - 10.0 }
+    let right = Area { left: 250.0, top: FRAME.top + 8.0, right: FRAME.right - 20.0, bottom: top - 14.0 }
+    let far = fit_in(area_of_looks(views[0]), left, 5.0)
+    b.draw(views[0], far, true)
+    if right.high() > 40.0 {
+        b.draw(views[1], fit_in(area_of_looks(views[1]), right, 5.0), false)
+        b.say(spot(right.mid().x, top - 5.5), "PUT TOGETHER: ${about(size.x)} WIDE × ${about(size.y)} HIGH × ${about(size.z)} DEEP", high: 2.5, side: .Centre)
+    }
+    b.list(list, top)
+    b.balloons(list, views[0], far)
+    Sheet { paper: b.paper.clone(), faults: b.faults.clone(), scale: "Not to scale" }
+}
+
+fn Board.draw(mut b: Board, looks: Vec<Look>, to: Put, inside: bool) {
+    for l in looks {
+        // What lies wholly inside is drawn hidden, so that its balloon has something to point at.
+        if inside && l.seen.is_empty() { for r in l.hidden { b.paper.path([to.on(p) for p in r], .Hidden) } }
+        for r in l.soft { b.paper.path([to.on(p) for p in r], .Faint) }
+        for r in l.seen { b.paper.path([to.on(p) for p in r], .Seen) }
+    }
+}
+
+fn Board.list(mut b: Board, list: Vec<Kind>, top: f64) {
+    let heads: [(f64, str); 6] = [(11.0, "Item"), (11.0, "Qty"), (32.0, "Part number"), (74.0, "Description"), (30.0, "Material"), (22.0, "Source")]
+    for i in 0..list.len() + 1 {
+        let y = top + ROW * i.to_f64()
+        b.paper.line(spot(BLOCK.left, y), spot(BLOCK.right, y), .Thin)
+        let x = BLOCK.left
+        for c in 0..heads.len() {
+            let (wide, head) = heads[c]
+            let text = if i == 0 { head.upper() } else {
+                let k = list[i - 1]
+                match c {
+                    0 => "$i"
+                    1 => "${k.which.len()}"
+                    2 => k.facts.number.clone()
+                    3 => if k.facts.description != "" { k.facts.description.clone() } else { capital(k.name) }
+                    4 => k.facts.material.clone()
+                    _ => k.facts.source.clone()
+                }
+            }
+            b.paper.write(spot(x + 1.5, y + ROW - 2.1), fitted(if text == "" { "–" } else { text }, if i == 0 { 1.8 } else { 2.3 }, wide - 2.5), high: if i == 0 { 1.8 } else { 2.3 }, bold: i == 0 || c == 0)
+            x += wide
+        }
+        if i > 0 { b.paper.marks.push(.Link { area: Area { left: BLOCK.left, top: y, right: BLOCK.right, bottom: y + ROW }, to: list[i - 1].link.clone() }) }
+    }
+    let x = BLOCK.left
+    for (wide, _) in heads {
+        b.paper.line(spot(x, top), spot(x, BLOCK.top), .Thin)
+        x += wide
+    }
+    b.paper.frame(Area { left: BLOCK.left, top, right: BLOCK.right, bottom: BLOCK.top }, .Border)
+}
+
+/// One balloon for each line of the list, in a column on the side that its part is nearer to, from above in the order of what they point at.
+fn Board.balloons(mut b: Board, list: Vec<Kind>, looks: Vec<Look>, to: Put) {
+    let middle = to.on(area_of_looks(looks).mid()).x
+    // Leftmost and rightmost place that is seen of each kind.
+    let ends: Vec<(Spot, Spot)> = []
+    for k in list {
+        let (l, r): (Option<Spot>, Option<Spot>) = (.None, .None)
+        for i in k.which {
+            for row in if looks[i].seen.is_empty() { looks[i].hidden } else { looks[i].seen } {
+                for p in row {
+                    let q = to.on(p)
+                    if !(l is .Some(o) && o.x <= q.x) { l = .Some(q) }
+                    if !(r is .Some(o) && o.x >= q.x) { r = .Some(q) }
+                }
+            }
+        }
+        ends.push(if l is .Some(p) && r is .Some(q) { (p, q) } else { b.faults.push("${k.name} is not seen on the sheet of the whole design"); (spot(middle, FRAME.mid().y), spot(middle, FRAME.mid().y)) })
+    }
+    let half = (list.len() + 1) / 2
+    // Those that lie furthest to the left get a balloon there.
+    let by_side: Vec<u64> = [k for k in 0..list.len()]
+    by_side.sort_by { x, y => order(ends[x].0.x + ends[x].1.x, ends[y].0.x + ends[y].1.x) }
+    for is_left in [true, false] {
+        let mine: Vec<u64> = [by_side[k] for k in 0..list.len() if (k < half) == is_left]
+        mine.sort_by { x, y => order(if is_left { ends[x].0.y } else { ends[x].1.y }, if is_left { ends[y].0.y } else { ends[y].1.y }) }
+        let (x, gap) = (if is_left { FRAME.left + 9.0 } else { 213.0 }, 2.0 * BALL + 3.0)
+        let (at, floor): (Vec<f64>, f64) = ([], FRAME.top + 9.0)
+        for k in mine {
+            let y = (if is_left { ends[k].0.y } else { ends[k].1.y }).max(floor)
+            at.push(y)
+            floor = y + gap
+        }
+        // Those that ran out below go up again.
+        let roof = FRAME.bottom - 9.0
+        for j in 0..at.len() {
+            let i = at.len() - 1 - j
+            at[i] = at[i].min(roof)
+            roof = at[i] - gap
+        }
+        for i in 0..mine.len() {
+            let k = mine[i]
+            let (tip, c) = (if is_left { ends[k].0 } else { ends[k].1 }, spot(x, at[i]))
+            let d = tip.sub(c)
+            b.paper.line(c.add(d.scale(BALL / d.length().max(1e-9))), tip, .Thin)
+            b.arrow(tip, c, 2.2)
+            b.paper.path([spot(c.x + BALL * (j.to_f64() * std.f64.TAU / 48.0).cos(), c.y + BALL * (j.to_f64() * std.f64.TAU / 48.0).sin()) for j in 0..49], .Thin)
+            b.say(spot(c.x, c.y + 1.4), "${k + 1}", high: 2.8, side: .Centre, bold: true)
+            b.paper.marks.push(.Link { area: Area { left: c.x - BALL, top: c.y - BALL, right: c.x + BALL, bottom: c.y + BALL }, to: list[k].link.clone() })
+        }
+    }
+}
