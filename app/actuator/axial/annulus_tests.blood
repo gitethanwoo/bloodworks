@@ -1,0 +1,111 @@
+/// Axisymmetric elasticity for the seat tests. Each node has radial and axial
+/// motion. Only radial reactions will be applied at the mating radius.
+namespace actuator
+
+/// Bilinear rectangle in the r,z plane, swept through 2π. The radial step
+/// is signed, starting at the common radius and going into either body.
+fn annulus_cell(start: f64, dr: f64, dz: f64, metal: bw.fea.Material) -> Vec<f64> {
+    let nu = metal.poisson_ratio
+    let mu = metal.youngs_modulus_mpa / (2.0 * (1.0 + nu))
+    let lambda = 2.0 * mu * nu / (1.0 - 2.0 * nu)
+    let k = Vec.filled<f64>(64, 0.0)
+    let g = 0.5 / 3.0f64.sqrt()
+    for x in [0.5 - g, 0.5 + g] { for y in [0.5 - g, 0.5 + g] {
+        let radius = start + dr * x
+        let weight = 2.0 * PI * radius * dr.abs() * dz / 4.0
+        // Radial, axial, hoop and engineering shear strains.
+        let strain: [[f64; 4]; 8] = [[0.0; 4]; 8]
+        for node in 0u64..4 {
+            let (a, da) = if node % 2 == 0 { (1.0 - x, -1.0 / dr) } else { (x, 1.0 / dr) }
+            let (b, db) = if node < 2 { (1.0 - y, -1.0 / dz) } else { (y, 1.0 / dz) }
+            strain[2 * node] = [da * b, 0.0, a * b / radius, a * db]
+            strain[2 * node + 1] = [0.0, a * db, 0.0, da * b]
+        }
+        for i in 0u64..8 { for j in i..8 {
+            let (u, v) = (strain[i], strain[j])
+            let volume = (u[0] + u[1] + u[2]) * (v[0] + v[1] + v[2])
+            let normal = u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+            k[8 * i + j] += weight * (lambda * volume + mu * (2.0 * normal + u[3] * v[3]))
+        } }
+    } }
+    k
+}
+
+/// Keep just the upper band. Store K = Uᵀ D U once for every unit load.
+struct AnnulusBand { n: u64, width: u64, k: Vec<f64> }
+
+fn AnnulusBand.factor(mut a: AnnulusBand) fails { bw.math.LinearError } {
+    let w = a.width
+    for i in 0..a.n {
+        let d = a.k[i * w]
+        if !(d > 0.0 && d.is_finite()) { fail .SingularMatrix }
+        let end = std.num.min(i + w, a.n)
+        for j in i + 1..end {
+            let at = i * w + (j - i)
+            let u = a.k[at] / d
+            if u == 0.0 { continue }
+            for h in j..end { a.k[j * w + (h - j)] -= u * a.k[i * w + (h - i)] }
+            a.k[at] = u
+        }
+    }
+}
+
+fn AnnulusBand.response(a: AnnulusBand, at: u64) -> Vec<f64> {
+    let x = Vec.filled<f64>(a.n, 0.0)
+    x[at] = 1.0
+    for i in at..a.n {
+        for j in i + 1..std.num.min(i + a.width, a.n) { x[j] -= x[i] * a.k[i * a.width + (j - i)] }
+        x[i] /= a.k[i * a.width]
+    }
+    for back in 1..=a.n {
+        let i = a.n - back
+        for j in i + 1..std.num.min(i + a.width, a.n) { x[i] -= x[j] * a.k[i * a.width + (j - i)] }
+    }
+    x
+}
+
+/// A column gives the radial motions in mm caused by 1 N spread around
+/// one circle. This includes the free part of the inner ring.
+struct SeatSurface { nodes: u64, compliance: Vec<f64> }
+
+fn SeatSurface.motion(c: SeatSurface, force: Vec<f64>) -> Vec<f64> {
+    let u = Vec.filled<f64>(c.nodes, 0.0)
+    for i in 0..c.nodes { for j in 0..force.len() { u[i] += c.compliance[i * c.nodes + j] * force[j] } }
+    u
+}
+
+fn SeatControl.surface(s: SeatControl, ring: bool, scale: u64, elements: u64) -> SeatSurface fails { bw.math.LinearError } {
+    if scale == 0 || scale > 8 || elements == 0 || elements > 350 || (scale > 4 && elements > 256) { fail .DimensionMismatch }
+    // The coarsest axial step is exactly the unsupported width.
+    if ((s.width - s.loaded) * 32.0 - s.width).abs() > 1e-9 { fail .DimensionMismatch }
+    let radial = if ring { 4 * scale } else { 8 * scale }
+    let pitch = 2 * (radial + 1)
+    let (n, w) = (pitch * (elements + 1), pitch + 4)
+    let a = AnnulusBand { n, width: w, k: Vec.filled<f64>(n * w, 0.0) }
+    a.k[w] = 1.0 // One axial datum at r=R, z=0. All other axial motion is free.
+    let material = if ring { steel() } else { bw.fea.Material.al_7075_t6() }
+    let end = if ring { s.rim } else { s.hollow }
+    let radius = s.radius
+    for i in 0..radial {
+        // Concentrate radial layers at the interface.
+        let t = (i + 1).to_f64() / radial.to_f64()
+        let next = s.radius + (end - s.radius) * t * (0.1 + 0.9 * t)
+        let cell = annulus_cell(radius, next - radius, s.width / (32 * scale).to_f64(), material)
+        for j in 0..elements {
+            let base = j * pitch + 2 * i
+            let ids = [base, base + 1, base + 2, base + 3, base + pitch, base + pitch + 1, base + pitch + 2, base + pitch + 3]
+            for u in 0u64..8 { for v in u..8 {
+                if ids[u] != 1 && ids[v] != 1 { a.k[ids[u] * w + (ids[v] - ids[u])] += cell[8 * u + v] }
+            } }
+        }
+        radius = next
+    }
+    a.factor()?
+    let m = elements + 1
+    let c = Vec.filled<f64>(m * m, 0.0)
+    for j in 0..m {
+        let v = a.response(j * pitch)
+        for i in 0..m { c[i * m + j] = v[i * pitch] }
+    }
+    SeatSurface { nodes: m, compliance: c }
+}
