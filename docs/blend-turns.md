@@ -11,7 +11,7 @@ let part = bw.blend.fillet(roof, edges: [
 ], radius: 1.0, tolerance: 0.002)?
 ```
 
-The first two pairs select the ridges and the last two the valleys. The same construction works inside a recess, with the roles of the pairs exchanged. A partial ring, skew or asymmetric sections, nonalternating turns, curved supports and a radius changing along an edge are outside this construction. [Setbacks](blend-junctions.md) require a spherical corner.
+The first two pairs select the ridges and the last two the valleys. The same construction works inside a recess, with the roles of the pairs exchanged. When the projected axes are oblique and both pairs have unequal slopes, see [fully skew saddles](blend-skew.md). A partial ring, nonalternating turns, curved supports and a radius changing along an edge are outside these constructions. [Setbacks](blend-junctions.md) require a spherical corner.
 
 ## How the rounds meet
 
