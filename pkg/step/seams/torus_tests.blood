@@ -1,0 +1,97 @@
+namespace bw.step
+
+/// Follow the loop independently of the internal reader's seam removal.
+priv fn torus_loop(file: Listing, face: u64, at: bw.solid.V3, r: f64, outward: bool) needs { std.test.Asserts } fails { ReadError } {
+    let surface = file.ref_(face, 2)?
+    assert file.is(surface, "TOROIDAL_SURFACE") && file.flag(face, 3)? == outward
+    assert (file.number(surface, 2)? - 10.0).abs() < 1e-10 && (file.number(surface, 3)? - r).abs() < 1e-10
+    let (centre, frame) = file.axes(file.ref_(surface, 1)?, MM)?
+    assert centre.sub(at).length() < 1e-10
+    let bounds = file.refs(face, file.list(face, 1)?)?
+    assert bounds.len() == 1 && file.flag(bounds[0], 2)?
+    let ring = file.ref_(bounds[0], 1)?
+    let uses = file.refs(ring, file.list(ring, 1)?)?
+    assert file.is(ring, "EDGE_LOOP") && uses.len() == 4
+    let vertex = 0u64
+    for i in 0..4 {
+        let edge = file.ref_(uses[i], 3)?
+        assert file.flag(uses[i], 4)? == (i < 2) && file.flag(edge, 4)?
+        assert edge == file.ref_(uses[(i + 2) % 4], 3)?
+        if i == 0 { vertex = file.ref_(edge, 1)? }
+        assert file.ref_(edge, 1)? == vertex && file.ref_(edge, 2)? == vertex
+        let circle = file.ref_(edge, 3)?
+        let (origin, axes) = file.axes(file.ref_(circle, 1)?, MM)?
+        let size = file.number(circle, 2)?
+        assert file.is(circle, "CIRCLE") && axes.x.sub(frame.x).length() < 1e-10
+        let point = file.point(file.ref_(vertex, 1)?, MM)?
+        assert point.sub(origin.add(axes.x.scale(size))).length() < 1e-10
+        if (i % 2 == 0) == outward {
+            assert file.label(edge) == "torus parallel" && (size - 10.0 - r).abs() < 1e-10
+            assert origin.sub(at).length() < 1e-10 && axes.z.sub(frame.z).length() < 1e-10
+        } else {
+            assert file.label(edge) == "torus meridian" && (size - r).abs() < 1e-10
+            assert origin.sub(at.add(frame.x.scale(10.0))).length() < 1e-10 && axes.y().sub(frame.z).length() < 1e-10
+        }
+    }
+}
+
+test "STEP full torus cuts both ways on a tilted ring and its reversed cavity" {
+    provide { std.tasks.PoolTasks } {
+        let outer = bw.solid.Sketch.circle(radius: 3.0, at: (10.0, 0.0)).revolve(name: "outer")?
+        let inner = bw.solid.Sketch.circle(radius: 1.0, at: (10.0, 0.0)).revolve(name: "inner")?
+        let shift = v(12.2, 45.7, 123.4)
+        let hollow = outer.cut(inner)?
+        for (shape, voids) in [(outer, 0u64), (hollow, 1u64)] {
+            let b = trace(shape.rotated(axis: v(3.0, -2.0, 1.0), degrees: 37.0)?.moved(shift)?)?
+            assert b.faces.len() == voids + 1 && b.edges.is_empty() && b.corners.is_empty()
+            let text = b.step("ring")
+            check_references(text)
+            let file = listing(text)?
+            let faces = [e.id for e in file.entries if file.is(e.id, "ADVANCED_FACE")]
+            assert faces.len() == b.faces.len() && text.split("=EDGE_CURVE(").len() == 1 + 2 * faces.len()
+            assert text.split("=VERTEX_POINT(").len() == 1 + faces.len()
+            let outside = 0u64
+            for id in faces {
+                let r = file.number(file.ref_(id, 2)?, 3)?
+                if r > 2.0 { outside += 1 }
+                torus_loop(file, id, shift, if r > 2.0 { 3.0 } else { 1.0 }, r > 2.0)?
+            }
+            assert outside == 1
+            let back = read(text, 0.01)?
+            assert back.notes.is_empty() && back.parts.len() == 1
+            let solid = back.parts[0].solid
+            let health = solid.inspect()
+            assert health.sound && health.bodies == 1 && health.voids == voids
+            let volume = 20.0 * std.f64.PI * std.f64.PI * (9.0 - voids.to_f64())
+            assert (health.volume - volume).abs() < 0.01 * area_of(solid)
+            let again = trace(solid)?
+            assert again.faces.len() == b.faces.len() && again.edges.is_empty() && again.corners.is_empty()
+        }
+    }
+}
+
+test "STEP full torus cuts stay off trimmed, horn and spindle surfaces" {
+    provide { std.tasks.PoolTasks } {
+        let ring = bw.solid.Sketch.circle(radius: 3.0, at: (10.0, 0.0)).revolve(name: "ring")?
+        let part = trace(ring.common(beyond(bw.solid.ORIGIN, bw.solid.V3.X)?)?)?
+        let text = part.step("half")
+        assert text.contains("TOROIDAL_SURFACE(") && !text.contains("EDGE_CURVE('torus ")
+        assert trace(read(text)?.parts[0].solid)?.edges.len() == part.edges.len()
+        let sheet = Sheet { text: "", count: 0 }
+        for face in part.faces { assert sheet.whole_torus(face) is .None }
+        let b = trace(ring)?
+        for r in [0.0f64, SAME, 10.0 - 0.5 * SAME, 10.0, 11.0, std.f64.INFINITY] {
+            b.faces[0].surface.kind = .Torus { centre: bw.solid.ORIGIN, spin: v(0.0, 0.0, 10.0), radius: r }
+            assert sheet.whole_torus(b.faces[0]) is .None
+            let error = b.step("singular")
+            assert error.starts_with("STEP export failed") && error.contains("whole torus")
+            assert assembly("bad", [Item { name: "singular", solid: b.clone() }]).starts_with("STEP export failed")
+        }
+        assert sheet.count == 0
+        for r in [2.0 * SAME, 10.0 - 2.0 * SAME] {
+            b.faces[0].surface.kind = .Torus { centre: bw.solid.ORIGIN, spin: v(0.0, 0.0, 10.0), radius: r }
+            let good = b.step("regular")
+            assert good.contains("EDGE_CURVE('torus parallel',") && good.contains("EDGE_CURVE('torus meridian',")
+        }
+    }
+}
