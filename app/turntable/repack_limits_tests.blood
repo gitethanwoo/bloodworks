@@ -1,0 +1,151 @@
+/// Dimensional limits for the comparison in repack_tests. These are requirements on evidence, never gauge readings.
+namespace turntable
+
+/// Independent width limits for individually selected P6 bearings. Apply R3's metal and spacer tolerances.
+fn trial_corner(n: u64) -> TrialStack {
+    let h = spacer_limits().dimensions[2].clone()
+    TrialStack {
+        seat: TRIAL_SEAT + if n % 2 == 0 { -METAL_TOL } else { METAL_TOL }
+        lower: TRIAL_WIDTH - if n / 2 % 2 == 0 { 0.12 } else { 0.0 }
+        upper: TRIAL_WIDTH - if n / 4 % 2 == 0 { 0.12 } else { 0.0 }
+        spacer: TRIAL_HEIGHT + if n / 8 % 2 == 0 { -h.minus_mm } else { h.plus_mm }
+        journal: TRIAL_JOURNAL + if n / 16 % 2 == 0 { METAL_TOL } else { -METAL_TOL }
+        neck: TRIAL_NECK + if n / 32 % 2 == 0 { -METAL_TOL } else { METAL_TOL }
+        tower: TRIAL_TOP + if n / 64 % 2 == 0 { METAL_TOL } else { -METAL_TOL }
+    }
+}
+
+fn check_trial_corners(lowered: bool) {
+    let (pitch, low, high) = (100.0f64, 0.0f64, 0.0f64)
+    let (start, overlap, crown, gap) = (100.0f64, 100.0f64, 100.0f64, 100.0f64)
+    for n in 0..128 {
+        let raw = trial_corner(n)
+        let s = if lowered { raw.lowered() } else { raw }
+        let lower = s.seat + s.lower * 0.5
+        let upper = s.face() - s.upper * 0.5
+        for tip in [49.0f64, 50.0] {
+            let left = lower - s.mouth()
+            let right = tip - upper
+            assert left >= 0.0 && left <= 2.8 && right >= 0.0 && right <= 2.8
+            assert upper - lower >= 9.7 && 1.0 + 2.0 * left.max(right) / (upper - lower) <= 1.6
+            pitch = pitch.min(upper - lower)
+            low = low.max(left)
+            high = high.max(right)
+            start = start.min(s.mouth())
+            overlap = overlap.min(s.seat + s.lower - s.mouth())
+            crown = crown.min(s.tower - s.face())
+            gap = gap.min(s.deck() - FLANGE - s.tower)
+        }
+    }
+    let offset = if lowered { 0.10f64 } else { 0.0 }
+    let loss = if lowered { 0.25f64 } else { 0.0 }
+    assert (pitch - 9.86).abs() < 1e-9
+    assert (low - (2.35 - offset)).abs() < 1e-9 && (high - (2.65 + offset)).abs() < 1e-9
+    // Relative to the shorter journal the lower ring loses the same 0.10 mm of overlap.
+    assert (start - 35.14).abs() < 1e-9 && (overlap - (5.03 - offset)).abs() < 1e-9
+    assert overlap > 4.50
+    assert (crown - 0.03).abs() < 1e-9 && (gap - (0.34 - loss)).abs() < 1e-9
+}
+
+test "61901 study checks 256 corners on each stack and keeps R3 centre heights on the lowered one" {
+    check_trial_corners(false)
+    check_trial_corners(true)
+    let s = (TrialStack {}).lowered()
+    assert (s.seat + s.lower * 0.5 - (SEAT + 2.5)).abs() < 1e-9
+    assert (s.face() - s.upper * 0.5 - (SEAT + BEARING_PITCH + 2.5)).abs() < 1e-9
+}
+
+test "61901 study rebuilds both height extremes and catches the 63 mm overrun" {
+    provide { std.tasks.PoolTasks } {
+        for (n, height, gap, mouth) in [(0u64, 62.64f64, 0.34f64, 35.14f64), (127, 63.12, 0.92, 35.62)] {
+            let t = repacked(trial_corner(n))?
+            let r = bw.report.Report {}
+            t.check_fit(mut r)?
+            assert r.passed("fit")
+            let group = t.group()?
+            let spindle = group.only(["Spindle"])?
+            let tower = group.only(["Housing"])?
+            let skin = group.only(["Photo surface"])?
+            let z = skin.parts[0].mesh().bounds().1.z
+            assert (z - height).abs() < 1e-8 && (z > 63.0) == (n == 127)
+            assert (spindle.parts[0].mesh().bounds().0.z - mouth).abs() < 1e-8
+            assert (spindle.parts[0].clearance(tower.parts[0])?.gap - gap).abs() < 1e-8
+        }
+    }
+}
+
+test "61901 study lowering just the neck hits the tower but splitting the drop restores nominal clearance" {
+    provide { std.tasks.PoolTasks } {
+        let original = trial_corner(0)
+        let tower = original.housing(housing()?)?
+        original.neck -= 0.35
+        assert (original.deck() - FLANGE - original.tower + 0.01).abs() < 1e-9
+        assert original.spindle()?.clearance(tower)?.state == .Overlapping
+        for (n, height, gap) in [(0u64, 62.29f64, 0.09f64), (127, 62.77, 0.67)] {
+            let s = trial_corner(n).lowered()
+            let t = repacked(s)?
+            let r = bw.report.Report {}
+            t.check_fit(mut r)?
+            assert r.passed("fit")
+            let g = t.group()?
+            let body = g.only(["Housing"])?
+            let rotor = g.only(["Spindle"])?
+            let skin = g.only(["Photo surface"])?
+            let z = skin.parts[0].mesh().bounds().1.z
+            assert (z - height).abs() < 1e-8
+            assert (rotor.parts[0].clearance(body.parts[0])?.gap - gap).abs() < 1e-8
+            if n == 127 {
+                // One-sided height sensitivity only. The model keeps these three thicknesses nominal.
+                let metal = spindle_limits().dimensions[6].plus_mm + platter_limits().dimensions[3].plus_mm
+                assert (z + metal + 0.10 - 62.97).abs() < 1e-8
+            }
+        }
+    }
+}
+
+test "61901 study rejects a cosmetic step and derives face limits without crediting a shield recess" {
+    let shaft = MAX_INNER_GAP * 0.5
+    let housing = MAX_OUTER_GAP * 0.5
+    // Even zero machining tolerance cannot put the active 61801 lands inside both limits at the allowed shifts.
+    assert 0.5 * SKF_DA_MIN + shaft + SHIELD_GAP > INNER_FACE_END
+    assert 0.5 * SKF_HOUSING_MAX - housing - SHIELD_GAP < OUTER_FACE_START
+
+    // For 61901-2Z the catalogue sets da 14..15.8 and Da <= 22. Applying Da to a spacer remains provisional.
+    let thrust = 2.0 * TRIAL_THRUST
+    assert thrust - thrust_od().minus_mm >= 14.0 && thrust + thrust_od().plus_mm <= 15.8
+    for size in [relief_bore(), spacer_bore()] { assert 2.0 * TRIAL_LAND + size.plus_mm <= 22.0 }
+    let spacer = TRIAL_BORE + 0.5 * bearing_bore().plus_mm - (TRIAL_SPACER - 0.5 * spacer_od().minus_mm) + housing
+    assert (spacer - spacer_offset()).abs() < 1e-9
+    let last_start = TRIAL_THRUST - 0.5 * thrust_od().minus_mm - shaft - CONTACT_WIDTH
+    let first_end = TRIAL_THRUST + 0.5 * thrust_od().plus_mm + shaft + SHIELD_GAP
+    assert (last_start - 6.7775).abs() < 1e-9 && (first_end - 7.4225).abs() < 1e-9
+    for (dim, offset, start, end) in [(relief_bore(), housing, 10.825f64, 11.475f64), (spacer_bore(), spacer, 10.7875, 11.5125)] {
+        let inner = TRIAL_LAND - 0.5 * dim.minus_mm - offset
+        let outer = TRIAL_LAND + 0.5 * dim.plus_mm + offset
+        assert (inner - SHIELD_GAP - start).abs() < 1e-9 && (outer + CONTACT_WIDTH - end).abs() < 1e-9
+        // SKF table 15 permits a 0.60 radial chamfer. Even at full OD that can consume the needed support.
+        assert 12.0 - 0.60 - outer < CONTACT_WIDTH
+    }
+    // Keep the R3 screen relative to the bore and OD, and preserve at least its original support and gap on each side.
+    let more = TRIAL_THRUST - THRUST_LAND
+    let outside = 12.0 - 10.5
+    let relieved = TRIAL_LAND - OUTER_LAND
+    let spaced = TRIAL_LAND - SPACER_INNER
+    assert more > 0.0 && (INNER_FACE_END + more - 7.45).abs() < 1e-9
+    assert (OUTER_FACE_START + spaced.min(relieved) - 10.78).abs() < 1e-9
+    assert outside > relieved.max(spaced) && (OUTER_FACE_END + outside - 11.70).abs() < 1e-9
+    // A concentric ring at the low P6 mid-range diameter already falls short at the minimum chamfer.
+    assert 0.5 * (24.0 - 0.008) - 0.30 < OUTER_FACE_END + outside
+}
+
+test "61901 study retains selection for each bore and the mandrel" {
+    let outer = 2.0 * TRIAL_BORE
+    let low = outer - bearing_bore().minus_mm
+    let high = outer + bearing_bore().plus_mm
+    assert low - 24.0 >= 0.010 && high - (24.0 - 0.008) > MAX_OUTER_GAP
+    assert outer - (24.0 - 0.008) <= MAX_OUTER_GAP
+    for d in [spindle_limits().dimensions[0].clone(), mandrel_limits().dimensions[0].clone()] {
+        assert 11.993 - (d.nominal_mm + d.plus_mm) < 0.010
+        assert 12.000 - d.nominal_mm <= MAX_INNER_GAP && 11.993 - d.nominal_mm >= 0.010
+    }
+}
