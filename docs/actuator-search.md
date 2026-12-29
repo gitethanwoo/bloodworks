@@ -18,13 +18,13 @@ The two-thread run selected **11.5 mm at 1,879.59 g** after two full checks. All
 | 11.5 mm | 1,879.59 g | 1.139 | Selected after all checks passed |
 | 12 mm | 1,888.61 g | Unmeasured | Quick checks passed |
 
-The formula comparison also found 11 mm lightest, at an estimated 1,871.28 g. The full analysis ruled it out. The difference between the selected design and the 12 mm design is 9.02 g in modeled mass. Validate the motor data, fit and load assumptions before making parts.
+The formula comparison also found 11 mm lightest, at an estimated 1,871.28 g. The full analysis ruled it out. The difference between the selected design and the 12 mm design is 9.02 g in modeled mass. [Independent builds across five widths](actuator-enumeration.md) check what happens when the choices span two batches. Validate the motor data, fit and load assumptions before making parts.
 
 ## Which candidates reach a full check?
 
 A root fixes the motor, housing, module, tooth combination, output bearing and number of housing screws. Multiply the number of roots by the number of values on **every** remaining shape axis to count the grid. The [search](../app/actuator/search.blood) tests each factor against the space still available before multiplying, so a large grid cannot overflow into the small case.
 
-- **One to four designs total.** The search evaluates every point by formula, including heavier alternatives in the same root. It runs quick checks on every survivor in one batch. It then orders those that passed by the mass of the built model and runs full checks until one passes or the list is empty. A mesh failure with no suggested adjustment leaves the other candidates available. The maximum cost is four quick builds and four full checks.
+- **One to eight designs total.** The search evaluates every point by formula, including heavier alternatives in the same root. It runs quick checks on every survivor in batches of up to four. Four or fewer survivors need only one batch. It then orders those that passed by the mass of the built model and runs full checks until one passes or the list is empty. A mesh failure with no suggested adjustment leaves the other candidates available. The maximum cost is eight quick builds and eight full checks.
 - **Larger grids.** The search starts with up to 40 designs, at most one per root. It uses estimated mass and adjustments suggested by failed checks to choose further builds. The budget is 80 quick builds including repairs. The last batch takes only the slots still available. A root may stop early. The report counts stops at the 3,000-step search limit under `cut_short`. This search can miss feasible alternatives.
 
 Neither method proves a global optimum. A mesh ratio outside the accepted interval means the analysis failed its convergence check. It does not establish that the material would fail or that changing the width improves convergence.
