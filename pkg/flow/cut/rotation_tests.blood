@@ -1,0 +1,122 @@
+// Diagnostic only. A skew rotational acceleration is not sufficient for
+// conservative transport. Keep the unmatched momentum as a separate term.
+namespace bw.flow
+
+priv fn rotation_row(r: CurlRing, q: [f64]) -> f64 {
+    (q[r.south]-q[r.north])+(q[r.east]-q[r.west])
+}
+
+// For x,z coordinates and omega = d_x W - d_z U the rotational part
+// of the Euler acceleration is (omega W, -omega U). Average opposite
+// velocities on each loop, rotate, then distribute by the mass adjoint.
+// The uncounted curl coefficients give A_loop/(2 m_link) after scaling
+// by four, with the harmonic mean of the four opening masses as A_loop.
+priv fn rotation_cross(p: CurlPlan, q: [f64], bounded: bool = true) -> Vec<f64> fails { Error } {
+    if q.len() != p.mass.len() { fail .InvalidGrid }
+    for u in q { if !u.is_finite() { fail .InvalidDrive } }
+    let a = Vec.filled(q.len(),0.0f64)
+    for r in p.rings {
+        let omega = rotation_row(r,q)/p.h
+        let x = 0.5*omega*(q[r.east]+q[r.west])
+        let z = -0.5*omega*(q[r.south]+q[r.north])
+        for (k,c,v) in [(r.south,r.s,x),(r.east,r.e,z),(r.north,r.n,x),(r.west,r.w,z)] {
+            let weight = if bounded { 4.0*c } else { 0.5*p.h*p.h/p.mass[k] }
+            a[k] += weight*v
+        }
+    }
+    for v in a { if !v.is_finite() { fail .Unstable } }
+    a
+}
+
+// Assign half the energy of each opening to either pressure piece.
+// Both internal and external links contribute. The default reports
+// this energy per group area to avoid division by sliver areas.
+priv fn rotation_head(g: OpenGrid, r: PieceGroups, q: [f64], grouped: bool = true) -> Vec<f64> {
+    let energy = Vec.filled(g.pieces.len(),0.0f64)
+    let total = 0.0f64
+    for k in 0..q.len() {
+        let e = g.links[k]
+        let half = 0.25*e.length*g.h*q[k]*q[k]
+        energy[e.a] += half
+        energy[e.b] += half
+        total += 2.0*half
+    }
+    let head = Vec.filled(r.grid.pieces.len(),0.0f64)
+    for i in 0..energy.len() { head[r.group[i]] += energy[i] }
+    let check = 0.0f64
+    for i in 0..energy.len() {
+        let j = r.group[i]
+        energy[i] = if grouped { head[j]/r.grid.pieces[j].area } else { energy[i]/g.pieces[i].area }
+        check += g.pieces[i].area*energy[i]
+    }
+    assert (check-total).abs() <= 2e-13*(1.0+total)
+    energy
+}
+
+priv fn rotation_wall(g: OpenGrid, pressure: [f64]) -> bw.math.Vec2 {
+    let f = bw.math.Vec2.zero()
+    for w in g.wall {
+        let d = w.end.sub(w.start)
+        f = f.add(bw.math.Vec2.new(d.y,-d.x).scale(pressure[w.piece]))
+    }
+    f
+}
+
+priv fn rotation_sum(g: OpenGrid, a: [f64]) -> bw.math.Vec2 {
+    let f = bw.math.Vec2.zero()
+    for i in 0..a.len() {
+        let d = g.h*g.links[i].length*a[i]
+        if g.links[i].axial { f.y += d } else { f.x += d }
+    }
+    f
+}
+
+priv fn rotation_power(g: OpenGrid, q: [f64], a: [f64]) -> f64 {
+    let work = 0.0f64
+    for k in 0..q.len() { work += g.h*g.links[k].length*a[k]*q[k] }
+    work
+}
+
+priv struct RotationTrial {
+    cross: Vec<f64>
+    advection: Vec<f64>
+    acceleration: Vec<f64>
+    defect: bw.math.Vec2
+    pressure_wall: bw.math.Vec2
+    ungrouped: bw.math.Vec2
+    drive: f64
+}
+
+// Project an acceleration at fixed axial flux. Total pressure enters
+// the projection. Only its static part contributes pressure on the wall.
+// All outputs are per unit time, density and span.
+priv fn rotation_trial(plan: OpenPlan, groups: PieceGroups, q: [f64], bounded: bool = true) -> RotationTrial fails { Error } {
+    let g = plan.grid
+    let p = curl_plan(g)?
+    let a = rotation_cross(p,q,bounded)?
+    let head = rotation_head(g,groups,q)
+    let raw = rotation_head(g,groups,q,false)
+    let adv: Vec<f64> = []
+    for k in 0..q.len() {
+        let e = g.links[k]
+        adv.push(a[k]+(head[e.a]-head[e.b])/g.h)
+    }
+    let total = plan.project(a,.Some(0.0))?
+    let pressure = [total.pressure[i]-head[i] for i in 0..head.len()]
+    let b = cut_impulse(g,Vec.filled(q.len(),0.0f64),total.velocity,
+                        Vec.filled(head.len(),bw.math.Vec2.zero()),pressure,total.drive)?
+    let force = rotation_sum(g,a)
+    let defect = force.sub(rotation_wall(g,head))
+    let scale = 1.0+rotation_power(g,q,q)/(g.h*g.n.to_f64())
+    // Compare wall integration, opening impulses and piece momentum
+    // independently. Keep the flux residual in the last comparison.
+    assert rotation_sum(g,adv).sub(defect).norm() < 1e-11*scale
+    assert b.link_change.add(b.wall).sub(b.body).sub(defect).norm() < 1e-11*scale
+    assert b.fluid_change.add(b.flux_defect).sub(b.link_change).norm() < 1e-11*scale
+    assert rotation_power(g,q,a).abs() < 1e-11*scale
+    RotationTrial {
+        cross: move a, advection: move adv, acceleration: move total.velocity
+        defect, pressure_wall: b.wall, ungrouped: force.sub(rotation_wall(g,raw))
+        drive: total.drive
+    }
+}
