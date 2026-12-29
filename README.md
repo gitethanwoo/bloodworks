@@ -39,7 +39,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `planetary` | `app/planetary` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A printed planetary gear stage of 46 parts on bought bearings, that checks its fits, order of assembly, full turn and tooth strength |
 | `actuator` | `app/actuator` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A robot actuator of 99 parts for 15 N m: NEMA 17 or 5010 motor, two planetary stages, printed or milled housing, that checks fits, order of assembly, a full turn, play, cables, making and strength |
 | `fan` | `app/fan` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler`, `.Process` | A USB desk fan of 31 parts after one product photo, put together by 60 mates, that checks its mates, fits, order of assembly, full turn, printing, strength and balance |
-| `turntable` | `app/turntable` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | [42-component powered turntable](docs/turntable.md), including drive alignment, cable routing and a shop guide |
+| `turntable` | `app/turntable` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler`, `.Clock` | [42-component powered turntable](docs/turntable.md), [live angle control](docs/turntable-view.md), [alignment tools](docs/turntable-tools.md), cable routing and a shop guide |
 | `bw` | `app/bw` | `.Fs`, `.Env`, `.Stdio`, `.Process`, `.Scheduler` | CLI for parameter sweeps, modeling, load cases, physics benchmarks and independent import comparisons |
 
 ## Quickstart

@@ -7,6 +7,7 @@ Start the viewer at the repository root with `blood run view.main --release -- s
 | `sconce.show` | `plate_width`, `plate_grown`, `glass_wall`, `glass_lip`, `lamp_radius`, `lamp_length` |
 | `fan.show` | `blades`, `tip_radius`, `blade_turn`, `lid` |
 | [`enclosure.show`](enclosure-view.md) | `height`, `wall` for the printed design |
+| [`turntable.show`](turntable-view.md) | `angle` in 15° steps from 0 to 360° for reviewing the moving parts |
 
 ## Resize the sconce or just its wall plate
 

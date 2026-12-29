@@ -4,6 +4,8 @@ A 170 mm platter carries a replaceable 166 mm matte white surface on a 12 V dire
 
 ## Export and check
 
+Use the [turntable viewer](turntable-view.md) to inspect the harness and rotate the drive. The [temporary alignment tools](turntable-tools.md) have separate drawings and inspection records. They are removed before normal operation.
+
 Use a fresh output directory. The command below creates the complete illustrated bundle in one run. The built program embeds its instructions and can run without the source tree.
 
 ```sh
