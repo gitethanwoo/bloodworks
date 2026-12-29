@@ -1,0 +1,149 @@
+// Unit upper wall speed in Couette flow or unit peak speed in Poiseuille
+// flow. The pressure gradient is represented by a constant body force.
+namespace bw.flow
+
+@derive(Copy,std.Json)
+priv struct ShearError {
+    lower: f64 = 0.0, upper: f64 = 0.0 // signed tangential loads / one exact wall magnitude
+    traction: f64 = 0.0 // integrated absolute vector error on both inclined walls
+    normal: f64 = 0.0
+    ends: f64 = 0.0
+    balance: f64 = 0.0 // L1 force residual relative to both exact wall magnitudes
+    power: f64 = 0.0, penalty: f64 = 0.0
+    speed: f64 = 0.0 // area-weighted RMS difference from exact means
+    tiny: f64, opening: f64
+}
+
+priv fn shear_report(c: ShearChannel, u: [bw.math.Vec2], w: [bw.math.Vec2],
+                     pressure: bool, nu: f64) -> ShearError fails { Error } {
+    let g = c.grid
+    let s = c.strip
+    let f = shear_stage(g,u,w,nu)?
+    shear_balance(g,u,w,f)
+    let stress = nu*(if pressure { 4.0 } else { 1.0 })/s.gap
+    let one = stress*0.75/s.tangent.x
+    let drive = if pressure { 8.0*nu/(s.gap*s.gap) } else { 0.0f64 }
+    let work = if pressure { drive*0.25 } else { one }
+    let r = ShearError { tiny: c.small, opening: c.width }
+    for k in 0..g.wall.len() {
+        let e = g.wall[k]
+        let d = e.end.sub(e.start)
+        let level = s.level(e.start.add(e.end).scale(0.5))
+        let m = bw.math.Vec2.new(d.y,-d.x)
+        let exact = s.tangent.scale(m.dot(s.normal)).add(s.normal.scale(m.dot(s.tangent)))
+        let target = exact.scale(if pressure { stress*(1.0-2.0*level) } else { stress })
+        let diff = f.wall[k].sub(target).norm()/(2.0*one)
+        if d.x == 0.0 {
+            r.ends += diff
+        } else {
+            r.traction += diff
+            r.normal += f.wall[k].dot(s.normal).abs()/(2.0*one)
+            let tau = f.wall[k].dot(s.tangent)/one
+            if level == 0.0 { r.lower += tau } else { assert level == 1.0; r.upper += tau }
+        }
+    }
+    for i in 0..u.len() {
+        let p = g.pieces[i]
+        let exact = if pressure { c.parabola[i] } else { s.tangent.scale(s.level(p.centroid)) }
+        r.balance += f.force[i].add(s.tangent.scale(drive*p.area)).norm()/(2.0*one)
+        r.speed += p.area*u[i].sub(exact).norm_sq()
+    }
+    r.speed = (r.speed/0.375).sqrt()
+    r.power = ((f.strain+f.penalty)/work-1.0).abs()
+    r.penalty = f.penalty/work
+    r
+}
+
+// Independent stationary check. Solve -F(u,0) = F(0,w) + A grad_drop
+// by conjugate gradients from rest. No pressure or solenoidal constraint
+// is added to this vector diffusion problem. Check residuals afresh later.
+priv fn shear_steady(c: ShearChannel, nu: f64, averaged: bool = false) -> Vec<bw.math.Vec2> fails { Error } {
+    let s = c.strip
+    let plan = shear_plan(c.grid)?
+    let zero = Vec.filled(c.grid.wall.len(),bw.math.Vec2.zero())
+    let drive = s.tangent.scale(8.0*nu/(s.gap*s.gap))
+    let x = Vec.filled(c.grid.pieces.len(),bw.math.Vec2.zero())
+    let r = plan.stage(x,shear_ends(c,averaged),nu)?.force
+    let norm = 0.0f64
+    for i in 0..x.len() {
+        r[i] = r[i].add(drive.scale(c.grid.pieces[i].area))
+        norm += r[i].norm_sq()
+    }
+    let p = r.clone()
+    let tolerance = 1e-26*0.375*0.375*drive.norm_sq()
+    for step in 0..1024u64 {
+        let y = plan.stage(p,zero,nu)?.force
+        let den = 0.0f64
+        for i in 0..p.len() { den -= p[i].dot(y[i]) }
+        if !(den > 0.0 && den.is_finite()) { fail .Unstable }
+        let alpha = norm/den
+        let next = 0.0f64
+        for i in 0..p.len() {
+            x[i] = x[i].add(p[i].scale(alpha))
+            r[i] = r[i].add(y[i].scale(alpha))
+            next += r[i].norm_sq()
+        }
+        if next <= tolerance { return x }
+        for i in 0..p.len() { p[i] = r[i].add(p[i].scale(next/norm)) }
+        norm = next
+    }
+    fail .Unconverged
+}
+
+test "cut wall shear recovers Couette traction, opposite signs and moving-wall work" {
+    for slope in [0.5f64,1.0,-0.5] {
+        for phase in [0.0f64,0.5,0.375,1.0/1048576.0] {
+            let c = shear_channel(32,slope,phase)?
+            let s = c.strip
+            let u = [s.tangent.scale(s.level(p.centroid)) for p in c.grid.pieces]
+            let w = [s.tangent.scale(s.level(e.start.add(e.end).scale(0.5))) for e in c.grid.wall]
+            let r = shear_report(c,u,w,false,0.03125)?
+            assert (r.lower+1.0).abs() < 1e-12 && (r.upper-1.0).abs() < 1e-12
+            assert r.balance+r.traction+r.ends+r.power < 1e-11
+            assert r.penalty < 1e-22
+        }
+    }
+}
+
+test "cut wall shear resolves both pressure-driven wall loads under refinement and shift" {
+    let nu = 0.03125f64
+    for phase in [0.0f64,0.375,0.5,1.0/1048576.0] {
+        let previous = 1.0f64
+        let previous_solved = 1.0f64
+        for n in [16u64,32,64] {
+            let h = 1.0/n.to_f64()
+            let c = shear_channel(n,0.5,phase)?
+            let w = shear_ends(c)
+            let direct = shear_report(c,c.parabola,w,true,nu)?
+            let sampled = shear_sampled(c,true,true)?
+            for r in [direct,sampled] {
+                assert (r.lower+1.0).abs() < 1.8*h && (r.upper+1.0).abs() < 1.8*h
+                assert r.traction < 1.8*h && r.ends < 1.1*h && r.normal < 0.3*h
+                assert r.balance < 3.5*h && r.speed < 1.5*h*h
+                assert r.power < 10.0*h*h && r.penalty < 13.0*h*h
+            }
+            if phase == 1.0/1048576.0 {
+                assert c.small < 1e-12 && c.width > 0.0 && c.width < 1e-6
+            }
+            assert sampled.traction <= 0.65*previous+1e-11
+            previous = sampled.traction
+            let r = shear_report(c,shear_steady(c,nu)?,w,true,nu)?
+            assert r.traction <= 0.65*previous_solved+1e-11
+            previous_solved = r.traction
+            assert (r.lower+1.0).abs() < 8.0*h*h && (r.upper+1.0).abs() < 8.0*h*h
+            assert r.traction < 0.7*h && r.normal < 0.5*h && r.ends < 8.0*h*h
+            assert r.balance < 2e-10 && r.speed < 6.0*h*h
+            assert r.power < 5.0*h*h && r.penalty < 14.0*h*h
+            // Keep the sensitivity to using exact end averages in place
+            // of prescribed midpoint values distinct from refinement.
+            if phase == 0.375 || phase == 0.5 {
+                let v = shear_steady(c,nu,true)?
+                let avg = shear_report(c,v,shear_ends(c,true),true,nu)?
+                assert (avg.lower+1.0).abs() < 8.0*h*h && (avg.upper+1.0).abs() < 8.0*h*h
+                assert avg.traction < 0.7*h && avg.normal < 0.5*h && avg.balance < 2e-10
+                assert (avg.ends-r.ends).abs() < h*h
+                assert (avg.traction-r.traction).abs() < h*h
+            }
+        }
+    }
+}

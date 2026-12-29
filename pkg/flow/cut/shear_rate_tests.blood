@@ -1,0 +1,141 @@
+// Rates for the viscous part alone, before pressure projection. Measure
+// -h² times the face acceleration with unit kinematic viscosity. A mass
+// inner product reproduces the independently computed dissipation.
+namespace bw.flow
+
+@derive(Copy,std.Json)
+priv struct ShearRates {
+    estimate: f64 = 0.0
+    residual: f64 = 0.0
+    row_bound: f64 = 0.0
+    least: f64 = 1.0
+}
+
+priv fn shear_matrix(g: OpenGrid, op: ShearTransfer, q: [f64]) -> Vec<f64> fails { Error } {
+    let zero = Vec.filled(g.wall.len(),bw.math.Vec2.zero())
+    let (f,extra) = op.stage(q,piece_mean(g,q)?,zero,1.0)?
+    let acceleration = [f.force[i].scale(1.0/g.pieces[i].area) for i in 0..f.force.len()]
+    let y = piece_kick(g,acceleration)?
+    let work = 0.0f64
+    for k in 0..q.len() {
+        y[k] = -(y[k]+extra[k])*g.h*g.h
+        work += q[k]*y[k]*(g.links[k].length/g.h)
+    }
+    assert (work-f.strain-f.penalty).abs() < 2e-12*(1.0+work)
+    y
+}
+
+priv fn shear_seed(g: OpenGrid) -> Vec<f64> {
+    let q: Vec<f64> = []
+    for i in 0..g.links.len() {
+        let k = i.to_f64()
+        q.push((0.31*k+0.17*k*k).sin())
+    }
+    q
+}
+
+priv fn shear_power(g: OpenGrid, mut q: Vec<f64>, y: [f64], mut r: ShearRates) {
+    let qq = 0.0f64
+    let qy = 0.0f64
+    let yy = 0.0f64
+    for i in 0..q.len() {
+        let w = g.links[i].length/g.h
+        qq += w*q[i]*q[i]
+        qy += w*q[i]*y[i]
+        yy += w*y[i]*y[i]
+    }
+    let value = qy/qq
+    assert value+1e-12 >= r.estimate && yy > 0.0
+    r.estimate = value
+    let sum = 0.0f64
+    for i in 0..q.len() {
+        let err = y[i]-q[i]*value
+        sum += err*err*(g.links[i].length/g.h)
+        q[i] = y[i]/yy.sqrt()
+    }
+    r.residual = (sum/qq).sqrt()
+}
+
+// Apply every basis vector, accumulating absolute row sums in linear
+// storage. This upper bound costs a quadratic amount of work. Only use
+// it for small cases. Power iteration gives a lower estimate at any N.
+priv fn shear_rates(g: OpenGrid, rows: bool, steps: u64 = 40) -> ShearRates fails { Error } {
+    let op = shear_transfer(g)?
+    let r = ShearRates {}
+    let count = g.links.len()
+    if rows {
+        let q = Vec.filled(count,0.0f64)
+        let row = Vec.filled(count,0.0f64)
+        for j in 0..count {
+            q[j] = 1.0
+            let y = shear_matrix(g,op,q)?
+            q[j] = 0.0
+            for k in 0..count { row[k] += y[k].abs() }
+        }
+        for v in row { r.row_bound = r.row_bound.max(v) }
+    }
+    for e in g.links { r.least = r.least.min(e.length/g.h) }
+    let q = shear_seed(g)
+    for step in 0..steps {
+        let y = shear_matrix(g,op,q)?
+        shear_power(g,mut q,y,mut r)
+    }
+    if rows { assert r.estimate <= r.row_bound+1e-12 }
+    r
+}
+
+// Restrict perturbations to zero axial discharge and zero divergence.
+// Embedding the grouped link action skips the internal pressure gradient
+// that would be removed immediately by the projection.
+priv fn shear_projected(g: OpenGrid, steps: u64 = 40) -> ShearRates fails { Error } {
+    let groups = piece_groups(g)?
+    let op = shear_transfer(groups.grid)?
+    let project = open_plan(g,1e-12)?
+    let q = project.project(shear_seed(g),.Some(0.0))?.velocity
+    let r = ShearRates {}
+    for e in g.links { r.least = r.least.min(e.length/g.h) }
+    let y = Vec.filled(q.len(),0.0f64)
+    for step in 0..steps {
+        let v = shear_matrix(groups.grid,op,[q[k] for k in groups.links])?
+        for i in 0..groups.links.len() { y[groups.links[i]] = v[i] }
+        let z = project.project(y,.Some(0.0))?
+        shear_power(g,mut q,z.velocity,mut r)
+    }
+    r
+}
+
+test "cut wall shear has the right transverse rate and misses the alternating circulation" {
+    for pitch in [1.0f64,0.125] {
+        let g = open_domain(8,pitch)
+        let op = shear_transfer(g)?
+        let wave: Vec<f64> = []
+        let hidden: Vec<f64> = []
+        for e in g.links {
+            let sign = if (e.a%g.n+e.a/g.n)%2 == 0 { 1.0f64 } else { -1.0 }
+            hidden.push(if e.axial { -sign } else { sign })
+            wave.push(if e.axial { 0.0 } else if (e.a/g.n)%2 == 0 { 1.0 } else { -1.0 })
+        }
+        let y = shear_matrix(g,op,wave)?
+        let z = shear_matrix(g,op,hidden)?
+        for i in 0..y.len() {
+            assert (y[i]-4.0*wave[i]).abs() < 1e-13
+            assert z[i].abs() < 1e-13
+        }
+    }
+}
+
+test "cut wall shear bounds rates through vanishing apertures and over both blade placements" {
+    for phase in [0.0f64,0.5,1.0/1048576.0] {
+        let r = shear_rates(shear_channel(16,0.5,phase)?.grid,true)?
+        assert r.estimate > 0.0 && r.row_bound < 64.0
+        if phase == 1.0/1048576.0 { assert r.least < 1e-6 }
+    }
+    for phase in [0.0f64,0.5] {
+        let g = open_blade(station_case(16,phase))?
+        let d = piece_groups(g)?.grid
+        let r = shear_rates(d,true)?
+        assert r.estimate > 0.0 && r.row_bound < 64.0
+        let p = shear_projected(g)?
+        assert p.estimate > 0.0 && p.estimate < r.row_bound
+    }
+}
