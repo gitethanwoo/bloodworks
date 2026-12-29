@@ -1,0 +1,115 @@
+/// Compare the same loaded point on a short user-specified sequence of meshes.
+namespace bw
+
+@derive(std.Json)
+struct ProbeStudy {
+    at_mm: Vec<f64>
+    all_probes_found: bool
+    levels: Vec<ProbeLevel>
+    note: str = "Changes are signed differences from the preceding mesh. Agreement at one point does not establish convergence or safety."
+}
+
+@derive(std.Json)
+struct ProbeLevel {
+    mesh_mm: f64
+    @std.Json(omit_empty)
+    load_case: Option<LoadReport> = .None
+    @std.Json(omit_empty)
+    stress: Option<StressThere> = .None
+    @std.Json(omit_empty)
+    error: Option<ErrorBody> = .None
+    @std.Json(omit_empty)
+    change: Option<ProbeChange> = .None
+    @std.Json(omit_empty)
+    mesh_warning: Option<str> = .None
+}
+
+@derive(std.Json)
+struct ProbeChange {
+    from_mesh_mm: f64
+    von_mises_mpa: f64
+    moved_mm: Vec<f64>
+    peak_mpa: f64
+    @std.Json(omit_empty)
+    clear_peak_mpa: Option<f64>
+}
+
+priv fn mesh_sizes(args: Args) -> Vec<f64> fails { CommandError } {
+    let given = args.all("--meshes")
+    if given.len() != 1 || args.has("--mesh") {
+        fail called_wrong("conflicting mesh options", "use either --mesh MM or one --meshes list")
+    }
+    let words = given[0].split(",")
+    let hint = "give 2 to 4 strictly decreasing sizes in mm, for example --meshes 8,6,4"
+    if words.len() < 2 || words.len() > 4 { fail called_wrong("--meshes has ${words.len()} entries", hint) }
+    let sizes: Vec<f64> = []
+    for word in words {
+        let h = number(word, "--meshes")?
+        if !(h > 0.0 && h < 1e6) { fail called_wrong("--meshes sizes must be above 0 and below 1000000 mm", hint) }
+        if !sizes.is_empty() && h >= sizes[sizes.len() - 1] { fail called_wrong("--meshes needs coarse to fine order", hint) }
+        sizes.push(h)
+    }
+    sizes
+}
+
+/// Release the mesh and solution before solving the next level. Keep the global peak even when the probe misses.
+priv fn probe_level(c: LoadCase, m: PartFile, point: bw.solid.V3, size: f64) -> ProbeLevel needs { std.tasks.Tasks } {
+    let job = LoadCase { study: c.study.clone(), wanted: .Some(size), tolerance_mm: c.tolerance_mm }
+    let s = job.solve(m) catch { CommandError { message, next, .. } => {
+        return ProbeLevel { mesh_mm: size, error: .Some(ErrorBody { message, next }) }
+    } }
+    let report = s.report(job, m.parts[0])
+    let stress = s.stress_there(report, point) catch { CommandError { message, next, .. } => {
+        return ProbeLevel { mesh_mm: size, load_case: .Some(report), error: .Some(ErrorBody { message, next }) }
+    } }
+    ProbeLevel { mesh_mm: size, load_case: .Some(report), stress: .Some(stress) }
+}
+
+priv fn ProbeLevel.compare_with(mut level: ProbeLevel, previous: ProbeLevel) {
+    let .Some(a) = previous.load_case else { return }
+    let .Some(b) = level.load_case else { return }
+    if b.tetrahedra <= a.tetrahedra {
+        level.mesh_warning = .Some("The smaller target size did not increase the tetrahedron count.")
+    }
+    let .Some(p) = previous.stress else { return }
+    let .Some(q) = level.stress else { return }
+    level.change = .Some(ProbeChange {
+        from_mesh_mm: previous.mesh_mm, von_mises_mpa: q.von_mises_mpa - p.von_mises_mpa
+        moved_mm: [q.moved_mm[k] - p.moved_mm[k] for k in 0..3], peak_mpa: b.peak_mpa - a.peak_mpa
+        clear_peak_mpa: if a.clear is .Some(x) && b.clear is .Some(y) { .Some(y.peak_mpa - x.peak_mpa) } else { .None }
+    })
+}
+
+fn compare_meshes(c: LoadCase, m: PartFile, point: bw.solid.V3, args: Args) -> ProbeStudy needs { std.tasks.Tasks } fails { CommandError } {
+    let levels: Vec<ProbeLevel> = []
+    for size in mesh_sizes(args)? {
+        let level = probe_level(c, m, point, size)
+        if !levels.is_empty() { level.compare_with(levels[levels.len() - 1]) }
+        levels.push(level)
+    }
+    ProbeStudy { at_mm: components(point), all_probes_found: levels.all({ l => l.stress is .Some(_) }), levels }
+}
+
+fn ProbeStudy.text(study: ProbeStudy) -> str {
+    let out = "\nprobe   ${stress_vector(study.at_mm)} mm. ${study.note}\n"
+    for level in study.levels {
+        out.push("mesh    ${level.mesh_mm} mm")
+        if level.load_case is .Some(r) {
+            out.push(", ${r.material}, ${r.tetrahedra} ${r.element} elements, peak ${stress_number(r.peak_mpa)} MPa\n")
+            if r.peak_warning is .Some(w) { out.push("warning peak $w\n") }
+            if r.clear is .Some(c) {
+                out.push("clear   ${stress_number(c.peak_mpa)} MPa beyond ${c.distance_mm} mm\n")
+                if c.warning is .Some(w) { out.push("warning clear peak $w\n") }
+            }
+        } else { out.push("\n") }
+        if level.mesh_warning is .Some(w) { out.push("warning $w\n") }
+        if level.error is .Some(e) { out.push("missing ${e.message}\nnext    ${e.next}\n") }
+        if level.stress is .Some(s) { out.push("point   ${stress_number(s.von_mises_mpa)} MPa von Mises, moves ${stress_vector(s.moved_mm)} mm\n") }
+        if level.change is .Some(d) {
+            out.push("change  ${stress_number(d.von_mises_mpa)} MPa von Mises, moves ${stress_vector(d.moved_mm)} mm, peak ${stress_number(d.peak_mpa)} MPa")
+            if d.clear_peak_mpa is .Some(x) { out.push(", clear ${stress_number(x)} MPa") }
+            out.push("\n")
+        }
+    }
+    out
+}
