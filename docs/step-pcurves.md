@@ -1,7 +1,8 @@
 # Replay an imported STEP face-curve check
 
 Use `bw oracle --pcurves` to check a reader's **sampled** pcurves for one export.
-The reader must measure the spatial edge and its lift from each incident face.
+For each ordinary use the reader measures the spatial edge and its lift from the face.
+For [a pole](#measure-a-degenerate-pole) the reference is its placed vertex.
 Blood can compare those observations offline. It cannot recover a kernel's rebuilt
 pcurves from the exported bytes. [STEP replay](step-oracle.md) still checks geometry,
 placements and interference separately.
@@ -42,8 +43,8 @@ A table of failures alone cannot establish coverage.
 
 | Exit | Result | Meaning |
 | ---: | --- | --- |
-| 0 | `PASSED` | Reader matched, no diagnostics, every use sampled and within its own edge tolerance. |
-| 1 | `FAILED` | One or more equal-parameter distances exceeded tolerance, even if coverage is partial or the reader differs. |
+| 0 | `PASSED` | Reader matched, no diagnostics, every use sampled within its applicable tolerance. |
+| 1 | `FAILED` | One or more edge or pole distances exceeded tolerance, even if coverage is partial or the reader differs. |
 | 1 | `STALE` | STEP digest differs. No measurements are attributed to the selected export. |
 | 2 | Usage error | Missing, mixed or repeated flags. |
 | 3 | `INCOMPLETE` | No confirmed excursion and missing record, gaps, diagnostics or reader mismatch. |
@@ -55,7 +56,7 @@ digests when available, `reader_match`, `coverage`, `counts`, `excursions` and
 differ from the largest distance in `max_distance_mm`. Addresses use the reader's
 occurrence and traversal order, starting at one. They are local to that import.
 
-Each excursion compares the reported peak of ‖C(t) − S(u(t), v(t))‖ strictly
+Each ordinary excursion compares the reported peak of ‖C(t) − S(u(t), v(t))‖ strictly
 against the edge tolerance. Optional `spatial_mm` bounds the largest distance to
 the **whole edge** among probes over tolerance. A lower bound above tolerance
 gives `OFF_CURVE`, an upper bound at or below gives `NEAR_CURVE`. A straddling
@@ -64,7 +65,7 @@ the equal-parameter failure. Samples say nothing conclusive about points between
 
 ## Supply portable observations
 
-Use a single `bw.step.pcurves.v1` object. This fragment shows the first of 134 uses
+Use one `bw.step.pcurves.v1` object or its [v2 extension](#measure-a-degenerate-pole). This fragment shows the first of 134 uses
 in the plate example. A truncated record is rejected.
 
 ```json
@@ -114,3 +115,70 @@ In the [365-file audit](step-face-audit.md), 318 records passed, 41 failed and s
 The plate passed all 134 uses. The arm exceeded tolerance on 42 of 482 uses.
 The lamp had ten measured uses and one pole. The wall sconce retained both
 the arm failures and its own missing pole measurement.
+
+## Measure a degenerate pole
+
+At a tip the reader may close the face by inserting an edge whose whole
+parameter curve maps to one vertex. There is no 3D edge curve. The optional
+`bw.step.pcurves.v2` input keeps every ordinary use unchanged and adds a
+`pole` observation to a singleton with `"reason": "degenerated"`. This is
+the lamp's measured use from OCCT 7.9.3.1.
+
+```json
+{
+  "face": 4, "wire": 1, "use": 3, "edge": 6, "outer": true, "seam": false,
+  "orientation": "FORWARD", "reason": "degenerated",
+  "pole": {
+    "degenerated": true, "has_3d_curve": false, "same_range": true, "same_parameter": true,
+    "vertex_count": 1, "vertex_uses": 2, "opposite_ends": true, "vertex": 4, "apex": 81,
+    "vertex_mm": [0, 263.5, 164.75], "vertex_tolerance_mm": 1e-7, "edge_tolerance_mm": 1e-7,
+    "surface": "SurfaceOfRevolution", "trim": "Line", "trim_interval": [0, 6.283185307179586],
+    "first_uv": [6.283185307179586, 1], "last_uv": [0, 1],
+    "grid_intervals": 1024, "extra_evaluations": 11,
+    "parameter": 2.1659808724945253, "uv": [4.1172044346850605, 1],
+    "on_surface_mm": [0, 263.5, 164.74999999999997],
+    "distance_mm": 2.842170943040401e-14, "cross_mm": 0
+  }
+}
+```
+
+1. Verify a unique degenerate edge with two opposite endpoint uses of one
+   vertex. Give its component-local vertex index starting at one and the STEP
+   entity number of the corresponding `VERTEX_POINT('apex',…)`. The pole
+   sits between opposite uses of one seam in the face's sole four-use
+   outer wire, across from a regular rim. Check both joins in the reader.
+2. Record the placed vertex in mm. Replay requires an identical source point
+   in the same occurrence and follows the named generator through the STEP
+   bound to a `Cone` or `SurfaceOfRevolution`. Only the writer's flat identity
+   placements qualify. When checking poles, replay limits the source to
+   1,048,576 entities and individual referenced rows to 64 KiB.
+3. Check the parameter flags, ranges and actual pcurve type. Supply a
+   `Line` over [0, 2π] with U running between 0 and 2π in either direction,
+   in radians. V must be constant at the tip, in slant mm for the cone or
+   at the final knot of the clamped cubic for the turned surface.
+4. Record the largest sampled distance from the surface lift to that
+   vertex, its native parameter, UV and placed point in mm. Use 1,024 or
+   4,096 equal intervals including both ends, plus five quarter-grid points
+   and six near-end evaluations as in the [pole check](step-poles.md).
+   `cross_mm` is the largest disagreement with the independent edge-on-face
+   lift at the two ends and midpoint. Above 10⁻⁹ mm the lift is unavailable.
+
+Replay checks the peak's grid position, UV and coordinate distance. A peak
+strictly above the smaller of the vertex and edge tolerances fails. Missing
+fields, a reason alone, an unsupported path or unavailable lift leave a gap.
+A substituted apex, a regular edge carrying pole data or a contradictory
+witness is invalid input. Keep unsupported observations as reason-only gaps.
+The v1 adapter supplies no pole measurements. Replay cannot inspect the
+reader's in-memory curves or prove continuity between samples. See the
+[lamp counterexample](step-poles.md#negative-controls).
+
+The `bw.step.pcurves.result.v2` report keeps `counts.tested`, grid totals,
+`worst` and `excursions` for ordinary uses. `counts.degenerated` is the
+number of poles. The separate `poles` object gives `tested`, `unavailable`,
+`above`, `grid_probes`, `additional_probes`, `max_distance_mm`, `worst` and
+`excursions`. All unavailable addresses still appear in the main list.
+
+The [separate pole measurements](step-poles.md) completed coverage on 13
+historical files and five newer assemblies. All 46 poles met tolerance.
+Eleven records passed. The seven remaining failures retained all 228
+ordinary excursions. The v1 results above are unchanged.

@@ -1,0 +1,151 @@
+/// Verify the source side of a measured pole in the flat Bloodworks
+/// AP214 layout. STEP IDs are distinct from the reader's edge numbers.
+namespace bw
+
+// A product keeps its own labels and face order. Every apex must be
+// the isolated endpoint of exactly one tip seam.
+struct PoleLabels {
+    first: u64 = 0, last: u64 = 0, vertices: u64 = 0
+    seams: Map<u64, u64> = Map.new()
+    faces: Vec<u64> = []
+}
+
+priv fn pole_ref(s: str) -> u64 fails { CommandError } {
+    if !s.starts_with("#") { fail pcurve_source_error() }
+    pcurve_id(s[1..s.len()])?
+}
+
+priv fn pole_args(body: str, kind: str) -> Vec<str> fails { CommandError } {
+    if !body.starts_with("$kind(") || !body.ends_with(");") || body.len() <= kind.len() + 3 { fail pcurve_source_error() }
+    body[kind.len() + 1..body.len() - 2].clone().split(",")
+}
+
+fn PoleLabels.collect(mut p: PoleLabels, id: u64, body: str) fails { CommandError } {
+    if p.first == 0 { p.first = id }
+    p.last = id
+    if body.starts_with("VERTEX_POINT(") {
+        p.vertices += 1
+        if body.starts_with("VERTEX_POINT('apex',") { p.seams.insert(id, 0) }
+    } else if body.starts_with("ADVANCED_FACE(") { p.faces.push(id) }
+    else if body.starts_with("EDGE_CURVE(") {
+        if body.len() > 1024 { fail pcurve_source_error() }
+        let e = pole_args(body, "EDGE_CURVE")?
+        if e.len() != 5 { fail pcurve_source_error() }
+        let (start, to) = (pole_ref(e[1])?, pole_ref(e[2])?)
+        if start < p.first || start >= id || to < p.first || to >= id || p.seams.contains(start) { fail pcurve_source_error() }
+        if e[0] == "'tip seam'" || e[0] == "'profile tip'" {
+            if p.seams.lookup(to) != .Some(0) || e[4] != ".T." { fail pcurve_source_error() }
+            p.seams.insert(to, id)
+        } else if p.seams.contains(to) { fail pcurve_source_error() }
+    } else if body.starts_with("ITEM_DEFINED_TRANSFORMATION(") {
+        if body.len() > 1024 { fail pcurve_source_error() }
+        let frame = pole_args(body, "ITEM_DEFINED_TRANSFORMATION")?
+        if frame.len() != 4 || frame[2] != frame[3] { fail pcurve_source_error() }
+    }
+}
+
+// Offsets only, indexed once for the file. Each lookup stays inside its
+// product and bounds the amount of text an individual pointer can select.
+struct PoleSource { text: str, spans: Vec<(u64, u64)> }
+
+priv fn PoleSource.row(src: PoleSource, p: PoleLabels, id: u64) -> str fails { CommandError } {
+    if id < p.first || id > p.last || id >= src.spans.len() { fail pcurve_source_error() }
+    let (a, z) = src.spans[id]
+    if z - a > 65536 { fail pcurve_source_error() }
+    src.text[a..z].trim().clone()
+}
+
+priv fn PoleSource.xyz(src: PoleSource, p: PoleLabels, id: u64, kind: str = "CARTESIAN_POINT") -> bw.solid.V3 fails { CommandError } {
+    let row = src.row(p, id)?
+    let prefix = "$kind('',("
+    if !row.starts_with(prefix) || !row.ends_with("));") || row.len() <= prefix.len() + 3 { fail pcurve_source_error() }
+    let numbers = row[prefix.len()..row.len() - 3].clone().split(",")
+    if numbers.len() != 3 { fail pcurve_source_error() }
+    bw.solid.v3(pole_number(numbers[0])?, pole_number(numbers[1])?, pole_number(numbers[2])?)
+}
+
+priv fn pole_number(s: str) -> f64 fails { CommandError } {
+    let x = std.num.parse_f64(s) catch { std.Malformed { .. } => fail pcurve_source_error() }
+    if !x.is_finite() { fail pcurve_source_error() }
+    x
+}
+
+// The cone's V is slant distance. On a surface of revolution the last
+// spline control is on the axis and V is the final profile knot.
+priv fn PoleSource.on_axis(src: PoleSource, p: PoleLabels, q: bw.solid.V3, tip: Vec<str>, surface: u64, pole: PcurvePole) -> bool fails { CommandError } {
+    let cone = tip[0] == "'tip seam'"
+    if (pole.surface == "Cone") != cone { return false }
+    let skin = pole_args(src.row(p, surface)?, if cone { "CONICAL_SURFACE" } else { "SURFACE_OF_REVOLUTION" })?
+    if skin.len() != (if cone { 4 } else { 3 }) { fail pcurve_source_error() }
+    let frame = pole_args(src.row(p, pole_ref(skin[if cone { 1 } else { 2 }])?)?,
+        if cone { "AXIS2_PLACEMENT_3D" } else { "AXIS1_PLACEMENT" })?
+    if frame.len() != (if cone { 4 } else { 3 }) { fail pcurve_source_error() }
+    let origin = src.xyz(p, pole_ref(frame[1])?)?
+    let axis = src.xyz(p, pole_ref(frame[2])?, "DIRECTION")?
+    if !((axis.length() - 1.0).abs() < 1e-12) { fail pcurve_source_error() }
+    let generator = src.row(p, pole_ref(tip[3])?)?
+    let tol = pole.vertex_tolerance_mm.min(pole.edge_tolerance_mm).min(1e-7)
+    if cone {
+        let (r, angle) = (pole_number(skin[2])?, pole_number(skin[3])?)
+        let line = pole_args(generator, "LINE")?
+        let rim = pole_args(src.row(p, pole_ref(tip[1])?)?, "VERTEX_POINT")?
+        if line.len() != 3 || rim.len() != 2 || line[1] != rim[1] || !(r > 0.0 && angle > 0.0 && angle < std.f64.PI * 0.5) {
+            fail pcurve_source_error()
+        }
+        let vector = pole_args(src.row(p, pole_ref(line[2])?)?, "VECTOR")?
+        if vector.len() != 3 { fail pcurve_source_error() }
+        let from = src.xyz(p, pole_ref(line[1])?)?
+        let dir = src.xyz(p, pole_ref(vector[1])?, "DIRECTION")?
+        return q.sub(origin).add(axis.unit().scale(r / angle.tan())).length() <= tol &&
+            (pole.first_uv[1] + r / angle.sin()).abs() <= tol && q.sub(from).dot(dir) > 0.0 &&
+            (dir.length() - 1.0).abs() < 1e-12 && q.sub(from).cross(dir).length() <= tol
+    }
+    let profile = pole_args(generator, "B_SPLINE_CURVE_WITH_KNOTS")?
+    let end = profile.find_index({ item => item == ".UNSPECIFIED." }) ?? 0
+    if tip[3] != skin[1] || end < 6 || profile.len() < end + 8 || profile[1] != "3" { fail pcurve_source_error() }
+    // A final control represents the endpoint only on a clamped profile.
+    let count = (profile.len() - end - 4) / 2
+    if profile.len() != end + 4 + 2 * count || profile[end + 3] != "(4" || profile[end + count + 2] != "4)" ||
+            !profile[end + count + 3].starts_with("(") || profile[profile.len() - 1] != ".UNSPECIFIED." { fail pcurve_source_error() }
+    let multiplicities = 8u64
+    for i in 1..count - 1 {
+        let m = pcurve_id(profile[end + 3 + i])?
+        if m == 0 || m > 3 { fail pcurve_source_error() }
+        multiplicities += m
+    }
+    if multiplicities != end - 2 + 4 { fail pcurve_source_error() }
+    let last = profile[end - 1]
+    let knot = profile[profile.len() - 2]
+    if !last.ends_with(")") || !knot.ends_with(")") { fail pcurve_source_error() }
+    let point = src.xyz(p, pole_ref(last[0..last.len() - 1])?)?
+    q.sub(point).length() <= tol && q.sub(origin).cross(axis).length() <= tol &&
+        (pole.first_uv[1] - pole_number(knot[0..knot.len() - 1])?).abs() < 1e-10
+}
+
+// Follow the single face bound back through the named generator and its
+// two opposite uses. The reader is free to rotate or reverse the walk.
+fn PoleSource.matches(src: PoleSource, p: PoleLabels, seam: u64, face: u64, pole: PcurvePole) -> bool fails { CommandError } {
+    let apex = pole_args(src.row(p, pole.apex)?, "VERTEX_POINT")?
+    if apex.len() != 2 || apex[0] != "'apex'" { fail pcurve_source_error() }
+    let q = src.xyz(p, pole_ref(apex[1])?)?
+    // The supported export has identity placements and the source vertex
+    // is carried through unchanged. Proximity alone cannot identify it.
+    if pole.vertex > p.vertices || q.x != pole.vertex_mm[0] || q.y != pole.vertex_mm[1] || q.z != pole.vertex_mm[2] { return false }
+    let tip = pole_args(src.row(p, seam)?, "EDGE_CURVE")?
+    let f = pole_args(src.row(p, face)?, "ADVANCED_FACE")?
+    if f.len() < 4 || tip.len() != 5 { fail pcurve_source_error() }
+    let bound = f[f.len() - 3]
+    if !bound.starts_with("(#") || !bound.ends_with(")") { fail pcurve_source_error() }
+    let via = pole_args(src.row(p, pole_ref(bound[1..bound.len() - 1])?)?, "FACE_BOUND")?
+    if via.len() != 3 || via[2] != ".T." { fail pcurve_source_error() }
+    let ring = pole_args(src.row(p, pole_ref(via[1])?)?, "EDGE_LOOP")?
+    if ring.len() != 4 || !ring[1].starts_with("(#") || !ring[3].ends_with(")") { fail pcurve_source_error() }
+    let out = src.row(p, pole_ref(ring[2])?)?
+    let back = src.row(p, pole_ref(ring[3][0..ring[3].len() - 1])?)?
+    if out != "ORIENTED_EDGE('',*,*,#$seam,.T.);" || back != "ORIENTED_EDGE('',*,*,#$seam,.F.);" { return false }
+    let rim = pole_args(src.row(p, pole_ref(ring[1][1..ring[1].len()])?)?, "ORIENTED_EDGE")?
+    if rim.len() != 5 { fail pcurve_source_error() }
+    let edge = pole_args(src.row(p, pole_ref(rim[3])?)?, "EDGE_CURVE")?
+    if edge.len() != 5 || edge[1] != tip[1] || edge[2] != tip[1] || !src.row(p, pole_ref(edge[3])?)?.starts_with("CIRCLE(") { return false }
+    src.on_axis(p, q, tip, pole_ref(f[f.len() - 2])?, pole)?
+}

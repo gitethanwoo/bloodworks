@@ -40,6 +40,7 @@ priv fn pcurve_id(s: str) -> u64 fails { CommandError } {
 }
 
 priv struct PcurveProduct {
+    tips: PoleLabels = PoleLabels {}
     shape: PcurveInventory = PcurveInventory {}
     declared: Set<u64> = Set.new()
     first: Map<u64, (u64, bool)> = Map.new()
@@ -82,13 +83,16 @@ priv fn PcurveProduct.entity(mut p: PcurveProduct, id: u64, body: str) fails { C
 }
 
 /// This is a coverage check only. It neither reconstructs pcurves nor validates arbitrary STEP geometry.
-fn pcurve_inventory(data: [u8], record: PcurveRecord) fails { CommandError } {
+fn pcurve_inventory(data: [u8], record: PcurveRecord, track: bool) fails { CommandError } {
     let text = std.text.from_utf8_slice(data) catch { std.Malformed => fail pcurve_source_error() }
     if !text.starts_with("ISO-10303-21;") || !text.trim().ends_with("END-ISO-10303-21;") ||
         !text.contains("SI_UNIT(.MILLI.,.METRE.)") || !text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN") { fail pcurve_source_error() }
+    // Only the v2 observations need individual STEP references.
+    let spans: Vec<(u64, u64)> = [(0, 0)]
     let products: Vec<PcurveProduct> = []
     let (id, occurrences, start) = (0u64, 0u64, 0u64)
     while start < text.len() {
+        let begin = start
         let end = (try text.find_from("\n", start)).ok() ?? text.len()
         let line = text[start..end].trim()
         start = end + 1
@@ -97,21 +101,42 @@ fn pcurve_inventory(data: [u8], record: PcurveRecord) fails { CommandError } {
         id += 1
         if !line.ends_with(";") || pcurve_id(line[1..eq])? != id { fail pcurve_source_error() }
         let body = line[eq + 1..line.len()]
+        if track {
+            if id > 1048576 { fail pcurve_source_error() }
+            let raw_eq = text[begin..end].find("=") catch { NotFound => fail pcurve_source_error() }
+            spans.push((begin + raw_eq + 1, end))
+        }
         if body.starts_with("PRODUCT(") {
             if products.len() > PCURVE_COMPONENTS { fail pcurve_source_error() }
             products.push(PcurveProduct {})
         }
         if body.starts_with("NEXT_ASSEMBLY_USAGE_OCCURRENCE(") { occurrences += 1 }
-        if !products.is_empty() { products[products.len() - 1].entity(id, body)? }
+        if !products.is_empty() {
+            let k = products.len() - 1
+            if track { products[k].tips.collect(id, body)? }
+            products[k].entity(id, body)?
+        }
     }
     let offset = if occurrences == 0 { 0u64 } else { 1u64 }
     if (occurrences == 0 && products.len() != 1) || (occurrences > 0 &&
             (products.len() != occurrences + 1 || products[0].shape.bodies != 0)) { fail pcurve_source_error() }
     if products.len() != record.components.len() + offset { fail bad_pcurves("STEP and pcurve occurrence counts differ") }
+    let src = PoleSource { text, spans }
     for i in 0..record.components.len() {
         let k = i + offset
         if products[k].paired.len() != products[k].declared.len() || !products[k].shape.matches(record.components[i]) {
             fail bad_pcurves("STEP and pcurve topology differ in component ${i + 1}")
+        }
+        if track {
+            for u in record.components[i].uses {
+                let .Some(s) = u.pole else { continue }
+                if !s.gap()?.is_empty() { continue }
+                let .Some(seam) = products[k].tips.seams.lookup(s.apex) else { fail bad_pcurves("pole does not reference a STEP apex in this component") }
+                let .Some((face, _)) = products[k].first.lookup(seam) else { fail bad_pcurves("missing STEP seam at pole") }
+                if face >= products[k].tips.faces.len() || !src.matches(products[k].tips, seam, products[k].tips.faces[face], s)? {
+                    fail bad_pcurves("pole does not match its STEP vertex, seam or surface")
+                }
+            }
         }
     }
 }
