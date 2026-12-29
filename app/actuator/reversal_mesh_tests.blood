@@ -1,0 +1,151 @@
+/// Measured limits to try on the two stages with a loose D drive. These are not supplier data.
+namespace actuator
+
+@derive(Copy)
+struct ReversalFit {
+    tooth: f64 = 0.004, pin: f64 = 0.004, bush: f64 = 0.006
+    motor: f64 = 0.030, other: f64 = 0.005, ring_stop: f64 = 0.005, flange_stop: f64 = 0.002
+}
+
+fn reversal_params() -> Params { Params { housing: .Al6061, tolerance: 0.001, first_backlash: 0.120, second_backlash: 0.060 } }
+
+/// Absolute centre error relative to the carrier, including the D clearance at the first sun.
+fn ReversalFit.offset(f: ReversalFit, of: Pair) -> f64 { if of.second || of.ring { f.other } else { f.motor } }
+
+/// Independent check on this 12 / 36 / 84 spur set. Involute thickness change on one flank is
+/// inv(working angle) - inv(reference angle). A ring reverses that sign. Result in radians.
+fn reversal_angle(distance: f64, play: f64, inner: bool) -> f64 {
+    let a = PI / 9.0
+    let b = (19.2 * a.cos() / distance).acos()
+    play / 19.2 + (if inner { -2.0 } else { 2.0 }) * (b.tan() - b - a.tan() + a)
+}
+
+/// All signs of effective tooth thickness. Finish the tips and root depth up to size from below,
+/// and limit the rounded cutter or inner fillet from above. All changes here are in mm.
+priv fn reversal_cuts(w: bw.parts.Gear, error: f64) -> Vec<bw.parts.Gear> {
+    let out: Vec<bw.parts.Gear> = []
+    for thin in [0.0 - error, error] { for trim in [0.0f64, 0.010] {
+        for shallow in [0.0f64, 0.002] { for round in [0.0f64, 0.005] {
+            out.push(bw.parts.Gear {
+                backlash: w.backlash + thin, addendum: w.addendum - trim / w.module
+                dedendum: w.dedendum - shallow / w.module, root_radius: w.root_radius + round / w.module
+                ..w.clone()
+            })
+        } }
+    } }
+    out
+}
+
+/// A straight chord across the tip. For an internal gear the calculated thickness is a space.
+priv fn reversal_land(w: bw.parts.Gear) -> f64 fails { bw.solid.Error } {
+    let dia = w.tip_diameter()?
+    let arc = if w.ring is .Some(_) {
+        let a = w.pressure_angle * PI / 180.0
+        let b = (w.base_diameter()? / dia).acos()
+        let gap = 0.5 * PI * w.module + 2.0 * w.shift * w.module * a.tan() + w.backlash
+        dia * (PI / w.teeth.to_f64() - gap / w.pitch_diameter()? - a.tan() + a + b.tan() - b)
+    } else { tip_width(w)? }
+    dia * (arc / dia).sin()
+}
+
+@derive(Copy)
+struct ReversalMesh {
+    low: f64 = 1.0, high: f64 = 0.0, tight: f64 = 1.0, loose: f64 = 0.0
+    contact: f64 = 10.0, room: f64 = 1.0, land: f64 = 1.0
+}
+
+/// The same cut ring has to work at both stages. Enclose each pair independently, even when the
+/// adverse corners of two pairs cannot occur together. Signs of the planet cut are independent of its mate.
+priv fn reversal_mesh(g: GearSet, f: ReversalFit, of: Pair) -> ReversalMesh needs { std.test.Asserts } fails { bw.solid.Error } {
+    let (one, two) = if of.ring { (g.planet.clone(), g.ring.clone()) } else { (g.sun.clone(), g.planet.clone()) }
+    let (a, b) = (reversal_cuts(one, f.tooth), reversal_cuts(two, f.tooth))
+    let off = f.offset(of) + f.pin + f.bush
+    let result = ReversalMesh {}
+    let count = 0u64
+    for first in a { for second in b {
+        result.land = result.land.min(reversal_land(first)?).min(reversal_land(second)?)
+        for i in 0..9 {
+            let distance = g.reach + off * (0.25 * i.to_f64() - 1.0)
+            let m = first.meshing(second, .Some(distance))?
+            assert m.runs() && m.flank_gap > 0.0
+            let angle = m.backlash / m.distance
+            assert (angle - reversal_angle(distance, first.backlash + second.backlash, of.ring)).abs() < 1e-12
+            result.low = result.low.min(m.backlash)
+            result.high = result.high.max(m.backlash)
+            result.tight = result.tight.min(angle)
+            result.loose = result.loose.max(angle)
+            result.contact = result.contact.min(m.contact_ratio)
+            result.room = result.room.min(m.tip_room).min(m.root_room)
+            count += 1
+        }
+    } }
+    assert count == 2304
+    let signed = if of.ring { 0.0 - off } else { off }
+    let play = one.backlash + two.backlash
+    assert (result.tight - reversal_angle(g.reach - signed, play - 2.0 * f.tooth, of.ring)).abs() < 1e-12
+    assert (result.loose - reversal_angle(g.reach + signed, play + 2.0 * f.tooth, of.ring)).abs() < 1e-12
+    result
+}
+
+test "PKP reversal checks both signs of each cut and displacement on all four meshes" {
+    let p = reversal_params()
+    let l = p.layout()?
+    let s = Actuator { params: p.clone(), layout: l.clone(), pieces: [] }
+    let r = Report {}
+    r.check_gears(s)?
+    let c = p.loads(l)?
+    for second in [false, true] { r.check_stage(p, l, second, c)? }
+    assert r.failures() == 0
+    assert l.first.ring.backlash == l.second.ring.backlash && l.first.ring.teeth == l.second.ring.teeth
+    for of in PAIRS {
+        let g = if of.second { l.second } else { l.first }
+        let m = reversal_mesh(g, ReversalFit {}, of)?
+        let (low, high) = p.play_window(of.second)
+        assert m.low >= low && m.high <= high
+        assert m.contact >= 1.2 && m.room > 0.0 && m.land >= Origin.Geared.wall()
+    }
+}
+
+test "PKP reversal refuses an original positive play with fillet faults and a tight second stage that jams" {
+    let p = Params {}
+    let d = drive_limits()[0]
+    let l = pkp_layout(d.projection, 16.0, 0.0)?
+    let s = Actuator { params: p.clone(), layout: l.clone(), pieces: [] }
+    let axis = point(d.float(), -0.05, 0.0).length()
+    let (low, gears) = drive_play(s, axis)?
+    let slip = 120.0 * d.take_up() / p.ratio
+    assert low > 0.076 && (gears + slip - 31.9978).abs() < 0.0001
+    let g = l.first.clone()
+    let shift = PLACE_ERROR + 0.01 + 0.5 * axis + 0.25 * l.process.slide + 0.5 * l.process.error
+    let a = g.sun.meshing(g.planet, .Some(g.reach - shift))?
+    let b = g.planet.meshing(g.ring, .Some(g.reach + shift))?
+    assert a.backlash > 0.110 && b.backlash > 0.107
+    assert !a.runs() && a.faults.any({ reason => reason.contains("rounded roots") })
+    assert !b.runs() && b.faults.filter({ reason => reason.contains("rounded roots") }).len() == 2
+    g.sun.backlash += TOOTH_ERROR
+    assert (tip_width(g.sun)? - 0.290799).abs() < 1e-6 && tip_width(g.sun)? < Origin.Geared.wall()
+    let tight = (Params { second_backlash: 0.030 }).layout()?.second
+    tight.planet.backlash -= TOOTH_ERROR
+    tight.sun.backlash -= TOOTH_ERROR
+    let bad = tight.sun.meshing(tight.planet, .Some(tight.reach - 2.0 * PLACE_ERROR - 0.010))?
+    assert !bad.runs() && bad.backlash < -0.028 && bad.faults.any({ reason => reason.contains("jam") })
+}
+
+test "PKP reversal rejects excess sun stock and a cut that exceeds the adverse play window" {
+    let p = reversal_params()
+    let l = p.layout()?
+    let g = l.second.clone()
+    g.sun.backlash += (ReversalFit {}).tooth
+    assert reversal_land(g.sun)? > 0.307
+    let deep = bw.parts.Gear { dedendum: g.sun.dedendum + 0.002 / p.module, ..g.sun.clone() }
+    let invalid: Option<f64> = try deep.tip_diameter()
+    assert invalid is .None
+    g.sun.addendum += 0.005 / p.module
+    assert reversal_land(g.sun)? < Origin.Geared.wall()
+    let f = ReversalFit { tooth: 0.005 }
+    let off = f.pin + f.bush + f.other
+    let first = bw.parts.Gear { backlash: l.second.sun.backlash + f.tooth, ..l.second.sun.clone() }
+    let second = bw.parts.Gear { backlash: l.second.planet.backlash + f.tooth, ..l.second.planet.clone() }
+    let m = first.meshing(second, .Some(g.reach + off))?
+    assert m.runs() && m.backlash > p.play_window(true).1
+}

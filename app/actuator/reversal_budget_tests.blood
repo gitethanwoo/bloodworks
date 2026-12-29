@@ -1,0 +1,106 @@
+/// All angles before conversion to arcminutes refer to the carrier of one stage or the final output.
+namespace actuator
+
+@derive(Copy)
+struct ReversalStage { gears: f64, centres: f64, spare: f64 }
+
+/// For centre error e and carrier reach d, the line turns by y/d plus the remainder of the
+/// imaginary part of log(1 + (x + iy)/d). Bound the series from the quadratic term on.
+priv fn reversal_remainder(e: f64, d: f64) -> f64 { 0.5 * e * e / (d * (d - e)) }
+
+/// At each planet, eliminating its spin leaves the average of two mesh angles. The tight case
+/// needs one phase that works at all three planets. In the loose case average over the three
+/// planets. A common centre shift sums to zero to first order, fixed pin errors cancel on reversal.
+priv fn reversal_stage(g: GearSet, f: ReversalFit, second: bool) -> ReversalStage {
+    let d = g.reach
+    let low = 0.0
+    let high = 0.0
+    let shift = 0.0
+    let other = 0.0
+    for inner in [false, true] {
+        let place = f.offset(Pair { second, ring: inner }) + f.pin
+        let e = place + f.bush
+        let delta = if inner { 0.0 - e } else { e }
+        let play = g.planet.backlash + if inner { g.ring.backlash } else { g.sun.backlash }
+        low += 0.25 * reversal_angle(d - delta, play - 2.0 * f.tooth, inner)
+        high += 0.5 * reversal_angle(d + delta, play + 2.0 * f.tooth, inner)
+        // A centred bush is one admissible position. The loose case can use both sides.
+        shift += 0.5 * (place / d).asin()
+        other += reversal_remainder(e, d)
+    }
+    ReversalStage { gears: high, centres: 2.0 * f.bush / d + other, spare: d * (low - shift) }
+}
+
+test "PKP reversal keeps a common centred phase and a budget through the loose D stops" {
+    let p = reversal_params()
+    let l = p.layout()?
+    let f = ReversalFit {}
+    let a = reversal_stage(l.first, f, false)
+    let b = reversal_stage(l.second, f, true)
+    assert PLANETS == 3 && l.first.teeth.ratio() == 8.0 && l.second.teeth.ratio() == 8.0 && p.ratio == 64.0
+    assert (a.spare - 0.02454045).abs() < 1e-8 && (b.spare - 0.01154049).abs() < 1e-8
+    let scale = 10800.0 / PI
+    let gears = (b.gears + a.gears / 8.0) * scale
+    let centres = (b.centres + a.centres / 8.0) * scale
+    // A shared rotating ring appears once at 1 - 1/64. The dowelled flange is at the output.
+    let ring = reversal_chord(f.ring_stop, l.r.ring) * scale * (1.0 - 1.0 / p.ratio)
+    let flange = reversal_chord(f.flange_stop, l.r.flange_screws) * scale
+    assert (gears - 17.44540145).abs() < 1e-7 && (centres - 2.42033131).abs() < 1e-6
+    assert (ring - 0.86770).abs() < 1e-5 && (flange - 0.98221).abs() < 1e-5
+    for d in drive_limits() {
+        assert d.float() + 0.018 <= f.motor + 1e-12
+        let slip = 120.0 * d.take_up() / p.ratio
+        let full = gears + centres + ring + flange + slip
+        assert full <= p.lost_motion
+        if d.allowance == 0.060 {
+            assert (full - 27.09059).abs() < 0.00001
+            // Restoring even the milled grooves and notch at upper m6 pin size spends too much.
+            let q = l.groove() - 0.5 * RING_PIN + 0.020 - bw.parts.limits(RING_PIN, "m6")?.high
+            let stock = reversal_chord(q, l.r.ring) * scale * (1.0 - 1.0 / p.ratio)
+            assert (q - 0.023).abs() < 1e-9 && full - ring + stock > p.lost_motion
+            assert (full - ring + stock - 30.21431).abs() < 1e-5
+        }
+    }
+}
+
+/// Work directly in the local radial and tangential axes of a planet. The first line points
+/// from its sun and the other from the ring centre. Their angles enter with the same sign.
+priv fn reversal_station(g: GearSet, f: ReversalFit, sun: bw.solid.V3, ring: bw.solid.V3, cut: f64, travel: f64) -> (f64, f64) {
+    let width = 0.0
+    let turn = 0.0
+    for (centre, inner) in [(sun, false), (ring, true)] {
+        let line = point(g.reach, travel, 0.0).sub(centre)
+        let play = g.planet.backlash + if inner { g.ring.backlash } else { g.sun.backlash }
+        width += 0.25 * reversal_angle(line.length(), play + 2.0 * cut * f.tooth, inner)
+        turn += 0.5 * line.y.atan2(line.x)
+    }
+    (width, turn)
+}
+
+test "PKP reversal fits one phase at three planets and bounds both directions independently" {
+    let l = reversal_params().layout()?
+    let f = ReversalFit {}
+    for second in [false, true] {
+        let g = if second { l.second } else { l.first }
+        let bound = reversal_stage(g, f, second)
+        let reach = if second { f.other } else { f.motor }
+        // Clock the centring errors independently. Place one pin opposite its two neighbours.
+        for i in 0..12 { for j in 0..12 { for side in [-1.0f64, 1.0] {
+            let left = 1.0f64
+            let right = 1.0f64
+            for k in 0..PLANETS {
+                let local = 0.0 - 360.0 * k.to_f64() / PLANETS.to_f64()
+                let sun = bw.solid.V3.around(reach, i, 12, local, 0.0)
+                let ring = bw.solid.V3.around(f.other, j, 12, local, 0.0)
+                let pin = if k == 0 { side * f.pin } else { 0.0 - side * f.pin }
+                let (h, error) = reversal_station(g, f, sun, ring, -1.0, pin)
+                assert g.reach * (h - error.abs()) >= bound.spare - 1e-12
+                let (low, lo) = reversal_station(g, f, sun, ring, 1.0, pin + f.bush)
+                let (high, hi) = reversal_station(g, f, sun, ring, 1.0, pin - f.bush)
+                left = left.min(low + lo)
+                right = right.min(high - hi)
+            }
+            assert left > 0.0 && right > 0.0 && left + right < bound.gears + bound.centres
+        } } }
+    }
+}
