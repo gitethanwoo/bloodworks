@@ -2,6 +2,10 @@
 /// that same edge in both directions. Its two full circles keep their geometry and their neighbours.
 namespace bw.step
 
+/// Cut from the full circle on loop `first` to the start of use `at` on the opposite rim.
+@derive(Copy)
+struct Seam { from: u64, to: u64, first: u64 = 0, at: u64 = 0 }
+
 @derive(Copy)
 struct BandEnd { corner: u64, centre: bw.solid.V3, normal: bw.solid.V3, radius: f64 }
 
@@ -83,8 +87,54 @@ fn Brep.align_bands(b: Brep, bands: Vec<Option<(BandEnd, BandEnd)>>, flat: Vec<b
     }
 }
 
+/// A slot or a flat ends a cylinder in arcs joined by axial lines. A generator from the other end can
+/// reach the nearest corner without crossing the rim if every arc goes the same way, once around in all.
+fn Brep.stepped_seam(b: Brep, f: Face, count: Vec<u64>, flat: Vec<bool>) -> Option<(Seam, bw.solid.V3)> {
+    let .Cylinder { origin, axis, radius } = f.surface.kind else { return .None }
+    if f.loops.len() != 2 { return .None }
+    let first = if f.loops[0].len() == 1 { 0u64 } else { 1u64 }
+    let rim = f.loops[1 - first]
+    if f.loops[first].len() != 1 || rim.len() < 2 { return .None }
+    let full = f.loops[first][0]
+    let .Some(base) = b.band_end(full, count, origin, axis) else { return .None }
+    if !flat[base.corner] || (base.radius - radius).abs() >= SAME { return .None }
+    let positive = full.forward == (base.normal.dot(axis) > 0.0)
+    let (nearest, distance, turn) = (0u64, 0.0f64, 0.0f64)
+    let seen: Set<u64> = Set.new()
+    for k in 0..rim.len() {
+        let u = rim[k]
+        let e = b.edges[u.edge]
+        let next = rim[(k + 1) % rim.len()]
+        let at = b.start(u)
+        if !seen.insert(at) || at == base.corner || (if u.forward { e.to } else { e.from }) != b.start(next) { return .None }
+        let (p, q) = (b.corners[at], b.corners[b.start(next)])
+        let (h, r, _) = about(base.centre, axis, p)
+        if !(h.abs() > SAME && (r - radius).abs() < SAME && (h > 0.0) == (positive != f.flipped)) { return .None }
+        if k == 0 || h.abs() < distance { nearest = k; distance = h.abs() }
+        match e.curve {
+            .Line => {
+                if b.edges[next.edge].curve is .Line || p.sub(q).length() <= SAME || p.sub(q).cross(axis).length() >= SAME { return .None }
+            }
+            .Circle { centre, axis: normal, radius: size } => {
+                if (u.forward == (normal.dot(axis) > 0.0)) == positive { return .None }
+                let (_, off, _) = about(origin, axis, centre)
+                if !(off < SAME && normal.cross(axis).length() * radius < SAME && (size - radius).abs() < SAME) { return .None }
+                if !(p.sub(q).length() > SAME && p.sub(centre).dot(normal).abs() < SAME && q.sub(centre).dot(normal).abs() < SAME) { return .None }
+                turn += e.sweep(b.corners[e.from], b.corners[e.to]).1
+            }
+            _ => return .None
+        }
+    }
+    if !((turn - std.f64.TAU).abs() * radius < SAME) { return .None }
+    let corner = b.start(rim[nearest])
+    let p = b.corners[corner]
+    let start = base.facing(p.sub(base.centre))
+    if !(start.sub(p).cross(axis).length() < SAME && reading(f.surface, start).off.abs() < SAME) { return .None }
+    .Some((Seam { from: base.corner, to: corner, first, at: nearest }, start))
+}
+
 /// Only the copy written to the file gets new circle starts and seams. The original edges and corners stay as traced.
-fn Brep.seam_starts(b: Brep) -> (Vec<bw.solid.V3>, Vec<Option<(u64, u64)>>) {
+fn Brep.seam_starts(b: Brep) -> (Vec<bw.solid.V3>, Vec<Option<Seam>>) {
     let count = Vec.filled<u64>(b.corners.len(), 0)
     let flat = Vec.filled<bool>(b.corners.len(), false)
     for e in b.edges {
@@ -98,16 +148,22 @@ fn Brep.seam_starts(b: Brep) -> (Vec<bw.solid.V3>, Vec<Option<(u64, u64)>>) {
     let corners = b.corners.clone()
     let bands = [b.band(f, count) for f in b.faces]
     b.align_bands(bands, flat, mut corners)
-    let seams = Vec.filled<Option<(u64, u64)>>(b.faces.len(), .None)
+    let seams = Vec.filled<Option<Seam>>(b.faces.len(), .None)
     for k in 0..b.faces.len() {
-        let .Some((a, d)) = bands[k] else { continue }
+        let .Some((a, d)) = bands[k] else {
+            if b.stepped_seam(b.faces[k], count, flat) is .Some((cut, p)) {
+                corners[cut.from] = p
+                seams[k] = .Some(cut)
+            }
+            continue
+        }
         let (p, q) = (corners[a.corner], corners[d.corner])
         if flat[a.corner] { p = a.facing(q.sub(d.centre)) }
         else if flat[d.corner] { q = d.facing(p.sub(a.centre)) }
         if !b.faces[k].generator(a, d, p, q) { continue }
         corners[a.corner] = p
         corners[d.corner] = q
-        seams[k] = .Some((a.corner, d.corner))
+        seams[k] = .Some(Seam { from: a.corner, to: d.corner })
     }
     (corners, seams)
 }
