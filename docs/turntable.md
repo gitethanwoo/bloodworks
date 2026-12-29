@@ -1,64 +1,68 @@
 # Tabletop turntable for product photography
 
-A 170 mm platter carries a 169 mm replaceable matte white surface. The complete unit measures 170 × 170 × 63 mm, leaving 5 mm per side on a 180 mm square. A low-voltage cord exits at the back. The switch is on the cord so starting the drive does not disturb the setup. The cord, inline switch and external 12 V supply are outside the footprint. Centre a stable product weighing up to 500 g and allow the two-second ramp to finish before shooting.
+A 170 mm platter carries a replaceable 166 mm matte white surface on a 12 V direct drive. The rigid unit measures 170 × 170 × 63 mm. It leaves 5 mm per side on a 180 mm square. Allow space behind it for the flexible cable, inline switch and external adapter. Centre a stable product weighing up to 500 g, start the drive and allow six seconds for engagement and acceleration. The target is one steady turn per minute.
 
-## Make the files
+## Export and check
 
-Run these commands from the workspace root.
+Use a fresh output directory. The command below creates the complete illustrated bundle in one run. The built program embeds its instructions and can run without the source tree.
 
 ```sh
-blood run turntable.main --release -- target/turntable-out
-./target/bw inspect target/turntable-out/turntable.step
-./target/bw verify target/turntable-out/turntable.step
+blood run turntable.main --release -- target/reconciled
+./target/bw verify target/reconciled/turntable.step --all
+./target/bw verify target/reconciled/setting-sleeve.step
+./target/bw verify target/reconciled/setting-mandrel.step
 blood test --release -k turntable
 ```
 
-The program writes the coloured 28-body STEP assembly, eight custom STEP parts in assembly coordinates, a parts list, controller setup, reports in text and JSON, and three PNG views. Append `--no-pictures` to omit the views. Use a fresh output directory. Failed checks stop the STEP export and leave any older STEP files untouched.
-
-## Make and assemble
-
-Lengths are in mm. Z zero is the tabletop. The [motor drawing](https://files.omc-stepperonline.com/17HS08-1004S_Full_Datasheet.pdf) and [controller drawing](https://www.pololu.com/file/0J1713/tic-36v4-usb-multi-interface-high-power-stepper-motor-controller-dimensions.pdf) define the bought parts. Their internals, the board components and the shields of the bearings are simplified. The harness, strain relief, adhesive and retaining compound are in the build instructions. Allow slack to remove the cover.
-
-| Part | Shop notes |
+| Export | Use |
 | --- | --- |
-| Housing | Turn 6061-T6 from both ends. Finish the Ø21.02 bearing bore coaxially with the Ø22.08 motor pilot. Drill the radial Ø8 cord passage and four motor clearance holes. Tap four M3 holes from below, 7 deep on Ø144. |
-| Cover | Turn to Ø152 × 4. Countersink the four Ø144 circle holes from below. Tap M2 from above at (−13.95, 32.50) and (16.55, 54.20), 3.2 deep. |
-| Spindle | Turn steel with Ø11.98 journal, Ø14 thrust shoulder and Ø64 × 4 flange. Wire-cut the through D socket, nominal Ø5.16 with the flat 2.06 from centre. Match the measured motor flat with 0.06 clearance. Confirm free axial insertion before bonding. |
-| Platter | Turn 6061-T6 to Ø170 × 6. Tap three M3 holes on Ø52 from below with 4.6 deep flat bottoms. Keep the upper face flat and uninterrupted. |
-| Outer spacer | Turn steel to Ø20.9 outside and Ø19 inside, 5 long. Face both ends parallel. |
-| Foot, sleeve and skin | Cut the silicone foot ring Ø132/112 × 2, the rubber cord sleeve Ø7.9/4.5 × 14 and the matte white PVC disc Ø169 × 1 including adhesive. |
+| `fabrication.md` and `setup.txt` | Start with the shop sheet. Follow the mounting, wiring, start-up and first article checks. |
+| `turntable.step`, `parts/`, `setting-sleeve.step`, `setting-mandrel.step` | Named, coloured 42-body assembly, 11 custom part designs in assembly coordinates and two removable alignment tools. Make two wire guides. |
+| `bom.csv` | Assembly rows, shop filenames and additional supplies. The motor includes its shaft. Wire bundles and terminations show the space to reserve. |
+| `drive.png` and `wiring.png` | Detail of the bearing stack and an oriented underside view with the cover off. |
+| `turntable.png`, `section.png` and `exploded.png` | Exterior, cutaway and component identification. |
+| `report.txt` and `report.json` | Results of STEP readback, geometry, motion, fits, wire routing and load calculations. |
 
-Threaded holes show plain screw envelopes at major diameter plus 0.02 to keep solid shanks clear of the facets. Use the specified **threads** on the shop parts. For M3 × 0.5 use a 2.5 tap drill and for M2 × 0.4 use 1.6. Mill blind thread bottoms to depth and thread mill or bottom tap. Mask precision fits before finishing.
+Append `--no-pictures` to omit the five views. A failed design check stops the STEP export and leaves any older STEP files untouched. The [shop sheet](../app/turntable/shop.blood) incorporates the [drive instructions](../app/turntable/drive_notes.blood) and [wiring and commissioning instructions](../app/turntable/harness_notes.blood). The [electrical setup](../app/turntable/controls.blood) gives the phase colours, pin assignments, speed, current and switch circuit.
 
-1. Insert the 17HS08-1004S from below. Fit the four M3 × 6 cap screws from above. Each enters the motor by 2. Centre the motor shaft to the bearing bore before tightening.
-2. Seat a shielded 61801 bearing, the steel outer spacer and the second 61801 from above. Seat only the outer races against the spacer. Check actual fits before applying a suitable close-fit retaining compound. Keep compound out of the bearings.
-3. Bolt the flange to the platter with three M3 × 8 cap screws from below. Align the D flat and lower this unit through the two inner races until the shoulder rests on the upper inner race. Retain the journal in the inner races without axial preload. Confirm the drive shaft slides in without supporting the deck. Allow the compound to cure before running.
-4. Fasten the controller to the cover on two insulating spacers with M2 × 8 screws. Bond the sleeve and secure the lead inside. Follow `setup.txt` with power disconnected for wiring. Configure over USB before closing with four M3 × 10 flat screws. Fit the self-adhesive foot ring and photo surface.
+## Changes after the handoff review
 
-## Timing and load
+- **Alignment.** The original nominal radial clearances of 0.01 + 0.01 + 0.04 mm consumed all 0.06 mm at the flat. The revised pilot allows adjustment. Centre with the removable sleeve, tighten, then measure the shaft to the bearing axis through a full turn. Require ≤0.030 mm including runout at both engagement ends. The matched flat has 0.160 mm nominal clearance. At all 32 corners of the tolerance calculation the largest displacement is 0.108 mm, leaving 0.037 mm after profile and measurement allowances. The circular bore retains 0.067 mm. A test demonstrates interference if the loose pilot alone locates the motor.
+- **Bearings and deck.** The steel spindle now registers inside the platter. Measure the bearing fits, ring abutments and actual shield clearance before retaining. The report checks the proposed incoming limits. Mark both flats before covering them, dry-fit the complete stack and indicate the deck before and after cure. The smaller skin allows 1.5 mm nominal margin inside the bevel. Moving the cover screws to Ø142 leaves 1.44 mm nominal land. Worst specified margins are 0.80 and 1.045 mm respectively.
+- **Harness.** The controller, bolted jacket clamp and two guides attach to the fixed housing. The cover is passive. With the sleeve down in the underside view, the controller is at the top and +X is on the left. The supply pair goes around −X, the switch pair around +X. Each rounded route and an alternative shorter path clear the other 41 bodies. The pairs have 6.04 mm of reserve each and the phase leads 2.60 mm. These are geometric length differences. Check actual leads, terminal fan-out, strain relief, solder clearance and minimum bend radii during assembly.
 
-The [Tic 36v4](https://www.pololu.com/product/3140/specs) uses a [3 MHz step timer with integer intervals](https://www.pololu.com/docs/0j71/all). Use 1/32 step, 200 full steps per turn and a speed setting of 1,066,666 microsteps per 10,000 s. The controller truncates the interval to 28,125 ticks. Exactly 6,400 intervals make 60 seconds at nominal clock speed. Use one direction and allow the D flat to engage. CAD gives 2.36° of take-up in either direction from centre.
+## Limits of the checks
 
-The 512 g rotating assembly and a 500 g rim load put 9.93 N on the upper bearing. A 417 N mm overturning moment gives 41.7 N radial reaction per bearing over 10 mm spacing. The [SKF catalogue](https://cdn.skfmediahub.skf.com/api/public/0901d1968097689a/pdf_preview_medium/0901d1968097689a_pdf_preview_medium.pdf#page=268) gives a 915 N basic static rating for the 61801-2Z. The report compares that rating with the summed loads plus a 30 N lateral allowance for drive forces. A 15 mm strip clamped at the hub estimates 0.013 mm rim deflection. This estimate omits joint compliance and local contact stress.
+Bloodworks checks 861 static pairs, eight load-path seats, insertion of both alignment tools and the spindle, cover removal and 245 moving pairs through 360°. Each bearing is a single CAD solid. Shoulder contact represents the upper rotating inner race. CAD gives 13.30° total drive play at nominal dimensions. Use one direction and wait through take-up. The [motor drawing](https://files.omc-stepperonline.com/17HS08-1004S_Full_Datasheet.pdf) and [controller drawing](https://www.pololu.com/file/0J1713/tic-36v4-usb-multi-interface-high-power-stepper-motor-controller-dimensions.pdf) inform simplified component envelopes.
 
-The drive budget allows 10 N mm breakaway torque, 3.64 N mm for a 0.5° slope, and 0.27 N mm for acceleration. Confirm at least 30 N mm **running** torque at the selected current. The motor data sheet specifies holding torque. The model assumes a nominal clock, a level support, no missed steps and a product fully within the platter radius.
-
-## Verification and limits
-
-The checks read back STEP, measure the footprint, check 378 pairs at rest and a continuous load path through eight seated interfaces, and sweep 147 moving pairs through 360°. The upper bearing is one solid in CAD. Its contact with the spindle represents the rotating inner race. The sweep checks the faceted model after drive take-up.
-
-The CLI checks the whole model for solid, wall and interference faults. For three-axis milling of the four metal parts suitable for that check, use the following command. A 6 mm end mill cannot make the D socket. The spindle requires the wire-cut operation above.
+For an additional three-axis access screen on four metal parts, use the command below. A 6 mm cutter check leaves the specialist operations open. Plan separately for small drilling, countersinking, thread milling, grinding, precision fits and wire-cutting the D socket.
 
 ```sh
-./target/bw verify target/turntable-out/turntable.step --process cnc \
+./target/bw verify target/reconciled/turntable.step --process cnc \
   --make Housing --make Cover --make Platter --make 'Outer spacer' \
   --setup +z --setup -z --setup -y --tolerance 0.002
 ```
 
-Before use, measure breakaway torque, confirm bearing retention and runout, then time ten steady revolutions with 500 g centred. They should take 600 s. Check again with an eccentric test load, watch for vibration or slip and confirm temperatures with the cover fitted. These physical tests remain open.
+The [Tic 36v4 timer](https://www.pololu.com/docs/0j71/all) at nominal 3 MHz gives 28,125 ticks per pulse for a command of 1,066,666 microsteps per 10,000 s. At 1/32 step and 200 full steps per revolution, 6,400 pulses take exactly 60 s assuming no lost steps.
 
-## Reproduction notes
+The 524 g rotor plus a 500 g rim load gives 10.04 N axial and 41.69 N radial reaction per bearing for 10 mm spacing. The comparison with the [SKF 61801-2Z static rating](https://cdn.skfmediahub.skf.com/api/public/0901d1968097689a/pdf_preview_medium/0901d1968097689a_pdf_preview_medium.pdf#page=268) includes a 30 N drive allowance. A clamped 15 mm strip estimates 0.013 mm rim deflection, excluding joint compliance and contact deformation. The 13.91 N mm torque estimate assumes 10 N mm mechanical drag, a 0.5° slope and a two-second ramp. Verify ≥30 N mm running torque at the selected current.
+
+**Physical qualification remains open.** Inspect the purchased parts and dry build, test breakaway torque, check jacket grip and electrical isolation, then measure runout, timing, vibration and temperature with the cover fitted. The proposed timing test is ten steady turns in 600 ±3 s with 500 g centred and again at 60 mm offset. Follow the acceptance limits in `fabrication.md`.
+
+## Initial independent trial
 
 The first full gate passed all 1,040 tests, including nine for this design. Two exports gave byte-identical STEP assemblies, part files and JSON reports. The work through that gate took about 14 minutes and 80 tool calls, counting command execution, result collection, data-sheet lookup and image review. The brief supplied the load, period and footprint. There was no further human input.
 
 The catalogue had no motor or turntable entry. The bought components use manufacturer drawings. Initial builds caught an unfinished motor method, ambiguous error handling, an unnecessary error operator and a borrowed constant. The first CLI wall check flagged 0.5 mm vinyl. The final design uses a 1 mm sheet. A milling check flagged the housing lip and D socket. The lip became a continuous taper and the socket remains a wire-cut feature. The controller timer calculation led to the choice of 1/32 microstepping.
+
+## Revision record
+
+A separate review of the initial export identified the alignment, wire routing and machining issues above. No additional human measurements or hardware were available. The follow-up through two matching illustrated exports took about 16 minutes and 60 tool calls, counting shell runs, result collection and image review. The trial files remained separate. Two new test definitions initially used an unsupported argument label and string addition. Positional arguments and interpolation fixed both. All 14 focused tests passed, including deliberate interference, late insertion of the setting tool, direct wiring through the motor, reduced wire reserve and encroaching bearing shields. The revised export passed 116 checks and the assembly and sleeve passed STEP verification. Shop acceptance remains conditional on the stated tolerances and bench tests.
+
+## R3 bearing inspection
+
+A second review found that R2 had counted 0.10 mm of the outer chamfer as flat bearing face. R3 checks both annular lands at each end of both bearings after STEP readback. Each outer face must cover radii 9.40–10.20 mm and each inner face 6.30–7.10 mm. With the specified fits the minimum calculated outer supports are 0.6250 mm on the housing and 0.5675 mm on the spacer. Check the purchased parts against these selection limits before cutting metal. The assembly STEP remains identical to R2.
+
+The temporary mandrel now has its own STEP drawing and an explicit Ø11.980 ±0.005 mm fit. Select for 0.010–0.025 mm diametral clearance in both measured bores. Verify free insertion and withdrawal before applying retainer. The motor shaft is recessed under the setting sleeve. Withdraw the sleeve, index the shaft by hand and refit at each quarter turn. Measure runout with the sleeve removed.
+
+This correction took about three minutes and 20 tool calls through the illustrated export. No new human measurements were supplied. A reserved word initially prevented the new check from compiling. Renaming the local variable resolved it. All 16 focused tests passed, including rejection of a 10.30 mm outer face requirement, excess bearing chamfer and the 12.030 mm mandrel allowed by the former general tolerance. R3 produced 130 passing findings. R2 remains separate for comparison.
