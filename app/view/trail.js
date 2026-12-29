@@ -7,7 +7,7 @@ const STILL = 24, REACH = 8, AGAIN = 1500;
 const WIDE = 320, TALL = 200, CAPTION = 20, GAP = 4, LARGEST = 1600, PINK = '#ff2d95';
 const me = Math.random().toString(36).slice(2), ink = $('ink');
 let track = [], moments = [], open = null, mouse = null, view = null, clicks = [];
-let shape = 0, marksOf = '', drawnAt = null, quiet = false, asked = { id: '', at: 0 };
+let shape = 0, marksOf = '', drawnAt = null, quiet = false, isLate = false, asked = { id: '', at: 0 };
 let timer = 0, calling = 0, shown = 0, isStale = true, sending = false, answered = '';
 
 const plain = (part, face) => !face || face === part ? 'face' : face.replace(part + ' ', '');
@@ -16,8 +16,8 @@ const partOf = name => parts.find(p => p.name === name);
 
 // ---- what is kept: numbers only
 function record(now, isView) {
-  if (isView || !view) view = { turn: cam.turn, tilt: cam.tilt, far: cam.far, focus: cam.focus, spread, hidden: [...hidden], shape, wide: canvas.clientWidth, high: canvas.clientHeight };
-  if (moments.length > 400) moments = moments.slice(-200);
+  if (isView || isLate || !view) view = { turn: cam.turn, tilt: cam.tilt, far: cam.far, focus: cam.focus, spread, hidden: [...hidden], shape, wide: canvas.clientWidth, high: canvas.clientHeight };
+  isLate = false; if (moments.length > 400) moments = moments.slice(-200);
   track.push({ at: now, view, x: mouse ? mouse[0] : -1, y: mouse ? mouse[1] : -1 });
   if (track.length > 6000) track = track.slice(track.findIndex(t => now - t.at < KEPT) >>> 0);
 }
@@ -40,7 +40,8 @@ let seen = 0;
 painted.push(() => {
   if (quiet) return;
   const now = Date.now(); isStale = true;
-  if (now - seen >= EVERY) { seen = now; record(now, true); }
+  // The last view of a quick change is kept by the next movement or rest.
+  if (now - seen >= EVERY) { seen = now; record(now, true); } else isLate = true;
   wake(now);
 });
 
@@ -77,6 +78,7 @@ function circled(l) {
 }
 function rest() {
   timer = 0; const now = Date.now(); if (!design) return;
+  if (isLate) record(now, true);
   if (mouse && !fingers.size) {
     const last = track.filter(t => t.x >= 0 && now - t.at < CALM), before = track.findLast(t => t.x >= 0);
     const isStill = last.every(t => near([t.x, t.y], mouse, STILL)), l = !isStill || !open ? loop(now) : null;
@@ -186,7 +188,9 @@ function chosen_of(all, since, now, most) {
   const at = t => Math.max(0, list.findLastIndex(q => q.at <= t)), taken = new Set();
   for (const m of all.slice(-most)) taken.add(at(m.did === 'circled' ? m.to : (m.from + m.to) / 2));
   // The rest evenly over what moved, so that a long rest takes no more than one.
-  const others = []; let last = -1e9; list.forEach((t, k) => { if (t.at - last >= 200 && ![...taken].some(j => Math.abs(list[j].at - t.at) < 150)) { others.push(k); last = t.at; } });
+  // Of a quick change the last view counts, for that is the one that stayed.
+  const each = new Map(); list.forEach((t, k) => each.set(Math.floor(t.at / 200), k));
+  const others = [...each.values()].filter(k => ![...taken].some(j => j === k || list[j].view === list[k].view && Math.abs(list[j].at - list[k].at) < 150));
   const count = Math.min(others.length, most - taken.size); for (let i = 0; i < count; i++) taken.add(others[Math.floor((i + .5) * others.length / count)]);
   return [...taken].sort((a, b) => a - b).map(k => list[k]);
 }

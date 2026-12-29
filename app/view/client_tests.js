@@ -118,9 +118,12 @@ async function check(stage) {
     await until(() => mock.told['/now']?.pointing.startsWith('base: ') && mock.told['/now'].jpeg === '255,216', 'the screen now');
     for (let i = 0; i <= 26; i++) go(x + 40 * Math.cos(i / 4), y + 40 * Math.sin(i / 4));
     mock.rest();
-    Object.assign(cam, before); now += 200; paint();
+    // Two views at once: the second is where the screen stays, so it must be the one that is played back.
+    now += 200; cam.far = 50; paint(); cam.far = 77; paint(); mock.rest(); Object.assign(cam, before); now += 200; paint();
+    const replayed = [], marksOf = window.paintMarks; window.paintMarks = () => { replayed.push(cam.far); marksOf(); };
     const held = JSON.stringify([cam, [...hidden], spread, measured, picked]), count = painted.length;
     dispatchEvent(new CustomEvent('asked', { detail: `${now} 20 24` }));
+    window.paintMarks = marksOf; assert(replayed.includes(77), 'the last view of a quick change: ' + replayed);
     assert(JSON.stringify([cam, [...hidden], spread, measured, picked]) === held && painted.length === count, 'asking changed the view');
     await until(() => mock.told['/looked'], 'an answer');
     const { text, jpeg } = mock.told['/looked'];
