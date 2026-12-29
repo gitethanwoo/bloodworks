@@ -1,0 +1,128 @@
+/// Screen four saved runs without advancing either solver. Field differences
+/// are observations. Only the named numerical checks affect the exit status.
+namespace bw
+
+@derive(std.Json)
+priv struct StudyCase {
+    name: str
+    panels: u64, steps: u64, samples: u64
+    cfl: f64, peak_cfl: f64
+    mean: MatchLoad, early: MatchLoad, late: MatchLoad
+    station_balance: bool
+}
+
+@derive(std.Json)
+priv struct FittedAssessment {
+    passed: bool
+    wall: str, transport: str, upwind: f64
+    axial_m_s: f64, tangential_m_s: f64, pitches: u64, probes: u64
+    cases: Vec<StudyCase>
+    checks: Vec<RowCheck>
+    coarse_to_middle: FittedDifference
+    middle_to_fine: FittedDifference
+    fine_to_half: FittedDifference
+    limits: str
+}
+
+// Same denominators as the Cartesian study. The later window is the
+// baseline for drift. The full-CFL fine case is the baseline otherwise.
+priv fn fitted_load_checks(mut checks: Vec<RowCheck>, name: str, a: MatchLoad, b: MatchLoad, lift: f64, drag: f64) {
+    check_row(mut checks,"$name lift",(a.lift-b.lift).abs()/b.lift.abs().max(1e-12),lift)
+    check_row(mut checks,"$name drag",(a.drag-b.drag).abs()/b.drag.abs().max(1e-12),drag)
+}
+
+priv fn fitted_fine_checks(mut checks: Vec<RowCheck>, name: str, run: StudyRun) fails { CommandError } {
+    let r = run.data
+    let a = run.common.result
+    let p = run.common.params
+    let speed = (p.tangential*p.tangential+p.axial*p.axial).sqrt()
+    let normal = if a.slip is .Some(slip) { slip.normal_peak_m_s } else { r.wall_speed_m_s }
+    fitted_load_checks(mut checks,"$name drift",a.early,a.late,0.02,0.05)
+    check_row(mut checks,"$name drag positive",if a.mean.drag > 0.0 { 0.0 } else { 1.0 },0.0)
+    check_row(mut checks,"$name between-point normal",r.between_rms_m_s/speed,0.02)
+    check_row(mut checks,"$name midpoint normal",normal/speed,1e-9)
+    check_row(mut checks,"$name divergence",r.divergence_s*(0.001*r.longest_edge_mm)/speed,1e-9)
+    check_row(mut checks,"$name discharge",(r.axial_m_s-p.axial).abs()/p.axial,1e-9)
+    if r.control is .Some(c) {
+        let target = 0.001*a.pitch_mm*p.axial
+        let up = (c.upstream_m2_s/target-1.0).abs()
+        let wake = (c.wake_m2_s/target-1.0).abs()
+        check_row(mut checks,"$name station discharge",up.max(wake).max(c.peak_discharge_error),1e-9)
+    }
+    // The flow package tests this dimensional residual in all three
+    // windows. It measures the discrete reaction balance, not agreement
+    // of surface traction and reaction or continuum station momentum.
+    let momentum = r.mean.momentum_residual_n_m.max(r.early.momentum_residual_n_m).max(r.late.momentum_residual_n_m)
+    check_row(mut checks,"$name momentum residual (N/m)",momentum,1e-9)
+    let e = r.energy
+    let work = e.drive_w_m.abs()+e.reset_w_m.abs()+e.time_w_m.abs()+e.upwind_w_m.abs()+e.viscous_w_m.abs()
+    let balance = e.drive_w_m+e.reset_w_m+e.time_w_m-e.upwind_w_m-e.viscous_w_m-e.storage_w_m
+    if !(work > 0.0 && (work+balance+e.residual_w_m).is_finite()) { fail study_input("$name energy balance") }
+    check_row(mut checks,"$name energy residual",balance.abs().max(e.residual_w_m.abs())/work,1e-8)
+}
+
+priv fn assess_fitted(files: [str]) -> FittedAssessment needs { std.sys.Fs } fails { CommandError } {
+    let runs = [read_study_run(file)? for file in files]
+    let first = check_study_pair(runs[0],runs[1],false)?
+    let second = check_study_pair(runs[1],runs[2],false)?
+    let half = check_study_pair(runs[2],runs[3],true)?
+    let a = runs[0].common.result.mean
+    let b = runs[1].common.result.mean
+    let c = runs[2].common.result.mean
+    let checks: Vec<RowCheck> = []
+    check_row(mut checks,"transit time / warm-up duration",2.0/runs[2].data.axial_transits,1.0)
+    fitted_load_checks(mut checks,"mesh",b,c,0.02,0.05)
+    check_row(mut checks,"lift change shrinking",(c.lift-b.lift).abs(),(b.lift-a.lift).abs())
+    check_row(mut checks,"drag change shrinking",(c.drag-b.drag).abs(),(b.drag-a.drag).abs())
+    fitted_load_checks(mut checks,"half CFL",runs[3].common.result.mean,c,0.01,0.01)
+    let names = ["coarse","middle","fine","half CFL"]
+    let cases: Vec<StudyCase> = []
+    let limits = "Numerical screening only. Grid placement and independent wall spacing were not tested. Pressure, wake and traction versus reaction have no acceptance limits. Physical accuracy remains unverified."
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let r = run.data
+        let m = run.common.result
+        cases.push(StudyCase {
+            name: names[i].clone(), panels: r.panels, steps: r.steps, samples: m.field.samples
+            cfl: run.settings.cfl, peak_cfl: r.peak_cfl
+            mean: m.mean, early: m.early, late: m.late, station_balance: r.control.is_some()
+        })
+        if i >= 2 {
+            fitted_fine_checks(mut checks,names[i],run)?
+            if !r.control.is_some() { limits.push(" Missing station discharge check for ${names[i]}.") }
+        }
+    }
+    for check in checks {
+        if !(check.value+check.limit).is_finite() { fail study_input(check.name) }
+    }
+    let p = runs[2].common.params
+    FittedAssessment {
+        passed: row_passed(checks), checks, cases, limits
+        wall: (p.wall ?? "no-slip").clone(), transport: runs[2].settings.transport.clone(), upwind: runs[2].settings.upwind
+        axial_m_s: p.axial, tangential_m_s: p.tangential, pitches: p.pitches, probes: p.probes ?? 0
+        coarse_to_middle: first, middle_to_fine: second, fine_to_half: half
+    }
+}
+
+fn fitted_study_command(files: Vec<str>, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, CommandError }
+{
+    let study = assess_fitted(files)?
+    if json { std.sys.Stdio.write_out("${std.json.encode(study)}\n")? }
+    else {
+        let line = "Fitted study, ${study.wall}, ${study.transport}, ${study.pitches} passages, ${study.probes} probes\n"
+        for c in study.cases {
+            line.push("${c.name} H${c.panels}, CFL ${c.cfl}, CL ${bw.report.trimmed(c.mean.lift)}, CD ${bw.report.trimmed(c.mean.drag)}\n")
+        }
+        if study.passed { line.push("All ${study.checks.len()} numerical checks passed.\n") }
+        else {
+            let failed: u64 = 0
+            for c in study.checks { if !c.passed { failed += 1 } }
+            line.push("$failed of ${study.checks.len()} numerical checks failed. Relative changes use fractions (0.02 = 2%).\n")
+            line.push(show_checks(study.checks))
+        }
+        line.push("${study.limits}\n")
+        std.sys.Stdio.write_out(line)?
+    }
+    if study.passed { 0 } else { FOUND_FAULTS }
+}
