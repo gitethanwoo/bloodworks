@@ -12,6 +12,40 @@ The first command exits **3** by design. It records the reference and marks exte
 
 **SOLIDWORKS availability.** The documented Astra bridge builds and measures worker-created parts. It has no documented operation to transfer a STEP file into SOLIDWORKS, run Import Diagnostics or inspect an imported assembly. `--step FILE --live` therefore reports `UNAVAILABLE` and exits 3. The older `bw oracle REPORT.json` checks the bracket's STEP topology, STL, 3MF and beam formulas. Adding `--live` to that older command **creates a new SOLIDWORKS bracket** and checks its body count and size. Its JSON labels the reconstruction and marks STEP import `SKIPPED`.
 
+## Reviewing a batch
+
+Give the reader a blind request and the named exports. Keep the original request with the review. Both commands write JSON to standard output only. Use new filenames for the redirections.
+
+```sh
+./target/bw oracle --batch request --root target/bundle \
+    arm.step parts/pin.stp assembly.step > target/bundle/request.json
+./target/bw oracle --batch check target/bundle/request.json \
+    --suffix .occt.json > target/coverage.json
+```
+
+The first command exits 0 when it has prepared a request. This says nothing about import success. `bw.step.request.v1` records the measurement schema, requested checks and each file's relative `id`, byte length and `step_sha256` in input order. It checks the STEP header and trailer without computing expected results. No directory scan, measurements or local root path enter the request. Have the independent reader hash its own input and write the [measurement record](#collecting-measurements) for each ID.
+
+`check` resolves IDs from the request file's directory unless `--root DIR` selects another copy of the bundle. The suffix replaces the last extension. In this example `parts/pin.stp` needs `parts/pin.occt.json`. The default suffix is `.measurements.json`. A suffix selects files only. The kernel and version come from each record. Use a separate run for each reader.
+
+Use stable, ordinary files under one root. IDs are relative, slash-separated STEP paths. Empty, dot or parent segments, backslashes, absolute paths and links below the root are refused. Repeated IDs and stem collisions such as `a.step` and `A.stp` invalidate the whole request. For intentionally repeated bytes at different paths, `same_export_as` points to the first occurrence and `totals.distinct_exports` counts unique requested digests. Each path still needs its own measurement file.
+
+### Reading coverage
+
+The `bw.step.coverage.v1` summary includes the request's SHA-256, counts and one row per ID, in order. Archive it with the original measurements. `totals.replayed` counts rows compared by the same checks as `--step`. Each row gives its first blocking problem or comparison verdict.
+
+| Status | Meaning |
+| --- | --- |
+| `MISSING` | The STEP or measurement file is absent. |
+| `STALE` | The export differs from the request, or the measurement digest differs from the export. |
+| `UNREADABLE` | The file cannot be read safely, the observation is malformed or Bloodworks cannot read the STEP geometry. |
+| `INCOMPLETE` | A required observation or comparison was unavailable. |
+| `FAILED` | The importer failed, reported a defect or disagreed with the reference. |
+| `PASSED` | All applicable replay checks passed. |
+
+For a comparison, `failed`, `unavailable` and `skipped` count checks by name. `maximum_relative_volume_error` covers only measured comparisons. Read `interference_complete` alongside `interference_pairs`. Use `--step FILE --replay RECORD` for individual components and full diagnostics. To keep the summary portable it omits diagnostic text and withholds kernel labels containing path separators.
+
+A stale or failed row gives exit 1, followed in precedence by unreadable files (4), missing or incomplete results (3) and all passed (0). Invalid arguments give 2 and an invalid request gives 4. The checker continues after a bad row.
+
 ## Collecting measurements
 
 1. Retain the original export. Compute the lower-case SHA-256 of the bytes supplied to the independent importer, including line endings. Record its kernel and version.

@@ -1,0 +1,152 @@
+/// As the CLI sees an operator-provided bundle, including records in a different tree.
+namespace bw
+
+priv fn batch_call(args: Vec<str>, expected: u8) -> str
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let commands: Vec<str> = ["--batch"]
+    for word in args { commands.push(word.clone()) }
+    let (code, output) = replay_call(commands)?
+    if code != expected { std.test.fail_msg("expected $expected, got $code for ${std.text.join(commands, " ")}: $output") }
+    output
+}
+
+test "STEP oracle batch request is blind, portable, explicit and reproducible" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = boxes()?
+        let other = "$step\n"
+        let args: Vec<str> = ["request", "--root", "private", "sub/b pin.STP", "a.step"]
+        std.sys.Fs.make_dir_all("private/sub")?
+        std.sys.write_text("private/sub/b pin.STP", other)?
+        std.sys.write_text("private/a.step", step)?
+        std.sys.write_text("private/ignore.step", "broken")?
+        let output = batch_call(args, 0)?
+        let r = std.json.decode<StepRequest>(output)?
+        assert r.schema == REQUEST_SCHEMA && r.measurement_schema == MEASUREMENT_SCHEMA
+        assert r.files.len() == 2 && r.files[0].id == "sub/b pin.STP" && r.files[1].id == "a.step"
+        assert r.files[0].bytes == other.len() && r.files[1].step_sha256 == observed(step).step_sha256
+        assert r.files[0].step_sha256 != r.files[1].step_sha256
+        assert !output.contains("private") && !output.contains("fixture") && !output.contains("\"volume_mm3\":")
+        assert !output.contains("\"component_count\":") && !output.contains("\"rotation\":")
+        std.sys.write_text("private/request.json", output)?
+        std.sys.write_text("private/a.occt.json", std.json.encode(observed(step)))?
+        std.sys.write_text("private/sub/b pin.occt.json", std.json.encode(observed(other)))?
+        assert batch_call(args, 0)? == output
+        let report = batch_call(["check", "private/request.json", "--suffix", ".occt.json"], 0)?
+        assert !report.contains("private")
+        let good = std.json.decode<BatchCoverage>(report)?
+        assert good.verdict == "PASSED" && good.passed && good.totals.requested == 2 && good.totals.passed == 2 && good.totals.distinct_exports == 2
+        assert good.files[0].sidecar == "sub/b pin.occt.json" && good.files[0].kernel == "analytic fixture"
+        assert good.files[0].component_count == .Some(2) && good.files[0].body_count == .Some(2)
+        assert good.files[0].reference_component_count == .Some(2) && good.files[0].reference_body_count == .Some(2)
+        assert good.files[0].imported == .Some(true) && good.files[0].interference_complete == .Some(true)
+        assert good.files[0].faulty_faces == .Some(0) && good.files[0].interference_pairs == .Some(0)
+        assert good.files[0].maximum_relative_volume_error is .Some(delta) && delta < 1e-10
+        std.sys.write_text("outside.json", output)?
+        let moved = batch_call(["check", "outside.json", "--root", "private", "--suffix=.occt.json"], 0)?
+        assert moved == report
+    }
+}
+
+test "STEP oracle batch preserves coverage through missing, stale, broken and repeated observations" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = boxes()?
+        let args: Vec<str> = ["request", "one.step", "two.step", "three.step", "four.step", "five.step", "six.step", "seven.step"]
+        for i in 1..args.len() { std.sys.write_text(args[i], step)? }
+        std.sys.write_text("request.json", batch_call(args, 0)?)?
+        let read: Vec<str> = ["check", "request.json"]
+        let missing = std.json.decode<BatchCoverage>(batch_call(read, 3)?)?
+        assert !missing.passed && missing.totals.missing == 7 && missing.totals.replayed == 0 && missing.totals.distinct_exports == 1
+        assert missing.files[1].same_export_as == "one.step" && missing.files[0].problem == "measurements"
+        std.sys.write_text("two.measurements.json", "{}")?
+        let malformed = std.json.decode<BatchCoverage>(batch_call(read, 4)?)?
+        assert malformed.totals.unreadable == 1 && malformed.totals.missing == 6
+        std.sys.write_text("three.measurements.json", std.json.encode(observed("$step\n")))?
+        // Even a fresh sidecar for a changed STEP must fail the original request.
+        let changed = step.replace("fixture", "changed")
+        assert changed.len() == step.len()
+        std.sys.write_text("four.step", changed)?
+        std.sys.write_text("four.measurements.json", std.json.encode(observed(changed)))?
+        let partial = observed(step)
+        partial.interference = .Some(MeasuredInterference { complete: false, pairs: [] })
+        std.sys.write_text("five.measurements.json", std.json.encode(partial))?
+        let defect = observed(step)
+        defect.faulty_faces = .Some(1)
+        defect.errors = .Some(["sensitive information about the importer"])
+        std.sys.write_text("six.measurements.json", std.json.encode(defect))?
+        std.sys.write_text("seven.measurements.json", std.json.encode(observed(step)))?
+        let summary = batch_call(read, 1)?
+        assert !summary.contains("sensitive")
+        let report = std.json.decode<BatchCoverage>(summary)?
+        let t = report.totals
+        assert !report.passed && report.verdict == "FAILED" && t.requested == 7 && t.replayed == 3
+        assert t.failed == 1 && t.incomplete == 1 && t.passed == 1 && t.stale == 2 && t.missing == 1 && t.unreadable == 1
+        assert report.files[2].status == "STALE" && report.files[2].problem == "measurements"
+        assert report.files[3].status == "STALE" && report.files[3].problem == "step"
+        assert report.files[4].unavailable.lookup("interference") == .Some(1)
+        assert report.files[4].interference_complete == .Some(false) && report.files[4].interference_pairs == .Some(0)
+        assert report.files[5].failed.lookup("faulty_faces") == .Some(1) && report.files[5].failed.lookup("diagnostics") == .Some(1)
+        assert report.files[6].status == "PASSED"
+    }
+}
+
+test "STEP oracle batch rejects duplicate and unsafe paths before inspecting any export" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = boxes()?
+        std.sys.write_text("a.step", step)?
+        std.sys.write_text("not.step", "unrelated file")?
+        let request = batch_call(["request", "a.step"], 0)?
+        for path in ["/elsewhere/a.step", "C:\\elsewhere\\a.step", "../a.step", "a/../../a.step", "a//b.step", "./a.step", "hidden/./a.step", "a.step/..", "bad\nfile.step", ".step", "a.txt", ""] {
+            let error = batch_call(["request", path.clone()], 2)?
+            assert !error.contains("elsewhere")
+        }
+        for path in ["a.step", "A.STEP", "a.stp"] { let _ = batch_call(["request", "a.step", path.clone()], 2)? }
+        let _ = batch_call(["request", "not.step"], 4)?
+        let _ = batch_call(["request", "missing.step"], 4)?
+        for bad in [
+            "request", "check", "request --suffix .occt.json a.step", "request --live a.step", "check request.json --replay sample.json",
+            "check request.json --suffix ../other.json", "check request.json --suffix .foo/other.json", "check request.json --suffix .step",
+            "check request.json --step a.step", "check request.json --sw-mcp-dir elsewhere", "unknown"
+        ] { let _ = batch_call(bad.split(" "), 2)? }
+        let r = std.json.decode<StepRequest>(request)?
+        let repeated = r.files[0].clone()
+        r.files.push(repeated)
+        for invalid in [
+            std.json.encode(r), request.replace("a.step", "../a.step"), request.replace("a.step", "/path/a.step"),
+            request.replace("\"id\":", "\"id\":\"b.step\",\"id\":"), request.replace("\"files\":", "\"files\":[],\"files\":"),
+            request.replace("\"files\":", "\"root\":\"outside\",\"files\":"), request.replace("faulty_faces", "ignore"),
+            request.replace(REQUEST_SCHEMA, "unknown"), request.replace(r.files[0].step_sha256, "garbage"), "{}"
+        ] {
+            std.sys.write_text("request.json", invalid)?
+            let _ = batch_call(["check", "request.json"], 4)?
+        }
+    }
+}
+
+test "STEP oracle batch refuses links to outside files and missing subdirectories remain visible" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = boxes()?
+        std.sys.Fs.make_dir_all("bundle")?
+        std.sys.Fs.make_dir_all("elsewhere")?
+        std.sys.write_text("elsewhere/a.step", step)?
+        std.sys.write_text("elsewhere/a.measurements.json", std.json.encode(observed(step)))?
+        std.sys.Fs.symlink("../elsewhere", "bundle/sub")?
+        std.sys.Fs.symlink("../elsewhere/a.step", "bundle/shortcut.step")?
+        let _ = batch_call(["request", "--root", "bundle", "sub/a.step"], 4)?
+        let _ = batch_call(["request", "--root", "bundle", "shortcut.step"], 4)?
+        std.sys.write_text("bundle/a.step", step)?
+        std.sys.Fs.symlink("../elsewhere/a.measurements.json", "bundle/a.measurements.json")?
+        let request = batch_call(["request", "--root", "bundle", "a.step"], 0)?
+        std.sys.write_text("bundle/request.json", request)?
+        let read: Vec<str> = ["check", "bundle/request.json"]
+        let bad = std.json.decode<BatchCoverage>(batch_call(read, 4)?)?
+        assert bad.files[0].problem == "measurements" && bad.totals.replayed == 0
+        std.sys.write_text("bundle/request.json", request.replace("a.step", "sub/a.step"))?
+        let outside = std.json.decode<BatchCoverage>(batch_call(read, 4)?)?
+        assert outside.files[0].problem == "step" && outside.totals.replayed == 0
+        std.sys.write_text("bundle/request.json", request.replace("a.step", "absent/a.step"))?
+        let missing = std.json.decode<BatchCoverage>(batch_call(read, 3)?)?
+        assert missing.files[0].problem == "step" && missing.totals.missing == 1
+    }
+}
