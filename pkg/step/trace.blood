@@ -213,21 +213,23 @@ fn Net.ring_start(n: Net, h: u64, mut walked: Vec<bool>) -> u64 {
     n.bore_start(h, on, best)
 }
 
-// A sampled bore can miss its generator by less than MEET. In that
-// range settle deliberately leaves the point alone. Before fitting the
-// edge, try the same start rule among existing points on the cylinder.
+// A sampled bore can miss its generator by less than MEET. Settlement
+// can leave such a marker alone. Try an existing point on both surfaces
+// before fitting the edge. Both walks must identify the smaller drill.
 priv fn Net.bore_start(n: Net, h: u64, on: [u64; 2], first: u64) -> u64 {
     let i = if n.all[on[0]].kind is .Cylinder { .. } { 0u64 } else { 1u64 }
+    if n.all[on[0]].kind is .Cylinder { radius: a, .. } && n.all[on[1]].kind is .Cylinder { radius: b, .. } && b < a { i = 1 }
     let .Cylinder { origin, axis, radius } = n.all[on[i]].kind else { return first }
     if !(radius > FIT && (axis.length() - 1.0).abs() < 1e-12) { return first }
     let other = n.all[on[1 - i]]
-    if !(other.kind is .Free || other.kind is .Cone { .. }) { return first }
+    if !(other.kind is .Free || other.kind is .Cone { .. } || other.kind is .Cylinder { .. }) { return first }
     let raw = n.solid.verts[first]
     let off = (raw.sub(origin).cross(axis).length() - radius).abs()
-    if !(off >= SAME && off <= MEET) { return first }
-    if other.kind is .Cone { .. } {
+    let misses_wall = other.kind is .Cylinder { .. } && reading(other, raw).off.abs() >= SAME
+    if !(off <= MEET && (off >= SAME || misses_wall)) { return first }
+    if !(other.kind is .Free) {
         if other.patch.is_some() || n.all[on[i]].patch.is_some() { return first }
-        return n.cone_start(h, first, Bore { origin, axis, radius }, other, i == 0)
+        return n.branch_start(h, first, Bore { origin, axis, radius }, other, i == 0)
     }
     let .Some(wall) = other.patch else { return first }
     if wall.net.len() > 4 * PIECES { return first }
@@ -255,44 +257,65 @@ priv fn Net.bore_start(n: Net, h: u64, on: [u64; 2], first: u64) -> u64 {
     first
 }
 
-// A bore opening on one transverse branch of a cone. All samples
+// A bore opening on one transverse branch of a cone or larger cylinder. All samples
 // must already meet both supports. Keep the opposite walk's usual
-// start if it fits, else rank the eligible points about the bore.
-priv fn Net.cone_start(n: Net, h: u64, first: u64, bore: Bore, wall: bw.solid.Surface, bore_first: bool) -> u64 {
-    let .Cone { apex, axis, slope } = wall.kind else { return first }
-    if !(slope > 0.0 && slope.is_finite() && (axis.length() - 1.0).abs() < 1e-12) { return first }
-    if !(bore.axis.cross(axis).length() * bore.radius > FIT) { return first }
-    // The cone's implicit derivative along the bore has this sign.
+// start if it fits, else rank the eligible samples in a common frame.
+priv fn Net.branch_start(n: Net, h: u64, first: u64, bore: Bore, wall: bw.solid.Surface, bore_first: bool) -> u64 {
+    let (origin, axis, slope, limit) = match wall.kind {
+        .Cone { apex, axis, slope } => {
+            if !(slope > 0.0 && slope.is_finite()) { return first }
+            (apex, axis, slope, MEET)
+        }
+        .Cylinder { origin, axis, radius } => {
+            // A radial drill through the axis. Samples of the imported
+            // spline must fit the wall. The chosen marker must meet SAME.
+            if !(radius > bore.radius + FIT && axis.dot(bore.axis).abs() < 1e-12) { return first }
+            if !(origin.sub(bore.origin).dot(axis.cross(bore.axis)).abs() < SAME) { return first }
+            (origin, axis, 0.0f64, FIT)
+        }
+        _ => return first
+    }
+    if !((axis.length() - 1.0).abs() < 1e-12 && bore.axis.cross(axis).length() * bore.radius > FIT) { return first }
+    // Dotting the offset with this vector gives half the derivative
+    // of (distance to axis)² − (wall radius)² along the drill.
     let side = bore.axis.sub(axis.scale((1.0 + slope * slope) * axis.dot(bore.axis)))
-    if n.solid.verts[first].sub(apex).dot(side) < 0.0 { side = side.scale(-1.0) }
+    if n.solid.verts[first].sub(origin).dot(side) < 0.0 { side = side.scale(-1.0) }
     let along = sideways(bore.axis)
-    let reverse = if bore_first { sideways(axis) } else { along }
+    let host = sideways(axis)
+    let reverse = if bore_first { host } else { along }
     let (best, other) = (first, first)
     let fixed: Option<u64> = .None
-    let (lead, back) = (-std.f64.INFINITY, -std.f64.INFINITY)
+    let (lead, second, back) = (-std.f64.INFINITY, -std.f64.INFINITY, -std.f64.INFINITY)
     let turn = 0.0f64
     let k = h
     for _ in 0..PIECES {
         let v = n.tail(k)
         let p = n.solid.verts[v]
-        let d = p.sub(apex)
+        let d = p.sub(origin)
         let height = d.dot(axis)
-        if !(height > FIT && slope * height > FIT && d.dot(side) > FIT) { return first }
+        if slope > 0.0 && !(height > FIT && slope * height > FIT) { return first }
+        if !(d.dot(side) > FIT) { return first }
         let a = p.sub(bore.origin).cross(bore.axis)
         let r = (a.length() - bore.radius).abs()
         let gap = reading(wall, p).off.abs()
-        if !(r <= MEET && gap <= MEET) { return first }
+        if !(r <= MEET && gap <= limit) { return first }
         let fits = r < SAME && gap < SAME
-        let score = along.dot(p)
         let opposite = reverse.dot(p)
         if opposite > back + 1e-9 || (opposite > back - 1e-9 && v < other) {
             other = v
-            // A start good on the bore alone is left to ordinary tracing.
-            fixed = if r >= SAME { .None } else if fits { .Some(v) } else { .Some(first) }
+            // For a cone, leave a start good on the bore alone to
+            // ordinary tracing, as in bore_start for the other walk.
+            fixed = if fits { .Some(v) } else if slope > 0.0 && r < SAME { .Some(first) } else { .None }
             back = back.max(opposite)
         }
-        if fits && (score > lead + 1e-9 || (score > lead - 1e-9 && v < best)) {
+        // Two cylinders can offer two points at the same host angle.
+        // Prefer the host's start, then the drill's. A cone keeps the
+        // original drill-only ranking.
+        let (score, tie) = if slope == 0.0 { (host.dot(p), along.dot(p)) } else { (along.dot(p), 0.0f64) }
+        let ahead = tie > second + 1e-9 || (tie > second - 1e-9 && v < best)
+        if fits && (score > lead + 1e-9 || (score > lead - 1e-9 && ahead)) {
             best = v
+            second = tie
             lead = lead.max(score)
         }
         k = n.next_border(k)
