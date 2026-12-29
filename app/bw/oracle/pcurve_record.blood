@@ -1,0 +1,151 @@
+/// Reported edge uses in one independent STEP import. The record does not carry names or paths.
+namespace bw
+
+const PCURVE_SCHEMA: str = "bw.step.pcurves.v1"
+const PCURVE_MIB: u64 = 1048576
+const PCURVE_USES: u64 = 50000
+const PCURVE_COMPONENTS: u64 = 4096
+
+@derive(std.Json)
+struct PcurveRecord {
+    schema: str
+    kernel: str
+    version: str
+    step_sha256: str
+    diagnostics: u64
+    components: Vec<PcurvePart>
+}
+
+@derive(std.Json)
+struct PcurvePart {
+    component: u64
+    bodies: u64
+    shells: u64
+    faces: u64
+    wires: u64
+    edges: u64
+    uses: Vec<PcurveUse>
+}
+
+@derive(std.Json)
+struct PcurveUse {
+    face: u64
+    wire: u64
+    use: u64
+    edge: u64
+    outer: bool
+    seam: bool
+    orientation: str
+    @std.Json(omit_empty) sample: Option<PcurveSample> = .None
+    @std.Json(omit_empty) reason: Option<str> = .None
+}
+
+@derive(std.Json)
+struct PcurveSample {
+    tolerance_mm: f64
+    distance_mm: f64
+    parameter: f64
+    grid_intervals: u64
+    extra_evaluations: u64
+    /// Bounds on the largest nearest-edge distance among the probes above tolerance.
+    @std.Json(omit_empty) spatial_mm: Option<Vec<f64>> = .None
+}
+
+fn bad_pcurves(move message: str) -> CommandError {
+    bad_file(message, "check the original record against docs/step-pcurves.md")
+}
+
+/// Labels can be echoed in a portable report. Never echo a path, escape sequence or arbitrary diagnostic.
+fn pcurve_label(s: str) -> bool {
+    if s.len() > 96 || s.trim() != s || !evidence_text(s) { return false }
+    for c in s.chars() {
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+            c == ' ' || c == '.' || c == '-' || c == '_' || c == '+' || c == '(' || c == ')') { return false }
+    }
+    true
+}
+
+fn pcurve_bytes(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    if info.len > limit || !(info.kind is .File) { fail std.sys.io(.Invalid, "") }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, info.len)?
+    if data.len() != info.len || info != std.sys.Fs.lstat(path)? { fail std.sys.io(.Invalid, "") }
+    std.bytes.Bytes.into_vec(move data)
+}
+
+/// A nonzero decimal that underflows to 0 is not a measured zero.
+priv fn pcurve_number(c: std.json.Cursor) fails { std.json.Bad, CommandError } {
+    let token = c.raw()?
+    if token.len() > 64 { fail bad_pcurves("oversize numeric field") }
+    let n = c.as_f64()?
+    if !n.is_finite() { fail bad_pcurves("non-finite observation") }
+    if n != 0.0 { return }
+    for b in token {
+        if b == 'e' || b == 'E' { break }
+        if b >= '1' && b <= '9' { fail bad_pcurves("numeric underflow in pcurve evidence") }
+    }
+}
+
+/// Check decoded keys too, so `edge` and `\u0065dge` cannot coexist.
+fn pcurve_keys(c: std.json.Cursor, known: Vec<str>) fails { std.json.Bad, CommandError } {
+    let seen: Set<str> = Set.new()
+    let fields = c
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !known.contains(key) || !seen.insert(key.clone()) || f.value.kind()? is .Null {
+            fail bad_pcurves("unknown, duplicate or null field in pcurve evidence")
+        }
+        match key {
+            "parameter" | "tolerance_mm" | "distance_mm" | "error_mm" | "ratio" | "lower_mm" | "upper_mm" |
+            "worst_t" | "t_near" | "direct_at_worst_mm" | "cross_mm" | "grid_peak_t" |
+            "x_mm" | "y_mm" | "z_mm" => pcurve_number(f.value)?
+            "spatial_mm" | "interval" | "trim_interval" | "uv" | "middle_uv" | "point_mm" | "on_surface_mm" | "grids_mm" => {
+                let items = f.value
+                let count = 0u64
+                while items.next_elem()? is .Some(item) {
+                    count += 1
+                    if count > 5 { fail bad_pcurves("oversize numeric array") }
+                    pcurve_number(item)?
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+fn pcurve_doc(data: [u8]) -> std.json.Cursor from { data } fails { std.json.Bad, CommandError } {
+    let docs = std.json.Cursor.new(data)
+    if docs.next_doc()? is .None { fail bad_pcurves("missing JSON record") }
+    if !docs.at_end() { fail bad_pcurves("expected exactly one JSON record") }
+    std.json.Cursor.new(data)
+}
+
+/// Bound row counts before allocating arrays for decoded records.
+priv fn portable_pcurves(data: [u8]) -> PcurveRecord fails { std.json.Bad, CommandError } {
+    let doc = pcurve_doc(data)?
+    pcurve_keys(doc, ["schema", "kernel", "version", "step_sha256", "diagnostics", "components"])?
+    let entries = doc.field("components")?
+    let (parts, uses) = (0u64, 0u64)
+    while entries.next_elem()? is .Some(part) {
+        parts += 1
+        if parts > PCURVE_COMPONENTS { fail bad_pcurves("too many pcurve components") }
+        pcurve_keys(part, ["component", "bodies", "shells", "faces", "wires", "edges", "uses"])?
+        let rows = part.field("uses")?
+        while rows.next_elem()? is .Some(row) {
+            uses += 1
+            if uses > PCURVE_USES { fail bad_pcurves("too many edge uses") }
+            pcurve_keys(row, ["face", "wire", "use", "edge", "outer", "seam", "orientation", "sample", "reason"])?
+            if row.get_field("sample")? is .Some(sample) {
+                pcurve_keys(sample, ["tolerance_mm", "distance_mm", "parameter", "grid_intervals", "extra_evaluations", "spatial_mm"])?
+            }
+        }
+    }
+    doc.decode<PcurveRecord>()?
+}
+
+fn read_pcurves(data: [u8]) -> PcurveRecord fails { CommandError } {
+    portable_pcurves(data) catch {
+        std.json.Bad { at, .. } => fail bad_pcurves("invalid pcurve JSON at byte $at")
+        e => fail e
+    }
+}

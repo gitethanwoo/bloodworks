@@ -1,0 +1,117 @@
+/// Cross-check the inventory against the flat, one-product-per-occurrence AP214 layout written by Bloodworks.
+/// OCCT may reorder faces, wires and edges, so compare cardinalities rather than assuming identical indices.
+namespace bw
+
+priv struct PcurveInventory {
+    bodies: u64 = 0, shells: u64 = 0, poles: u64 = 0, tips: u64 = 0, seams: u64 = 0
+    edges: u64 = 0, uses: u64 = 0, bounds: u64 = 0
+    wire_sizes: Vec<u64> = [], face_sizes: Vec<u64> = []
+    pending: u64 = 0, loops: u64 = 0
+}
+
+priv fn PcurveInventory.matches(mut s: PcurveInventory, p: PcurvePart) -> bool {
+    if s.bodies != p.bodies || s.shells != p.shells || s.face_sizes.len() != p.faces ||
+            s.wire_sizes.len() != p.wires || s.bounds != p.wires || s.edges + s.poles != p.edges ||
+            s.uses + s.poles != p.uses.len() || s.poles != s.tips || s.pending > 0 || s.loops > 0 { return false }
+    let (poles, seams) = (0u64, 0u64)
+    let (wires, faces): (Vec<u64>, Vec<u64>) = ([], [])
+    for u in p.uses {
+        if u.use == 1 {
+            if u.wire == 1 { faces.push(0) }
+            faces[u.face - 1] += 1
+            wires.push(0)
+        }
+        if u.reason == .Some("degenerated") { poles += 1 } else { wires[wires.len() - 1] += 1 }
+        if u.seam { seams += 1 }
+    }
+    s.face_sizes.sort()
+    s.wire_sizes.sort()
+    wires.sort()
+    faces.sort()
+    poles == s.poles && seams == s.seams && s.face_sizes == faces && s.wire_sizes == wires
+}
+
+priv fn pcurve_source_error() -> CommandError {
+    bad_file("unsupported STEP inventory for pcurves", "use an unmodified flat Bloodworks AP214 export in millimetres")
+}
+
+priv fn pcurve_id(s: str) -> u64 fails { CommandError } {
+    std.num.parse_u64(s) catch { std.Malformed | std.Overflow => fail pcurve_source_error() }
+}
+
+priv struct PcurveProduct {
+    shape: PcurveInventory = PcurveInventory {}
+    declared: Set<u64> = Set.new()
+    first: Map<u64, (u64, bool)> = Map.new()
+    paired: Set<u64> = Set.new()
+}
+
+priv fn PcurveProduct.entity(mut p: PcurveProduct, id: u64, body: str) fails { CommandError } {
+    if body.starts_with("ORIENTED_EDGE(") {
+        let prefix = "ORIENTED_EDGE('',*,*,#"
+        let forward = body.ends_with(",.T.);")
+        if !body.starts_with(prefix) || body.len() <= prefix.len() + 6 || (!forward && !body.ends_with(",.F.);")) {
+            fail pcurve_source_error()
+        }
+        let edge = pcurve_id(body[prefix.len()..body.len() - 6])?
+        if !p.declared.contains(edge) { fail pcurve_source_error() }
+        if p.first.lookup(edge) is .Some(prior) {
+            if prior.1 == forward || !p.paired.insert(edge) { fail pcurve_source_error() }
+            if prior.0 == p.shape.face_sizes.len() { p.shape.seams += 2 }
+        } else { p.first.insert(edge, (p.shape.face_sizes.len(), forward)) }
+        p.shape.uses += 1
+        p.shape.pending += 1
+    } else if body.starts_with("EDGE_CURVE(") {
+        let _ = p.declared.insert(id)
+        p.shape.edges += 1
+        if body.starts_with("EDGE_CURVE('tip seam',") || body.starts_with("EDGE_CURVE('profile tip',") { p.shape.tips += 1 }
+    } else if body.starts_with("EDGE_LOOP(") {
+        if p.shape.pending == 0 { fail pcurve_source_error() }
+        p.shape.wire_sizes.push(p.shape.pending)
+        p.shape.pending = 0
+        p.shape.loops += 1
+    } else if body.starts_with("FACE_BOUND(") { p.shape.bounds += 1 }
+    else if body.starts_with("ADVANCED_FACE(") {
+        if p.shape.loops == 0 { fail pcurve_source_error() }
+        p.shape.face_sizes.push(p.shape.loops)
+        p.shape.loops = 0
+    } else if body.starts_with("MANIFOLD_SOLID_BREP(") || body.starts_with("BREP_WITH_VOIDS(") { p.shape.bodies += 1 }
+    else if body.starts_with("CLOSED_SHELL(") { p.shape.shells += 1 }
+    else if body.starts_with("VERTEX_POINT('apex',") { p.shape.poles += 1 }
+    else if body.starts_with("VERTEX_LOOP(") { fail pcurve_source_error() }
+}
+
+/// This is a coverage check only. It neither reconstructs pcurves nor validates arbitrary STEP geometry.
+fn pcurve_inventory(data: [u8], record: PcurveRecord) fails { CommandError } {
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed => fail pcurve_source_error() }
+    if !text.starts_with("ISO-10303-21;") || !text.trim().ends_with("END-ISO-10303-21;") ||
+        !text.contains("SI_UNIT(.MILLI.,.METRE.)") || !text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN") { fail pcurve_source_error() }
+    let products: Vec<PcurveProduct> = []
+    let (id, occurrences, start) = (0u64, 0u64, 0u64)
+    while start < text.len() {
+        let end = (try text.find_from("\n", start)).ok() ?? text.len()
+        let line = text[start..end].trim()
+        start = end + 1
+        if !line.starts_with("#") { continue }
+        let eq = line.find("=") catch { NotFound => fail pcurve_source_error() }
+        id += 1
+        if !line.ends_with(";") || pcurve_id(line[1..eq])? != id { fail pcurve_source_error() }
+        let body = line[eq + 1..line.len()]
+        if body.starts_with("PRODUCT(") {
+            if products.len() > PCURVE_COMPONENTS { fail pcurve_source_error() }
+            products.push(PcurveProduct {})
+        }
+        if body.starts_with("NEXT_ASSEMBLY_USAGE_OCCURRENCE(") { occurrences += 1 }
+        if !products.is_empty() { products[products.len() - 1].entity(id, body)? }
+    }
+    let offset = if occurrences == 0 { 0u64 } else { 1u64 }
+    if (occurrences == 0 && products.len() != 1) || (occurrences > 0 &&
+            (products.len() != occurrences + 1 || products[0].shape.bodies != 0)) { fail pcurve_source_error() }
+    if products.len() != record.components.len() + offset { fail bad_pcurves("STEP and pcurve occurrence counts differ") }
+    for i in 0..record.components.len() {
+        let k = i + offset
+        if products[k].paired.len() != products[k].declared.len() || !products[k].shape.matches(record.components[i]) {
+            fail bad_pcurves("STEP and pcurve topology differ in component ${i + 1}")
+        }
+    }
+}

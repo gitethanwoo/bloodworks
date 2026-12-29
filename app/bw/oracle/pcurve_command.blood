@@ -1,0 +1,82 @@
+/// Independent opt-in replay. No CAD process or original STEP replay runs here.
+namespace bw
+
+priv fn curve_replay(step: [u8], bytes: [u8], kernel: str, version: str) -> PcurveReport fails { CommandError } {
+    let measured = read_pcurves(bytes)?
+    let report = pcurve_summary(measured)?
+    report.step_sha256 = oracle_digest(step)
+    report.record_sha256 = oracle_digest(bytes)
+    report.reader_match = if kernel == report.kernel && version == report.version { "MATCHED" }
+        else if kernel == report.kernel { "VERSION_MISMATCH" }
+        else if version == report.version { "KERNEL_MISMATCH" }
+        else { "KERNEL_AND_VERSION_MISMATCH" }
+    if report.step_sha256 != measured.step_sha256 {
+        // No measured counts can be attributed to this export.
+        return PcurveReport {
+            step_sha256: report.step_sha256.clone(), recorded_step_sha256: measured.step_sha256.clone()
+            kernel: report.kernel.clone(), version: report.version.clone(), reader_match: report.reader_match.clone()
+            record_sha256: report.record_sha256.clone(), verdict: "STALE", problem: "step_sha256_mismatch"
+        }
+    }
+    pcurve_inventory(step, measured)?
+    if report.reader_match != "MATCHED" { report.problem = "unexpected_kernel_or_version" }
+    else if measured.diagnostics > 0 { report.problem = "reader_diagnostics" }
+    else if !report.unavailable.is_empty() { report.problem = "unavailable_edge_uses" }
+    if !report.excursions.is_empty() { report.verdict = "FAILED" }
+    else if report.problem.is_empty() && report.counts.tested > 0 && report.coverage == "COMPLETE" {
+        report.verdict = "PASSED"
+        report.passed = true
+    }
+    report
+}
+
+priv fn PcurveReport.brief(r: PcurveReport) -> str {
+    let c = r.counts
+    let out = "Imported pcurves  ${r.verdict}  ${r.kernel} ${r.version}  ${r.reader_match}\nSTEP SHA-256  ${r.step_sha256}\n"
+    if !r.problem.is_empty() { out.push("${r.problem}\n") }
+    if r.verdict == "STALE" { out.push("Recorded STEP SHA-256  ${r.recorded_step_sha256}\n") }
+    if r.coverage == "UNCHECKED" { return out }
+    if r.diagnostics is .Some(n) && n > 0 { out.push("$n reader diagnostics\n") }
+    out.push("${c.tested}/${c.uses} uses sampled, ${c.degenerated} degenerate, ${c.unusable} unavailable, ${c.above} above edge tolerance\n")
+    if c.above > 0 {
+        out.push("Of those, ${c.off_curve} off the whole edge, ${c.near_curve} near elsewhere, ${c.spatial_unresolved} unresolved, ${c.spatial_unavailable} without bounds\n")
+    }
+    if r.worst is .Some(w) {
+        out.push("Worst ratio  ${w.ratio}x  ${w.distance_mm} mm against ${w.tolerance_mm} mm\n")
+        out.push("Component ${w.component}, face ${w.face}, wire ${w.wire}, use ${w.use}, edge ${w.edge}, t = ${w.parameter}\n")
+    }
+    if !r.unavailable.is_empty() {
+        let g = r.unavailable[0]
+        out.push("First gap  component ${g.component}, face ${g.face}, wire ${g.wire}, use ${g.use}  ${g.reason}\n")
+    }
+    out
+}
+
+fn pcurve_command(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CommandError, std.sys.IoError } {
+    let input = args.last("--pcurves") ?? ""
+    let sidecar = args.last("--replay") ?? ""
+    let kernel = args.last("--kernel") ?? ""
+    let version = args.last("--version") ?? ""
+    let allowed: Vec<str> = ["--pcurves", "--replay", "--kernel", "--version", "--json"]
+    if input.is_empty() || sidecar.is_empty() || !pcurve_label(kernel) || !pcurve_label(version) ||
+            !args.operands.is_empty() || args.given.any({ a => !allowed.contains(a.0) }) {
+        fail called_wrong("invalid pcurve arguments", "use --pcurves FILE.step --replay USES.json --kernel NAME --version BUILD [--json]")
+    }
+    let step = pcurve_bytes(input, 64 * PCURVE_MIB) catch {
+        std.sys.IoError { .. } => fail bad_file("cannot read STEP input", "select a regular STEP file up to 64 MiB")
+    }
+    let text = std.bytes.trim_ascii(step)
+    if !std.bytes.starts_with(text, "ISO-10303-21;") || !std.bytes.ends_with(text, "END-ISO-10303-21;") {
+        fail bad_pcurves("expected complete STEP input")
+    }
+    let report = try {
+        let record = pcurve_bytes(sidecar, 16 * PCURVE_MIB)?
+        curve_replay(step, record, kernel, version)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => PcurveReport { step_sha256: oracle_digest(step), problem: "missing_record" }
+        std.sys.IoError { .. } => fail bad_pcurves("expected a regular pcurve measurement file up to 16 MiB")
+        e => fail e
+    }
+    std.sys.Stdio.write_out(if args.has("--json") { "${std.json.encode(report)}\n" } else { report.brief() })?
+    if report.passed { 0 } else if report.verdict == "INCOMPLETE" { NOT_ALL_CHECKED } else { FOUND_FAULTS }
+}
