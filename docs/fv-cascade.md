@@ -13,7 +13,7 @@ Pure Blood (`caps: []`), zero external dependencies, zero lint findings:
 
 - [`mesh.blood`](../pkg/flow/fv/mesh.blood): 100% pure-quad (`tris = 0`) orthogonal boundary-layer O-grid across `H = 16..128`, with target-aligned collar extrusion (`max_wall_skew < 27 deg`), wall layers and nose and tail panels that can be packed for the turbulence model, matching outer periodic rectangle counts (`nx = 3h/8`, `nz = 11h/16`), exact unwrapped periodic `d_lr`, skewness offsets, and interior-only LSQ inverse matrices (`lsq_p`, `lsq_u`).
 - [`grad.blood`](../pkg/flow/fv/grad.blood): Exact interior-only LSQ pressure gradients, conservative Green-Gauss pressure gradient (`fv_grad_p_cons`, exact to roundoff on all linear pressure fields and identically conserving `sum_i A_i grad(p)_i == sum_wall p_w S_w`), interior-only velocity gradients (`fv_grad_u_int`), and Venkatakrishnan limiter.
-- [`factor.blood`](../pkg/flow/fv/factor.blood): Sparse minimum-degree Cholesky factorization of the weighted orthogonal pressure Laplacian (`fv_pressure_factor_d`) and CG for the implicit Helmholtz + sponge solves, preconditioned by a cached Cholesky factor (no-slip) or 2x2 block Jacobi (slip).
+- [`factor.blood`](../pkg/flow/fv/factor.blood): Sparse Cholesky factorization, on one nested-dissection order per grid, of the weighted orthogonal pressure Laplacian (`fv_pressure_factor_d`) and CG for the implicit Helmholtz + sponge solves, preconditioned by a cached Cholesky factor (no-slip) or 2x2 block Jacobi (slip).
 - [`step.blood`](../pkg/flow/fv/step.blood): 2nd-order incremental pressure-correction stepper with AB2 convection (`.Central`, `.LinearUpwind`, `.LimitedUpwind`), L-stable variable-`dt` BDF2 implicit viscosity + implicit sponge, `(4/3, -1/3)` quadratic wall-shear stencil (linear with `SA-neg`, whose first cell is in the viscous sublayer), Choi (1999) `dt`-independent Rhie-Chow with a SIMPLEC momentum diagonal that stays stable on thin cells, weighted sparse-Cholesky preconditioned BiCGSTAB projection, and zero per-step heap allocations (`FvScratch`).
 - [`sa.blood`](../pkg/flow/fv/sa.blood): NASA TMR `SA-neg` (Allmaras-Johnson-Spalart 2012) one-equation Spalart-Allmaras eddy-viscosity model with exact periodic wall distances, implicit M-matrix Gauss-Seidel transport, and conservative symmetric Reynolds-stress coupling.
 - [`cascade.blood`](../pkg/flow/fv/cascade.blood): 2D cascade driver matching `pkg/flow/reference/loads.blood`'s mixed-out `(C_L, C_D)` frame and discrete momentum residual accounting.
@@ -45,7 +45,27 @@ Changes are relative to the finer grid. The Milestone 3 limits are 2% in lift, 5
 
 Loads are constant to four digits from the tenth passage. Half CFL at `H = 64` over eight passages changes lift and drag by less than 0.001%.
 
-The last two steps meet the limits and shrink. They are steps of 1.33 and 1.5. The one full doubling measured in this range, `H = 48` to `96`, changes lift by 1.05% and drag by 6.67%, so a doubling from `H = 64` is still to be shown.
+This table is from the time stepper. The steady solver reaches the same loads and adds `H = 128`:
+
+| Mesh | Cells | Rounds | Time, one core | `C_L` | `C_D` | Lift and drag from the time stepper |
+|---|---|---|---|---|---|---|
+| `H = 32` | 2,244 | 201 | 0.3 s | `1.1085` | `0.03572` | -0.01%, +0.05% |
+| `H = 48` | 4,998 | 269 | 0.8 s | `1.1339` | `0.03007` | 0.00%, +0.01% |
+| `H = 64` | 8,840 | 412 | 2.2 s | `1.1405` | `0.02884` | 0.00%, -0.01% |
+| `H = 96` | 19,788 | 784 | 9.6 s | `1.1458` | `0.02820` | -0.01%, +0.04% |
+| `H = 128` | 35,088 | 1,309 | 28 s | `1.1476` | `0.02800` | not yet compared |
+
+**The full doubling from `H = 64` to `128` changes lift by 0.62% and drag by 3.0%, within both limits.** The doubling before it, `H = 48` to `96`, changes them by 1.05% and 6.7%.
+
+### The steady solver
+
+[`steady.blood`](../pkg/flow/fv/steady.blood) solves the same discrete equations with no time history. Each cell takes its own pseudo-step, and upwind transport and viscosity are implicit. It stops when the momentum imbalance of all cells adds up to `1e-6` of the inlet momentum. The loads do not depend on the pseudo-step: half of it gives the same five digits at `H = 64` and `96`. Steps above CFL 5 are refused, because a few cells at the nose bounce at 10 and more. It is only for the turbulent case. A flow that never comes to rest, such as the laminar wake, fails as unconverged and needs the time stepper.
+
+What made it slow or wrong before:
+
+- **Turbulence slope.** Wall destruction grows near the seventh power of `nu_tilde`. With a fixed coefficient it bounced between two states at long steps, and the loads depended on the step. It now uses the true slope, which leaves the settled flow unchanged.
+- **Pressure factor.** Each factorization found its elimination order again with hash maps, about 5 s at `H = 128`. [`order.blood`](../pkg/flow/fv/order.blood) finds it once per grid.
+- **Inner precision.** Pressure was solved to seven digits each round and then thrown away. Solving to 5% each round reaches the same loads.
 
 What set the drag error:
 
