@@ -26,6 +26,8 @@ The [bearing and housing screw search](actuator-roots.md) spans different design
 
 ## Which candidates reach a full check?
 
+An [aluminium housing example](actuator-coverage.md) shows how the milling check can eliminate every first choice. The queue now retains one previously evaluated alternative for each initial nominee when available. Suggested repairs take priority. All paths share the same 80-build ceiling.
+
 A root fixes the motor, housing, module, tooth combination, output bearing and number of housing screws. Multiply the number of roots by the number of values on **every** remaining shape axis to count the grid. The [search](../app/actuator/search.blood) tests each factor against the space still available before multiplying, so a large grid cannot overflow into the small case.
 
 - **One to eight designs total.** The search evaluates every point by formula, including heavier alternatives in the same root. It runs quick checks on every survivor in batches of up to four. Four or fewer survivors need only one batch. It then orders those that passed by the mass of the built model and runs full checks until one passes or the list is empty. A mesh failure with no suggested adjustment leaves the other candidates available. The maximum cost is eight quick builds and eight full checks.

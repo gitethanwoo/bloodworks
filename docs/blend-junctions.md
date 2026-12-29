@@ -31,7 +31,7 @@ For a single ordinary radius, pass `setbacks: [corner]` to `fillet` with `edges:
 - Three independent plane offsets determine the centre. Every plane must touch the same sphere to within 0.00000001 mm. Increasing the facet tolerance does not change this test. Each projection of the centre onto a sharp edge must lie strictly inside that edge. The contact arcs must go once around the direction from the centre to the old vertex.
 - Each setback must lie beyond this projection, before the other end and clear of its trimming. On the intervening length `L`, the radius follows `r₀ + (r₁ − r₀)(10u³ − 15u⁴ + 6u⁵)` with `u` ranging from zero to one. The slope and second derivative vanish at both ends. This gives tangent joins between the spherical corner, the transition patches and the cylindrical fillets.
 - Short transitions are screened over their whole length. For angle `θ` between the two outward normals, set `k = sec(θ/2)` and `Δ = |r₁ − r₀|`. The bounds are `1.875 Δ / L < 0.9` and `(1 + k) max(r₀, r₁) 10 Δ / (√3 L²) < 1`. They conservatively exclude folds in the rolling envelope. Increase the distance or reduce the radius change if refused.
-- A partial ring, curved supports, mixed inner and outer turns, or planes without a common tangent sphere need a different corner construction. This feature does not fill those gaps. The existing three-edge, smooth continuation and chamfer rules still apply outside this class.
+- For two symmetric ridges alternating with two valleys, use the [four-edge saddle](blend-turns.md). Partial rings, curved supports and general mixed turns remain outside these constructions. The existing three-edge, smooth continuation and chamfer rules still apply outside this class.
 
 ## Checking the result
 

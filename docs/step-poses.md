@@ -39,6 +39,6 @@ With both changes each import had 40 faces, 55 loops, 95 edges and 64 vertices. 
 
 The [STEP oracle](step-oracle.md) also compares each import against Bloodworks. All four replays passed at −100°, −95°, −67°, 37° and 103°. **Bounds failed on all four replays** at −64°, −65°, −70° and −90°, both before and after these changes. The maximum X reported by `BRepBndLib.AddOptimal` exceeded the native value by 3.337, 3.635, 5.043 and 9.448 mm respectively. The limit is 0.01 mm. All volume checks passed.
 
-The separate check in `docs/stand-bounds.md` locates the maximum X on the foot rim. The larger box includes a point beyond the trim of the neck. Measurements against external planes agree with the rim and preserve the original failed replays.
+The [independent support check](stand-bounds.md) locates the maximum X on the foot rim. The larger box includes a point beyond the trim of the neck. Measurements against external planes agree with the rim and preserve the original failed replays.
 
 All 179 [contact files](step-contacts.md), the 31 default fan parts and their assembly matched the preceding writer byte for byte on initial export.

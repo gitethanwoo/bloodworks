@@ -31,4 +31,4 @@ Open CASCADE 7.9.3.1 imported all four exports of the default stand as valid sin
 
 Re-fitting sampled curves can still change their control points. The largest measured volume difference from the direct export was under 0.0009 mm³. The largest change in a bound was under 3 × 10⁻¹⁰ mm. All [179 contact samples](step-contacts.md), 31 fan parts and the fan assembly matched the preceding revision byte for byte on initial export.
 
-The existing clearance limits still matter. After rotation by −67° about (1, 2, 3) and translation by (41, −72, 5) mm, the roof lacked a seam on the direct export in both runs. Open CASCADE still reported that one repair on each re-export. The motor cable bore kept its seam.
+In the earlier trial, rotating by −67° about (1, 2, 3) and translating by (41, −72, 5) mm left the roof without a seam. The motor cable bore kept its seam. Moving three circle starts together now preserves the roof seam through three re-exports at [all nine tested poses](step-poses.md). The separate [bounds check](stand-bounds.md) still records the original box discrepancy on four poses.

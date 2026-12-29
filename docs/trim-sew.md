@@ -40,6 +40,8 @@ The projection check covers the complete underlying patch along its middle norma
 
 ## Overlapping faces
 
+For curved edges see [lines and circular arcs](curved-overlap.md) and [complete cubic spans](cubic-overlap.md). These checks search for a point strictly inside both retained regions before nearby boundaries can be joined.
+
 Two retained faces can cover a strip twice even when the shared mesh looks sound. For example, on a 6 mm lid, ending one panel at U = 0.5 and starting the next at U = 0.4999995 duplicates a 0.000003 mm strip. Sewing names both faces in the overlap error. Cut them at a common boundary. An exact shared edge or a matching insert in a hole is valid.
 
 The check handles three cases.
@@ -51,6 +53,8 @@ The check handles three cases.
 The overlap test uses no seam allowance. The existing edge and mesh checks still run when this limited search finds no proof, including for unsupported outlines and differing parameterizations.
 
 ## Crossings between mesh vertices
+
+The [curved face pair check](trim-folds.md) finds an interior crossing on two bicubics even when the boundary and triangle mesh look sound. Its closed test shell has a 20 nm reversal of the gap between lid and base.
 
 A shallow dip can pass through a plane even when every mesh vertex stays above it. The first check before meshing covers single-span, unweighted Bézier faces of degree at most three in each direction with polygonal trims. The opposing face must be an affine patch whose four straight sides retain the whole knot domain.
 

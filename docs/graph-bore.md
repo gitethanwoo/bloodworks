@@ -51,6 +51,8 @@ The [STEP helper](../pkg/step/seams/bore_plate.blood) requires a closed cubic sp
 
 ## Reproduction
 
+For the corresponding [trimmed 3DM files](graph-bore-rhino.md), check the cap degrees, rim curves and orientation before writing. The five test solids passed the native STEP replay after McNeel V3 and V8 resaves.
+
 Choose a new output directory. The [five examples](../app/bw/samples/bores.blood) check the STEP text, reopen each file without notes, retrace one sound body with one hole, and compare true-face volumes before and after transfer with the formula above to relative error below 10⁻⁹.
 
 ```sh

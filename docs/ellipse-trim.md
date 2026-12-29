@@ -1,6 +1,6 @@
 # An elliptical opening in an affine NURBS face
 
-Use `Nurbs.trim_ellipse` for one closed rational hole in the full rectangular parameter domain of an affine face. The two semi-axes follow U and V. Keep the original surface and the supplied trim curve for editing. Use `bw.step.ellipse_plate` to export a solid when the extrusion follows the axis of a circular bore.
+Use `Nurbs.trim_ellipse` for one closed rational hole in the full rectangular parameter domain of an affine face. The example below aligns the semi-axes with U and V. [Rotated openings](rotated-ellipse.md) also work with skewed supports and a shifted starting angle. Keep the original surface and the supplied trim curve for editing. Use `bw.step.ellipse_plate` to export a solid when the extrusion follows the axis of a circular bore.
 
 ## Cut an oblique bore
 

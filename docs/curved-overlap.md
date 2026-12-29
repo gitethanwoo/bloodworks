@@ -24,7 +24,7 @@ The point test counts crossings of the straight edges and arc chords. Replacing 
 
 ## Scope
 
-This search covers degrees up to three, up to 128 controls per surface and up to 64 line or circular edges per face across all loops. It requires closed endpoint chains and consistent angular endpoints. Cubic trim edges, different surface parameterizations beyond swapping axes, and uncertain endpoints fall outside this check. The separate polygon and complete affine plate tests still apply to their original inputs.
+This search covers degrees up to three, up to 128 controls per surface and up to 64 line or circular edges per face across all loops. It requires closed endpoint chains and consistent angular endpoints. A [separate test for cubic edges](cubic-overlap.md) handles full uniform Catmull–Rom spans. Different surface parameterizations beyond swapping axes and uncertain endpoints fall outside this check. The separate polygon and complete affine plate tests still apply to their original inputs.
 
 The search can miss overlaps. It tries a finite set of points and spends at most five million membership and edge checks per shell. Ordinary seam and mesh checks still run if no common interior point is found.
 

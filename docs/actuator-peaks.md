@@ -157,6 +157,8 @@ cannot determine local restraint stiffness.
 
 ## What the formulas cover
 
+The [individual fixing checks](fixing-reactions.md) use the simulated force on each restraint. Compare the [compliance study](actuator-compliance.md), [edge warning](elastic-edge.md) and [torque over two finite gauges](elastic-transfer.md) before interpreting the stress at a restraint termination.
+
 The [calculations](../app/actuator/calculation.blood) check projected
 pressure, backing thickness, fixing load and pullout. For example,
 15000 / (3 × 39) gives 128.205 N tangentially per pin. The original

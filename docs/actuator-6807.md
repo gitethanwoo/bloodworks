@@ -55,6 +55,8 @@ All six planet pins engage 7.8 mm with 0.2 mm to the far rim. Motor and flange s
 
 ## Replay with the measurement bundle
 
+Use [the fit schedule generator](actuator-schedule.md) to build the declarations directly from a fresh STEP assembly and its parameters. It checks the component set and records the file hash. Compare each measured depth separately. Intended intersections remain in the raw result.
+
 Use the measurement and declaration files from this exact export with the [STEP oracle](step-oracle.md#explaining-expected-interference).
 
 ```sh
