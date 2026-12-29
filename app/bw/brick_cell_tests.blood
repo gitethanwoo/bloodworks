@@ -1,0 +1,110 @@
+/// Tensor-product quadratic displacement bricks for the independent M1 check.
+/// Local node (i,j,k) has three consecutive translations starting at 3*(9*i+3*j+k).
+namespace bw
+
+@derive(Copy)
+struct BrickLaw { lambda: f64, mu: f64 }
+
+fn brick_law(e: f64, nu: f64) -> BrickLaw {
+    let mu = e / (2.0 * (1.0 + nu))
+    BrickLaw { lambda: 2.0 * mu * nu / (1.0 - 2.0 * nu), mu }
+}
+
+/// Half dimensions are the three entries of the diagonal Jacobian.
+@derive(Copy)
+struct BrickCell { dx: f64, dy: f64, dz: f64 }
+
+fn brick_rule() -> [(f64, f64); 3] {
+    let a = 0.6f64.sqrt()
+    [(-a, 5.0 / 9.0), (0.0, 8.0 / 9.0), (a, 5.0 / 9.0)]
+}
+
+priv fn brick_basis(t: f64, h: f64) -> ([f64; 3], [f64; 3]) {
+    ([0.5 * t * (t - 1.0), 1.0 - t * t, 0.5 * t * (t + 1.0)], [(t - 0.5) / h, -2.0 * t / h, (t + 0.5) / h])
+}
+
+/// The three physical derivatives of every scalar shape function at (x,y,z) in the parent cube.
+fn BrickCell.gradients(c: BrickCell, x: f64, y: f64, z: f64) -> [[f64; 3]; 27] {
+    let (u, du) = brick_basis(x, c.dx)
+    let (v, dv) = brick_basis(y, c.dy)
+    let (w, dw) = brick_basis(z, c.dz)
+    let b: [[f64; 3]; 27] = [[0.0; 3]; 27]
+    for i in 0u64..3 { for j in 0u64..3 { for k in 0u64..3 {
+        b[i * 9 + j * 3 + k] = [du[i] * v[j] * w[k], u[i] * dv[j] * w[k], u[i] * v[j] * dw[k]]
+    } } }
+    b
+}
+
+/// Integrate the elastic bilinear form for each pair of unit translations.
+/// Products of derivatives have degree at most four in each variable.
+fn BrickCell.matrix(c: BrickCell, m: BrickLaw) -> Vec<f64> {
+    let out = Vec.filled<f64>(81 * 81, 0.0)
+    let rule = brick_rule()
+    for (x, wx) in rule { for (y, wy) in rule { for (z, wz) in rule {
+        let b = c.gradients(x, y, z)
+        let dv = c.dx * c.dy * c.dz * wx * wy * wz
+        for i in 0u64..27 { for j in 0u64..27 {
+            let dot = b[i][0] * b[j][0] + b[i][1] * b[j][1] + b[i][2] * b[j][2]
+            for a in 0u64..3 { for d in 0u64..3 {
+                let shear = b[i][d] * b[j][a] + if a == d { dot } else { 0.0 }
+                out[(3 * i + a) * 81 + 3 * j + d] += dv * (m.lambda * b[i][a] * b[j][d] + m.mu * shear)
+            } }
+        } }
+    } } }
+    out
+}
+
+/// The stress and the stored energy density, computed directly from displacement gradients.
+@derive(Copy)
+struct BrickState { stress: [[f64; 3]; 3], density: f64 }
+
+fn BrickLaw.state(m: BrickLaw, u: [f64; 81], b: [[f64; 3]; 27]) -> BrickState {
+    let du: [[f64; 3]; 3] = [[0.0; 3]; 3]
+    for i in 0u64..27 { for a in 0u64..3 { for d in 0u64..3 {
+        du[a][d] += u[3 * i + a] * b[i][d]
+    } } }
+    let change = du[0][0] + du[1][1] + du[2][2]
+    let t = BrickState { stress: [[0.0; 3]; 3], density: 0.0 }
+    for a in 0u64..3 { for d in 0u64..3 {
+        let strain = 0.5 * (du[a][d] + du[d][a])
+        t.stress[a][d] = 2.0 * m.mu * strain + if a == d { m.lambda * change } else { 0.0 }
+        t.density += 0.5 * t.stress[a][d] * strain
+    } }
+    t
+}
+
+/// sqrt(3/2) times the Frobenius norm of the deviatoric stress.
+fn BrickState.mises(t: BrickState) -> f64 {
+    let s = t.stress
+    let mean = (s[0][0] + s[1][1] + s[2][2]) / 3.0
+    let norm = 0.0f64
+    for a in 0u64..3 { for d in 0u64..3 {
+        let v = s[a][d] - if a == d { mean } else { 0.0 }
+        norm += v * v
+    } }
+    (1.5 * norm).sqrt()
+}
+
+test "brick reference affine extension with transverse contraction and rigid rotation" {
+    let cell = BrickCell { dx: 2.5, dy: 1.7, dz: 0.9 }
+    let law = brick_law(70000.0, 0.3)
+    let k = cell.matrix(law)
+    let u: [f64; 81] = [0.0; 81]
+    for i in 0u64..27 {
+        let x = ((i / 9).to_f64() - 1.0) * cell.dx
+        let y = ((i / 3 % 3).to_f64() - 1.0) * cell.dy
+        let z = ((i % 3).to_f64() - 1.0) * cell.dz
+        u[3 * i] = 0.04 - 0.0003 * x - 0.002 * y
+        u[3 * i + 1] = 0.001 * y + 0.002 * x
+        u[3 * i + 2] = -0.0003 * z
+    }
+    let t = law.state(u, cell.gradients(0.41, -0.22, 0.8))
+    assert (t.stress[1][1] - 70.0).abs() < 1e-9 && (t.mises() - 70.0).abs() < 1e-9
+    assert (t.density - 0.035).abs() < 1e-11
+    let energy = 0.0f64
+    for i in 0u64..81 { for j in 0u64..81 {
+        assert (k[81 * i + j] - k[81 * j + i]).abs() < 1e-8
+        energy += 0.5 * u[i] * k[81 * i + j] * u[j]
+    } }
+    assert (energy - 0.035 * 8.0 * cell.dx * cell.dy * cell.dz).abs() < 1e-9
+}

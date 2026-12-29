@@ -1,0 +1,137 @@
+/// Compare two three-dimensional solutions at a smooth point and by external work.
+/// Normal test runs keep the two intermediate brick grids and one tetrahedral solve.
+namespace bw
+
+@derive(Copy, Show)
+struct TetReading {
+    cells: u64, normal: f64, mises: f64, dy: f64, dz: f64
+    work: f64, peak: f64, peak_x: f64, peak_y: f64, peak_z: f64
+}
+
+/// In a flat six-node triangle the vertex weights integrate to zero and each
+/// midside weight to area/3. The central triangle of the split skin has those
+/// three nodes and one quarter of the original area. Integrate only that child.
+fn brick_tip_work(first_mid: u64, r: bw.fea.StressResult, down: f64) -> f64 fails { bw.solid.Error } {
+    let (area, sum) = (0.0f64, 0.0f64)
+    for t in r.skin {
+        if t.a < first_mid || t.b < first_mid || t.c < first_mid { continue }
+        let (a, b, c) = (r.nodes[t.a], r.nodes[t.b], r.nodes[t.c])
+        if a.y != 80.0 || b.y != 80.0 || c.y != 80.0 { continue }
+        let full = 2.0 * b.sub(a).cross(c.sub(a)).length()
+        area += full
+        sum += full * (r.moved[t.a].z + r.moved[t.b].z + r.moved[t.c].z) / 3.0
+    }
+    if !((area - 400.0).abs() < 1e-8) { fail bw.solid.Error.BadInput { message: "incomplete quadratic tip" } }
+    -0.5 * down * sum / area
+}
+
+fn tet_reading(p: BracketParams, size: f64) -> TetReading
+    needs { std.test.Asserts }
+    fails { bw.solid.Error, bw.tet.TetMesh.Error, bw.fea.StressError }
+{
+    let mesh = bw.tet.TetMesh.fill(p.spec.build()?, size: size)?
+    let force = bw.solid.v3(0.0, 0.0, -p.load_n)
+    let study = bw.fea.StressStudy {
+        material: p.material.clone(), order: .Quadratic
+        supports: [.Fixed { face: "bracket web_back" }]
+        loads: [.Force { face: "bracket flange_tip", total: force }]
+    }
+    let r = bw.fea.solve_stress(mesh, study)?
+    let .Some(q) = r.at(mesh, bw.solid.v3(25.0, 40.0, 8.0))? else {
+        fail bw.solid.Error.BadInput { message: "TET10 missed the flange" }
+    }
+    assert r.load.sub(force).length() < 1e-8 && r.reaction.add(force).length() < 1e-6
+    let grip = r.grips[0]
+    let moment = grip.at.cross(grip.force).add(grip.torque)
+    assert moment.add(bw.solid.v3(25.0, 80.0, 4.0).cross(force)).length() < 1e-4
+    assert (try brick_tip_work(r.nodes.len(), r, p.load_n)) is .Err(_)
+    let peak = r.most_stressed
+    TetReading {
+        cells: mesh.tets.len(), normal: q.stress.yy, mises: q.stress.von_mises(), dy: q.moved.y, dz: q.moved.z
+        work: brick_tip_work(mesh.nodes.len(), r, p.load_n)?, peak: peak.value
+        peak_x: peak.place.x, peak_y: peak.place.y, peak_z: peak.place.z
+    }
+}
+
+/// Verify the full body and each free-end cut. A uniform downward tip load acts
+/// at y=80. Both moments are about an x axis on the cut itself.
+fn check_brick_balance(r: BrickReading, p: BracketParams) needs { std.test.Asserts } {
+    assert (r.volume - p.spec.analytical_volume_mm3()).abs() < 1e-5
+    assert r.energy > 0.0 && (r.work / r.energy - 1.0).abs() < 1e-8
+    for (cut, arm) in [(r.grip, 80.0f64), (r.cut, 40.0)] {
+        assert cut.along.abs() < 1e-6
+        assert (cut.vertical - p.load_n).abs() < 1e-6
+        assert (cut.moment - p.load_n * arm).abs() < 1e-4
+    }
+}
+
+test "brick reference reverses the load, changes stiffness and rejects unsupported models" {
+    let g = BrickGrid { across: 1, through: 1, above: 7 }
+    let p = BracketParams.default()
+    let a = brick_bracket(g, p)?
+    check_brick_balance(a, p)
+    p.load_n *= -1.0
+    p.material.youngs_modulus_mpa *= 2.0
+    let b = brick_bracket(g, p)?
+    check_brick_balance(b, p)
+    assert (a.normal / b.normal + 1.0).abs() < 1e-8 && (a.mises / b.mises - 1.0).abs() < 1e-8
+    assert (a.dz / b.dz + 2.0).abs() < 1e-8 && (a.energy / b.energy - 2.0).abs() < 1e-8
+    assert (try brick_bracket(BrickGrid { through: 0, ..g }, p)) is .Err(_)
+    assert (try brick_bracket(BrickGrid { above: 27, ..g }, p)) is .Err(_)
+    p.spec.width_mm = 49.0
+    assert (try brick_bracket(g, p)) is .Err(_)
+    p.spec.width_mm = 50.0
+    p.material.poisson_ratio = 0.5
+    assert (try brick_bracket(g, p)) is .Err(_)
+}
+
+/// One extra layer through the wall changes the probe little but increases
+/// the limiting value at the same sharp inside corner by over ten percent.
+fn check_brick_change(a: BrickReading, b: BrickReading) needs { std.test.Asserts } {
+    assert b.cells > a.cells && b.energy > a.energy
+    assert (b.normal / a.normal - 1.0).abs() < 0.001
+    assert (b.mises / a.mises - 1.0).abs() < 0.001
+    assert (b.dz / a.dz - 1.0).abs() < 0.01
+    for r in [a, b] {
+        assert r.peak_x == 25.0 && r.peak_y == 8.0 && r.peak_z == 8.0
+    }
+    assert b.peak > 1.1 * a.peak
+}
+
+fn compare_brick_to_tet(r: BrickReading, t: TetReading, tolerance: f64) needs { std.test.Asserts } {
+    assert (t.normal / r.normal - 1.0).abs() < tolerance
+    assert (t.mises / r.mises - 1.0).abs() < tolerance
+    assert (t.dy / r.dy - 1.0).abs() < tolerance
+    assert (t.dz / r.dz - 1.0).abs() < tolerance
+    assert (t.work / r.energy - 1.0).abs() < tolerance
+}
+
+test "brick reference refinement study against TET10" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let p = BracketParams.default()
+        let a = brick_bracket(BrickGrid { across: 2, through: 2, above: 13 }, p)?
+        let b = brick_bracket(BrickGrid { across: 3, through: 3, above: 20 }, p)?
+        check_brick_balance(a, p)
+        check_brick_balance(b, p)
+        check_brick_change(a, b)
+        let medium = tet_reading(p, 4.0)?
+        assert b.normal > 0.0 && b.dy > 0.0 && b.dz < 0.0
+        compare_brick_to_tet(b, medium, 0.01)
+        if std.sys.Env.var("BW_BRICK_STUDY") is .Some("1") {
+            let first = brick_bracket(BrickGrid { across: 1, through: 1, above: 7 }, p)?
+            let last = brick_bracket(BrickGrid { across: 4, through: 4, above: 26 }, p)?
+            check_brick_balance(first, p)
+            check_brick_balance(last, p)
+            check_brick_change(b, last)
+            for r in [first, a, b, last] { std.sys.Stdio.eprintln("$r") }
+            for h in [8.0f64, 6.0, 4.0, 3.0, 2.0] {
+                let t = if h == 4.0 { medium } else { tet_reading(p, h)? }
+                std.sys.Stdio.eprintln("h=$h $t")
+                if h == 2.0 {
+                    compare_brick_to_tet(last, t, 0.002)
+                    assert t.peak > 1.1 * medium.peak
+                }
+            }
+        }
+    }
+}

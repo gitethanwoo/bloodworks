@@ -1,0 +1,108 @@
+/// Evaluate the deformation field again, independently of the stiffness matrix.
+namespace bw
+
+@derive(Copy, Show)
+struct BrickCut { along: f64 = 0.0, vertical: f64 = 0.0, moment: f64 = 0.0 }
+
+/// Sum the nodal forces on the low-y face of the selected cells by virtual work.
+/// At a cut, take only cells on the free-end side. Moment is about x at the cut.
+fn BrickCut.collect(mut r: BrickCut, b: [[f64; 3]; 27], t: BrickState, dv: f64, low: f64, dz: f64) {
+    for i in 0u64..3 { for k in 0u64..3 {
+        let z = low + k.to_f64() * dz
+        for j in 0u64..3 {
+            let v = b[9 * i + k][j] * dv
+            r.along += t.stress[1][j] * v
+            r.vertical += t.stress[2][j] * v
+            r.moment -= t.stress[1][j] * v * z
+        }
+    } }
+}
+
+@derive(Copy, Show)
+struct BrickReading {
+    cells: u64, grip: BrickCut = BrickCut {}, cut: BrickCut = BrickCut {}
+    volume: f64 = 0.0, energy: f64 = 0.0, work: f64 = 0.0
+    normal: f64 = 0.0, mises: f64 = 0.0, dy: f64, dz: f64
+    peak: f64 = 0.0, peak_x: f64 = 0.0, peak_y: f64 = 0.0, peak_z: f64 = 0.0
+}
+
+/// Check all eight vertex limits from within each brick, without averaging stresses.
+priv fn BrickReading.corners(mut r: BrickReading, law: BrickLaw, cell: BrickCell, u: [f64; 81], c: BrickStart, low: f64) {
+    let ends = [-1.0f64, 1.0]
+    for x in ends { for y in ends { for z in ends {
+        let value = law.state(u, cell.gradients(x, y, z)).mises()
+        if value > r.peak {
+            r.peak = value
+            r.peak_x = 25.0 + (c.x.to_f64() + 1.0 + x) * cell.dx
+            r.peak_y = (c.y.to_f64() + 1.0 + y) * cell.dy
+            r.peak_z = low + (1.0 + z) * cell.dz
+        }
+    } } }
+}
+
+/// Average the two limits at y=40 on top of the flange and reflect at x=25.
+/// The two x shears cancel on reflection. Compute von Mises after averaging.
+priv fn BrickGrid.probe(g: BrickGrid, law: BrickLaw, u: Vec<f64>) -> BrickState {
+    let t = BrickState { stress: [[0.0; 3]; 3], density: 0.0 }
+    let at = 10 * g.through
+    for (y, v) in [(at - 2, 1.0f64), (at, -1.0)] {
+        let c = BrickStart { x: 0, y, z: 2 * g.through - 2 }
+        let s = law.state(c.values(g, u), g.cell(false).gradients(-1.0, v, 1.0))
+        for i in 0u64..3 { for j in 0u64..3 {
+            if (i == 0) == (j == 0) { t.stress[i][j] += 0.5 * s.stress[i][j] }
+        } }
+    }
+    t
+}
+
+fn BrickStart.values(c: BrickStart, g: BrickGrid, u: Vec<f64>) -> [f64; 81] {
+    let ids = c.rows(g)
+    let out: [f64; 81] = [0.0; 81]
+    for i in 0u64..81 { out[i] = u[ids[i]] }
+    out
+}
+
+fn BrickGrid.integrate(g: BrickGrid, law: BrickLaw, u: Vec<f64>) -> BrickReading {
+    let probe = g.probe(law, u)
+    let at = g.row(0, 10 * g.through, 2 * g.through)
+    let cells = g.cells()
+    let r = BrickReading { cells: cells.len(), dy: u[at + 1], dz: u[at + 2], normal: probe.stress[1][1], mises: probe.mises() }
+    let rule = brick_rule()
+    for c in cells {
+        let upper = c.z >= 2 * g.through
+        let cell = g.cell(upper)
+        let low = if upper { 8.0 + (c.z - 2 * g.through).to_f64() * cell.dz } else { c.z.to_f64() * cell.dz }
+        let local = c.values(g, u)
+        r.corners(law, cell, local, c, low)
+        for (x, wx) in rule { for (y, wy) in rule { for (z, wz) in rule {
+            // Include the mirror half in every integral.
+            let dv = 2.0 * cell.dx * cell.dy * cell.dz * wx * wy * wz
+            let b = cell.gradients(x, y, z)
+            let t = law.state(local, b)
+            r.energy += dv * t.density
+            r.volume += dv
+            if c.y == 0 { r.grip.collect(b, t, dv, low, cell.dz) }
+            if c.y == 10 * g.through { r.cut.collect(b, t, dv, low, cell.dz) }
+        } } }
+    }
+    r
+}
+
+/// Specific to the M1 geometry. Bound even the optional refinement run.
+fn brick_bracket(g: BrickGrid, p: BracketParams) -> BrickReading fails { bw.solid.Error } {
+    let a = p.spec
+    let (e, nu) = (p.material.youngs_modulus_mpa, p.material.poisson_ratio)
+    if g.across == 0 || g.across > 4 || g.through == 0 || g.through > 4 || g.above == 0 || g.above > 26 ||
+        a.width_mm != 50.0 || a.flange_len_mm != 80.0 || a.web_height_mm != 60.0 || a.thickness_mm != 8.0 ||
+        !(e > 0.0 && e.is_finite() && nu > -1.0 && nu < 0.5 && p.load_n.is_finite()) {
+        fail bw.solid.Error.BadInput { message: "invalid M1 brick problem" }
+    }
+    let law = brick_law(e, nu)
+    let s = g.system(law, p.load_n)
+    let load = s.load.clone()
+    s.solve()?
+    let r = g.integrate(law, s.load)
+    // Half the final load times its displacement, doubled for the mirror half.
+    for i in 0..load.len() { r.work += load[i] * s.load[i] }
+    r
+}
