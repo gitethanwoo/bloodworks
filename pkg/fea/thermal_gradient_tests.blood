@@ -1,0 +1,137 @@
+/// Exact small-strain bending under a linear temperature gradient. The local
+/// plate fills 0..20 by 0..8 by 0..4 mm. No mechanical loads are applied.
+namespace bw.fea
+
+/// The tilted plate makes all six global stress components nonzero when
+/// the two sides are held. Coordinates in the formulas below are local.
+@derive(Copy)
+struct GradientPlate { x: bw.solid.V3, y: bw.solid.V3, z: bw.solid.V3 }
+
+fn GradientPlate.world(g: GradientPlate, p: bw.solid.V3) -> bw.solid.V3 {
+    g.x.scale(p.x).add(g.y.scale(p.y)).add(g.z.scale(p.z))
+}
+
+fn GradientPlate.local(g: GradientPlate, p: bw.solid.V3) -> bw.solid.V3 {
+    bw.solid.v3(p.dot(g.x), p.dot(g.y), p.dot(g.z))
+}
+
+fn GradientPlate.point(g: GradientPlate, x: f64, y: f64) -> Option<Spot> {
+    // Each patch selects just one corner, even after adding the midside nodes.
+    .Some(.Box { centre: g.x.scale(x).add(g.y.scale(y)), size: bw.solid.v3(1.0, 1.0, 1.0), along: g.x, across: g.y })
+}
+
+fn GradientPlate.supports(g: GradientPlate, guided: bool) -> Vec<Support> {
+    if guided {
+        // Frictionless guides prevent widening. Remove the three remaining
+        // rigid motions with a pin and a roller, leaving both broad faces free to bend.
+        return [
+            .Along { face: "front", direction: g.y }, .Along { face: "rear", direction: g.y }
+            .Slide { face: "base", direction: g.y, within: g.point(0.0, 0.0) }
+            .Along { face: "base", direction: g.z, within: g.point(20.0, 0.0) }
+        ]
+    }
+    // A kinematic mount. Three translations held at the origin, two at
+    // (20,0,0) and one at (0,8,0). The free expansion needs no reaction.
+    [
+        .Fixed { face: "base", within: g.point(0.0, 0.0) }
+        .Slide { face: "base", direction: g.x, within: g.point(20.0, 0.0) }
+        .Along { face: "base", direction: g.z, within: g.point(0.0, 8.0) }
+    ]
+}
+
+const PLATE_ALPHA: f64 = 1.2e-5
+
+/// At height z the rise from the stress-free temperature is a + b*z. The guides
+/// impose zero y strain, producing -E*alpha*(a+b*z) along y. Poisson expansion
+/// then multiplies the x and z strains by 1+nu. Rigid rotations put the three
+/// support points back on their original plane. All local shears vanish.
+priv fn bowed(p: bw.solid.V3, a: f64, b: f64, guided: bool) -> bw.solid.V3 {
+    let (x, y, z) = (p.x, if guided { 0.0 } else { p.y }, p.z)
+    let rise = a + b * z
+    let ux = rise * x - 10.0 * b * z
+    let uy = if guided { 0.0 } else { rise * y - 4.0 * b * z }
+    let uz = a * z + 0.5 * b * (z * z + x * (20.0 - x) + y * (8.0 - y))
+    bw.solid.v3(ux, uy, uz).scale(PLATE_ALPHA * if guided { 1.3 } else { 1.0 })
+}
+
+/// Integrate the linear width stress over the two 20 by 4 mm faces.
+/// Forces and moments are about the centroid of each face.
+priv fn GradientPlate.check_grips(g: GradientPlate, r: StressResult, a: f64, b: f64, guided: bool) needs { std.test.Asserts } {
+    let scale = 210000.0 * PLATE_ALPHA
+    let force = -scale * (a + 2.0 * b) * 80.0
+    let torque = scale * b * 20.0 * 64.0 / 12.0
+    assert r.load.length() == 0.0 && r.reaction.length() < 1e-6
+    assert r.grips.len() == if guided { 4 } else { 3 }
+    for i in 0..r.grips.len() {
+        let h = r.grips[i]
+        let sign = if !guided || i >= 2 { 0.0f64 } else if i == 0 { -1.0 } else { 1.0 }
+        assert h.force.sub(g.y.scale(sign * force)).length() < 1e-6
+        assert h.torque.sub(g.x.scale(sign * torque)).length() < 1e-5
+    }
+}
+
+/// Return the rise of the bottom centre and the change in thickness there.
+priv fn GradientPlate.check(g: GradientPlate, bottom: f64, top: f64, guided: bool) -> (f64, f64)
+    needs { std.test.Asserts, std.tasks.Tasks }
+    fails { StressError, std.NotFound }
+{
+    let m = uneven_block(bw.solid.v3(20.0, 8.0, 4.0), (4, 2, 2))
+    for p in mut m.nodes { p = g.world(p) }
+    let (a, b) = (bottom - 20.0, (top - bottom) / 4.0)
+    let heat = solve_heat(m, HeatStudy { conductivity_w_m_k: 16.0, boundaries: [
+        .Temperature { face: "base", celsius: bottom }, .Temperature { face: "top", celsius: top }
+    ] })?
+    let (into_top, into_base) = (0.0f64, 0.0f64)
+    for i in 0..m.nodes.len() {
+        let z = g.local(m.nodes[i]).z
+        assert (heat.temperature_c[i] - bottom - b * z).abs() < 1e-8
+        if z.abs() < 1e-10 { into_base += heat.supplied_w[i] }
+        if (z - 4.0).abs() < 1e-10 { into_top += heat.supplied_w[i] }
+    }
+    for q in heat.flux_w_m2 { assert q.add(g.z.scale(16000.0 * b)).length() < 1e-4 }
+    assert (into_top - 2.56 * b).abs() < 1e-8 && (into_base + into_top).abs() < 1e-8
+    let study = StressStudy {
+        material: stiff(), order: .Quadratic, supports: g.supports(guided), loads: []
+        thermal: .Some(Thermal { expansion_per_k: PLATE_ALPHA, reference_c: 20.0, temperature_c: heat.temperature_c })
+    }
+    let r = solve_stress(m, study)?
+    g.check_grips(r, a, b, guided)
+    if guided { assert differ(solve_stress_parallel(m, study)?, r) < 1e-8 }
+    assert r.nodes.len() > m.nodes.len()
+    for i in 0..r.nodes.len() {
+        let p = g.local(r.nodes[i])
+        let expected = g.world(bowed(p, a, b, guided))
+        assert r.moved[i].sub(expected).length() < 1e-10
+        let s = if guided { -210000.0 * PLATE_ALPHA * (a + b * p.z) } else { 0.0 }
+        // In world axes the exact stress is s times the dyad of the width direction.
+        let v = g.y
+        let exact = Stress { xx: s*v.x*v.x, yy: s*v.y*v.y, zz: s*v.z*v.z, xy: s*v.x*v.y, yz: s*v.y*v.z, zx: s*v.z*v.x }
+        assert largest_part(r.stress[i].add(exact.scale(-1.0))) < 1e-7
+    }
+    let .Some(lo) = r.at(m, g.world(bw.solid.v3(10.0, 4.0, 0.0)))? else { fail StressError.BadMesh { message: "missed base" } }
+    let .Some(hi) = r.at(m, g.world(bw.solid.v3(10.0, 4.0, 4.0)))? else { fail StressError.BadMesh { message: "missed top" } }
+    // Dropping the last roller leaves a free rotation.
+    let _ = study.supports.pop()?
+    assert (try solve_stress(m, study)).err() is .Some(.Loose { .. })
+    (lo.moved.dot(g.z), hi.moved.sub(lo.moved).dot(g.z))
+}
+
+test "thermal gradient bends a freely expanding plate on three point supports" {
+    let g = GradientPlate { x: X, y: Y, z: Z }
+    provide { std.tasks.PoolTasks } {
+        let (bow, growth) = g.check(0.0, 80.0, false)?
+        assert (bow - 0.01392).abs() < 1e-10 && (growth - 0.00096).abs() < 1e-10
+    }
+}
+
+test "thermal gradient on a tilted guided plate produces a couple even at zero mean rise" {
+    let g = GradientPlate {
+        x: bw.solid.v3(0.8, 0.6, 0.0), y: bw.solid.v3(-0.48, 0.64, 0.6), z: bw.solid.v3(0.36, -0.48, 0.8)
+    }
+    provide { std.tasks.PoolTasks } {
+        let (bow, growth) = g.check(-20.0, 60.0, true)?
+        assert (bow - 0.0156).abs() < 1e-10 && growth.abs() < 1e-10
+        let (back, thicker) = g.check(80.0, 0.0, true)?
+        assert (back + 0.0156).abs() < 1e-10 && (thicker - 0.001248).abs() < 1e-10
+    }
+}
