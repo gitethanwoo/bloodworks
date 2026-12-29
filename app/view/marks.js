@@ -60,6 +60,9 @@ function letters(c, [x, y], text, hue) {
 }
 painted.push(() => {
   if (!restored && parts.length) { restored = true; try { marks = JSON.parse(localStorage.getItem(shelf())) || []; } catch { marks = []; } show(); sendSoon(); }
+  paintMarks();
+});
+function paintMarks() {
   ink.width = canvas.width; ink.height = canvas.height; brush.scale(devicePixelRatio, devicePixelRatio);
   const r = rig();
   for (const m of marks) {
@@ -68,10 +71,13 @@ painted.push(() => {
     if (m.kind === 'text') letters(brush, at[0], m.text, m.colour); else trace(brush, at, m.kind, m.colour);
   }
   if (live?.at) trace(brush, live.at, live.kind, live.colour);
-});
+}
+window.paintMarks = paintMarks;
 
 // ---- the list of marks
 const shelf = () => `marks ${document.title}`;
+/** Adds a mark, and says so to who keeps the trail. */
+function addMark(m) { set([...marks, m]); dispatchEvent(new CustomEvent('mark-made', { detail: m })); }
 function set(next) { const before = marks; done({ undo() { marks = before; keep(); }, redo() { marks = next; keep(); } }); marks = next; keep(); }
 function keep() { try { localStorage.setItem(shelf(), JSON.stringify(marks)); } catch { /* Without storage they last until the page closes. */ } show(); draw(); sendSoon(); }
 function show() {
@@ -130,7 +136,7 @@ ink.onpointerup = e => {
   if (!done.at) return;
   if (tool === 'pen' && done.at.length === 1) done.at.push([p[0] + .5, p[1]]);
   if (tool !== 'pen' && Math.hypot(p[0] - done.from[0], p[1] - done.from[1]) < 6) return draw();
-  set([...marks, settle(done)]);
+  addMark(settle(done));
 };
 ink.onpointercancel = e => { live = null; fingers.delete(e.pointerId); draw(); };
 ink.oncontextmenu = e => e.preventDefault();
@@ -140,7 +146,7 @@ function startNote(p) { note.hidden = false; note.value = ''; note.at = p; note.
 function finishNote() {
   if (note.hidden) return;
   const text = note.value.trim(); note.hidden = true;
-  if (text) set([...marks, settle({ kind: 'text', colour, text, at: [note.at] })]);
+  if (text) addMark(settle({ kind: 'text', colour, text, at: [note.at] }));
 }
 note.onblur = finishNote;
 note.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter') finishNote(); if (e.key === 'Escape') { note.value = ''; finishNote(); } };

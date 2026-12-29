@@ -40,7 +40,7 @@ function fixture(stage) {
     parts.push(piece('cap', [1, 0, 0]));
   }
   if (stage === 1) rebuild(3.1);
-  const mock = window.mock = { model, state, encode, orders: [] };
+  const mock = window.mock = { model, state, encode, orders: [], told: {} };
   // Let the optional parts tree finish starting after the model arrives.
   window.startTree = async hooks => {
     await new Promise(ready => { mock.start = ready; });
@@ -50,7 +50,7 @@ function fixture(stage) {
   };
   // Advance the real poller explicitly for deterministic build races.
   const later = window.setTimeout;
-  window.setTimeout = (fn, delay) => { if (fn !== window.follow) return later(fn, delay); };
+  window.setTimeout = (fn, delay) => { if (fn.name === 'rest') mock.rest = fn; else if (fn !== window.follow) return later(fn, delay); };
   window.fetch = async (path, request) => {
     if (path === '/state') {
       if (mock.down) throw Error('Disconnected');
@@ -60,6 +60,11 @@ function fixture(stage) {
       const model = encode();
       if (mock.race) state.version++;
       return { arrayBuffer: async () => model };
+    }
+    if (path === '/now' || path === '/looked') {
+      const data = await request.body.arrayBuffer(), long = new DataView(data).getUint32(0, true);
+      mock.told[path] = { ...JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, long))), jpeg: new Uint8Array(data, 4 + long, 2).join() };
+      return { ok: true };
     }
     if (path !== '/parameters') throw Error('Unexpected request ' + path);
     const order = JSON.parse(request.body);
@@ -99,6 +104,30 @@ async function check(stage) {
     paint();
     assert(gl.getError() === gl.NO_ERROR, 'WebGL draw');
   }
+  // What was pointed at comes back in order, and asking changes nothing on the screen.
+  async function lookedAt() {
+    // The clock is moved by hand, for a page that nobody sees has slow timers.
+    const real = Date.now, x = canvas.clientWidth / 2, y = canvas.clientHeight / 2, before = { ...cam }; let now = real();
+    Date.now = () => now;
+    const go = (x, y) => { now += 33; canvas.dispatchEvent(new PointerEvent('pointermove', { clientX: x, clientY: y, bubbles: true })); };
+    // Pictures are made beside the page, so the page waits, but without a timer.
+    const until = async (is, label) => { const end = performance.now() + 2000, line = new MessageChannel(); while (!is() && performance.now() < end) await new Promise(ready => { line.port1.onmessage = ready; line.port2.postMessage(0); }); assert(is(), label); };
+    const rest = () => { now += 400; mock.rest(); };
+    Object.assign(cam, { turn: 0, tilt: 0, far: 35, focus: [0, 0, 0] }); now += 200; paint();
+    go(x, y); rest();
+    await until(() => mock.told['/now']?.pointing.startsWith('base: ') && mock.told['/now'].jpeg === '255,216', 'the screen now');
+    for (let i = 0; i <= 26; i++) go(x + 40 * Math.cos(i / 4), y + 40 * Math.sin(i / 4));
+    mock.rest();
+    Object.assign(cam, before); now += 200; paint();
+    const held = JSON.stringify([cam, [...hidden], spread, measured, picked]), count = painted.length;
+    dispatchEvent(new CustomEvent('asked', { detail: `${now} 20 24` }));
+    assert(JSON.stringify([cam, [...hidden], spread, measured, picked]) === held && painted.length === count, 'asking changed the view');
+    await until(() => mock.told['/looked'], 'an answer');
+    const { text, jpeg } = mock.told['/looked'];
+    assert(jpeg === '255,216' && /pointed at base: .* mm[^]*circled base/.test(text), 'the trail: ' + text);
+    Date.now = real;
+    document.documentElement.dispatchEvent(new Event('pointerleave'));
+  }
   if (stage === 2) {
     assert(!picked && !measured.length && !hidden.size && !isolation && !spread && $('sizes').hidden, 'another design inherited state');
     assert(cam.turn === .65 && viewState.groups.assembly, 'another design inherited camera or tree');
@@ -135,6 +164,7 @@ async function check(stage) {
     assert(spread === 0 && $('apart').hidden && $('take').disabled, 'empty plan');
     return;
   }
+  await lookedAt();
   $('list').click();
   assert(document.querySelectorAll('#sizes input').length === 2, 'only declared edits');
   const top = slider().getBoundingClientRect().top;
@@ -216,7 +246,7 @@ function run() {
     view.loadHTMLStringBaseURL(page.replace('<script>', () => setup + '<script>').replace('</html>', () => test + '</html>'), $.NSURL.URLWithString('https://viewer.invalid/'));
     for (let i = 0; i < 100 && view.loading; i++) spin();
     let result;
-    for (let i = 0; i < 100 && !result; i++) {
+    for (let i = 0; i < 200 && !result; i++) {
       view.evaluateJavaScriptCompletionHandler("window.result || ''", (data, error) => { if (data) result = ObjC.unwrap(data); });
       spin();
     }

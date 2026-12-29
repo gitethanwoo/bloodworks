@@ -111,6 +111,7 @@ A checked box below records the scope actually exercised. For example, a CAD imp
 ### 5. Generalize autonomous redesign
 
 - [x] Share [dimension discovery and edits](docs/parameters.md) across live designs and local clients. Preserve [camera, isolation, selection and explode state](docs/view-edits.md) through edits. Verify edited [sconce dimensions](docs/sconce-verification.md) with the same keys. Run the [engineering checks on saved edits](docs/preview-checks.md) for the enclosure, sconce and fan.
+- [x] Let any agent [see what the user looks at](docs/view-looking.md): the screen as it is now in a file, and `bw looked` for what was pointed at in the last seconds, with a sheet of timed frames.
 - [x] Run an independent powered-product design trial on a [170 mm product turntable](docs/turntable.md). Record assumptions, tool failures, follow-up reviews and interventions. Exercise [25 deck positions](docs/turntable-view.md) and placed library parts.
 - [x] Repeat design search on the [enclosure](docs/enclosure-search.md). Reopen [selected and alternate results](docs/enclosure-view.md) for dimension edits. A 17 mm room target below 130 g selected a 35 mm printed case with 2.5 mm walls. The 40 mm milled target returned a constrained alternative. The independent enumeration covers the declared grid only.
 - [x] Preview the [100-solid actuator](docs/actuator-view.md), reload a checked search result and edit both planet widths and the rear wall. A rebuilt preview still needs a fresh engineering run.

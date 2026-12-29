@@ -121,6 +121,7 @@ function edge_at(x, y) {
   }
   return null;
 }
+window.edgeAt = edge_at;
 picks.push(e => {
   const edge = edge_at(e.clientX, e.clientY), more = e.shiftKey || e.ctrlKey || e.metaKey;
   let now = edge;
