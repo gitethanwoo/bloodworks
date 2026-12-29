@@ -59,3 +59,56 @@ and zero faulty faces. The largest absolute volume change was under
 height gives 29432.4578503 mm³ for the undrilled solid. Its three
 imports measured 29432.44874 to 29432.45738 mm³. The 179 contact
 exports and manifest were byte-identical.
+
+## A cone between two fitted fillets
+
+A cone can use a straight generator between two certified ribbon starts
+when both rims turn once about the cone axis in opposite senses. The
+writer checks that their height ranges are disjoint and both starts
+follow the same ray on the positive side of the tip. No point moves.
+
+Any side opening must already have an independently verified cylindrical
+bore ending on the cone. Its entire control hull must be between the rims
+and strictly behind the tangent plane containing the proposed generator.
+A hole across the cut leaves the previous separate bounds in place.
+
+The audit checks the directed line against the cone radius and angle.
+It allows a fourth incident edge at either start only when both adjacent
+toroidal cuts are accounted for and each window belongs to a bore mouth.
+Run `blood test --release -k "cone ribbon"` for clear and obstructed
+openings, altered records and reversed edge uses.
+
+Against `d6ec832`, the outer cut removed the drum outside warning in
+Open CASCADE 7.9.3.1. Counts and measured volume were unchanged at
+95936.87294168853 mm³. The inside wall still required a separate cut.
+
+## An inside cone with a stepped rim
+
+The [inside cut](../pkg/step/seams/cone_slot.blood) extends the
+[slot checks](step-slot-seams.md) to an inward-facing cone. The full
+upper circle must adjoin a circular fillet ending on a plane. The
+opposite rim must turn once and alternate circular arcs at two heights
+with fitted sides. A low arc can exceed half a turn. Its actual directed
+sweep enters the winding sum. It lies below the whole proposed cut.
+
+The generator stops at an existing highest corner. Every fitted side
+must be strictly monotone in height and satisfy the conical residual
+bound. No other arc at that level can cross the chosen ray. Each
+four-sided window must have zero net winding and stay between the ends.
+Its cubic control hulls and the triangles enclosing its short circular
+arcs must stay behind the tangent plane through the generator.
+
+Only the two isolated circle starts on the fillet rotate together.
+The writer rechecks the fillet arc before moving either. A fitted upper
+rim, a blocked ray or an uncertain bound leaves all starts in place.
+Run `blood test --release -k "slot seam"` for tilted parts, long arcs,
+a blocking tab, changed cubic handles and exact drum readback.
+
+Compared with the outside cut alone, Open CASCADE 7.9.3.1 imported
+the drum without the last missing seam warning. The explicit cut used
+an existing corner. The import had 524 edges and 348 vertices, one
+fewer of each, with 187 faces and 268 loops unchanged. The measured
+volume was 95936.87291633575 mm³, a change of 0.00002536 mm³.
+Moving the two circle starts changed the native tessellated volume
+by 0.3282 mm³. Native readback recovered one sound body and retraced
+the original 187 faces and 514 edges without notes.
