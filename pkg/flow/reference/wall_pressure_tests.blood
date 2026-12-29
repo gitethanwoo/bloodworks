@@ -1,0 +1,236 @@
+/// Optional pressure sensitivity check. All changes are to a fresh wall
+/// array after averaging. The projection, drive and reaction are untouched.
+namespace bw.flow
+
+// From the wall triangle, cross at most two fluid edges. Even at the
+// blunt base this cannot jump across the blade to a nearby centroid.
+priv fn pressure_patch(g: FittedMesh, start: u64) -> Vec<u64> {
+    let patch: Vec<u64> = [start]
+    let first: u64 = 0
+    for _ in 0..2u64 {
+        let end = patch.len()
+        for j in first..end {
+            let i = patch[j]
+            let c = g.cells[i]
+            for k in [c.a,c.b,c.c] {
+                let e = g.edges[k]
+                let other = if e.left == i { e.right } else { e.left }
+                if other != std.u64.MAX && !patch.contains(other) { patch.push(other) }
+            }
+        }
+        first = end
+    }
+    patch
+}
+
+// The intercept of a least squares plane through cell means at their
+// centroids. Input offsets are measured from the wall midpoint in pitches.
+// For mean offset m and centered scatter S the weights are
+// 1/N - (offset - m) dot inv(S) m. Check rank and linear precision, then
+// bound the worst amplification of an arbitrary bounded cell error.
+priv fn pressure_weights(offsets: [bw.math.Vec2]) -> (Vec<f64>,f64) fails { Error } {
+    if offsets.len() < 3 { fail .InvalidGrid }
+    let inverse = 1.0/offsets.len().to_f64()
+    let mean = bw.math.Vec2.zero()
+    for p in offsets { mean = mean.add(p) }
+    mean = mean.scale(inverse)
+    let xx: f64 = 0.0
+    let xy: f64 = 0.0
+    let yy: f64 = 0.0
+    for p in offsets {
+        let d = p.sub(mean)
+        xx += d.x*d.x
+        xy += d.x*d.y
+        yy += d.y*d.y
+    }
+    let det = xx*yy-xy*xy
+    if !(det > 1e-12*(xx+yy)*(xx+yy)) { fail .InvalidGrid }
+    let v = bw.math.Vec2.new(yy*mean.x-xy*mean.y,xx*mean.y-xy*mean.x).scale(1.0/det)
+    let weights: Vec<f64> = []
+    let gain: f64 = 0.0
+    let mass: f64 = 0.0
+    let moment = bw.math.Vec2.zero()
+    for p in offsets {
+        let w = inverse-p.sub(mean).dot(v)
+        weights.push(w)
+        gain += w.abs()
+        mass += w
+        moment = moment.add(p.scale(w))
+    }
+    // Using differences from cell zero assigns any roundoff in the
+    // constant term to that cell. Bound the effective coefficients.
+    gain += (1.0-mass).abs()
+    if !(gain <= 3.0 && (mass-1.0).abs() < 1e-11 && moment.norm() < 1e-11) { fail .InvalidGrid }
+    (weights,gain)
+}
+
+priv fn fitted_recovered_surface(g: FittedMesh, sum: FittedSum, pa: FittedGauge,
+                                 dynamic: f64) -> (Vec<FittedWall>,f64) fails { Error } {
+    if sum.phi.len() != g.cells.len() || sum.shear.len() != g.wall.len() ||
+       (g.slip && sum.normal.len() != g.wall.len()) ||
+       !(dynamic > 0.0 && dynamic.is_finite()) { fail .InvalidLimit }
+    let wall = fitted_surface(g,sum,pa,dynamic)?
+    let peak: f64 = 0.0
+    for j in 0..g.wall.len() {
+        let e = g.edges[g.wall[j]]
+        let patch = pressure_patch(g,e.left)
+        let offsets: Vec<bw.math.Vec2> = []
+        for i in patch {
+            let t = g.cells[i]
+            let d = t.p.add(t.q).add(t.opposite).scale(1.0/3.0).sub(e.mid)
+            d.x -= g.pitch*(d.x/g.pitch).round()
+            d.y -= g.height*(d.y/g.height).round()
+            offsets.push(d.scale(1.0/g.pitch))
+        }
+        let (weights,gain) = pressure_weights(offsets)?
+        peak = peak.max(gain)
+        // Difference periodic impulses only. The mean gradient is already
+        // evaluated at the midpoint and the pressure gauge cancels.
+        let shift: f64 = 0.0
+        for i in 0..patch.len() { shift += weights[i]*(sum.phi[patch[i]]-sum.phi[e.left]) }
+        let p = wall[j].pressure_pa+pa.scale*shift
+        if !(p/dynamic).is_finite() { fail .Unstable }
+        wall[j].pressure_pa = p
+        wall[j].cp = p/dynamic
+    }
+    (wall,peak)
+}
+
+test "fitted pressure recovery rejects collapsed geometry and unbounded extrapolation" {
+    let a = bw.math.Vec2.new(1.0,0.0)
+    let b = bw.math.Vec2.new(0.0,1.0)
+    let far = a.scale(20.0)
+    assert (try pressure_weights([a,b])) is .Err(.InvalidGrid)
+    assert (try pressure_weights([a,a.scale(2.0),a.scale(3.0)])) is .Err(.InvalidGrid)
+    assert (try pressure_weights([far,far.add(a),far.add(b)])) is .Err(.InvalidGrid)
+    let (w,gain) = pressure_weights([a,b,a.add(b).scale(1.5)])?
+    assert (gain-2.0).abs() < 1e-13 && (w[2]+0.5).abs() < 1e-13
+    let g = fitted_channel(8)?
+    let pa = FittedGauge { upstream: 0.0, mean: 0.0, drive: 0.0, scale: 1.0 }
+    let sum = fitted_sum(g)
+    assert (try fitted_recovered_surface(g,sum,pa,0.0)) is .Err(.InvalidLimit)
+    sum.phi[g.edges[g.wall[0]].left] = std.f64.INFINITY
+    assert (try fitted_recovered_surface(g,sum,pa,1.0)) is .Err(.Unstable)
+    sum.phi = []
+    assert (try fitted_recovered_surface(g,sum,pa,1.0)) is .Err(.InvalidLimit)
+}
+
+priv fn pressure_center(c: FittedCell) -> bw.math.Vec2 {
+    c.p.add(c.q).add(c.opposite).scale(1.0/3.0)
+}
+
+test "fitted pressure recovery removes the exact linear channel bias and wraps the seam" {
+    for n in [8u64,16,32] {
+        let g = fitted_channel(n)?
+        g.slip = true
+        let pa = FittedGauge { upstream: 0.0, mean: 3.0, drive: 0.0, scale: 2.0 }
+        let sum = fitted_sum(g)
+        for i in 0..g.cells.len() { sum.phi[i] = 3.0+0.5*pressure_center(g.cells[i]).x }
+        let base = fitted_surface(g,sum,pa,0.5)?
+        let (wall,_) = fitted_recovered_surface(g,sum,pa,0.5)?
+        let adjacent: f64 = 0.0
+        let recovered: f64 = 0.0
+        for j in 0..g.wall.len() {
+            let e = g.edges[g.wall[j]]
+            adjacent -= e.normal.x*base[j].pressure_pa
+            recovered -= e.normal.x*wall[j].pressure_pa
+            assert (wall[j].cp-2.0*e.mid.x).abs() < 1e-12
+        }
+        assert (adjacent+1.0-2.0/(3.0*n.to_f64())).abs() < 1e-12
+        assert (recovered+1.0).abs() < 1e-12
+        // A periodic profile that is affine near the seam. The jump at
+        // mid-channel lies outside the tested stencils.
+        for i in 0..g.cells.len() {
+            let z = pressure_center(g.cells[i]).y
+            sum.phi[i] = 3.0+0.5*(if z > 0.5 { z-1.0 } else { z })
+        }
+        let (seam,_) = fitted_recovered_surface(g,sum,pa,0.5)?
+        let checked: u64 = 0
+        for j in 0..g.wall.len() {
+            let z = g.edges[g.wall[j]].mid.y
+            if z.min(1.0-z) < 1.0/n.to_f64() {
+                let exact = if z > 0.5 { z-1.0 } else { z }
+                assert (seam[j].pressure_pa-exact).abs() < 1e-12
+                checked += 1
+            }
+        }
+        assert checked == 4
+    }
+}
+
+test "fitted pressure recovery gives the exact affine load on every graded wall" {
+    for h in [16u64,32,48,64,80,96,112,128] {
+        let s = fitted_case(h)
+        let g = fitted_mesh(s)?
+        let sum = fitted_sum(g)
+        let slope = bw.math.Vec2.new(-13.0,7.0)
+        let pa = FittedGauge { upstream: g.start, mean: 5.0, drive: 2.5, scale: 4.0 }
+        let area = g.pitch*g.height
+        for i in 0..g.cells.len() {
+            let t = g.cells[i]
+            area -= t.area
+            sum.phi[i] = pa.mean+slope.dot(pressure_center(t))
+        }
+        let (wall,gain) = fitted_recovered_surface(g,sum,pa,8.0)?
+        assert gain <= 3.0
+        for i in 0..wall.len() {
+            let r = g.edges[g.wall[i]].mid
+            let exact = pa.scale*(slope.dot(r)-pa.drive*(r.y-pa.upstream))
+            assert (wall[i].pressure_pa-exact).abs() < 1e-11
+            assert (wall[i].cp-exact/8.0).abs() < 1e-12
+        }
+        let m = fitted_mean(s,g,sum,wall,pa.scale,row_chord(s.section)?)?
+        // The integral of p n over the blade is its area times grad p.
+        let load = bw.math.Vec2.new(m.pressure_pitch_n_m,m.pressure_axial_n_m)
+        let exact = bw.math.Vec2.new(slope.x,slope.y-pa.drive).scale(area*pa.scale)
+        assert area > 0.0 && load.sub(exact).norm() < 1e-11
+    }
+}
+
+// Use the same smooth hydrostatic load as graded_tests. Integrate the
+// prescribed sine analytically over each edge, including the blunt base.
+priv fn recovered_hydrostatic(h: u64) -> (f64,f64) fails { Error } {
+    let s = fitted_case(h)
+    let g = fitted_mesh(s)?
+    let origin = bw.math.Vec2.new(g.center,g.start+0.875*g.pitch)
+    let k = bw.math.Vec2.new(2.0,-1.0).scale(std.f64.PI/g.pitch)
+    let q = hydrostatic_rt(g,[k.scale(k.dot(e.mid.sub(origin)).cos()) for e in g.edges])
+    let sum = fitted_sum(g)
+    fitted_project(g,fitted_factor(g)?,mut q,mut sum.phi)
+    let area: f64 = 0.0
+    let gauge: f64 = 0.0
+    for i in 0..g.cells.len() {
+        let c = g.cells[i]
+        gauge += c.area*(sum.phi[i]-k.dot(pressure_center(c).sub(origin)).sin())
+        area += c.area
+    }
+    let pa = FittedGauge { upstream: g.start, mean: gauge/area, drive: 0.0, scale: 1.0 }
+    let (wall,_) = fitted_recovered_surface(g,sum,pa,1.0)?
+    let m = fitted_mean(s,g,sum,wall,1.0,row_chord(s.section)?)?
+    let load = bw.math.Vec2.new(m.pitch_n_m,m.axial_n_m)
+    let exact = bw.math.Vec2.zero()
+    let perimeter: f64 = 0.0
+    let square: f64 = 0.0
+    for i in 0..g.wall.len() {
+        let e = g.edges[g.wall[i]]
+        let p = k.dot(e.mid.sub(origin)).sin()
+        let diff = wall[i].pressure_pa-p
+        square += e.normal.norm()*diff*diff
+        perimeter += e.normal.norm()
+        let a = 0.5*e.normal.cross(k)
+        let average = if a == 0.0 { p } else { p*a.sin()/a }
+        exact = exact.sub(e.normal.scale(average))
+    }
+    ((square/perimeter).sqrt(),load.sub(exact).norm()/exact.norm())
+}
+
+test "fitted pressure recovery resolves a smooth pressure gradient on graded blade meshes" {
+    let (p,q) = recovered_hydrostatic(16)?
+    let (r,s) = recovered_hydrostatic(32)?
+    let (t,u) = recovered_hydrostatic(64)?
+    assert p < 0.004 && r < 0.001 && t < 0.0003
+    assert q < 0.003 && s < 0.001 && u < 0.0003
+    for (coarse,fine) in [(p,r),(r,t),(q,s),(s,u)] {
+        assert fine <= 0.5*coarse+1e-11
+    }
+}

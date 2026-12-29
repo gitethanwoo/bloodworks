@@ -1,0 +1,89 @@
+/// Driven pressure comparison. Keep this replay separate from the production
+/// solve and cross-check the adjacent-cell force on short runs.
+namespace bw.flow
+
+priv struct PressureTrial {
+    adjacent: FittedMean
+    recovered: FittedMean
+    reaction: bw.math.Vec2
+    adjacent_gap: f64
+    recovered_gap: f64
+    rms_cp_change: f64
+    peak_cp_change: f64
+}
+
+// Same step endpoints and sums as solve_fitted. Skip the velocity sampling
+// and control planes, which do not enter the two mean force calculations.
+priv fn fitted_pressure_trial(s: FittedStudy) -> PressureTrial fails { Error } {
+    let (duration,dynamic,_) = fitted_validate(s)?
+    let g = fitted_mesh(s)?
+    let inlet = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let nu = s.fluid.viscosity_pa_s/s.fluid.density_kg_m3
+    let op = fitted_transport(g,inlet,nu,s.upwind,true,s.trace)?
+    let state = fitted_start(g,op,Vec.filled(g.edges.len(),inlet))
+    let sum = fitted_sum(g)
+    let time: f64 = 0.0
+    let steps: u64 = 0
+    for window in 0..4u64 {
+        let quarter = fitted_sum(g)
+        let until = (window+1).to_f64()*0.25*duration
+        let start = fitted_storage(g,state.q)
+        while time < until {
+            if steps >= 2_000_000 { fail .Unconverged }
+            let dt = fitted_advance(g,op,mut state,until-time,s.cfl,window >= 2,mut quarter)?
+            if !(time+dt > time) { fail .Unstable }
+            time += dt
+            steps += 1
+        }
+        if window >= 2 {
+            quarter.storage = fitted_storage(g,state.q).sub(start)
+            fitted_join(mut sum,quarter)
+        }
+    }
+    let (adjacent,wall,pa) = fitted_window(s,g,fitted_samples(s,g)?,sum,duration*0.5,dynamic)?
+    let (revised,_) = fitted_recovered_surface(g,sum,pa,dynamic)?
+    let recovered = fitted_mean(s,g,sum,revised,pa.scale,row_chord(s.section)?)?
+    // The discrete reaction uses periodic pressure. Restore the axial
+    // gradient over the blade area before comparing full-pressure loads.
+    let area = g.pitch*g.height
+    for t in g.cells { area -= t.area }
+    let reaction = sum.reaction.scale(pa.scale)
+    reaction.y -= area*pa.scale*pa.drive
+    let square: f64 = 0.0
+    let length: f64 = 0.0
+    let peak: f64 = 0.0
+    for i in 0..wall.len() {
+        let diff = wall[i].cp-revised[i].cp
+        square += wall[i].length_mm*diff*diff
+        length += wall[i].length_mm
+        peak = peak.max(diff.abs())
+    }
+    let a = bw.math.Vec2.new(adjacent.pitch_n_m,adjacent.axial_n_m)
+    let b = bw.math.Vec2.new(recovered.pitch_n_m,recovered.axial_n_m)
+    PressureTrial {
+        adjacent, recovered, reaction
+        adjacent_gap: a.sub(reaction).norm(), recovered_gap: b.sub(reaction).norm()
+        rms_cp_change: (square/length).sqrt(), peak_cp_change: peak
+    }
+}
+
+test "fitted pressure recovery changes only the pressure used for blade traction" {
+    for slip in [false,true] {
+        let s = fitted_case(16)
+        s.pitches = 2
+        s.laplacian_slip = slip
+        let r = solve_fitted(s)?
+        let trial = fitted_pressure_trial(s)?
+        let a = trial.adjacent
+        let b = trial.recovered
+        assert a.lift == r.mean.lift && a.drag == r.mean.drag
+        assert a.pitch_n_m == r.mean.pitch_n_m && a.axial_n_m == r.mean.axial_n_m
+        assert a.viscous_pitch_n_m == b.viscous_pitch_n_m && a.viscous_axial_n_m == b.viscous_axial_n_m
+        assert a.reaction_pitch_n_m == b.reaction_pitch_n_m && a.reaction_axial_n_m == b.reaction_axial_n_m
+        assert a.momentum_residual_n_m == b.momentum_residual_n_m
+        assert trial.reaction.x == r.mean.reaction_pitch_n_m
+        assert (trial.reaction.y-r.mean.reaction_axial_n_m-r.control.blade_gradient_n_m).abs() < 1e-10
+        assert (trial.adjacent_gap+trial.recovered_gap).is_finite()
+        assert trial.peak_cp_change >= trial.rms_cp_change && trial.rms_cp_change > 0.0
+    }
+}
