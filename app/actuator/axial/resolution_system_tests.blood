@@ -1,0 +1,170 @@
+/// Retain the unconstrained stiffness for interface reactions. In a closed
+/// trial the ring bore node moves radially with the corresponding shaft node
+/// plus its initial interference. Opening adds to this relative movement.
+namespace actuator
+
+struct BrickSystem {
+    raw: AnnulusBand, reduced: AnnulusBand, linked: Vec<u64>, joints: Vec<u64>
+}
+
+fn JournalGrid.assemble(g: JournalGrid, mode: u64) -> BrickSystem fails { bw.math.LinearError } {
+    let phase = brick_phase(g.sectors, mode)
+    let n = g.pitch * g.z.len()
+    let a = AnnulusBand { n, width: g.pitch + 6, k: Vec.filled<f64>(n * (g.pitch + 6), 0.0) }
+    g.solid(phase, mut a, false)
+    g.solid(phase, mut a, true)
+    let linked = [i for i in 0..n]
+    let joints = [g.bore(j) for j in g.contact]
+    for row in joints { linked[row] = row - 3 }
+    if mode == 0 {
+        // One free axial datum per body.
+        for i in [2u64, g.bore(g.rear) + 2, g.bore(g.front) + 2] { linked[i] = n }
+    } else if mode == 1 {
+        // Remove translation and tilt of the whole assembly. Check that
+        // the two datums take no reaction in the bending solve.
+        linked[0] = n
+        linked[g.end * g.pitch] = n
+    }
+    let width = a.width + 3
+    let k = AnnulusBand { n, width, k: Vec.filled<f64>(n * width, 0.0) }
+    for i in 0..n {
+        if linked[i] == n { continue }
+        for j in i..std.num.min(n, i + a.width) {
+            let entry = a.k[i * a.width + (j - i)]
+            if entry == 0.0 || linked[j] == n { continue }
+            let (lo, hi) = (std.num.min(linked[i], linked[j]), std.num.max(linked[i], linked[j]))
+            k.k[lo * width + (hi - lo)] += entry
+        }
+    }
+    // Absent material, eliminated rows and the identically zero sine fields
+    // for mode 0 and the Nyquist frequency have no load or active DOF.
+    for i in 0..n { if k.k[i * width] == 0.0 { k.k[i * width] = 1.0 } }
+    k.factor()?
+    BrickSystem { raw: a, reduced: k, linked, joints }
+}
+
+struct BrickAnswer { q: Vec<f64>, u: Vec<f64> }
+
+fn BrickSystem.solve(b: BrickSystem, force: Vec<f64>, offset: Vec<f64>) -> BrickAnswer {
+    let (n, width) = (b.raw.n, b.raw.width)
+    let rhs = Vec.filled<f64>(n, 0.0)
+    for i in 0..force.len() { if b.linked[i] < n { rhs[b.linked[i]] += force[i] } }
+    for i in 0..b.joints.len() {
+        if offset[i] == 0.0 { continue }
+        let row = b.joints[i]
+        let start = std.num.max(row + 1, width) - width
+        for j in start..std.num.min(row + width, n) {
+            if b.linked[j] < n { rhs[b.linked[j]] -= offset[i] * b.raw.value(row, j) }
+        }
+    }
+    let x = b.reduced.solve_load(rhs, 0)
+    let actual = [if j < n { x[j] } else { 0.0f64 } for j in b.linked]
+    for i in 0..b.joints.len() { actual[b.joints[i]] += offset[i] }
+    let q = Vec.filled<f64>(b.joints.len(), 0.0)
+    for i in 0..b.joints.len() {
+        let row = b.joints[i]
+        let start = std.num.max(row + 1, width) - width
+        for j in start..std.num.min(row + width, n) { q[i] += actual[j] * b.raw.value(row, j) }
+    }
+    BrickAnswer { q, u: actual }
+}
+
+/// The first mode admits rigid translation and tilt. Cancel these locally
+/// before summing internal forces, especially across short end elements.
+/// P removes the displacement of the first corner and its implied tilt.
+/// Apply Pᵀ to the reactions to preserve virtual work.
+fn JournalGrid.internal(g: JournalGrid, u: Vec<f64>) -> Vec<f64> {
+    let forces = Vec.filled<f64>(u.len(), 0.0)
+    let phase = brick_phase(g.sectors, 1)
+    for ring in [false, true] {
+        let radius = if ring { g.ring.view_of() } else { g.hub.view_of() }
+        let metal = if ring { steel() } else { bw.fea.Material.al_7075_t6() }
+        for i in 0..radius.len() - 1 { for j in 0..g.z.len() - 1 {
+            if ring && (j < g.rear || (j >= g.rear + g.width - 1 && j < g.front)) { continue }
+            if !ring && j >= g.end { continue }
+            let base = (if ring { g.bore(j) } else { j * g.pitch }) + 3 * i
+            let dz = g.z[j + 1] - g.z[j]
+            let k = phase.cell(radius[i], radius[i + 1] - radius[i], dz, metal)
+            let v = [0.0f64; 12]
+            let f = [0.0f64; 12]
+            let tilt = -u[base + 2] / radius[i]
+            for a in 0u64..4 {
+                let at = base + a % 2 * 3 + a / 2 * g.pitch
+                let shift = u[base] + (if a < 2 { 0.0f64 } else { dz * tilt })
+                v[3 * a] = u[at] - shift
+                v[3 * a + 1] = u[at + 1] + shift
+                v[3 * a + 2] = u[at + 2] + radius[i + a % 2] * tilt
+            }
+            for a in 0u64..12 { for b in a..12 {
+                f[a] += k[12 * a + b] * v[b]
+                if a != b { f[b] += k[12 * a + b] * v[a] }
+            } }
+            for a in 0u64..4 {
+                let at = base + a % 2 * 3 + a / 2 * g.pitch
+                let shear = f[3 * a] - f[3 * a + 1]
+                let moment = (if a < 2 { 0.0f64 } else { dz * shear }) - radius[i + a % 2] * f[3 * a + 2]
+                for d in 0u64..3 { forces[at + d] += f[3 * a + d] }
+                forces[base] -= shear
+                forces[base + 2] += moment / radius[i]
+            }
+        } }
+    }
+    forces
+}
+
+fn BrickSystem.bending(b: BrickSystem, g: JournalGrid, load: Vec<f64>) -> BrickAnswer needs { std.test.Asserts } {
+    let zero = Vec.filled<f64>(b.joints.len(), 0.0)
+    let u = b.solve(load, zero).u
+    for _ in 0..2 {
+        let internal = g.internal(u)
+        let correction = b.solve([load[i] - internal[i] for i in 0..u.len()], zero)
+        for i in 0..u.len() { u[i] += correction.u[i] }
+    }
+    let internal = g.internal(u)
+    let residual = Vec.filled<f64>(u.len(), 0.0)
+    for i in 0..u.len() {
+        let row = b.linked[i]
+        let r = load[i] - internal[i]
+        if row < u.len() { residual[row] += r } else { assert r.abs() < 1e-7 }
+    }
+    for r in residual { assert r.abs() < 1e-7 }
+    BrickAnswer { q: [internal[i] for i in b.joints], u }
+}
+
+/// Compare the displacement after removing translation and tilt. Both
+/// models solve their own radial tractions. Neither replays the other's.
+test "seat resolution first harmonic against the meridian solution" {
+    provide { std.sys.SystemStdio } {
+        let s = seat_control()?
+        let load = side_load()?
+        let pair = s.pair(4)?
+        let ref = pair.perturb(s, load, 1, 4, [])?
+        let previous = [1.0f64, 1.0f64]
+        for n in [8u64, 16u64, 24u64] {
+            let g = s.journal(n, 384)?
+            let k = g.assemble(1)?
+            let a = k.bending(g, g.outside(load, 1, false))
+            for (i, target) in [(0u64, load.rear), (1u64, load.front)] {
+                let first = i * pair.ring.nodes
+                let last = if i == 0 { pair.ring.nodes - 1 } else { pair.both.nodes - 1 }
+                let expected = ref.profile[(first + last) / 2] - 0.5 * (ref.profile[first] + ref.profile[last])
+                let start = i * g.width
+                let z = g.z[g.contact[start]]
+                let (x, moment) = (0.0f64, 0.0f64)
+                for j in start..start + g.width {
+                    x += a.q[j]
+                    moment += (g.z[g.contact[j]] - z - s.width / 2.0) * a.q[j]
+                }
+                assert (x - target).abs() < 1e-7 && moment.abs() < 1e-7
+                let u = a.u[g.bore(g.contact[start])]
+                let v = a.u[g.bore(g.contact[start + g.width - 1])]
+                let bow = a.u[g.bore(g.contact[start + g.width / 2])] - 0.5 * (u + v)
+                let miss = (bow - expected).abs()
+                std.sys.Stdio.eprintln("n=$n ring=$i bow in nm, 3D ${1e6 * bow}, meridian ${1e6 * expected}, difference ${1e6 * miss}")
+                assert bow * expected > 0.0 && miss < previous[i]
+                if n == 24 { assert miss < 6e-8 }
+                previous[i] = miss
+            }
+        }
+    }
+}

@@ -1,0 +1,216 @@
+namespace actuator
+
+@derive(Show)
+struct JournalReport {
+    mean: f64, gap_nm: f64, normal_nm: f64, open: u64
+    start: JournalEdge, end: JournalEdge
+    start_nm: f64, end_nm: f64, positive_x_loss: f64, negative_x_loss: f64
+    lost_min: f64, lost_max: f64, area_min: f64, area_max: f64, positive: f64
+    facet_nm: f64, both: f64
+    // Rear and front signed force and moment residuals in N and N mm.
+    residuals: Vec<(f64, f64)>
+}
+
+/// Between two rays, interpolating the sliding motions in Cartesian space
+/// changes their normal component. At t in [0,1] the sliding term in the
+/// radial jump is t(1−t) sin(h) (v0−v1) / |(1−t)e0+t e1|. The denominator
+/// is at least cos(h/2). Both nodal gap coefficients are nonnegative.
+fn JournalGrid.slip_error(g: JournalGrid, fit: JournalFit, i: u64, mut clear: Vec<bool>, mut flat: Vec<bool>) -> (f64, f64) {
+    let h = 2.0 * PI / g.sectors.to_f64()
+    let (last, worst, overlap) = (0.0f64, 0.0f64, 0.0f64)
+    let (c, s) = (h.cos(), h.sin())
+    let (ch, sh) = ((0.5 * h).cos(), (0.5 * h).sin())
+    for j in 1..=g.sectors / 2 {
+        let v = 0.0f64
+        // The circumferential component vanishes on both symmetry rays.
+        if j < g.sectors / 2 {
+            for m in 1..g.sectors / 2 {
+                v += fit.slip[m * g.contact.len() + i] * (h * (m * j).to_f64()).sin()
+            }
+        }
+        let at = i * (g.sectors / 2 + 1) + j
+        let (a, b) = (fit.gap[at - 1], fit.gap[at])
+        // The sign of the radial opening is the sign of
+        // a(1−t)² + b t² + middle t(1−t). Complete the square.
+        let middle = c * (a + b) + s * (last - v)
+        clear[at - 1] = a > 0.0 && b > 0.0 && middle + 2.0 * (a * b).sqrt() > 0.0
+        // With a flat face normal the projection is linear in t.
+        // This diagnostic changes the normal after the contact solve.
+        let face = (ch * a + sh * last).min(ch * b - sh * v)
+        flat[at - 1] = clear[at - 1] && face > 0.0
+        overlap = overlap.max(-face)
+        worst = worst.max((v - last).abs())
+        last = v
+    }
+    (worst * 0.5 * sh, overlap)
+}
+
+fn JournalGrid.measure(g: JournalGrid, s: SeatControl, load: SideLoad, fit: JournalFit, cells: u64) -> JournalReport needs { std.test.Asserts } {
+    let rays = g.sectors / 2 + 1
+    let (gap_nm, normal_nm, count) = (0.0f64, 0.0f64, 0u64)
+    let (start_nm, end_nm) = (0.0f64, 0.0f64)
+    let mean = 0.0f64
+    let residuals: Vec<(f64, f64)> = []
+    let clear = Vec.filled<bool>(fit.force.len(), false)
+    let flat = Vec.filled<bool>(fit.force.len(), false)
+    let (facet_nm, both) = (0.0f64, 0.0f64)
+    for (start, target) in [(0u64, load.rear), (g.width, load.front)] {
+        let (x, moment, total) = (0.0f64, 0.0f64, 0.0f64)
+        let limit = if start == 0 { g.width } else { g.contact.len() }
+        for i in start..limit {
+            let z = g.z[g.contact[i]] - g.z[g.contact[start]] - s.width / 2.0
+            if start == g.width {
+                let (error, overlap) = g.slip_error(fit, i, mut clear, mut flat)
+                normal_nm = normal_nm.max(1e6 * error)
+                facet_nm = facet_nm.max(1e6 * overlap)
+            }
+            for j in 0..rays {
+                let at = i * rays + j
+                let f = fit.force[at]
+                let d = fit.gap[at]
+                assert f >= 0.0 && d >= 0.0 && f * d == 0.0
+                assert f > 0.0 || d > 0.0
+                let force = f * (2.0 * PI * j.to_f64() / g.sectors.to_f64()).cos()
+                x += force
+                moment += z * force
+                total += f
+                if d > 0.0 {
+                    assert i >= g.width
+                    count += 1
+                    gap_nm = gap_nm.max(1e6 * d)
+                    if i == g.width { start_nm = start_nm.max(1e6 * d) }
+                    if i == g.contact.len() - 1 { end_nm = end_nm.max(1e6 * d) }
+                }
+            }
+        }
+        residuals.push((x - target, moment))
+        assert (x - target).abs() < 1e-7 && moment.abs() < 1e-7
+        if start == g.width { mean = total / (2.0 * PI * s.radius * s.loaded) }
+    }
+    // Count fully open cells separately from those straddling a transition.
+    let (lost_min, lost_max, area_min, area_max) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    let positive = 0.0f64
+    let (positive_x_loss, negative_x_loss) = (0.0f64, 0.0f64)
+    for j in 0..rays {
+        let (lo, hi) = (0.0f64, 0.0f64)
+        // Each supported length in these cases is one continuous strip.
+        let (loaded, past) = (false, false)
+        for i in g.width..g.contact.len() {
+            if fit.force[i * rays + j] > 0.0 { assert !past; loaded = true }
+            else if loaded { past = true }
+        }
+        assert loaded
+        for i in g.width..g.contact.len() - 1 {
+            let dz = g.z[g.contact[i + 1]] - g.z[g.contact[i]]
+            let at = i * rays + j
+            let a = fit.gap[at] > 0.0
+            let b = fit.gap[at + rays] > 0.0
+            if a && b { lo += dz }
+            if a || b { hi += dz }
+            if j < rays - 1 {
+                let c = fit.gap[at + 1] > 0.0
+                let d = fit.gap[at + rays + 1] > 0.0
+                let area = dz / (s.loaded * (rays - 1).to_f64())
+                if clear[at] && clear[at + rays] { positive += area }
+                if flat[at] && flat[at + rays] { both += area }
+                if a && b && c && d { area_min += area }
+                if a || b || c || d { area_max += area }
+            }
+        }
+        lost_min = lost_min.max(lo)
+        lost_max = lost_max.max(hi)
+        if j == 0 { positive_x_loss = lo }
+        if j == rays - 1 { negative_x_loss = lo }
+    }
+    let start = g.edge(s, fit, cells, true)
+    let end = g.edge(s, fit, cells, false)
+    assert start.q_max + end.q_max < mean * (2.0 * PI * s.radius * s.loaded)
+    JournalReport { mean, gap_nm, normal_nm, open: count, start, end, start_nm, end_nm, positive_x_loss, negative_x_loss,
+        lost_min, lost_max, area_min, area_max, positive, facet_nm, both, residuals }
+}
+
+fn evaluate_journal(n: u64, sectors: u64, cells: u64) -> Vec<JournalReport>
+    needs { std.test.Asserts, std.sys.Stdio }
+    fails { bw.solid.Error, bw.math.LinearError }
+{
+    let s = seat_control()?
+    let load = side_load()?
+    let g = s.journal(n, sectors, cells)?
+    let model = g.influence(s, load)?
+    let (low, _) = bw.parts.zone_fit(2.0 * s.radius, "k6", false)?
+    let trials: Vec<JournalReport> = []
+    for line in [false, true] {
+        let seated = g.measure(s, load, model.contact(line, s.interference, 1.0)?, cells)
+        let state = model.contact(line, low, 1.0)?
+        let weak = g.measure(s, load, state, cells)
+        let start = g.width * model.rays
+        let last = state.gap.len() - 1
+        assert (state.gap[start] > 0.0) == line && state.gap[last] > 0.0
+        assert state.gap[start + model.rays - 1] == 0.0 && state.gap[last + 1 - model.rays] == 0.0
+        let onset = model.onset(g, low, s.interference, line)?
+        std.sys.Stdio.eprintln("n=$n sectors=$sectors edge=$cells line=$line last zero at ${1e3 * onset} µm")
+        std.sys.Stdio.eprintln("nominal front mean ${seated.mean} MPa, facet overlap ${seated.facet_nm} nm, bands ${seated.start} ${seated.end}")
+        std.sys.Stdio.eprintln("low fit $weak")
+        if n == 20 {
+            for scale in [2u64, 4u64] {
+                let (limit, first, end) = meridian_onset(s, load, scale, low, line)?
+                std.sys.Stdio.eprintln("Meridian scale=$scale line=$line last zero at ${1e3 * limit} µm, X in bands $first $end N")
+                assert first >= seated.start.x_min && first <= seated.start.x_max
+                assert end >= seated.end.x_min && end <= seated.end.x_max
+            }
+        }
+        assert seated.open == 0 && seated.gap_nm == 0.0 && seated.area_max == 0.0
+        assert (seated.mean - 3.668).abs() < 0.01 && (weak.mean - 1.207).abs() < 0.005
+        assert weak.open > 0 && weak.lost_min > 0.0 && weak.lost_max < s.width - s.loaded
+        assert (weak.start_nm > 0.0) == line && weak.end_nm > 0.0
+        assert weak.end.x_min > 0.0
+        if line { assert weak.start.x_max < 0.0 && seated.start.x_max < 0.0 }
+        else { assert weak.start.x_min > 0.0 && seated.start.x_min > 0.0 }
+        assert (weak.positive_x_loss > 0.0) == line && weak.negative_x_loss > 0.0
+        assert weak.lost_min == (if line { weak.positive_x_loss } else { weak.negative_x_loss })
+        assert weak.positive <= weak.area_min && weak.area_min <= weak.area_max
+        assert weak.both <= weak.positive && weak.facet_nm > 0.0
+        if sectors >= 192 { assert weak.positive > 0.0 && weak.normal_nm < weak.gap_nm }
+        trials.push(weak)
+    }
+    assert trials[0].lost_max < trials[1].lost_min && trials[0].area_max < trials[1].area_min
+    trials
+}
+
+test "seat resolution width under angular refinement" {
+    provide { std.sys.SystemStdio } {
+        let coarse = evaluate_journal(8, 48, 8)?
+        let fine = evaluate_journal(8, 192, 8)?
+        for i in 0..fine.len() {
+            assert fine[i].normal_nm < coarse[i].normal_nm / 15.0
+            assert fine[i].facet_nm < coarse[i].facet_nm * 0.26
+            assert (fine[i].mean / coarse[i].mean - 1.0).abs() < 0.002
+            assert (fine[i].lost_min - coarse[i].lost_min).abs() <= 0.013
+        }
+    }
+}
+
+fn JournalReport.refines(fine: JournalReport, coarse: JournalReport) needs { std.test.Asserts } {
+    assert (fine.mean / coarse.mean - 1.0).abs() < 0.001
+    assert fine.lost_max - fine.lost_min < coarse.lost_max - coarse.lost_min
+}
+
+test "seat resolution refined width" {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let a = evaluate_journal(8, 96, 8)?
+        if std.sys.Env.var("BW_SEAT_RESOLUTION") is .Some("1") {
+            let b = evaluate_journal(12, 192, 16)?
+            let c = evaluate_journal(16, 384, 24)?
+            let d = evaluate_journal(20, 384, 32)?
+            for i in 0..a.len() {
+                b[i].refines(a[i])
+                c[i].refines(b[i])
+                d[i].refines(c[i])
+                assert d[i].normal_nm < 0.06 && d[i].lost_max - d[i].lost_min < 0.0032
+                assert d[i].both > 0.0 && d[i].facet_nm > d[i].gap_nm
+                assert (c[i].gap_nm / d[i].gap_nm - 1.0).abs() < 0.05
+                assert (c[i].lost_max - d[i].lost_max).abs() < 0.01
+            }
+        }
+    }
+}

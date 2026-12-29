@@ -1,0 +1,141 @@
+/// Independent meshes for the hub and both inner rings. Each cross-section
+/// has slots for both solids. A shared axial grid aligns their radial nodes.
+namespace actuator
+
+struct JournalGrid {
+    z: Vec<f64>, hub: Vec<f64>, ring: Vec<f64>, pitch: u64, contact: Vec<u64>
+    rear: u64, front: u64, end: u64, width: u64, sectors: u64
+}
+
+/// Node positions grow as the index to power 2.5 from a loaded edge.
+fn edge_grade(t: f64) -> f64 { t * t * t.sqrt() }
+
+fn layers_to(mut z: Vec<f64>, end: f64, parts: u64, left: bool) {
+    let start = z[z.len() - 1]
+    for j in 1..=parts {
+        let x = j.to_f64() / parts.to_f64()
+        let t = if left { edge_grade(x) } else { 1.0 - edge_grade(1.0 - x) }
+        z.push(start + (end - start) * t)
+    }
+}
+
+fn SeatControl.journal(s: SeatControl, n: u64, sectors: u64, edge_cells: u64 = 0) -> JournalGrid
+    needs { std.test.Asserts }
+    fails { bw.solid.Error, bw.math.LinearError }
+{
+    if n < 4 || n > 24 || n % 4 != 0 || sectors < 8 || sectors > 384 || sectors % 4 != 0 || edge_cells > 32 { fail .DimensionMismatch }
+    let l = (Params {}).layout()?
+    let first = l.output_bearing.corner
+    let last = first + l.z.front_bearing - l.z.rear_bearing
+    let edge = l.hub_end() - l.z.rear_bearing
+    let z: Vec<f64> = [0.0]
+    layers_to(mut z, first, n / 2, false)
+    let rear = z.len() - 1
+    layers_to(mut z, first + s.width / 2.0, n, true)
+    layers_to(mut z, first + s.width, n, false)
+    layers_to(mut z, (first + s.width + last) / 2.0, 3 * n / 4, true)
+    layers_to(mut z, last, 3 * n / 4, false)
+    let front = z.len() - 1
+    // In the refined strip, use equal cells over 0.2 mm at the start
+    // and 0.1 mm at the end. Retain the actual bearing positions.
+    let zone = if edge_cells == 0 { 0.0f64 } else { (s.width - s.loaded) / 2.0 }
+    for j in 1..=2 * edge_cells { z.push(last + zone * j.to_f64() / edge_cells.to_f64()) }
+    // Distinguish the centre of the supported strip from the force line.
+    layers_to(mut z, last + s.loaded / 2.0, n, true)
+    z.push(last + s.width / 2.0)
+    layers_to(mut z, edge - zone, n - 1, false)
+    for j in 1..=edge_cells { z.push(edge - zone * (edge_cells - j).to_f64() / edge_cells.to_f64()) }
+    let end = z.len() - 1
+    layers_to(mut z, last + s.width, n / 2, true)
+    for i in 1..z.len() { assert z[i] > z[i - 1] }
+    assert (z[end] - z[front] - s.loaded).abs() < 1e-10
+    let width = 2 * n + 1
+    let contact = [rear + i for i in 0..width]
+    for i in front..=end { contact.push(i) }
+    let hub: Vec<f64> = [s.hollow]
+    let ring: Vec<f64> = [s.radius]
+    layers_to(mut hub, s.radius, 3 * n / 2, false)
+    layers_to(mut ring, s.rim, 3 * n / 4, true)
+    let pitch = 3 * (hub.len() + ring.len())
+    JournalGrid { z, hub, ring, pitch, contact, rear, front, end, width, sectors }
+}
+
+fn JournalGrid.bore(g: JournalGrid, j: u64) -> u64 { j * g.pitch + 3 * g.hub.len() }
+
+fn JournalGrid.solid(g: JournalGrid, p: BrickPhase, mut a: AnnulusBand, ring: bool) {
+    let radius = if ring { g.ring.view_of() } else { g.hub.view_of() }
+    let metal = if ring { steel() } else { bw.fea.Material.al_7075_t6() }
+    for i in 0..radius.len() - 1 {
+        for j in 0..g.z.len() - 1 {
+            if ring && (j < g.rear || (j >= g.rear + g.width - 1 && j < g.front)) { continue }
+            if !ring && j >= g.end { continue }
+            let base = (if ring { g.bore(j) } else { j * g.pitch }) + 3 * i
+            let k = p.cell(radius[i], radius[i + 1] - radius[i], g.z[j + 1] - g.z[j], metal)
+            for x in 0u64..12 { for y in x..12 {
+                let r = base + (x / 6) * g.pitch + x % 6
+                let c = base + (y / 6) * g.pitch + y % 6
+                a.k[r * a.width + (c - r)] += k[12 * x + y]
+            } }
+        }
+    }
+}
+
+/// Project the annular end tractions onto the first harmonic. The regular
+/// polygon factors cancel against its area and second moment of area.
+fn JournalGrid.end_force(g: JournalGrid, load: SideLoad, mut rhs: Vec<f64>) needs { std.test.Asserts } {
+    let a = g.hub[0]
+    let b = g.hub[g.hub.len() - 1]
+    let area = (b * b - a * a) / 2.0
+    let inertia = (b * b * b * b - a * a * a * a) / 4.0
+    let (f, moment) = (0.0f64, 0.0f64)
+    for i in 0..g.hub.len() - 1 {
+        let (r, s) = (g.hub[i], g.hub[i + 1])
+        let dr = s - r
+        for (j, x, y) in [(i, r, s), (i + 1, s, r)] {
+            let id = g.end * g.pitch + 3 * j
+            let shear = load.force * dr * (2.0 * x + y) / (12.0 * area)
+            let axial = -load.couple * dr * (3.0 * x * x + 2.0 * x * y + y * y) / (12.0 * inertia)
+            rhs[id] += shear
+            rhs[id + 1] -= shear
+            rhs[id + 2] += axial
+            f += 2.0 * shear
+            moment -= x * axial
+        }
+    }
+    assert (f - load.force).abs() < 1e-8 && (moment - load.couple).abs() < 1e-8
+}
+
+/// Uniform axial spread or a line at the bearing centre. Sample the positive
+/// half cosine at all sector nodes. Their resolved X force is exact.
+fn JournalGrid.outside(g: JournalGrid, load: SideLoad, mode: u64, line: bool) -> Vec<f64> needs { std.test.Asserts } {
+    let rhs = Vec.filled<f64>(g.pitch * g.z.len(), 0.0)
+    let (balance, moment) = (0.0f64, 0.0f64)
+    if mode == 1 {
+        g.end_force(load, mut rhs)
+        balance = load.force
+        moment = load.couple + load.force * g.z[g.end]
+    }
+    for (from, last, force) in [(g.rear, g.rear + g.width - 1, load.rear), (g.front, g.z.len() - 1, load.front)] {
+        let radial = 0.0f64
+        for k in 0..g.sectors {
+            let theta = 2.0 * PI * k.to_f64() / g.sectors.to_f64()
+            let pressure = 4.0 * (force * theta.cos()).max(0.0) / g.sectors.to_f64()
+            radial -= pressure * (mode.to_f64() * theta).cos()
+        }
+        let centre = from
+        let mid = 0.5 * (g.z[from] + g.z[last])
+        for j in from..=last { if (g.z[j] - mid).abs() < (g.z[centre] - mid).abs() { centre = j } }
+        assert (g.z[centre] - g.z[from] - 0.5 * (g.z[last] - g.z[from])).abs() < 1e-9
+        if mode == 1 { assert (radial + force).abs() < 1e-8 }
+        for j in from..=last {
+            let length = g.z[std.num.min(j + 1, last)] - g.z[std.num.max(j - 1, from)]
+            let w = if line { if j == centre { 1.0f64 } else { 0.0 } } else { length / (2.0 * (g.z[last] - g.z[from])) }
+            let q = w * radial
+            rhs[(j + 1) * g.pitch - 3] += q
+            balance += q
+            moment += q * g.z[j]
+        }
+    }
+    if mode == 1 { assert balance.abs() < 1e-8 && moment.abs() < 1e-8 }
+    rhs
+}

@@ -1,0 +1,164 @@
+/// Geometry available before load. None of these widths, areas or moments
+/// prescribes a clamping force or a pressure on a shoulder.
+namespace actuator
+
+test "seat resolution axial stack can change the available straight support" {
+    let l = (Params {}).layout()?
+    let b = l.output_bearing
+    let (length, corner) = (l.hub_end() - l.z.rear_bearing, b.corner)
+    let (least, most, short, long) = (b.width, 0.0f64, b.width, 0.0f64)
+    let (min_free, max_free) = (b.width, 0.0f64)
+    // Assume the hub and spacer errors can have either sign. Use the
+    // existing one-sided bearing width losses, keeping each bevel fixed.
+    let widths = [b.width - WIDTH_LESS, b.width]
+    for front in widths { for rear in widths {
+        for hub in [length - PLACE_ERROR, length + PLACE_ERROR] {
+            for gap in [SPACER - SPACER_ERROR, SPACER + SPACER_ERROR] {
+                let stand = rear + gap + front - hub
+                let bore = Span { low: rear + gap + corner, high: rear + gap + front - corner }
+                let shaft = Span { low: 0.0, high: hub }
+                let available = shaft.shared(bore)
+                let free = (stand - corner).max(0.0)
+                assert (available + free - front + 2.0 * corner).abs() < SAME_END
+                least = least.min(available)
+                most = most.max(available)
+                short = short.min(stand)
+                long = long.max(stand)
+                min_free = min_free.min(free)
+                max_free = max_free.max(free)
+            }
+        }
+    } }
+    assert (short - hub_reserve(l.z.lip - l.hub_end())).abs() < SAME_END
+    assert (short - 0.235).abs() < SAME_END && (long - 0.525).abs() < SAME_END
+    assert (least - 6.175).abs() < SAME_END && (most - 6.345).abs() < SAME_END
+    assert min_free == 0.0 && (max_free - 0.225).abs() < SAME_END
+}
+
+/// Clip one planar triangle by an edge of another in the XY plane.
+fn shoulder_clip(poly: Vec<bw.solid.V3>, a: bw.solid.V3, b: bw.solid.V3, sign: f64) -> Vec<bw.solid.V3> {
+    let result: Vec<bw.solid.V3> = []
+    if poly.is_empty() { return result }
+    let d = b.sub(a)
+    let u = poly[poly.len() - 1]
+    let at = d.cross(u.sub(a)).z * sign
+    for v in poly {
+        let next = d.cross(v.sub(a)).z * sign
+        if (at < 0.0) != (next < 0.0) { result.push(u.add(v.sub(u).scale(at / (at - next)))) }
+        if next >= 0.0 { result.push(v) }
+        u = v
+        at = next
+    }
+    result
+}
+
+/// Integrate 1 and x² over the intersection of two actual triangulations.
+/// The second moment is about the Y axis in the bearing plane.
+fn shoulder_patch(a: bw.solid.Solid, left: str, b: bw.solid.Solid, right: str) -> (f64, f64)
+    fails { bw.solid.Error }
+{
+    let .Some(i) = face_of(a, left) else { fail refusal(left.clone()) }
+    let .Some(j) = face_of(b, right) else { fail refusal(right.clone()) }
+    let .Some(z) = end_plane(a, left, bw.solid.V3.Z) else { fail refusal(left.clone()) }
+    let .Some(w) = end_plane(b, right, bw.solid.V3.Z) else { fail refusal(right.clone()) }
+    if (z - w).abs() > SAME_END { return (0.0, 0.0) }
+    let .Plane { normal, .. } = b.faces[j].kind else { fail refusal(right.clone()) }
+    let .Plane { normal: other, .. } = a.faces[i].kind else { fail refusal(left.clone()) }
+    if normal.dot(other) >= 0.0 { fail refusal("same-facing shoulder") }
+    let (area, moment) = (0.0f64, 0.0f64)
+    let triangles = [a.tris[k] for k in 0..a.tris.len() if a.face[k] == i]
+    for k in 0..b.tris.len() {
+        if b.face[k] != j { continue }
+        let t = b.tris[k]
+        let (p, q, r) = (b.verts[t.a], b.verts[t.b], b.verts[t.c])
+        for u in triangles {
+            let poly = shoulder_clip([a.verts[u.a], a.verts[u.b], a.verts[u.c]], p, q, normal.z)
+            poly = shoulder_clip(poly, q, r, normal.z)
+            poly = shoulder_clip(poly, r, p, normal.z)
+            if poly.len() < 3 { continue }
+            for m in 2..poly.len() {
+                let (s, t0, v) = (poly[0], poly[m - 1], poly[m])
+                let part = 0.5 * t0.sub(s).cross(v.sub(s)).z.abs()
+                let sum = s.x + t0.x + v.x
+                moment += part * (sum * sum + s.x * s.x + t0.x * t0.x + v.x * v.x) / 12.0
+                area += part
+            }
+        }
+    }
+    (area, moment)
+}
+
+fn shoulder_integrals(a: f64, b: f64) -> (f64, f64) {
+    let area = PI * (b * b - a * a)
+    (area, area * (b * b + a * a) / 4.0)
+}
+
+/// Regular polygon by its circumradius. Summing radial triangles gives
+/// the polar moment. The two planar moments are equal by symmetry.
+fn shoulder_polygon(r: f64, sides: u64) -> (f64, f64) {
+    let h = 2.0 * PI / sides.to_f64()
+    let area = 0.5 * sides.to_f64() * r * r * h.sin()
+    (area, area * r * r * (2.0 + h.cos()) / 12.0)
+}
+
+test "seat resolution nominal shoulder areas and the conditional moment bound" {
+    provide { std.sys.SystemStdio } {
+        let p = Params {}
+        let l = p.layout()?
+        let up = bw.solid.V3.Z
+        let body = p.second_carrier(l)?
+        let spacer = p.inner_spacer(l)?
+        let flange = p.output_flange(l)?
+        let rear = l.output_bearing.body(at: on_axis(l.z.rear_bearing), into: up, name: "bearing")?
+        let front = l.output_bearing.body(at: on_axis(l.z.front_bearing), into: up, name: "bearing")?
+        let .Some(bore) = axial_wall(front, "bearing bore", up) else { fail refusal("bore") }
+        let .Some(step) = axial_wall(flange, "flange step", up) else { fail refusal("step") }
+        let .Some(neck) = axial_wall(body, "carrier neck", up) else { fail refusal("neck") }
+        let .Some(wall) = axial_wall(spacer, "inner spacer outside", up) else { fail refusal("spacer") }
+        let (a, b) = (bore.radius + bore.span.low - l.z.front_bearing, step.radius)
+        assert (a - 20.3).abs() < SAME_END && (b - 21.4).abs() < SAME_END
+        assert (neck.radius - b).abs() < SAME_END && (wall.radius - b).abs() < SAME_END
+        let (area, moment) = shoulder_integrals(a, b)
+        // Under-faceting puts the flats on the bore and the corners on
+        // the outer rim. A turning uses its largest radius for all rims.
+        let count = bw.solid.Facets.count(l.output_bearing.outside / 2.0, (bw.parts.Bearing.Place {}).tolerance)
+        let (hole, hole_i) = shoulder_polygon(a / (PI / count.to_f64()).cos(), count)
+        for (size, (x, y)) in [
+            (l.r.plate, shoulder_patch(body, "carrier stop", rear, "bearing inner ring start")?),
+            (b, shoulder_patch(rear, "bearing inner ring end", spacer, "inner spacer base")?),
+            (b, shoulder_patch(spacer, "inner spacer top", front, "bearing inner ring start")?),
+            (l.r.flange, shoulder_patch(front, "bearing inner ring end", flange, "flange press face")?),
+        ] {
+            let (solid, solid_i) = shoulder_polygon(b, bw.solid.Facets.count(size, p.tolerance))
+            std.sys.Stdio.eprintln("clamp face overlap $x mm² and second moment $y mm⁴, polygon ${solid - hole} ${solid_i - hole_i}")
+            assert (x - (solid - hole)).abs() < 1e-8 && (y - (solid_i - hole_i)).abs() < 1e-6
+            assert x < area && y < moment
+        }
+        let free = flange.moved(on_axis(0.001))?
+        assert shoulder_patch(front, "bearing inner ring end", free, "flange press face")?.0 == 0.0
+        // Conditional only. If all overturning moment at the flange face
+        // came from axial pressure, the following forces would be needed.
+        let couple = p.radial_load * (l.z.flange_top - l.z.lip)
+        let eccentricity = moment / (area * b)
+        assert (couple - 2100.0).abs() < 1e-8
+        assert (couple / b - 98.13084112).abs() < 1e-8
+        assert (couple / eccentricity - 206.60881559).abs() < 1e-8
+        // The same force and moment fit two small opposed circular
+        // patches. Statics supplies no lower bound on contact area.
+        let force = couple / eccentricity
+        let radius = 0.5 * (a + b)
+        assert (force / area - couple * b / moment).abs() < 1e-12
+        for d in [(b - a) / 4.0, (b - a) / 40.0] {
+            let patch = PI * d * d
+            assert radius - d > a && radius + d < b && 2.0 * patch < area
+            let (sum, m) = (0.0f64, 0.0f64)
+            for x in [radius, -radius] {
+                let pressure = 0.5 * force * (1.0 + eccentricity / x) / patch
+                assert pressure > 0.0
+                sum += patch * pressure
+                m += x * patch * pressure
+            }
+            assert (sum - force).abs() < 1e-10 && (m - couple).abs() < 1e-8
+        }
+    }
+}
