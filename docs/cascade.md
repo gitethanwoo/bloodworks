@@ -97,6 +97,8 @@ Changes use the absolute fine baseline as denominator, or the later window for d
 
 ## Full-duration refinement
 
+The [fixed-probe replay](cascade-replay.md#six-runs-per-resolution) reruns the controls below on one build. See the [fine-grid results](cascade-fine.md#matched-results) for the larger fields and pressure traverses.
+
 **Hold the 3D port.** The corrected time integration passes the time-step test even at 512 cells. Drag still falls from 0.033709 at 256 cells to 0.016477 at 512. That is a 51.12% reduction relative to the coarser answer. The study divides by the finer answer, giving a 104.58% discrepancy against a 5% limit. The normal constraints and energy budget can close while the forces remain wrong.
 
 Use the [individual runs](cascade-studies.csv) and [every acceptance check](cascade-checks.csv) together. Join on `revision`, `transport` and `study_grid`. The corrected runs at `e37d8d6` use the contour wall, zero explicit tangential traction, upwind transport and the design inlet. Each study uses 16 passages, discards eight and compares two four-passage windows. All four rows below have exit status 1.

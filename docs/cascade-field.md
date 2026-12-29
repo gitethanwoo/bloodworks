@@ -89,6 +89,8 @@ Each row uses both solutions at the same physical coordinates. Speed pairs give 
 
 The successive pressure and velocity differences shrink. The grid ratios also change, from 1.5 to 1.33. **Lift and drag still fail the mesh screen.** The 384 to 512 changes relative to the 512 result are 3.77% in CL and 31.61% in CD. The [limits](cascade.md#when-to-trust-the-numerics) are 2% and 5% respectively.
 
+See the [fine-grid comparison](cascade-fine.md#matched-results) for additional grids at these stations. The 512 to 768 pressure RMS difference is 0.04765, slightly larger than the 0.04236 from 384 to 512. At the same 1.5 ratio, the earlier 256 to 384 difference was 0.06894. Changes between successive grids depend on the refinement ratio.
+
 ### Differences from the fitted calculations
 
 Each entry gives three RMS differences in order, Cp, wake u (m/s) and wake w (m/s). H is the number of panels on each skin. Fitted runs use the same inlet, 256 samples, CFL 0.5, trace transport and full upwinding.
