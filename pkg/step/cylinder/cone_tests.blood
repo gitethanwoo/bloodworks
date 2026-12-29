@@ -1,0 +1,121 @@
+namespace bw.step
+
+fn taper_bore(axis: bw.solid.V3, through: bool = false) -> bw.solid.Solid fails { bw.solid.Error } {
+    let stock = bw.solid.Solid.cone(base_radius: 14.0, top_radius: 12.0, height: 16.0)?
+    let at = if axis.y > 0.0 { v(0.4, 0.0, 8.0) } else { v(0.0, 0.4, 8.0) }
+    let cut = bw.solid.Solid.cylinder(radius: 1.2, height: 40.0, axis: axis, at: at, centred: through, facets: .Over)?
+    stock.cut(cut)?
+}
+
+fn taper_half() -> bw.solid.Solid fails { bw.solid.Error } {
+    let stock = bw.solid.Solid.cone(base_radius: 18.0, top_radius: 2.0, height: 16.0)?
+    let cut = bw.solid.Solid.cylinder(radius: 1.0, height: 20.0, at: v(10.0, 0.0, -1.0), facets: .Over)?
+    let clip = bw.solid.Solid.block(width: 40.0, depth: 40.0, height: 24.0, at: v(0.0, 20.0, -1.0))?
+    stock.cut(cut)?.cut(clip)?
+}
+
+// Decode the actual double knots, wall frames and two separate degree-six
+// splines. Cone V measures axial height above its STEP reference circle.
+priv fn check_cone_paths(text: str, closed: bool) needs { std.test.Asserts } fails { ReadError } {
+    let l = listing(text)?
+    let ids = [e.id for e in l.entries if l.is(e.id, "SURFACE_CURVE")]
+    assert ids.len() == 1
+    let id = ids[0]
+    let master = l.ref_(id, 1)?
+    assert l.flag(master, 4)? == closed && l.value(id, 3)? is .Word(tag) && tag == "CURVE_3D"
+    let .Free(edge) = l.track(master, MM)?.0 else { assert false; return }
+    let paths = l.refs(id, l.list(id, 2)?)?
+    assert paths.len() == 2 && edge.along.degree == 3
+    for i in 0..2 {
+        let base = l.ref_(paths[i], 1)?
+        assert l.name(base) == (if i == 0 { "CYLINDRICAL_SURFACE" } else { "CONICAL_SURFACE" })
+        let (origin, axes) = l.axes(l.ref_(base, 1)?, MM)?
+        let radius = l.size(base, 2, MM)?
+        let slope = if i == 0 { 0.0f64 } else { l.number(base, 3)?.tan() }
+        let def = l.ref_(paths[i], 2)?
+        let curve = l.refs(def, l.list(def, 1)?)?[0]
+        let uv = cylinder_spline(l, curve)?
+        let at = uv.along.joints()
+        assert uv.along.degree == 6 && at == edge.along.joints()
+        assert l.flag(curve, 4)? == (closed && i == 1)
+        let delta = uv.at(at[at.len() - 1]).sub(uv.at(at[0]))
+        if closed {
+            assert (delta.x.abs() - (if i == 0 { std.f64.TAU } else { 0.0 })).abs() < 1e-11
+            assert delta.y.abs() < 1e-11
+        }
+        for k in 1..at.len() { for j in 0..=16 {
+            let t = at[k - 1] + (at[k] - at[k - 1]) * j.to_f64() / 16.0
+            let p = uv.at(t)
+            let q = origin.add(axes.out(p.x).scale(radius + slope * p.y)).add(axes.z.scale(p.y))
+            assert edge.at(t).sub(q).length() < SAME
+        } }
+    }
+}
+
+test "cone cuts pair both charts on a blind cross drill and a clipped axial bore" {
+    provide { std.tasks.PoolTasks } {
+        for closed in [false, true] {
+            let stock = if closed { taper_bore(bw.solid.V3.Y)? } else { taper_half()? }
+            let moved = stock.rotated(axis: v(1.0, 2.0, 3.0), degrees: 37.0)?.mirrored(normal: bw.solid.V3.X)?.moved(v(-17.25, 32.75, 5.25))?
+            for solid in [stock, moved] {
+                let old = trace(solid)?
+                let b = trace_with_tight_splines(solid)?
+                assert old.faces.len() == b.faces.len() && old.edges.len() == b.edges.len() && loops_in(old) == loops_in(b)
+                assert old.corners.len() == b.corners.len()
+                for k in 0..b.corners.len() { assert b.corners[k].sub(old.corners[k]).length() == 0.0 }
+                assert !old.step_with_pcurves("stock").contains("SURFACE_CURVE(")
+                assert !b.step("stock").contains("SURFACE_CURVE(")
+                let text = b.step_with_pcurves("stock")
+                check_cone_paths(text, closed)?
+                let back = read(text)?
+                assert back.parts.len() == 1 && back.notes.is_empty() && back.parts[0].solid.inspect().sound
+                let replay = trace_with_tight_splines(back.parts[0].solid)?
+                check_cone_paths(replay.step_with_pcurves("again"), closed)?
+            }
+        }
+    }
+}
+
+test "cone cuts keep a blocked host and a through drill on their original seam paths" {
+    provide { std.tasks.PoolTasks } {
+        for axis in [bw.solid.V3.X, bw.solid.V3.Y] {
+            let b = trace_with_tight_splines(taper_bore(axis, axis.y > 0.0)?)?
+            let file = b.step("fallback")
+            assert file == b.step_with_pcurves("fallback")
+            assert file.contains("EDGE_CURVE('cone window',") == (axis.y > 0.0)
+            assert file.contains("EDGE_CURVE('mouth seam',")
+        }
+        let bad = taper_bore(v(1.0, 0.0, 0.04))?
+        assert trace(bad)?.step("skew").contains("B_SPLINE_CURVE_WITH_KNOTS(")
+        assert (try trace_with_tight_splines(bad)) is .Err(.Stuck { .. })
+    }
+}
+
+// The elevated quadratic (1-t², 2t, 1+t²) lies exactly on this cone.
+// Its angle is 2 atan(t). Matching both endpoint jets and the middle
+// angle leaves a hidden excursion at three quarters of the longer span.
+test "cone cuts refuse excessive angular error between exact interpolation sites" {
+    let axis = bw.solid.V3.Z
+    let s = bw.solid.Surface { name: "exact", kind: .Cone { apex: bw.solid.ORIGIN, axis, slope: 1.0 } }
+    let c = Bore { origin: bw.solid.ORIGIN, axis, radius: 0.0 }
+    for t in [0.02f64, 0.5f64] {
+        let h = t * t
+        let row: Vec<bw.solid.V3> = [
+            v(1.0, 0.0, 1.0), v(1.0, 2.0 * t / 3.0, 1.0),
+            v(1.0 - h / 3.0, 4.0 * t / 3.0, 1.0 + h / 3.0), v(1.0 - h, 2.0 * t, 1.0 + h)
+        ]
+        assert c.fits_piece(row, 0, 1.0, CROSS_GAP)
+        let d = [row[0].cross(axis), row[1].cross(axis), row[2].cross(axis), row[3].cross(axis)]
+        let poles = cone_angle(d, axis, 2.0 * t.atan())
+        for x in [0.0f64, 0.5, 0.75, 1.0] {
+            let u = poles
+            for level in 0..6 {
+                for i in 0..6 - level { u[i] = (1.0 - x) * u[i] + x * u[i + 1] }
+            }
+            let err = (u[0] - 2.0 * (x * t).atan()).abs()
+            if x == 0.75 && t == 0.5 { assert err > 4.0 * SAME }
+            else { assert err < 1e-13 }
+        }
+        assert cone_path(s, row[0], row).is_some() == (t < 0.5)
+    }
+}

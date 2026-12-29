@@ -21,6 +21,10 @@ and topology to the ordinary audits. It gives no distance to an exact
 intersection curve at a grazing angle and no guarantee for an importer's
 2D path. Lines, circles and ellipses keep their existing checks.
 
+[Cone cuts](drum-uv.md) extend this option to a bounded family of conical
+sections, cross-drilled openings and adjoining tangent strips. The same
+note shows how to request both charts on a cylinder meeting a cone.
+
 ## How the bound works
 
 The working target is 6 × 10⁻⁸ mm. The margin covers arithmetic, the small
