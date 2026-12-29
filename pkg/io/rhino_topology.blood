@@ -1,0 +1,242 @@
+/// Check references both ways. Geometry is not usable until every face, loop, trim, edge,
+/// and vertex agrees with its neighbours and the UV curves lift to the stored 3D edges.
+namespace bw.io
+
+@derive(Copy)
+priv struct BrepFields { at: u64, end: u64, n: u64, entries: u64 = 0 }
+
+priv fn fields3(data: [u8], a: Span) -> BrepFields fails { bw.solid.Error } {
+    BrepFields { at: a.start+5, end: payload(data,a)?, n: array_count(data,a)? }
+}
+
+priv fn BrepFields.take(mut r: BrepFields, n: u64) -> u64 fails { bw.solid.Error } {
+    if r.at+n > r.end { fail damaged("short B-rep record at byte ${r.at}") }
+    let at = r.at
+    r.at += n
+    at
+}
+
+priv fn BrepFields.index(mut r: BrepFields, data: [u8], limit: u64) -> u64 fails { bw.solid.Error } {
+    let i = word_at(data,r.take(4)?).to_u64()
+    if i >= limit { fail damaged("B-rep index $i outside 0..$limit") }
+    i
+}
+
+priv fn BrepFields.record(mut r: BrepFields, data: [u8], i: u64) fails { bw.solid.Error } {
+    if r.index(data,r.n)? != i { fail damaged("inconsistent B-rep record index") }
+}
+
+priv fn BrepFields.list(mut r: BrepFields, data: [u8], limit: u64) -> Vec<u64> fails { bw.solid.Error } {
+    let n = r.index(data,limit+1)?
+    r.entries += n
+    if n == 0 || r.entries > 2*BREP_LIMIT { fail damaged("invalid B-rep incidence count") }
+    let seen: Set<u64> = Set.new()
+    let items: Vec<u64> = []
+    for _ in 0..n {
+        let i = r.index(data,limit)?
+        if !seen.insert(i) { fail damaged("duplicate B-rep incidence $i") }
+        items.push(i)
+    }
+    items
+}
+
+priv fn BrepFields.done(r: BrepFields) fails { bw.solid.Error } {
+    if r.at != r.end { fail damaged("unexpected bytes in B-rep topology at byte ${r.at}") }
+}
+
+priv fn BrepFields.interval(mut r: BrepFields, data: [u8]) -> (f64,f64) fails { bw.solid.Error } {
+    let p = r.take(16)?
+    let (a,b) = (real_at(data,p),real_at(data,p+8))
+    if !(b > a && (b-a).is_finite()) { fail damaged("invalid B-rep interval at byte $p") }
+    (a,b)
+}
+
+priv fn BrepFields.tolerance(mut r: BrepFields, data: [u8]) fails { bw.solid.Error } {
+    let tol = real_at(data,r.take(8)?)
+    if !tol.is_finite() { fail damaged("invalid B-rep tolerance") }
+}
+
+priv fn read_vertices(data: [u8], a: Span, scale: f64, edges: u64) -> Vec<RhinoVertex> fails { bw.solid.Error } {
+    let r = fields3(data,a)?
+    let vertices: Vec<RhinoVertex> = []
+    for i in 0..r.n {
+        r.record(data,i)?
+        let point = vector_at(data,r.take(24)?).scale(scale)
+        if !point.dot(point).is_finite() { fail damaged("invalid vertex $i") }
+        vertices.push(RhinoVertex { point, edges: r.list(data,edges)? })
+        r.tolerance(data)?
+    }
+    r.done()?
+    vertices
+}
+
+priv fn read_edges(data: [u8], a: Span, g: RhinoGeometry, vertices: Vec<RhinoVertex>, version: u64) -> Option<Vec<RhinoEdge>> fails { bw.solid.Error } {
+    let r = fields3(data,a)?
+    if r.n != g.curves.len() { return .None }
+    let edges: Vec<RhinoEdge> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0..r.n {
+        r.record(data,i)?
+        let c = r.index(data,g.curves.len())?
+        if !seen.insert(c) { return .None }
+        let reverse = r.index(data,2)? == 1
+        let domain = r.interval(data)?
+        if domain.0 != g.curves[c].knots.low() || domain.1 != g.curves[c].knots.high() { return .None }
+        let first = r.index(data,vertices.len())?
+        let last = r.index(data,vertices.len())?
+        if first == last { return .None }
+        if !vertices[first].edges.contains(i) || !vertices[last].edges.contains(i) { fail damaged("edge $i missing at vertex") }
+        let trims = r.list(data,g.uv.len())?
+        if trims.len() > 2 { return .None }
+        r.tolerance(data)?
+        if version >= 3 { let _ = r.interval(data)? }
+        edges.push(RhinoEdge { first,last,curve: unit_curve(g.curves[c],reverse)?,trims })
+    }
+    for i in 0..vertices.len() { for j in vertices[i].edges {
+        if edges[j].first != i && edges[j].last != i { fail damaged("spurious edge at vertex $i") }
+    } }
+    r.done()?
+    .Some(edges)
+}
+
+priv fn read_trims(data: [u8], a: Span, g: RhinoGeometry, edges: Vec<RhinoEdge>, loops: u64, version: u64) -> Option<Vec<RhinoTrim>> fails { bw.solid.Error } {
+    let r = fields3(data,a)?
+    if r.n != g.uv.len() { return .None }
+    let seen: Set<u64> = Set.new()
+    let trims: Vec<RhinoTrim> = []
+    for i in 0..r.n {
+        r.record(data,i)?
+        let index = r.index(data,g.uv.len())?
+        if !seen.insert(index) { return .None }
+        let line = g.uv[index]
+        let domain = r.interval(data)?
+        if domain.0 != line.low || domain.1 != line.high { return .None }
+        let pos = r.take(24)?
+        let kind = word_at(data,pos+16).to_u64()
+        if kind > 2 { return .None }
+        let edge = word_at(data,pos).to_u64()
+        let first = word_at(data,pos+4).to_u64()
+        let last = word_at(data,pos+8).to_u64()
+        let flag = word_at(data,pos+12)
+        let iso = word_at(data,pos+20).to_u64()
+        if edge >= edges.len() || flag > 1 { fail damaged("invalid edge or reversal on trim $i") }
+        let e = edges[edge]
+        let back = flag == 1
+        if kind != e.trims.len() || !e.trims.contains(i) ||
+            first != (if back { e.last } else { e.first }) || last != (if back { e.first } else { e.last }) {
+            fail damaged("trim $i disagrees with edge $edge")
+        }
+        let ring = r.index(data,loops)?
+        r.tolerance(data)?
+        r.tolerance(data)?
+        let reverse = false
+        if version < 3 { let _ = r.take(48)? }
+        else {
+            let _ = r.interval(data)?
+            let byte = data[r.take(32)?]
+            if byte > 1 { fail damaged("invalid trim proxy flag") }
+            reverse = byte == 1
+        }
+        let _ = r.take(16)?
+        let (start,end) = if reverse { (line.b,line.a) } else { (line.a,line.b) }
+        trims.push(RhinoTrim { a: start,b: end,edge,back,iso,ring })
+    }
+    for i in 0..edges.len() { for j in edges[i].trims {
+        if trims[j].edge != i { fail damaged("spurious trim at edge $i") }
+    } }
+    r.done()?
+    .Some(trims)
+}
+
+priv fn read_loops(data: [u8], a: Span, trims: Vec<RhinoTrim>, edges: Vec<RhinoEdge>, nf: u64) -> Option<Vec<RhinoLoop>> fails { bw.solid.Error } {
+    let r = fields3(data,a)?
+    let loops: Vec<RhinoLoop> = []
+    for i in 0..r.n {
+        r.record(data,i)?
+        let ts = r.list(data,trims.len())?
+        let kind = word_at(data,r.take(4)?)
+        if kind != 1 && kind != 2 { return .None }
+        for j in 0..ts.len() {
+            let t = trims[ts[j]]
+            let next = trims[ts[(j+1)%ts.len()]]
+            if t.ring != i || t.b.0 != next.a.0 || t.b.1 != next.a.1 { fail damaged("open or inconsistent UV loop $i") }
+            let last = if t.back { edges[t.edge].first } else { edges[t.edge].last }
+            let first = if next.back { edges[next.edge].last } else { edges[next.edge].first }
+            if last != first { fail damaged("3D loop $i is open at vertex $last") }
+        }
+        loops.push(RhinoLoop { outer: kind == 1, trims: ts, face: r.index(data,nf)? })
+    }
+    if r.entries != trims.len() { fail damaged("unreferenced trim") }
+    r.done()?
+    .Some(loops)
+}
+
+priv fn read_faces(data: [u8], a: Span, g: RhinoGeometry, shell: RhinoShell) -> Option<Vec<RhinoFace>> fails { bw.solid.Error } {
+    let r = fields3(data,a)?
+    if r.n != g.surfaces.len() { return .None }
+    let faces: Vec<RhinoFace> = []
+    let order: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for i in 0..r.n {
+        r.record(data,i)?
+        let indices = r.list(data,shell.loops.len())?
+        let si = r.index(data,g.surfaces.len())?
+        if !seen.insert(si) { return .None }
+        let reversed = r.index(data,2)? == 1
+        let _ = r.take(4)?
+        let loops: Vec<Vec<(f64,f64)>> = []
+        for j in indices {
+            let l = shell.loops[j]
+            if l.face != i || l.outer != loops.is_empty() { fail damaged("inconsistent loop on face $i") }
+            let ring: Vec<(f64,f64)> = []
+            for t in l.trims { order.push(t); ring.push(shell.trims[t].a) }
+            loops.push(ring)
+        }
+        faces.push(RhinoFace { surface: g.surfaces[si].clone(),loops,reversed })
+    }
+    if r.entries != shell.loops.len() { fail damaged("unreferenced loop") }
+    if data[a.start] >= 0x11 { let _ = r.take(16*r.n)? }
+    if data[a.start] >= 0x12 && data[r.take(1)?] != 0 { let _ = r.take(4*r.n)? }
+    r.done()?
+    check_shell(shell,order,rhino_shell(faces)?)?
+    .Some(faces)
+}
+
+/// The source may number everything differently. Identify edges and vertices through
+/// the ordered face loops, then demand a one-to-one correspondence and equal geometry.
+priv fn check_shell(source: RhinoShell, order: Vec<u64>, rebuilt: RhinoShell) fails { bw.solid.Error } {
+    if source.vertices.len() != rebuilt.vertices.len() || source.edges.len() != rebuilt.edges.len() {
+        fail damaged("B-rep connectivity changes on reconstruction")
+    }
+    let vertices: Map<u64,u64> = Map.new()
+    let edges: Map<u64,u64> = Map.new()
+    for i in 0..order.len() {
+        let a = rebuilt.trims[i]
+        let b = source.trims[order[i]]
+        let e = rebuilt.edges[a.edge]
+        let f = source.edges[b.edge]
+        let x = if a.back { e.last } else { e.first }
+        let y = if b.back { f.last } else { f.first }
+        if a.iso != b.iso || (vertices.lookup(x) ?? y) != y || (edges.lookup(a.edge) ?? b.edge) != b.edge {
+            fail damaged("inconsistent incidence or isoparametric flag on trim ${order[i]}")
+        }
+        if rebuilt.vertices[x].point.sub(source.vertices[y].point).length() > BREP_GAP { fail damaged("off-surface vertex $y") }
+        if !a.back && !same_edge(e.curve,f.curve,b.back)? { fail damaged("3D edge ${b.edge} differs from lifted trim") }
+        vertices.insert(x,y)
+        edges.insert(a.edge,b.edge)
+    }
+}
+
+priv fn read_topology(data: [u8], arrays: Vec<Span>, g: RhinoGeometry, version: u64, scale: f64) -> Option<Vec<RhinoFace>> fails { bw.solid.Error } {
+    let nf = array_count(data,arrays[7])?
+    if nf > 256 { return .None }
+    let ne = array_count(data,arrays[4])?
+    let nl = array_count(data,arrays[6])?
+    let vertices = read_vertices(data,arrays[3],scale,ne)?
+    let .Some(edges) = read_edges(data,arrays[4],g,vertices,version)? else { return .None }
+    if nf > 1 && edges.any({ e => e.trims.len() != 2 }) { return .None }
+    let .Some(trims) = read_trims(data,arrays[5],g,edges,nl,version)? else { return .None }
+    let .Some(loops) = read_loops(data,arrays[6],trims,edges,nf)? else { return .None }
+    let shell = RhinoShell { vertices,edges: edges.clone(),trims: trims.clone(),loops: loops.clone() }
+    read_faces(data,arrays[7],g,shell)?
+}

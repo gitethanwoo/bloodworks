@@ -1,0 +1,143 @@
+/// One trimmed Rhino face, with a polygonal outline and optional holes in the original parameter domain.
+namespace bw.io
+
+/// Walk the outer loop counterclockwise and holes clockwise in (u,v). Leave out the repeated
+/// closing point. Reversed changes the face normal, never the direction of its parameter loops.
+pub struct RhinoFace {
+    pub surface: bw.solid.Nurbs
+    pub loops: Vec<Vec<(f64, f64)>>
+    pub reversed: bool = false
+}
+
+priv const BREP_LIMIT: u64 = 4096
+priv const BREP_GAP: f64 = 1e-8
+
+priv fn uv_point(p: (f64, f64)) -> bw.math.Vec2 { bw.math.Vec2.new(p.0, p.1) }
+
+/// On a simple polygon the turn at the leftmost, then lowest corner gives the winding.
+priv fn counterclockwise(ring: Vec<(f64, f64)>) -> bool fails { bw.solid.Error } {
+    let n = ring.len()
+    if n < 3 { fail damaged("a trim loop needs at least three corners") }
+    let i: u64 = 0
+    for j in 1..n {
+        if ring[j].0 < ring[i].0 || (ring[j].0 == ring[i].0 && ring[j].1 < ring[i].1) { i = j }
+    }
+    let turn = bw.math.orient2d(uv_point(ring[(i+n-1)%n]), uv_point(ring[i]), uv_point(ring[(i+1)%n]))
+    if turn == 0.0 { fail damaged("degenerate trim loop") }
+    turn > 0.0
+}
+
+priv fn trim_polygon(surface: bw.solid.Nurbs, ring: Vec<(f64, f64)>, outer: bool) -> bw.solid.Sketch fails { bw.solid.Error } {
+    if counterclockwise(ring)? != outer { fail damaged("expected counterclockwise outer trim and clockwise holes") }
+    let s = bw.solid.Sketch.start(ring[0].0, ring[0].1)
+    for i in 0..ring.len() {
+        let (u, v) = ring[i]
+        if !(u >= surface.u.low() && u <= surface.u.high() && v >= surface.v.low() && v <= surface.v.high()) {
+            fail damaged("trim corner ($u, $v) outside the parameter domain")
+        }
+        // A shorter closing edge could be silently absorbed by Sketch.end.
+        if uv_point(ring[i]).sub(uv_point(ring[(i+1)%ring.len()])).norm() <= 1e-4 {
+            fail damaged("short UV edge or repeated closing point")
+        }
+        if i > 0 { s = s.line(u, v) }
+    }
+    s
+}
+
+/// Validate the loops, then use the face with Trimmed.contains, at, mesh or extrude.
+/// The result follows the underlying surface normal even when the Rhino face is reversed.
+pub fn RhinoFace.trimmed(f: RhinoFace) -> bw.solid.Trimmed fails { bw.solid.Error } {
+    f.surface.check()?
+    if f.loops.is_empty() { fail damaged("missing outer trim loop") }
+    let n: u64 = 0
+    for ring in f.loops {
+        n += ring.len()
+        if n > BREP_LIMIT { fail damaged("too many trim corners") }
+    }
+    let outline = trim_polygon(f.surface, f.loops[0], true)?
+    for i in 1..f.loops.len() { outline = outline.hole(trim_polygon(f.surface, f.loops[i], false)?) }
+    f.surface.trim(outline)?
+}
+
+priv fn linear_axis(a: f64, b: f64) -> bw.solid.Knots {
+    bw.solid.Knots { degree: 1, values: [a, a, b, b] }
+}
+
+/// The plane's local frame follows the outward normal. Use distances in mm as parameters.
+priv fn planar_face(b: bw.step.Brep, face: bw.step.Face) -> RhinoFace fails { bw.solid.Error } {
+    let .Plane { normal, .. } = face.surface.kind else { fail damaged("expected a planar face at ${face.surface.name}") }
+    let z = if face.flipped { normal.scale(-1.0) } else { normal }
+    let x = (if z.x.abs() < 0.8 { bw.solid.V3.X } else { bw.solid.V3.Y }).cross(z).unit()
+    let y = z.cross(x).unit()
+    let loops: Vec<Vec<(f64, f64)>> = []
+    let origin: Option<bw.solid.V3> = .None
+    let low = bw.solid.ORIGIN
+    let high = bw.solid.ORIGIN
+    let outer: Option<u64> = .None
+    for loop_ in face.loops {
+        let ring: Vec<(f64, f64)> = []
+        for use_ in loop_ {
+            let e = b.edges[use_.edge]
+            if !(e.curve is .Line) { fail damaged("expected straight edges on ${face.surface.name}") }
+            let point = b.corners[if use_.forward { e.from } else { e.to }]
+            if origin is .None { origin = .Some(point) }
+            let q = point.sub(origin ?? point)
+            if q.dot(z).abs() > BREP_GAP { fail damaged("nonplanar corners on ${face.surface.name}") }
+            let p = bw.solid.v3(q.dot(x), q.dot(y), 0.0)
+            low = low.low(p)
+            high = high.high(p)
+            ring.push((p.x, p.y))
+        }
+        if counterclockwise(ring)? {
+            if outer is .Some(_) { fail damaged("multiple outer loops on ${face.surface.name}") }
+            outer = .Some(loops.len())
+        }
+        loops.push(ring)
+    }
+    let .Some(o) = origin else { fail damaged("empty planar face") }
+    let .Some(index) = outer else { fail damaged("missing outer loop on ${face.surface.name}") }
+    loops.swap(0, index)
+    let net: Vec<bw.solid.V3> = []
+    for u in [low.x, high.x] { for v in [low.y, high.y] { net.push(o.add(x.scale(u)).add(y.scale(v))) } }
+    let surface = bw.solid.Nurbs { u: linear_axis(low.x, high.x), v: linear_axis(low.y, high.y), net }
+    RhinoFace { surface, loops }
+}
+
+/// Trace one solid with planar faces and straight edges into a joined Rhino B-rep.
+/// Keeps holes and shared edges. Refuses curved faces.
+pub fn RhinoItem.from_solid(s: bw.solid.Solid) -> RhinoItem needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let b = bw.step.trace(s)?
+    if b.lumps.len() != 1 || !b.lumps[0].hollows.is_empty() { fail damaged("expected one connected shell") }
+    let faces: Vec<RhinoFace> = []
+    for f in b.faces { faces.push(planar_face(b, f)?) }
+    let _ = rhino_shell(faces)?
+    .Brep { faces }
+}
+
+/// Extrude a trimmed face into a closed Rhino B-rep with rational caps and ruled walls.
+/// Trimmed.extrude checks projection and mesh validity. The archive keeps the original
+/// NURBS and their lifted trim curves. The extrusion vector determines outward normals.
+pub fn RhinoFace.extruded(f: RhinoFace, by: bw.solid.V3) -> RhinoItem fails { bw.solid.Error } {
+    let cap = rhino_shell([f.clone()])?
+    if cap.trims.len() > 254 { fail damaged("too many walls for a single extrusion") }
+    let _ = f.trimmed()?.extrude(by)?
+    let p = f.surface.at(f.loops[0][0].0,f.loops[0][0].1)?
+    let positive = p.du.cross(p.dv).dot(by) > 0.0
+    let low = f.clone()
+    let high = f.clone()
+    low.reversed = positive
+    high.reversed = !positive
+    for q in mut high.surface.net { q = q.add(by) }
+    let faces: Vec<RhinoFace> = [low,high]
+    for edge in cap.edges {
+        let other = edge.curve.clone()
+        for q in mut other.points { q = q.add(by) }
+        let wall = bw.solid.Nurbs.loft([edge.curve.clone(),other])?
+        faces.push(RhinoFace {
+            surface: wall, reversed: !positive
+            loops: [[(0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0)]]
+        })
+    }
+    let _ = rhino_shell(faces)?
+    .Brep { faces }
+}
