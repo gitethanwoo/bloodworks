@@ -1,0 +1,144 @@
+// Reuse the online force checks for six independently saved Cartesian
+// fields, including runs too large to launch concurrently. Every input to
+// a threshold comes from a file, never a missing parameter's default.
+namespace bw
+
+@derive(std.Json)
+priv struct SavedRowInputs {
+    grid: u64, pitches: u64, cfl: f64, wall: str, transport: str, cf: f64
+    phase: f64, spacing: f64, axial: f64, tangential: f64
+    @std.Json(omit_empty) probes: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct SavedRow {
+    params: SavedRowInputs
+    result: bw.flow.CascadeResult
+    lift_drag: Option<f64>
+}
+
+priv fn row_file(issue: str) -> CommandError {
+    bad_file("invalid saved cascade for $issue","supply six bw cascade --field --json reports in coarse, middle, fine, half-CFL, shifted and alternate spacing order")
+}
+
+priv fn check_row_mesh(p: CascadeParams, r: bw.flow.CascadeResult) fails { CommandError } {
+    if (p.wall != "contour" && p.wall != "sharp") ||
+       (p.transport != "upwind" && p.transport != "dissipative" && p.transport != "limited") ||
+       !(p.spacing >= 1.0 && p.spacing <= 2.0 && p.cf >= 0.0 && p.cf <= 0.1 && p.cfl >= 0.025 && p.cfl <= 0.5) {
+        fail row_file("wall, transport or step settings")
+    }
+    if !match_number(r.cell_mm,r.pitch_mm/p.grid.to_f64()) { fail row_file("cell size") }
+    let s = cascade_case(p).section
+    let skin: f64 = 0.0
+    let end = s.arc_mm.len()-1
+    for i in 0..end {
+        let dx = s.arc_mm[i+1]-s.arc_mm[i]
+        let dz = s.axial_mm[i+1]-s.axial_mm[i]
+        skin += (dx*dx+dz*dz).sqrt()
+    }
+    let dx = s.arc_mm[end]-s.arc_mm[0]
+    let dz = s.axial_mm[end]-s.axial_mm[0]
+    let target = p.spacing*r.cell_mm
+    let count = (skin/target).ceil()+((dx*dx+dz*dz).sqrt()/target).ceil()
+    // One panel flux follows from closure. Check the actual number of independent constraints.
+    let limit = if p.grid == 1024 { 1024.0 } else { 800.0 }
+    if count > limit || count-1.0 != r.markers.to_f64() { fail row_file("wall panel count") }
+    if !(r.between_rms_m_s >= 0.0 && (r.normal_rms_m_s ?? -1.0) >= 0.0 && r.divergence_s >= 0.0) {
+        fail row_file("wall and divergence residuals")
+    }
+}
+
+priv fn check_row_window(p: CascadeParams, r: bw.flow.CascadeResult, f: bw.flow.CascadeField) fails { CommandError } {
+    if r.steps < 4 || r.steps > 2000000 || f.samples < 2 || f.samples > r.steps-2 ||
+       !(r.peak_cfl > 0.0 && r.peak_cfl <= p.cfl*(1.0+1e-12)) ||
+       !match_number(r.axial_transits,r.duration_s*p.axial/(0.002*r.pitch_mm)) {
+        fail row_file("integration interval")
+    }
+    for probe in f.pressure {
+        if !match_number(probe.cp,probe.pressure_pa/f.dynamic_pa) { fail row_file("pressure coefficient") }
+    }
+    let e = r.energy
+    let a = r.mean.advection_w_m
+    let v = r.mean.viscous_w_m
+    let sweep = e.drive_w_m.abs()+e.reset_w_m.abs()+e.time_w_m.abs()+e.wall_w_m.abs()+a.abs()+v.abs()
+    let power = sweep.max(1e-25)
+    let err = e.drive_w_m+e.reset_w_m+e.time_w_m-e.wall_w_m-a-v-e.storage_w_m-e.residual_w_m
+    let across = 2.0*(r.pitch_mm*0.001).pow(2.0)*f.gradient_pa_m
+    if !(power.is_finite() && err.abs() <= 1e-11*power &&
+         (across*p.axial+e.drive_w_m).abs() <= 1e-11*power &&
+         (a-0.5*(r.early.advection_w_m+r.late.advection_w_m)).abs() <= 1e-10*power &&
+         (v-0.5*(r.early.viscous_w_m+r.late.viscous_w_m)).abs() <= 1e-10*power) {
+        fail row_file("energy balance")
+    }
+    // The alternate inlet-relative budget provides independent sums over
+    // both endpoints and over the reset strip. Single solver files from
+    // before this diagnostic became available are not certified here.
+    let .Some(b) = r.perturbation else { fail row_file("missing momentum and relative work") }
+    let u = p.tangential
+    let x = r.mean.pitch_n_m
+    if !(b.reset_loss_w_m >= 0.0 &&
+         ((x+b.reset_pitch_n_m-b.storage_pitch_n_m)*u).abs() <= 1e-8*power &&
+         (u*b.reset_pitch_n_m-e.reset_w_m-b.reset_loss_w_m).abs() <= 1e-8*power &&
+         (e.storage_w_m-u*b.storage_pitch_n_m-b.storage_w_m).abs() <= 1e-8*power) {
+        fail row_file("momentum and relative work")
+    }
+}
+
+// A second diagnostic with the same (possibly escaped) name cannot be
+// allowed to hide the first one. Apply to every nested point and window.
+priv fn unique_run_keys(cursor: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
+    if depth > 12 { return false }
+    let c = cursor
+    if c.kind()? is .Object {
+        let keys: Set<str> = Set.new()
+        while c.next_field()? is .Some(f) {
+            if !keys.insert(f.key_str()?) || !unique_run_keys(f.value,depth+1)? { return false }
+        }
+    } else if c.kind()? is .Array {
+        while c.next_elem()? is .Some(entry) {
+            if !unique_run_keys(entry,depth+1)? { return false }
+        }
+    }
+    true
+}
+
+priv fn read_cascade_run(path: str) -> RowReport needs { std.sys.Fs } fails { CommandError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path,1048576) catch { _ => fail row_file("file $path") }
+    let valid = unique_run_keys(std.json.Cursor.new(bytes),0) catch { _ => fail row_file("JSON in $path") }
+    if !valid { fail row_file("ambiguous data in $path") }
+    let common = std.json.decode_bytes<MatchReport>(bytes) catch { _ => fail row_file("field in $path") }
+    let raw = std.json.decode_bytes<SavedRow>(bytes) catch { _ => fail row_file("controls and diagnostics in $path") }
+    let q = raw.params
+    let p = CascadeParams {
+        grid: q.grid, pitches: q.pitches, cfl: q.cfl, wall: q.wall.clone(), transport: q.transport.clone(), cf: q.cf
+        phase: q.phase, spacing: q.spacing, axial: q.axial, tangential: q.tangential, probes: q.probes
+    }
+    let _ = check_match(common)?
+    let r = raw.result
+    let .Some(field) = r.field else { fail row_file("field") }
+    check_row_mesh(p,r)?
+    check_row_window(p,r,field)?
+    if r.mean.drag > 0.0 {
+        let .Some(ratio) = raw.lift_drag else { fail row_file("missing lift to drag ratio") }
+        if !match_number(ratio,r.mean.lift/r.mean.drag) { fail row_file("lift to drag ratio") }
+    } else if raw.lift_drag.is_some() { fail row_file("unexpected lift to drag ratio") }
+    RowReport { params: p, result: r, lift_drag: raw.lift_drag }
+}
+
+fn replay_cascade(paths: [str]) -> RowStudy needs { std.sys.Fs } fails { CommandError } {
+    if paths.len() != 6 { fail row_file("number of runs") }
+    let rows: Vec<RowReport> = []
+    for path in paths { rows.push(read_cascade_run(path)?) }
+    let base = rows[2].params
+    if base.grid < 64 || base.phase != 0.0 || base.cfl < 0.05 { fail row_file("fine settings") }
+    let expected = study_cases(base)
+    for i in 0..6u64 {
+        // The coarsest pitch may have fewer cells than requested probes.
+        // Loads do not depend on field sampling. Never compare the probes
+        // themselves across different sample counts.
+        let trial = expected[i].clone()
+        if base.probes is .Some(n) && n > trial.grid { trial.probes = .Some(trial.grid) }
+        if std.json.encode(trial) != std.json.encode(rows[i].params) { fail row_file("settings at position ${i+1}") }
+    }
+    assess_rows(rows)
+}

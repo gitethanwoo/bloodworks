@@ -4,11 +4,12 @@ namespace bw
 fn cascade_spec() -> CommandSpec {
     CommandSpec {
         name: "cascade"
-        usage: "bw cascade [--panels] [--study] [--params] [--set KEY=VALUE]... [--json] [--field] [--fine]"
+        usage: "bw cascade [--panels] [--study] [--params] [--set KEY=VALUE]... [--json] [--field] [--fine]\n       bw cascade --replay COARSE MID FINE HALF SHIFT SPACING [--json]"
         about: "Test transport and blade coupling on a translating periodic row at 189 mm radius."
         flags: [
             Flag { name: "--panels", help: "inviscid reference with grid panels per side (8..512), accepts only grid, axial and tangential" }
             Flag { name: "--study", help: "check three grids ending at grid, plus time step, shift and wall spacing for the flow solver. See docs/cascade.md" }
+            Flag { name: "--replay", help: "apply the same study checks to six saved contour or sharp --field --json runs without solving. See docs/cascade-replay.md" }
             Flag { name: "--field", help: "for one --json case include pressure and wake profiles (--set probes=16..grid per pitch, default grid), or signed surface speeds with --panels. See docs/cascade-field.md" }
             Flag { name: "--fine", help: "expensive single --field --json calculation only. Set grid=768 or 1024 and probes=16..512, at most 16 passages. See docs/cascade-fine.md" }
             Flag { name: "--params", help: "show inputs without solving" }
@@ -16,7 +17,7 @@ fn cascade_spec() -> CommandSpec {
             JSON_FLAG
         ]
         examples: ["bw cascade --json", "bw cascade --field --json --set grid=32", "bw cascade --study --set grid=64", "bw cascade --panels --study --set grid=256", "bw cascade --set grid=32 --set wall=volume --set transport=limited"]
-        exits: "0 calculation ran or study passed, 1 study failed, 2 invalid input, 3 numerical failure"
+        exits: "0 calculation ran or study passed, 1 study failed, 2 invalid input, 3 numerical failure, 4 invalid saved report"
     }
 }
 
@@ -168,7 +169,7 @@ struct RowStudy {
     cases: Vec<RowReport>
 }
 
-priv fn study_rows(p: CascadeParams) -> RowStudy needs { std.tasks.Tasks } fails { CommandError } {
+fn study_cases(p: CascadeParams) -> Vec<CascadeParams> {
     let jobs: Vec<CascadeParams> = []
     for step in [4u64,2,1] {
         let trial = p.clone()
@@ -186,7 +187,11 @@ priv fn study_rows(p: CascadeParams) -> RowStudy needs { std.tasks.Tasks } fails
         alternate.spacing *= if p.spacing >= 1.25 { 0.8 } else { 1.25 }
         jobs.push(alternate)
     }
-    let results = std.tasks.par_map_dynamic(jobs,1) { job => try row_report(job,false,false) }
+    jobs
+}
+
+priv fn study_rows(p: CascadeParams) -> RowStudy needs { std.tasks.Tasks } fails { CommandError } {
+    let results = std.tasks.par_map_dynamic(study_cases(p),1) { job => try row_report(job,false,false) }
     let cases: Vec<RowReport> = []
     for result in results {
         match result {
@@ -194,6 +199,12 @@ priv fn study_rows(p: CascadeParams) -> RowStudy needs { std.tasks.Tasks } fails
             .Ok(value) => cases.push(value.clone())
         }
     }
+    assess_rows(cases)
+}
+
+// Both the online study and the offline reader put the fine case third.
+fn assess_rows(move cases: Vec<RowReport>) -> RowStudy {
+    let p = cases[2].params
     let a = cases[0].result.mean
     let b = cases[1].result.mean
     let c = cases[2].result.mean
@@ -280,9 +291,19 @@ priv fn study_panels(p: CascadeParams) -> PanelStudy fails { CommandError } {
     PanelStudy { passed: row_passed(checks), checks, cases }
 }
 
-fn cascade_command(words: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
+fn cascade_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
     let c = cascade_spec()
     let args = c.read(words)?
+    if args.has("--replay") {
+        if args.all("--replay").len() != 1 || args.has("--params") || args.has("--study") || args.has("--set") ||
+           args.has("--field") || args.has("--fine") || args.has("--panels") {
+            fail called_wrong("the saved runs already specify their inputs","use bw cascade --replay COARSE MID FINE HALF SHIFT SPACING [--json]")
+        }
+        let saved = replay_cascade(args.operands_of(c,6)?)?
+        let text = if args.has("--json") { std.json.encode(saved) } else { show_checks(saved.checks) }
+        std.sys.Stdio.write_out(if text.ends_with("\n") { text } else { "$text\n" })?
+        return if saved.passed { 0u8 } else { FOUND_FAULTS }
+    }
     let _ = args.operands_of(c,0)?
     let panels = args.has("--panels")
     let study = args.has("--study")
