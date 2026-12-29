@@ -1,0 +1,124 @@
+namespace library
+
+const BASE_SCREW: str = "M4 × 12 cap screw"
+const ALT_SCREW: str = "M4 × 14 cap screw"
+
+fn stock_recipe(w: Wanted) -> Ready needs { std.tasks.Tasks, sql.Db } fails { bw.solid.Error, sql.Error } {
+    let r = made(w)?
+    let row = ready(r, w.evidence(r)?)?
+    sql.tx_write(|mut tx: sql.Tx| { put(mut tx, row, 0)? })?
+    row
+}
+
+fn stock_screw(long: f64) -> Ready needs { std.tasks.Tasks, sql.Db } fails { bw.solid.Error, sql.Error } {
+    stock_recipe(.Cap { m: .M4, long })?
+}
+
+fn saved_base() -> Ready needs { std.tasks.Tasks, sql.Db } fails { bw.solid.Error, sql.Error } {
+    sql.exec_script(SCHEMA)?
+    let _ = sql"INSERT INTO filled(version) VALUES($TOOLBOX)".exec()?
+    stock_screw(12.0)?
+}
+
+fn refusal_of(args: Vec<str>) -> str needs { std.tasks.Tasks, sql.Db } fails { bw.solid.Error, sql.Error } {
+    try {
+        let _ = saved_reply(args)?
+        ""
+    } catch { Error.Refused { why } => why, _ => ? }
+}
+
+test "saved library resolves an edited standard, checks the replacement STEP and leaves placements intact" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let base = saved_base()?
+        let alt = stock_screw(14.0)?
+        let i = changed(named(BASE_SCREW)?, ["number=HOUSE-12", "note=In bin four"])?
+        let _ = place("test.show", Order { part: i.id, onto: "plate", face: "top", nth: 0, at: [1.0, 2.0, 0.0], out: [0.0, 0.0, 1.0] })?
+        let prior = list_for("test.show")?
+        let p = std.json.decode<SavedParams>(saved_reply([BASE_SCREW])?)?
+        assert p.keys == ["diameter", "length"] && p.values == [4.0, 12.0] && p.family == .Some("cap_screw")
+        assert p.supplier_verified && p.saved_number == "HOUSE-12" && p.list_args == .Some(["sizes", "cap_screw"])
+        assert p.preview.is_none() && p.step_sha256 == .Some(step_digest(base.step))
+        assert saved_reply([BASE_SCREW, "--step"])? == base.step
+        let changed = std.json.decode<SavedParams>(saved_reply([BASE_SCREW, "--set", "length=14"])?)?
+        let .Some(preview) = changed.preview else { assert false
+            return }
+        assert preview.choice.name == ALT_SCREW && preview.choice.values == [4.0, 14.0] && preview.choice.supplier_verified
+        assert preview.choice.recipe is .Some(r) && r.audit.evidence.offer is .Some(o) && o.sku == "76066"
+        let step = saved_reply([BASE_SCREW, "--set", "length=14", "--step"])?
+        assert step == alt.step && step_digest(step) == preview.step_sha256 && step != base.step
+        let read = bw.step.read(step)?
+        assert read.parts.len() == 1
+        let (low, high) = (0.0f64, 0.0f64)
+        for v in read.parts[0].solid.verts { low = low.min(v.z); high = high.max(v.z) }
+        assert (low + 14.0).abs() < 1e-6 && (high - 4.0).abs() < 1e-6
+        assert list_for("test.show")? == prior && std.json.encode(item(i.id)?) == std.json.encode(i)
+    }
+}
+
+test "saved library refuses a same-name imported replacement even with matching STEP and citation" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = saved_base()?
+        assert refusal_of([BASE_SCREW, "--set", "length=14"])?.contains("exact name")
+        let w = Wanted.Cap { m: .M4, long: 14.0 }
+        let r = made(w)?
+        let copy = keep(r.name, "My parts", ready(r)?.step, UP, r.about)?
+        let _ = cite(copy.id, "Workshop drawing", "Rev 9")?
+        let p = std.json.decode<SavedParams>(saved_reply([ALT_SCREW])?)?
+        assert p.kind == "imported_step" && p.origin == "Workshop drawing" && p.revision == .Some("Rev 9")
+        assert !p.supplier_verified && p.keys.is_empty() && p.values.is_empty() && p.family.is_none() && p.step_sha256.is_none()
+        assert refusal_of([ALT_SCREW, "--step"])?.contains("imported STEP")
+        assert refusal_of([ALT_SCREW, "--set", "length=12"])?.contains("imported STEP")
+        assert refusal_of([BASE_SCREW, "--set", "length=14", "--step"])?.contains("imported STEP")
+        assert !refusal_of(["m4 × 12 cap screw"])?.is_empty()
+    }
+}
+
+test "saved library checks a complete bearing envelope and refuses stale evidence on the replacement" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = saved_base()?
+        let source = stock_recipe(.Ball { b: bw.parts.Bearing.named("608")? })?
+        let target = stock_recipe(.Ball { b: bw.parts.Bearing.named("609")? })?
+        let args: Vec<str> = ["608 bearing", "--set", "bore=9", "--set", "outside=24"]
+        let p = std.json.decode<SavedParams>(saved_reply(args)?)?
+        assert p.keys == ["bore", "outside", "width"] && p.values == [8.0, 22.0, 7.0]
+        assert p.preview is .Some(alt) && alt.choice.name == "609 bearing" && alt.choice.values == [9.0, 24.0, 7.0]
+        assert !refusal_of(["608 bearing", "--set", "bore=9"])?.is_empty()
+        let stale = target.evidence.clone()
+        stale.offer = source.evidence.offer.clone()
+        let text = std.json.encode(stale)
+        let _ = sql"UPDATE parts SET evidence=$text WHERE name='609 bearing'".exec()?
+        assert refusal_of(args)?.contains("differs")
+    }
+}
+
+test "saved library fails closed on unsupported edits, stale metadata, cached bodies and older databases" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let base = saved_base()?
+        let alt = stock_screw(14.0)?
+        let request: Vec<str> = [BASE_SCREW, "--set", "length=14", "--step"]
+        assert !refusal_of([BASE_SCREW, "--set", "length=18"])?.is_empty()
+        assert !refusal_of([BASE_SCREW, "--set", "length=14.0000000000000001"])?.is_empty()
+        assert !refusal_of([BASE_SCREW, "--from", ALT_SCREW])?.is_empty()
+        assert !refusal_of([BASE_SCREW, "--step", "--step"])?.is_empty()
+        let (wrong_step, wrong_model) = (base.step.clone(), base.model.clone())
+        let _ = sql"UPDATE parts SET step=$wrong_step WHERE name=$ALT_SCREW".exec()?
+        assert refusal_of(request)?.contains("differs")
+        let _ = stock_screw(14.0)?
+        let _ = sql"UPDATE parts SET model=$wrong_model WHERE name=$ALT_SCREW".exec()?
+        assert refusal_of(request)?.contains("differs")
+        let _ = stock_screw(14.0)?
+        let stale = alt.evidence.clone()
+        stale.retired = true
+        let evidence = std.json.encode(stale)
+        let _ = sql"UPDATE parts SET evidence=$evidence WHERE name=$ALT_SCREW".exec()?
+        assert refusal_of(request)?.contains("retired")
+        let _ = sql"UPDATE parts SET call='fake' WHERE name=$BASE_SCREW".exec()?
+        assert refusal_of(request)?.contains(BASE_SCREW)
+        let _ = stock_screw(12.0)?
+        let _ = sql"UPDATE parts SET low=-99 WHERE name=$BASE_SCREW".exec()?
+        assert refusal_of([BASE_SCREW])?.contains("differs")
+        let _ = sql"UPDATE filled SET version=1".exec()?
+        assert refusal_of([BASE_SCREW])?.contains("upgrades")
+        assert sql"SELECT version FROM filled".scalar<i64>()? == 1
+    }
+}
