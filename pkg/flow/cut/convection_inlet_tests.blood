@@ -1,0 +1,93 @@
+/// Instantaneous inviscid inlet. Compare all original pressure rings
+/// before and after projection. No reset, diffusion or time integration.
+namespace bw.flow
+
+@derive(Copy,std.Json)
+priv struct ConvectionRings {
+    peak: f64 = 0.0, rms: f64 = 0.0
+    wall: f64 = 0.0, outer: f64 = 0.0
+    projected: f64 = 0.0
+}
+
+@derive(Copy,std.Json)
+priv struct ConvectionTrial {
+    base: ConvectionRings, fitted: ConvectionRings
+    raw: ConvectionRings, dual: ConvectionRings
+    group_mix: Option<ConvectionMix> = .None
+    dual_mix: Option<ConvectionMix> = .None
+}
+
+priv fn convection_rings(m: OpenMotion, q: [f64], update: ConvectionUpdate,
+                         speed: f64) -> ConvectionRings fails { Error } {
+    let g = m.plan.grid
+    let projected = convection_project(m.plan,q,update,.Some(0.0))?.velocity
+    let p = curl_plan(g)?
+    let wall = Vec.filled(g.pieces.len(),false)
+    for w in g.wall { wall[w.piece] = true }
+    let c = g.h/(speed*speed)
+    let out = ConvectionRings {}
+    for r in p.rings {
+        let a = c*rotation_row(r,projected)
+        assert (a-c*rotation_row(r,update.change)).abs() < 1e-11
+        out.peak = out.peak.max(a.abs())
+        out.rms += a*a
+        if convection_touches(g,wall,r) { out.wall += a*a } else { out.outer += a*a }
+    }
+    let count = p.rings.len().to_f64()
+    out.rms = (out.rms/count).sqrt()
+    out.outer = (out.outer/count).sqrt()
+    out.wall = (out.wall/count).sqrt()
+    out.projected = rotation_power(g,projected,projected).sqrt()
+    out
+}
+
+priv fn convection_compare(m: OpenMotion, q: [f64], speed: f64,
+                           potential: bool = false) -> ConvectionTrial fails { Error } {
+    let g = m.plan.grid
+    let p = convection_plan(g,m.groups,true)?
+    let dual = convection_update(g,m.groups,p,q,1.0)?
+    let .Some(op) = p.dual else { fail .InvalidGrid }
+    convection_dual_check(g,m.groups,op,q)
+    let (change,work) = dual_update(op,q,q,1.0)?
+    let raw = ConvectionUpdate { push: Vec.filled(g.pieces.len(),bw.math.Vec2.zero()), change, work }
+    p.dual = .None
+    let fit = convection_update(g,m.groups,p,q,1.0)?
+    let b = OpenWork {}
+    let plain = group_impulses(m,q,1.0,mut b)?
+    let base = ConvectionUpdate { change: piece_kick(g,plain.push)?, push: plain.push, work: b.central }
+    assert rotation_sum(g,raw.change).norm()+rotation_sum(g,dual.change).norm() < 1e-11*speed*speed*g.n.to_f64()*g.h
+    let row = ConvectionTrial {
+        base: convection_rings(m,q,base,speed)?, fitted: convection_rings(m,q,fit,speed)?
+        raw: convection_rings(m,q,raw,speed)?, dual: convection_rings(m,q,dual,speed)?
+    }
+    if potential {
+        row.group_mix = .Some(convection_mix(g,p.fit,base,fit,speed)?)
+        row.dual_mix = .Some(convection_mix(g,p.fit,raw,dual,speed)?)
+    }
+    row
+}
+
+priv fn convection_inlet(n: u64, phase: f64) -> ConvectionTrial fails { Error } {
+    let s = station_case(n,phase)
+    let goal = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let g = open_blade(s)?
+    let m = open_motion(g,goal,0.0,false,.Off)?
+    let q = open_start(m)?
+    let v = convection_transfer(convection_fit(g)?,q)
+    for i in 0..v.len() { assert (v[i]-q[i]).abs() < 1e-12*goal.norm() }
+    convection_compare(m,q,goal.norm(),true)?
+}
+
+test "wall convection compares projected pressure loops at a real inlet" {
+    for n in [16u64,32,64] {
+        for phase in [0.0f64,0.5] {
+            let row = convection_inlet(n,phase)?
+            let a = row.base
+            assert a.peak > 0.0 && row.raw.rms > a.rms
+            for b in [row.fitted,row.dual] {
+                assert b.peak < a.peak && b.rms < a.rms && b.projected < a.projected
+                assert b.wall < a.wall && b.outer > 0.0
+            }
+        }
+    }
+}
