@@ -1,0 +1,98 @@
+namespace library
+
+test "toolbox sizes and supplier evidence agree with every fresh library recipe" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        assert open()? == 1883
+        let stored: Map<str, Item> = Map.new()
+        for i in items()? { stored.insert(i.name.clone(), i.clone()) }
+        let rated = 0u64
+        for w in toolbox() {
+            let i = standard_item(w)?
+            let saved = stored.get(i.name)?
+            i.id = saved.id
+            assert std.json.encode(i) == std.json.encode(saved)
+            if (try i.supplier()).is_ok() { rated += 1 }
+        }
+        assert rated == 203
+    }
+}
+
+test "toolbox sizes round trip every listed name and complete tuple" {
+    let guide = std.json.decode<SizeIndex>(std.json.encode(size_index()))?
+    assert guide.scope == "standard_recipes" && guide.unit == "mm" && guide.toolbox == TOOLBOX && guide.families.len() == 27
+    let (count, rated) = (0u64, 0u64)
+    for f in guide.families {
+        let t = std.json.decode<SizeTable>(std.json.encode(size_table(f.family, [])?))?
+        assert f.keys == t.keys && f.count == t.choices.len() && f.family == t.family && f.count > 0
+        for row in t.choices {
+            assert row.values.len() == t.keys.len() && row.recipe.is_none()
+            let args: Vec<str> = []
+            for j in 0..t.keys.len() {
+                let text = std.json.encode(row.values[j])
+                assert exact_mm(text)? == short(row.values[j])
+                args.push("--set")
+                args.push("${t.keys[j]}=$text")
+            }
+            assert t.select(args)?.name == row.name
+            assert t.select(["--from", row.name.clone()])?.values == row.values
+            count += 1
+            if row.supplier_verified { rated += 1 }
+        }
+    }
+    assert (count, rated) == (1883, 203)
+}
+
+test "toolbox sizes edit a listed screw to a supplier length and change thread and length together" {
+    let base = "M4 × 12 cap screw"
+    let t = size_table("cap_screw", ["--from", base.clone(), "--set", "length=14.00"])?
+    assert t.choices.len() == 1 && t.choices[0].values == [4.0, 14.0] && t.choices[0].supplier_verified
+    let .Some(r) = t.choices[0].recipe else { assert false
+        return }
+    assert r.audit.name == "M4 × 14 cap screw" && r.audit.status == "verified"
+    assert r.call == "bw.parts.Metric.M4.cap_screw(length: 14.0, at: AT, name: \"M4 × 14 cap screw\")?"
+    assert r.number == "ISO 4762-M4x14" && r.audit.evidence.offer is .Some(offer) && offer.sku == "76066"
+    let changed = size_table("cap_screw", ["--from", base, "--set", "length=16", "--set", "diameter=5"])?
+    assert changed.choices[0].name == "M5 × 16 cap screw"
+    assert changed.choices[0].recipe is .Some(c) && c.call.contains("Metric.M5.cap_screw(length: 16.0,")
+    assert std.json.encode(changed) == std.json.encode(size_table("cap_screw", ["--set", "diameter=5", "--set", "length=16"])?)
+}
+
+test "toolbox sizes respect family endpoints, nominal thread, complete envelopes and drawing-only inserts" {
+    let caps = size_table("cap_screw", [])?
+    assert caps.select(["--set", "diameter=2", "--set", "length=3"])?.name == "M2 × 3 cap screw"
+    assert caps.select(["--set", "diameter=12", "--set", "length=120"])?.name == "M12 × 120 cap screw"
+    let pan = size_table("pan_screw", ["--set", "diameter=3.5", "--set", "length=5"])?
+    assert pan.choices[0].name == "M3.5 × 5 pan screw"
+    let b = size_table("bearing", ["--set", "bore=8", "--set", "outside=22", "--set", "width=7"])?
+    assert b.choices[0].name == "608 bearing" && b.choices[0].supplier_verified
+    assert b.choices[0].recipe is .Some(r) && r.audit.evidence.offer is .Some(o) && o.supplier == "NSK"
+    let ring = size_table("shim", ["--set", "bore=10", "--set", "outside=16", "--set", "thickness=0.50"])?
+    assert ring.choices[0].name == "10 × 16 × 0.5 shim"
+    let insert = size_table("heat_set_insert", ["--from", "M3 × 5.7 heat-set insert"])?.choices[0].clone()
+    assert !insert.supplier_verified && insert.recipe is .Some(i) && i.audit.insert_comparison.is_some()
+    let nut = size_table("nut", ["--set", "diameter=4"])?.choices[0].clone()
+    assert !nut.supplier_verified && nut.recipe is .Some(n) && n.audit.status == "unverified"
+}
+
+test "toolbox sizes reject unsupported combinations, missing or ambiguous sources and inexact dimensions" {
+    let absent: Option<SizeTable> = try size_table("missing", [])
+    assert absent.is_none()
+    let t = size_table("cap_screw", [])?
+    let bad: Vec<Vec<str>> = [
+        ["--set", "length=12"], ["--set"], ["--from"], ["--from", "M4 nut", "--set", "diameter=4", "--set", "length=12"]
+        ["--from", "M4 × 18 cap screw", "--set", "length=14"], ["--from", "M4 × 12 cap screw", "--from", "M4 × 12 cap screw"]
+        ["--set", "diameter=4", "--set", "length=12", "--set", "length=12"], ["--set", "diameter=2", "--set", "length=120"]
+        ["--set", "diameter=3.5", "--set", "length=5"], ["--set", "diameter=12", "--set", "length=121"]
+        ["--from", "M4 × 12 cap screw", "--set", "width=14"], ["--from", "M4 × 12 cap screw", "--set", "length=14="]
+    ]
+    for args in bad { assert (try t.select(args)).is_err() }
+    for value in ["", "18", "-14", "0", "0.00", "NaN", "inf", "1.4e1", "14.00000000000000001", "14mm", " 14", "14.0.", ".14", "14\n", "१४", "014"] {
+        assert (try t.select(["--from", "M4 × 12 cap screw", "--set", "length=$value"])).is_err()
+    }
+    let bearings = size_table("bearing", [])?
+    assert (try bearings.select(["--from", "608 bearing", "--set", "width=8"])).is_err()
+    let duplicate = t.select(["--set", "diameter=2", "--set", "length=3"])?
+    t.choices.push(duplicate.clone())
+    assert (try t.select(["--from", duplicate.name.clone()])).is_err()
+    assert (try t.select(["--set", "diameter=2", "--set", "length=3"])).is_err()
+}
