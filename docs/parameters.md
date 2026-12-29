@@ -1,11 +1,12 @@
 # Edit a live dimension
 
-Start the viewer at the repository root with `blood run view.main --release -- sconce.show` or `blood run view.main --release -- fan.show`. Use the loopback address it prints. Open **Design Dimensions** to see which sizes can change.
+Start the viewer at the repository root with `blood run view.main --release -- sconce.show`. Substitute another design from the table to change models. Use the loopback address it prints. Open **Design Dimensions** to see which sizes can change.
 
 | Design | Editable keys |
 | --- | --- |
 | `sconce.show` | `plate_width`, `plate_grown`, `glass_wall`, `glass_lip`, `lamp_radius`, `lamp_length` |
 | `fan.show` | `blades`, `tip_radius`, `blade_turn`, `lid` |
+| [`enclosure.show`](enclosure-view.md) | `height`, `wall` for the printed design |
 
 ## Resize the sconce or just its wall plate
 
@@ -50,7 +51,7 @@ Live changes persist across source saves, library updates and print sheet reques
 
 ## Repeat a design from the command line
 
-The two `.show` programs also accept `--params` for discovery without a model build and `--set key=value` once per key. Command-line values use the listed unit. The resulting edited design can be written as a viewer model, a STEP file or a folder of sheets.
+These `.show` programs also accept `--params` for discovery without a model build and `--set key=value` once per key. Command-line values use the listed unit. The edited design can be written as a viewer model, a STEP file or a folder of sheets.
 
 ```sh
 blood run fan.show.main --release -- --params
@@ -58,6 +59,7 @@ blood run fan.show.main --release -- target/fan.step --step --set lid=3.6 --set 
 blood run sconce.show.main --release -- target/sconce.model --set glass_wall=3.2
 blood run sconce.show.main --release -- target/wider-plate.step --step --set plate_grown=1.4
 blood run sconce.show.main --release -- target/sconce-pages --pages --set plate_width=125
+blood run enclosure.show.main --release -- target/enclosure.step --step --set height=35 --set wall=2.5
 ```
 
-The fan's existing `fan.main --live` program remains a separate study session. It has its own saved sizes and engineering checks.
+For the sconce, [replay the same edits](sconce-verification.md) with `sconce.main` and check `parameters.json`. The 26-part verification model includes the flex and two wall-box screws omitted from the 23-part viewer. The fan's `fan.main --live` program has its own saved sizes and engineering checks.

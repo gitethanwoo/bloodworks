@@ -1,12 +1,12 @@
 # Bloodworks
 
-**An agent-native 3D CAD, mechanical verification, and physics engine written 100% in Blood.**
+**Bloodworks is a 3D CAD, mechanical verification and physics engine written in Blood.**
 
-SolidWorks and traditional desktop CAD were built around a single human clicking faces inside a heavy GUI runtime. **Bloodworks** flips the paradigm: 3D parts, assemblies, tolerances, DFM rules, and structural load cases are **code**, compiled headlessly in milliseconds by pure, deterministic kernels, verified continuously against mathematical oracles and differential SolidWorks/Parasolid checks.
+Describe parts, assemblies, tolerances, manufacturing rules and load cases in code. Edit a design in the [live viewer](docs/parameters.md), inspect a [STEP export](docs/step-oracle.md) against another CAD kernel or hand someone the [offline instructions](docs/assembly-instructions.md). The [roadmap](PLAN.md) separates internal checks, independent comparisons and physical tests.
 
 ## Workspace Layout (Strict Compile-Time DAG)
 
-`bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.mass, bw.reuse, bw.io, bw, sconce }`
+`bw.math` → `bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.mass, bw.reuse, bw.io, bw, sconce }`
 
 `{ bw.math, bw.solid }` → `{ bw.dfm, bw.tet }`, `bw.solid` → `bw.kin`, `{ bw.math, bw.solid, bw.tet }` → `bw.fea`
 
@@ -33,13 +33,14 @@ Parts are Blood programs in `app/` that call the engine.
 | `bw.fea` | `pkg/fea` | `caps: []` | Layer 6: Prefab material library (PLA, PETG-CF, PA12, 6061-T6, 7075-T6, 304SS, Ti-6Al-4V) & multi-element Euler-Bernoulli FEM verified vs. Roark's beam theory; mass, centre and inertia of any solid, and beam sections measured on it; 3D stress in tetrahedra with loads by face name, held against NAFEMS LE1 and LE10 |
 | `bw.flow` | `pkg/flow` | `caps: []` | [Laminar flow](docs/flow-references.md), [3D incompressible flow with optional WALE](docs/flow-3d.md), [actuator disks](docs/fan01.md) and [moving blades](docs/moving-blades.md) |
 | `bw.teeth` | `pkg/teeth` | `caps: []` | How strong a gear tooth is: its true shape under the force of the other gear, and by Lewis |
-| `bw.io` | `pkg/io` | `caps: []` | Layer 7: 3MF 1.2.3 writer, text STL writer, and audits of 3MF, binary STL and STEP files |
+| `bw.io` | `pkg/io` | `caps: []` | Rhino 3DM geometry exchange, 3MF and text STL writers, audits of 3MF, binary STL and STEP files |
 | `sconce` | `app/sconce` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A brass wall sconce of 26 parts with its acceptance checks, drawings, and STL and STEP files |
 | `enclosure` | `app/enclosure` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A two-piece bolted box for a circuit board, printed or milled from one source, that checks its fit, tolerances, making and strength |
 | `planetary` | `app/planetary` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A printed planetary gear stage of 46 parts on bought bearings, that checks its fits, order of assembly, full turn and tooth strength |
 | `actuator` | `app/actuator` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | A robot actuator of 99 parts for 15 N m: NEMA 17 or 5010 motor, two planetary stages, printed or milled housing, that checks fits, order of assembly, a full turn, play, cables, making and strength |
 | `fan` | `app/fan` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler`, `.Process` | A USB desk fan of 31 parts after one product photo, put together by 60 mates, that checks its mates, fits, order of assembly, full turn, printing, strength and balance |
-| `bw` | `app/bw` | `.Fs`, `.Env`, `.Stdio`, `.Process`, `.Scheduler` | Native CLI with `--params --json`, live `--set KEY=VALUE` sweeps without recompiling, and `bw oracle` (including `--live` SolidWorks/Parasolid differential verification) |
+| `turntable` | `app/turntable` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler` | [42-component powered turntable](docs/turntable.md), including drive alignment, cable routing and a shop guide |
+| `bw` | `app/bw` | `.Fs`, `.Env`, `.Stdio`, `.Process`, `.Scheduler` | CLI for parameter sweeps, modeling, load cases, physics benchmarks and independent import comparisons |
 
 ## Quickstart
 
@@ -58,7 +59,7 @@ blood build bw.main -o ./target/bw
 # Sweep dimensions/material/load without recompiling (emits STEP, STL, 3MF, report.json)
 ./target/bw bracket --set width_mm=65 --set thickness_mm=10 --set material=al6061_t6 --out-dir ./output/m1-bracket
 
-# Run pure-Blood differential verification oracle (add --live to cross-check SOLIDWORKS VM)
+# Check the bracket locally. --live builds a separate bracket in SOLIDWORKS.
 ./target/bw oracle ./output/m1-bracket/report.json
 
 # Check any STEP file, or ask what the engine can do
@@ -70,7 +71,17 @@ blood build bw.main -o ./target/bw
 
 Use [NURBS curves, lofts and surfaces](docs/freeform.md) alongside ordinary solid operations. Run `./target/bw catalog "freeform surface"` for the API. Check seams, sew a closed set of faces, then cut holes or export STEP through the usual tools. Use [degree elevation](docs/degree.md), [periodic nets](docs/periodic.md) and [trimming](docs/trimming.md) for more complex shapes. Inspect a [Rhino file](docs/rhino.md) with `./target/bw rhino FILE.3dm`.
 
-[Experimental surface intersections](docs/intersections.md) return ordered 3D points and the corresponding UV coordinates on each surface. Closed loops can be used as trim outlines.
+[Surface intersections](docs/intersections.md) return ordered 3D points and the UV coordinates on each surface. Try [projection and nearest points](docs/projection.md), [cutting and sewing](docs/trim-sew.md), [fillet junctions](docs/blend-junctions.md) and a [worked 3DM to STEP round trip](docs/freeform-exchange.md).
+
+```sh
+blood run bw.samples.main --release -- target/parts
+./target/bw rhino target/parts/drilled.3dm --step target/parts/from-rhino.step
+./target/bw inspect target/parts/from-rhino.step --all --json
+```
+
+### Loads and stress at a point
+
+Give `verify` and `pick` the same support, load, mesh and material. The [bracket and sconce examples](docs/load-cases.md) show how to use named STEP faces and read incomplete results. Compare [fixed interior probes](docs/stress-comparison.md) as the mesh changes. A sharp constraint can generate a growing local peak.
 
 ### Heat, thermal stress and vibration
 
@@ -107,7 +118,7 @@ The [moving-blade experiment](docs/moving-blades.md) uses CAD contours and adapt
 
 ### Check a single blade section
 
-The [2D cascade benchmark](docs/cascade.md) isolates the wall and transport on a periodic row of blades. The first study checks an independent inviscid calculation. The second checks the time-dependent flow and exits 1 if the numerical checks fail. High-speed drag still depends on grid resolution.
+The [2D cascade benchmark](docs/cascade.md) isolates the wall and transport on a periodic row of blades. The first study checks an independent inviscid calculation. The second checks the time-dependent flow and exits 1 if the numerical checks fail. A [body-fitted solver](docs/cascade-reference.md) gives a separate viscous comparison. Drag remains grid-sensitive. For the desk fan the [bench protocol](docs/fan-bench.md) compares measured sound and power at matched air speed.
 
 ```sh
 ./target/bw cascade --panels --study --set grid=512
@@ -116,13 +127,24 @@ The [2D cascade benchmark](docs/cascade.md) isolates the wall and transport on a
 
 ### Example designs
 
+Open the sconce in a browser or produce standalone drawings. Review [editable dimensions](docs/parameters.md), [manufacturing requirements](docs/print-intent.md) and [supplier coverage](docs/suppliers.md) before relying on a print set.
+
+```sh
+blood run view.main --release -- sconce.show
+blood run sconce.show.main --release -- target/sconce-pages --pages
+blood run turntable.main --release -- target/turntable
+```
+
 Build the enclosure, printed or milled, and check it. `--params` lists the sizes that `--set SIZE=VALUE` can change:
 
 ```sh
 blood build enclosure.main --release -o ./target/enclosure
 ./target/enclosure print ./output/enclosure-print
 ./target/enclosure mill ./output/enclosure-mill
+./target/enclosure print ./output/box-goal --goal "lightest, headroom=17, max_g=130" --no-pictures
 ```
+
+The [search](docs/enclosure-search.md) records rejected candidates and a verified alternative if the goal cannot be met on its grid. Use [the enclosure viewer](docs/enclosure-view.md) to review the selected height and wall thickness.
 
 Build the actuator, which takes about a minute. `--params` lists what `--set KEY=VALUE` can change, and `--quick` leaves out the slow checks and says so:
 

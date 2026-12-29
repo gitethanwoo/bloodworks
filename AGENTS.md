@@ -18,7 +18,7 @@ blood build bw.main -o ./target/bw
 
 ```sh
 ./target/bw catalog "round an edge"                 # calls, materials, screws, bearings, inserts, rules
-./target/bw verify part.step --process fdm --json   # CLEAN, or every fault and what would mend it (not strength)
+./target/bw verify part.step --process fdm --json   # geometry and manufacturing checks
 ./target/bw pick part.step 25,15,2.5                # what is at a point
 ./target/bw compare before.step after.step          # what changed
 blood run library.main --release -- find m4 cap 12  # the parts library: the Blood that makes each part; also get, add, set, delete
@@ -32,6 +32,9 @@ ls -t target/view/marks-*                           # what the user drew on it: 
 
 - Choose the simplest construction that preserves design intent. Use sketches and primitives for mechanical features, sweeps for a section along a path, and [NURBS](docs/freeform.md) for freeform surfaces. Run `./target/bw catalog "loft profiles"` or `./target/bw catalog "edge continuity"`. Sew closed surfaces before booleans and check the STEP round trip.
 - For heat, thermal stress or vibration, see [the reference cases](docs/heat.md) and run `./target/bw fea-test`. Check support assumptions and mesh convergence for the part itself.
+- [STEP load cases](docs/load-cases.md) use named faces. Pass the same material, supports, loads and mesh to `verify` and `pick`. Without loads neither solves for stress.
+- For [independent STEP comparisons](docs/step-oracle.md), use `oracle --step` or `oracle --batch` on the actual export. The bracket oracle's `--live` mode builds a second bracket in SOLIDWORKS. Report skipped and incomplete checks separately.
+- Discover [editable parameters](docs/parameters.md) with `--params`. Record edits with the verification bundle. Check [print requirements](docs/print-intent.md) and [supplier evidence](docs/suppliers.md) before recommending a build.
 
 - Which package may use which, and where a new part goes: [ARCHITECTURE.md](ARCHITECTURE.md), `blood map --deps`.
 - Words for names: [GLOSSARY.md](GLOSSARY.md). What comes next: [PLAN.md](PLAN.md).
