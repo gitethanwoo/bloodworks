@@ -1,0 +1,205 @@
+/// The default 6808 as two separate, free-ended annuli. These are pressure
+/// controls. Neither a bond nor a contact algorithm couples the meshes.
+namespace actuator
+
+@derive(Copy)
+struct SeatControl {
+    hollow: f64, radius: f64, rim: f64, width: f64, loaded: f64, interference: f64
+}
+
+fn seat_control() -> SeatControl fails { bw.solid.Error } {
+    let l = (Params {}).layout()?
+    let b = l.output_bearing.clone()
+    SeatControl {
+        hollow: l.r.flange_screws - 4.0, radius: b.bore / 2.0, rim: b.inner_ring()
+        width: b.width - 2.0 * b.corner, loaded: l.hub_end() - (l.z.front_bearing + b.corner)
+        interference: (b.shaft_size(.Press)? - b.bore) / 2.0
+    }
+}
+
+@derive(Copy, Show)
+struct SeatSolution { pressure: f64, hub_mm: f64, ring_mm: f64, hub_hoop: f64, ring_hoop: f64 }
+
+/// Lamé's stresses at the common radius per MPa of uniform pressure.
+/// Axially free ends give σzz = 0, hence u/R = (σθθ − ν σrr)/E.
+fn SeatControl.uniform(s: SeatControl) -> SeatSolution {
+    let (hub, ring) = (bw.fea.Material.al_7075_t6(), steel())
+    let (a, r, b) = (s.hollow * s.hollow, s.radius * s.radius, s.rim * s.rim)
+    let (h, k) = ((a + r) / (a - r), (b + r) / (b - r))
+    let inward = s.radius * (h + hub.poisson_ratio) / hub.youngs_modulus_mpa
+    let outward = s.radius * (k + ring.poisson_ratio) / ring.youngs_modulus_mpa
+    let p = s.interference / (outward - inward)
+    SeatSolution { pressure: p, hub_mm: p * inward, ring_mm: p * outward, hub_hoop: p * h, ring_hoop: p * k }
+}
+
+test "seat compliance uses radial overlap and the straight part of the front bearing" {
+    let s = seat_control()?
+    assert s.hollow == 10.0 && s.radius == 20.0 && s.rim == 21.5
+    assert (s.width - 6.4).abs() < 1e-10 && (s.loaded - 6.2).abs() < 1e-10
+    assert (s.interference - 0.005).abs() < 1e-10
+    let exact = s.uniform()
+    assert (exact.pressure - 2.86242163).abs() < 1e-8 && exact.hub_mm < 0.0 && exact.ring_mm > 0.0
+    assert (exact.ring_mm - exact.hub_mm - 0.005).abs() < 1e-10
+}
+
+test "seat compliance trial load balances the front force and its eccentricity but can require tension" {
+    let s = seat_control()?
+    let p = s.uniform().pressure
+    let (low, high) = bw.parts.zone_fit(s.radius * 2.0, "k6", false)?
+    assert low == 0.001 && (high + BORE_LESS / 2.0 - 0.015).abs() < 1e-10
+    let task = Params {}
+    let front = task.loads(task.layout()?)?.front_bearing
+    assert (front - 454.54545455).abs() < 1e-8
+    // The reaction acts at the ring centre, 0.1 mm ahead of the strip centre.
+    let (length, offset) = (s.loaded, (s.width - s.loaded) / 2.0)
+    let amplitude = front / (PI * s.radius * length)
+    let largest = amplitude * (1.0 + 6.0 * offset / length)
+    assert (largest - 1.27974365).abs() < 1e-8
+    assert p * low / s.interference < largest && largest < p
+    // Integrate the first harmonic around the circle and the linear taper
+    // with two Gauss points. A uniform axial distribution misses the moment.
+    let (force, moment) = (0.0f64, 0.0f64)
+    for k in 0u64..8 {
+        let cosine = (PI * k.to_f64() / 4.0).cos()
+        for sign in [-1.0f64, 1.0] {
+            let z = sign * length / (2.0 * 3.0f64.sqrt())
+            let pressure = p + amplitude * cosine * (1.0 + 12.0 * offset * z / (length * length))
+            let radial = pressure * cosine * s.radius * PI * length / 8.0
+            force += radial
+            moment += radial * z
+        }
+    }
+    assert (force - front).abs() < 1e-8 && (moment - 0.1 * front).abs() < 1e-8
+}
+
+@derive(Copy, Eq, Show)
+enum SeatTrial { Hub, Ring, ShortStrip }
+
+fn polar_node(q: bw.solid.V3) -> bw.solid.V3 { point(q.x * q.y.cos(), q.x * q.y.sin(), q.z) }
+
+/// Axial planes follow the end of the loaded strip even on the coarsest mesh.
+/// Curve the original edges and the diagonals in the angular direction.
+fn SeatControl.quadrant(s: SeatControl, trial: SeatTrial, n: u64) -> bw.tet.TetMesh {
+    let (a, b, nr) = if trial == .Hub { (s.hollow, s.radius, 2 * n) } else { (s.radius, s.rim, n) }
+    let m = bw.tet.TetMesh.block(point(b - a, std.f64.HALF_PI, 9.0), (nr, 6 * n, 9 * n))
+    for q in mut m.nodes {
+        q.x += a
+        q.z = if q.z <= 8.0 { s.loaded * q.z / 8.0 } else { s.loaded + (s.width - s.loaded) * (q.z - 8.0) }
+    }
+    if trial == .ShortStrip {
+        let free = m.faces.len()
+        m.faces.push("overhang")
+        for t in mut m.skin {
+            if m.faces[t.face] == "left" && m.nodes[t.a].z.min(m.nodes[t.b].z).min(m.nodes[t.c].z) >= s.loaded { t.face = free }
+        }
+    }
+    let seen: Set<u64> = Set.new()
+    for t in m.tets {
+        let ids = [t.a, t.b, t.c, t.d]
+        for (i, j) in bw.tet.EDGES {
+            let (u, v) = (ids[i], ids[j])
+            if m.nodes[u].y == m.nodes[v].y || !seen.insert(bw.tet.edge_key(u, v)) { continue }
+            let mid = polar_node(m.nodes[u].add(m.nodes[v]).scale(0.5))
+            m.middles.push(bw.tet.Middle { a: u, b: v, place: mid })
+        }
+    }
+    for q in mut m.nodes { q = polar_node(q) }
+    m
+}
+
+@derive(Copy, Show)
+struct SeatReading { cells: u64, start: f64, middle: f64, edge: f64, end: f64, mean: f64, hoop: f64 }
+
+/// Average the radial movement around each station. The angular cuts each
+/// carry half a sample. Integrate the two axial intervals by Simpson's rule.
+fn SeatControl.read(s: SeatControl, n: u64, cells: u64, r: bw.fea.StressResult) -> SeatReading needs { std.test.Asserts } {
+    let count = Vec.filled<f64>(18 * n + 1, 0.0)
+    let values = Vec.filled<f64>(18 * n + 1, 0.0)
+    let hoop = 0.0f64
+    for i in 0..r.nodes.len() {
+        let q = r.nodes[i]
+        let radial = point(q.x, q.y, 0.0)
+        if (radial.length() - s.radius).abs() > 1e-8 { continue }
+        let axial = if q.z <= s.loaded { 8.0 * q.z / s.loaded } else { 8.0 + (q.z - s.loaded) / (s.width - s.loaded) }
+        let j = (2.0 * n.to_f64() * axial).round().to_u64()
+        let w = if q.x.abs() < 1e-8 || q.y.abs() < 1e-8 { 0.5f64 } else { 1.0 }
+        count[j] += w
+        values[j] += w * radial.unit().dot(r.moved[i])
+        if j == 8 * n {
+            let tangent = bw.solid.V3.Z.cross(radial.unit())
+            hoop += w * r.stress[i].across(tangent).dot(tangent)
+        }
+    }
+    for j in 0..count.len() {
+        assert count[j] == 12.0 * n.to_f64()
+        values[j] /= count[j]
+    }
+    let mean = 0.0f64
+    for k in 0..9 * n {
+        let dz = if k < 8 * n { s.loaded / 8.0 } else { s.width - s.loaded }
+        mean += dz * (values[2 * k] + 4.0 * values[2 * k + 1] + values[2 * k + 2]) / (6.0 * n.to_f64() * s.width)
+    }
+    SeatReading { cells, start: values[0], middle: values[8 * n], edge: values[16 * n], end: values[18 * n], mean, hoop: hoop / count[8 * n] }
+}
+
+fn SeatControl.trial(s: SeatControl, trial: SeatTrial, n: u64) -> SeatReading
+    needs { std.test.Asserts }
+    fails { bw.fea.StressError }
+{
+    let mesh = s.quadrant(trial, n)
+    let (p, ring) = (s.uniform().pressure, trial != .Hub)
+    // Two symmetry cuts and one axial datum. Neither end is clamped.
+    let datum = bw.fea.Spot.Box { centre: mesh.nodes[0], size: point(0.1, 0.1, 0.1) }
+    let r = bw.fea.solve_stress(mesh, bw.fea.StressStudy {
+        material: if ring { steel() } else { bw.fea.Material.al_7075_t6() }
+        supports: [
+            .Along { face: "front", direction: bw.solid.V3.Y }, .Along { face: "rear", direction: bw.solid.V3.X }
+            .Along { face: "base", direction: bw.solid.V3.Z, within: .Some(datum) }
+        ]
+        loads: [.Pressure { face: if ring { "left" } else { "right" }, mpa: p }]
+    })?
+    let force = (if ring { p } else { 0.0 - p }) * s.radius * (if trial == .ShortStrip { s.loaded } else { s.width })
+    assert r.load.sub(point(force, force, 0.0)).length() < 1e-6
+    assert r.load.add(r.reaction).length() < 1e-5
+    s.read(n, mesh.tets.len(), r)
+}
+
+fn SeatControl.compare(s: SeatControl, trial: SeatTrial) needs { std.test.Asserts, std.sys.Env, std.sys.Stdio } fails { bw.fea.StressError } {
+    let exact = s.uniform()
+    let (coarse, fine) = (s.trial(trial, 1)?, s.trial(trial, 2)?)
+    assert fine.cells == 8 * coarse.cells
+    if std.sys.Env.var("BW_SEAT_STUDY") is .Some("1") {
+        std.sys.Stdio.eprintln("$trial $exact\ncoarse $coarse\nfine $fine")
+    }
+    if trial == .ShortStrip {
+        // Reciprocal work with the full pressure solution fixes the
+        // mean over the entire bore, even when its end carries no load.
+        let mean = exact.ring_mm * s.loaded / s.width
+        for q in [coarse, fine] {
+            assert (q.mean / mean - 1.0).abs() < 1e-5
+            let (a, b) = (q.start - exact.hub_mm, q.edge - exact.hub_mm)
+            assert a > s.interference && b < s.interference
+            // Best possible constant pressure scale at just these two
+            // stations. It leaves equal and opposite closure errors.
+            let miss = s.interference * (a - b) / (a + b)
+            assert miss > 0.00035 && miss < 0.00036
+        }
+        assert (coarse.start - fine.start).abs() < 2e-6 && (coarse.edge - fine.edge).abs() < 2e-6
+    } else {
+        let (u, hoop) = if trial == .Hub { (exact.hub_mm, exact.hub_hoop) } else { (exact.ring_mm, exact.ring_hoop) }
+        assert (fine.mean - u).abs() < (coarse.mean - u).abs()
+        assert (fine.hoop - hoop).abs() < (coarse.hoop - hoop).abs()
+        assert (fine.hoop / hoop - 1.0).abs() < 0.002
+        for d in [fine.start, fine.middle, fine.edge, fine.end, fine.mean] { assert (d / u - 1.0).abs() < 5e-5 }
+    }
+}
+
+test "seat compliance of the hollow hub under external pressure" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } { seat_control()?.compare(.Hub)? }
+}
+test "seat compliance of the free ring under internal pressure" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } { seat_control()?.compare(.Ring)? }
+}
+test "seat compliance on a reduced strip leaves a measurable mismatch" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } { seat_control()?.compare(.ShortStrip)? }
+}
