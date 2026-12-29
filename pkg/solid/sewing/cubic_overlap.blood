@@ -1,0 +1,109 @@
+// Membership in a uniformly interpolated sketch curve. Keep the original
+// knot spans, including the closing span of a single cyclic edge.
+namespace bw.solid
+
+priv fn cubic_ready(e: ShapesEdge, count: u64) -> bool {
+    let n = e.knots.len()
+    if n < 2 || n > 65 || e.uneven || e.shift != 0.0 || e.t0 != 0.0 || e.t1 != 1.0 { return false }
+    for p in e.knots {
+        if !(p.x.abs() < SHAPES_FAR && p.y.abs() < SHAPES_FAR && p.z == 0.0) { return false }
+    }
+    if e.ring && (n < 3 || count != 1) { return false }
+    let (a,b) = (e.knots[0],e.knots[if e.ring { 0 } else { n-1 }])
+    e.a.x == a.x && e.a.y == a.y && e.b.x == b.x && e.b.y == b.y
+}
+
+priv fn cubic_count(e: ShapesEdge) -> u64 {
+    if e.ring { e.knots.len() } else { e.knots.len()-1 }
+}
+
+// ShapesEdge.local uses Catmull-Rom tangents. A Bezier handle is
+// one third of the local tangent away from its interpolated knot.
+priv fn cubic_controls(e: ShapesEdge, i: u64) -> [V3;4] {
+    let n = e.knots.len()
+    let (b,c) = (e.knots[i],e.knots[(i+1)%n])
+    let a = if i > 0 || e.ring { e.knots[(i+n-1)%n] } else { b.scale(2.0).sub(c) }
+    let d = if i+2 < n || e.ring { e.knots[(i+2)%n] } else { c.scale(2.0).sub(b) }
+    [b,b.add(c.sub(a).scale(1.0/6.0)),c.sub(d.sub(b).scale(1.0/6.0)),c]
+}
+
+priv fn cubic_pad(low: V3, high: V3) -> f64 {
+    512.0*std.f64.EPSILON*low.x.abs().max(low.y.abs()).max(high.x.abs()).max(high.y.abs()).max(1.0)
+}
+
+// Interior handles can reach one sixth of the knot range beyond the
+// knot box. The two extrapolated end handles stay between their knots.
+priv fn cubic_extent(e: ShapesEdge) -> (V3,V3) {
+    let (a,b) = trim_net_bounds(e.knots)
+    let g = cubic_pad(a,b)
+    let pad = b.sub(a).scale(1.0/6.0).add(v3(g,g,0.0))
+    (a.sub(pad),b.add(pad))
+}
+
+// If a padded control box excludes p, the whole piece can be deformed
+// to its chord without passing through p. For a box to the right the
+// horizontal ray hits with odd parity iff the endpoints straddle its
+// height. Shared, rounded subdivision vertices must agree on both sides.
+priv fn cubic_ray(q: [V3;4], p: V3, g: f64, depth: u64, mut budget: u64) -> Option<bool> {
+    if budget == 0 { return .None }
+    budget -= 1
+    let lo = q[0].low(q[1]).low(q[2]).low(q[3])
+    let hi = q[0].high(q[1]).high(q[2]).high(q[3])
+    if p.y < lo.y-g || p.y > hi.y+g || p.x > hi.x+g { return .Some(false) }
+    if p.x < lo.x-g { return .Some((q[0].y > p.y) != (q[3].y > p.y)) }
+    if depth == 40 { return .None }
+    let a = q[0].add(q[1]).scale(0.5)
+    let b = q[1].add(q[2]).scale(0.5)
+    let c = q[2].add(q[3]).scale(0.5)
+    let d = a.add(b).scale(0.5)
+    let e = b.add(c).scale(0.5)
+    let m = d.add(e).scale(0.5)
+    let left = cubic_ray([q[0],a,d,m],p,g,depth+1,mut budget)?
+    let right = cubic_ray([m,e,c,q[3]],p,g,depth+1,mut budget)?
+    .Some(left != right)
+}
+
+priv fn cubic_parity(e: ShapesEdge, p: V3, mut budget: u64) -> Option<bool> {
+    let (low,high) = trim_net_bounds(e.knots)
+    let g = cubic_pad(low,high)
+    let odd = false
+    for i in 0..cubic_count(e) {
+        if cubic_ray(cubic_controls(e,i),p,g,0,mut budget)? { odd = !odd }
+    }
+    .Some(odd)
+}
+
+// Probe into the material at knots, extrema and intervening midpoints.
+// Try a second, much smaller inset for strips below sketch resolution.
+// Only membership in both original loops supplies evidence.
+priv fn cubic_witness(a: Trimmed, b: Trimmed, e: ShapesEdge, swap: bool, mut budget: u64) -> bool {
+    let marks = trim_marks(e)
+    let (low,high) = trim_net_bounds(e.knots)
+    let small = 16.0*cubic_pad(low,high)
+    for i in 1..marks.len() {
+        if budget == 0 { return false }
+        for t in [marks[i-1],(marks[i-1]+marks[i])*0.5] {
+            let p = e.at(t)
+            let left = shapes_left(e.slope(t).unit())
+            for d in [0.25*SHAPES_TINY,small] {
+                if curved_both(a,b,p.add(left.scale(d)),swap,mut budget) { return true }
+            }
+        }
+    }
+    false
+}
+
+// A small lens can avoid both UV extrema. Look where signed distance
+// from the cubic to the opposing straight edge is stationary instead.
+priv fn cubic_by_line(a: Trimmed, b: Trimmed, line: ShapesEdge, curve: ShapesEdge, swap: bool, mut budget: u64) -> bool {
+    let origin = curved_uv(line.a,swap)
+    let along = curved_uv(line.b.sub(line.a).unit(),swap)
+    for t in trim_line_marks(curve,origin,along) {
+        if budget == 0 { return false }
+        let p = curved_uv(curve.at(t),swap)
+        let q = curved_near(line,p)
+        if p.x == q.x && p.y == q.y { continue }
+        if curved_both(a,b,p.add(q).scale(0.5),swap,mut budget) { return true }
+    }
+    false
+}
