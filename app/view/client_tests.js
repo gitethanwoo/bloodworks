@@ -137,10 +137,28 @@ async function check(stage) {
   }
   $('list').click();
   assert(document.querySelectorAll('#sizes input').length === 2, 'only declared edits');
+  const top = slider().getBoundingClientRect().top;
   for (const bad of ['', '3.6', '2.55']) {
     number().value = bad; fire(number(), 'change');
     assert(status().includes('Restored') && number().value === '3' && !mock.orders.length, 'invalid value ' + bad);
+    assert(slider().getBoundingClientRect().top === top, 'validation moved the slider');
   }
+  // The thumb came back to its starting value. The browser can omit both the
+  // last input and change. The preceding preview must not survive release.
+  slider().value = '2.8'; fire(slider(), 'input');
+  slider().value = '3'; fire(slider(), 'pointerup'); await settle();
+  assert(number().value === '3' && !mock.orders.length, 'abandoned drag left a draft');
+  for (const event of ['pointercancel', 'lostpointercapture', 'blur']) {
+    slider().value = '3.3'; fire(slider(), 'input'); fire(slider(), event); await settle();
+    assert(slider().value === '3' && number().value === '3' && !mock.orders.length, 'draft survived ' + event);
+  }
+  slider().value = '3.3'; fire(slider(), 'input'); fire(slider(), 'pointerup');
+  slider().value = '3.1'; fire(slider(), 'input'); await settle();
+  assert(number().value === '3.1', 'late cleanup reset a newer drag');
+  fire(window, 'blur');
+  assert(number().value === '3' && slider().value === '3' && !mock.orders.length, 'window blur');
+  number().value = '2.51'; fire(number(), 'input'); fire(number(), 'blur');
+  assert(number().value === '3' && slider().value === '3' && !mock.orders.length, 'invalid typed draft on blur');
   choosePart('nut'); $('hide').click();
   choosePart('glass'); $('isolate').click();
   Object.assign(cam, { turn: 0, tilt: 0, far: 35, focus: [0, 0, 0] });
@@ -155,18 +173,21 @@ async function check(stage) {
   Object.assign(cam, { turn: .75, tilt: -.25, far: 220, focus: [3, 2, -1] });
   chosen = { part: 'glass', at: [1, 2, 3] };
   Object.assign(viewState.groups, { assembly: false, fasteners: true });
-  mock.reject = 'Rebuild refused <script>';
+  mock.reject = 'Rebuild refused <script> ' + 'The glass wall is too thin. '.repeat(8);
   number().value = '3.2'; fire(number(), 'change');
   await settle();
   assert(status().includes(mock.reject) && !number().disabled && number().value === '3', 'server refusal and recovery');
+  assert(slider().getBoundingClientRect().top === top, 'long error moved the slider');
   mock.reject = ''; mock.lost = true;
   number().value = '3.2'; fire(number(), 'change');
   await settle();
   assert(status().includes('Could not confirm') && number().value === '3', 'network recovery');
   mock.lost = false;
-  for (const n of ['2.9', '3', '3.1']) { slider().value = n; fire(slider(), 'input'); }
-  assert(mock.orders.length === 2 && number().value === '3.1', 'drag must only preview');
-  fire(slider(), 'change');
+  for (const n of ['2.9', '3', '3.3']) { slider().value = n; fire(slider(), 'input'); }
+  assert(mock.orders.length === 2 && number().value === '3.3', 'drag must only preview');
+  // A final change without a corresponding input must submit the thumb's value.
+  slider().value = '3.1'; fire(slider(), 'pointerup'); fire(slider(), 'change');
+  assert(number().value === '3.1', 'change used the old preview');
   assert(number().disabled && slider().disabled, 'single in-flight request');
   await settle();
   assert(mock.orders.length === 3 && number().disabled, 'wait for the model after acceptance');

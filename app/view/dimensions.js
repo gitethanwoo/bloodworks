@@ -11,16 +11,35 @@ document.head.insertAdjacentHTML('beforeend', `<style>
   #sizes input[type=number] { width: 76px; padding: 2px 4px; text-align: right; border: 1px solid var(--rule); }
   #sizes input[type=range] { width: 100%; margin: 0 0 4px; cursor: ew-resize; }
   #sizes input:disabled { cursor: wait; }
-  #sizes output:not(:empty) { display: block; background: var(--bar); margin: 3px -12px -3px; padding: 5px 12px; text-align: left; font-weight: 400; overflow-wrap: anywhere; max-height: 25vh; overflow: auto; }
+  /* Keep controls under the pointer when a message wraps. Longer errors scroll here. */
+  #sizes:has(input) output, #sizes output:not(:empty) { display: block; background: var(--bar); margin: 3px -12px -3px; padding: 5px 12px; text-align: left; font-weight: 400; overflow-wrap: anywhere; height: 2.8em; line-height: 1.4; overflow: auto; }
   #sizes output.bad { color: var(--bad); }
 </style>`);
 document.body.insertAdjacentHTML('beforeend', '<aside id="sizes" class="plate" aria-label="Dimensions" hidden><header>Design Dimensions<output aria-live="polite"></output></header></aside>');
 const box = $('sizes'), header = box.firstChild, status = header.querySelector('output');
 const make = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
 const label = s => [s.group, s.name].filter(Boolean).join(' · ');
-const show = (message, bad = false) => { status.textContent = message; status.classList.toggle('bad', bad); };
+const hint = 'Drag a slider or enter a value.';
+const show = (message, bad = false) => { status.textContent = message; status.classList.toggle('bad', bad); status.scrollTop = 0; };
 const display = (value, unit) => unit === 'count' ? String(value) : unit === 'times' ? value + '×' : unit === 'deg' ? value + '°' : [value, unit].join(' ').trim();
 let pending = null;
+
+// Native ranges can return to their starting value without a final input or change.
+// Wait through mouseup for a change, then discard only that unfinished preview.
+let preview = null;
+function cancelPreview(event) {
+  const draft = preview;
+  if (event?.pointerId != null && draft?.pointer != null && event.pointerId !== draft.pointer) return;
+  preview = null;
+  if (draft) draft.reset();
+}
+function endPreview(event) {
+  const draft = preview;
+  if (draft) setTimeout(() => { if (preview === draft) cancelPreview(event); }, 0);
+}
+addEventListener('blur', cancelPreview);
+addEventListener('pointerup', endPreview, true);
+addEventListener('pointercancel', cancelPreview, true);
 
 function busy() {
   box.setAttribute('aria-busy', !!pending);
@@ -88,27 +107,49 @@ function control(s) {
   value.append(number, ' ' + s.unit);
   row.append(make('span', s.name), value);
   box.append(row, slider);
-  const reset = () => { number.value = slider.value = s.value; };
+  const model = design;
+  const active = () => !pending && design === model && number.isConnected;
+  let typed = false, pointer;
+  const reset = () => { typed = false; number.value = slider.value = s.value; };
   const change = () => {
-    if (pending || !number.isConnected) return;
+    if (!active()) return;
+    typed = false;
     const n = number.valueAsNumber;
     if (!number.validity.valid || !Number.isFinite(n)) {
       reset();
       show(`${s.name} needs ${min}–${max} ${s.unit} in steps of ${step}. Restored ${s.value} ${s.unit}.`, true);
     } else if (n !== s.value) submit(s, n, reset);
+    else reset();
   };
-  slider.oninput = () => { number.value = slider.value; };
-  slider.onpointercancel = reset;
-  slider.onchange = number.onchange = change;
-  number.oninput = () => { if (number.validity.valid) slider.value = number.value; };
+  slider.onpointerdown = e => { pointer = e.pointerId; };
+  slider.oninput = () => {
+    if (!active()) return;
+    if (preview && preview.reset !== reset) cancelPreview();
+    preview = { reset, pointer };
+    typed = false;
+    number.value = slider.value;
+  };
+  slider.onchange = () => {
+    if (!active()) return;
+    if (preview && preview.reset !== reset) cancelPreview();
+    preview = null;
+    number.value = slider.value;
+    change();
+  };
+  slider.onblur = slider.onlostpointercapture = endPreview;
+  number.onfocus = cancelPreview;
+  number.onchange = change;
+  number.onblur = () => { if (typed) change(); };
+  number.oninput = () => { typed = true; slider.value = number.validity.valid ? number.value : s.value; };
   number.onkeydown = e => {
-    if (e.key === 'Escape') { e.preventDefault(); reset(); show(''); }
+    if (e.key === 'Escape') { e.preventDefault(); reset(); show(hint); }
     else if (e.key === 'Enter') { e.preventDefault(); change(); }
   };
   return true;
 }
 
 function render() {
+  preview = null;
   const top = box.scrollTop;
   const row = (name, value) => {
     const d = make('div', '');
@@ -147,7 +188,7 @@ addEventListener('model-loaded', ({ detail }) => {
     show('The viewer restarted. Check the current dimensions before retrying.', true);
   }
   render();
-  if (!pending && !status.classList.contains('bad')) show(box.querySelector('input') ? 'Drag a slider or enter a value.' : '');
+  if (!pending && !status.classList.contains('bad')) show(box.querySelector('input') ? hint : '');
   if (detail.first && Number.isFinite(detail.sizes)) { openPane(true); box.scrollTop = detail.sizes; }
   confirm();
 });
