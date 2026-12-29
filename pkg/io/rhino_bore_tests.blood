@@ -1,0 +1,145 @@
+namespace bw.io
+
+priv fn graph_plate3(by: bw.solid.V3) -> bw.solid.BoreTrim fails { bw.solid.Error } {
+    let u = bw.solid.Knots { degree: 2, values: [-7.0,-7.0,-7.0,9.0,9.0,9.0] }
+    let v = bw.solid.Knots { degree: 2, values: [1.0,1.0,1.0,9.0,9.0,9.0] }
+    let net: Vec<bw.solid.V3> = []
+    for i in 0..3 { for j in 0..3 {
+        net.push(bw.solid.v3(8.0*i.to_f64(),10.0*j.to_f64(),(i*i+2*j*j+i*j).to_f64()*0.125))
+    } }
+    let s = bw.solid.Nurbs { u,v,net }
+    let h = bw.solid.Spline.ellipse_uv((0.0,5.0),(5.0,2.0))?
+    h.knots.values = [-3.0,-3.0,-3.0,-2.0,-2.0,1.0,1.0,3.0,3.0,7.0,7.0,7.0]
+    h.weights = [2.0,1.0,1.0,1.0,2.0,1.0,1.0,1.0,2.0]
+    s.trim_bore(h,by)?
+}
+
+test "3DM graph bore preserves nonuniform UV domains, weights and shared lifted quadrants" {
+    let by = bw.solid.v3(0.0,0.0,-5.0)
+    let t = graph_plate3(by)?
+    let data = encode_3dm([RhinoItem.from_bore(t)?])?
+    let file = read_3dm(data)?
+    assert encode_3dm(file.items)? == data
+    let .Brep { faces } = file.items[0] else { assert false; return }
+    assert faces.len() == 10 && !faces[0].reversed && faces[1].reversed
+    let shell = rhino_shell(faces)?
+    assert shell.edges.len() == 24 && shell.trims.len() == 48 && shell.vertices.len() == 16 && shell.loops.len() == 12
+    for e in shell.edges {
+        assert e.trims.len() == 2
+        let a = shell.trims[e.trims[0]]
+        let b = shell.trims[e.trims[1]]
+        assert (a.back != faces[shell.loops[a.ring].face].reversed) != (b.back != faces[shell.loops[b.ring].face].reversed)
+    }
+    let .Some(recovered) = file.items[0].graph_bore()? else { assert false; return }
+    assert recovered.radius() == 5.0 && recovered.translation().sub(by).length() == 0.0
+    assert recovered.untrim().u.values == t.untrim().u.values && recovered.untrim().v.values == t.untrim().v.values
+    // Inside the true opening but outside the quadrilateral through the four extrema.
+    assert !recovered.contains(3.0,6.2) && recovered.contains(4.0,6.6)
+    assert (try faces[0].trimmed()).is_err()
+    let h = t.opening()
+    let geometry = geometry_records(data,panel_arrays(data)?[0],false)?
+    for cap in 0..2 {
+        let .Some(loop_) = faces[cap].bore_hole else { assert false; return }
+        assert loop_.knots.values == h.knots.values && loop_.weights == h.weights
+        for j in 0..4 {
+            let index = 8*cap+4+j
+            let (id,record) = geometry[index].clone()
+            let .Some(path) = param_curve(data,id,record)? else { assert false; return }
+            let .Some(uv) = path.quadratic else { assert false; return }
+            let edge = shell.edges[index].curve
+            let wall = faces[6+j].surface
+            assert edge.knots.degree == 8 && edge.weights.len() == 9
+            assert wall.u.degree == 8 && wall.v.degree == 1 && wall.weights.len() == 18
+            for m in 0..33 {
+                let f = m.to_f64()/32.0
+                let x = path.low+(path.high-path.low)*f
+                let q = h.at(x)?
+                assert uv.at(x)?.sub(q).length() < 1e-12
+                let p = t.untrim().at(q.x,q.y)?.p.add(by.scale(cap.to_f64()))
+                assert edge.at(f)?.sub(p).length() < 1e-12
+                assert wall.at(f,cap.to_f64())?.p.sub(p).length() < 1e-12
+            }
+        }
+    }
+    provide { std.tasks.PoolTasks } {
+        let report = file.items[0].sew(0.01)?.inspect()
+        assert report.sound && report.holes == .Some(1) && report.bodies == 1
+    }
+}
+
+test "3DM graph bore supports degree ten and refuses a degree twelve lift or inexact translation" {
+    let u = bw.solid.Knots.uniform(3,4)?
+    let h = bw.solid.Spline.ellipse_uv((0.5,0.5),(0.3125,0.25))?
+    for degree in 2..4 {
+        let v = bw.solid.Knots.uniform(degree,degree+1)?
+        let net: Vec<bw.solid.V3> = []
+        for i in 0..4 { for j in 0..=degree {
+            let a = i.to_f64()-j.to_f64()
+            net.push(bw.solid.v3(10.0*i.to_f64(),37.5*j.to_f64()/degree.to_f64(),a*a*0.125))
+        } }
+        let s = bw.solid.Nurbs { u: u.clone(),v,net }
+        let t = s.trim_bore(h,bw.solid.V3.Z.scale(5.0))?
+        if degree == 2 {
+            let file = read_3dm(encode_3dm([RhinoItem.from_bore(t)?])?)?
+            let .Brep { faces } = file.items[0] else { assert false; return }
+            assert faces[9].surface.u.degree == 10
+        } else {
+            let .Err(bw.solid.Error.BadInput { message }) = try RhinoItem.from_bore(t) else { assert false; return }
+            assert message.contains("degree 12")
+        }
+    }
+    let short = graph_plate3(bw.solid.V3.Z.scale(0.1))?
+    assert (try RhinoItem.from_bore(short)).is_err()
+}
+
+test "3DM graph bore rejects missing trim partners, reverse normals and interior wall changes" {
+    let .Brep { faces } = RhinoItem.from_bore(graph_plate3(bw.solid.V3.Z.scale(5.0))?)? else { assert false; return }
+    let changed = faces.clone()
+    changed[1].bore_hole = .None
+    assert (try encode_3dm([.Brep { faces: changed }])).is_err()
+    changed = faces.clone()
+    for f in mut changed { f.reversed = !f.reversed }
+    assert (try encode_3dm([.Brep { faces: changed }])).is_err()
+    changed = faces.clone()
+    changed[0].surface.net[4].x += 1e-13
+    changed[1].surface.net[4].x += 1e-13
+    assert (try encode_3dm([.Brep { faces: changed }])).is_err()
+    changed = faces.clone()
+    changed[6].surface = faces[6].surface.elevated(.V,2)?
+    changed[6].surface.net[13].x += 0.001
+    let bad = RhinoItem.Brep { faces: changed }
+    assert (try bad.graph_bore()).is_err() && (try encode_3dm([bad.clone()])).is_err()
+    provide { std.tasks.PoolTasks } { assert (try bad.sew()).is_err() }
+}
+
+test "3DM graph bore rejects independently altered UV, spatial rim, wall and cap with repaired CRCs" {
+    let data = encode_3dm([RhinoItem.from_bore(graph_plate3(bw.solid.V3.Z.scale(5.0))?)?])?
+    let arrays = panel_arrays(data)?
+    let uv = geometry_records(data,arrays[0],false)?[4].1
+    let edge = geometry_records(data,arrays[1],false)?[4].1
+    let cap = geometry_records(data,arrays[2],false)?[1].1
+    let wall = geometry_records(data,arrays[2],false)?[6].1
+    // Perturb only intermediate poles. Keep all topology and endpoints in place.
+    // The cap change is just one ulp, far below the ordinary edge tolerance.
+    for (c,offset) in [(uv,73u64+4+32+4+24),(edge,73+4+128+4+4*32+6),
+        (cap,81+4+32+4+32+4+4*24),(wall,81+4+128+4+16+4+8*32+1)] {
+        let bad = data.clone()
+        bad[c.start+offset] = bad[c.start+offset] ^ 1
+        fixture_crc(mut bad,c.start,c.value-4)
+        assert (try read_3dm(bad)).is_err()
+    }
+}
+
+test "3DM graph bore refuses unstable orientation on a steep but exactly regular projection" {
+    // These two transverse vectors are orthogonal and both have length 25.
+    // The projected Jacobian is positive, yet the large axial terms mask it.
+    let d = bw.solid.v3(9.0,12.0,20.0)
+    let eps = 1.0/1048576.0
+    let u = d.scale(100.0).add(bw.solid.v3(-20.0,15.0,0.0).scale(eps))
+    let v = d.scale(800.0).add(bw.solid.v3(-12.0,-16.0,15.0).scale(eps))
+    let k = bw.solid.Knots.uniform(1,2)?
+    let s = bw.solid.Nurbs { u: k.clone(), v: k, net: [bw.solid.ORIGIN,v,u,u.add(v)] }
+    let t = s.trim_bore(bw.solid.Spline.circle_uv((0.5,0.5),0.25)?,d)?
+    let .Err(bw.solid.Error.BadInput { message }) = try RhinoItem.from_bore(t) else { assert false; return }
+    assert message.contains("orientation")
+}

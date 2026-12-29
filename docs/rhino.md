@@ -51,7 +51,9 @@ std.sys.Fs.write_atomic("sheet.3dm",sheet)?
 std.sys.Fs.write_atomic("plate.3dm",plate)?
 ```
 
-For a read-back `.Brep { faces }`, use `faces[i].trimmed()?` to recover the [kernel trim](trimming.md) and query membership, evaluate points or mesh the retained area. The trim follows the underlying surface normal. If `faces[i].reversed` is true, the outward face normal points the other way. Reversing a face leaves its UV winding unchanged.
+For a read-back `.Brep { faces }` with polygon and circular trims, use `faces[i].trimmed()?` to recover the [kernel trim](trimming.md) and query membership, evaluate points or mesh the retained area. The trim follows the underlying surface normal. If `faces[i].reversed` is true, the outward face normal points the other way. Reversing a face leaves its UV winding unchanged.
+
+For [curved plates pierced by round bores](graph-bore-rhino.md), use `RhinoItem.from_bore(trim)?` to write the complete shell and `item.graph_bore()?` to recover the verified trim. Each cap has a weighted UV spline in `bore_hole`. The CLI includes its controls under `bore_hole_uv` with `--json --controls`.
 
 - `face.extruded(by)?` runs the kernel’s extrusion checks, then builds two rational caps and one ruled NURBS wall per trim. It keeps the original surfaces and shared 3D edge curves in the archive.
 - For an existing solid with planar faces and straight edges, use `bw.io.RhinoItem.from_solid(part)?` in a tasks context. This traces the real face loops and refuses curved surfaces. Pass the returned item to `bw.io.encode_3dm([item])?`.
@@ -93,7 +95,7 @@ In `bw rhino FILE.3dm --json --controls`, `uv` holds the polygon loops and `circ
 - Standalone 3D NURBS curves and surfaces use positive weights and degrees 1–11. The reader limits each axis to 100,000 controls and each object to a million. The normal kernel size limits apply. Nonclamped domains, including periodic geometry, become clamped through exact knot insertion. The control layout can change and the imported seam can be edited independently on either side.
 - Lines become degree-one splines. Arcs and circles become rational quadratic spans with the same locus and domain. The parameter within a span is nonlinear in angle.
 - A supported B-rep contains one trimmed face or one closed shell of at most 256 faces and 4,096 trims. UV edges must be longer than 0.0001 parameter units. The 3D edge degree must be at most 11. Large control nets combined with many trims or knot crossings can require splitting the object. Matching vertices and edge controls must agree within 10⁻⁸ mm. The edge comparison requires matching normalized knot layouts after degree elevation and proportional weights.
-- The reader accepts NURBS and plane surfaces with straight UV trims or the four-arc holes described above, one surface per face and one full curve per trim or edge. Edge parameters are normalized during exchange. Other curved UV trims, seams, singular trims, partial curve proxies, open multi-face shells and separate enclosed cavities are outside this path. Meshes, polycurves and block instances remain unsupported. The reader never substitutes the untrimmed surface for a B-rep.
+- The reader accepts NURBS and plane surfaces with straight UV trims, the four-arc holes described above and the four rational quadrants of a verified graph bore. It requires one surface per face and one full curve per trim or edge. Spatial edge parameters are normalized during exchange. Other curved UV trims, seams, singular trims, partial curve proxies, open multi-face shells and separate enclosed cavities are outside this path. Meshes, polycurves and block instances remain unsupported. The reader never substitutes the untrimmed surface for a B-rep.
 - For supplied shells these are geometry and connectivity checks. They do not rule out every interior fold or global self-intersection. Check the physical solid separately before fabrication.
 
 ## Independent verification
