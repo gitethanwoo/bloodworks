@@ -3,12 +3,14 @@
 const $ = id => document.getElementById(id), panel = $('sidebar'), toggle = $('sidebar-toggle');
 const narrow = matchMedia('(max-width: 720px)');
 const FASTENER = /\b(screw|grub|bolt|nut|washer|rivet|pin)s?\b/i;
-let open = !narrow.matches, root = true, fasteners = false, shownPick = null, sent = null, rows = [], surface;
+const groups = viewState.groups;
+let open = !narrow.matches, shownPick = null, sent = null, rows = [], surface;
+addEventListener('model-loaded', () => { shownPick = picked?.part ?? null; });
 
-function dock() {
+function dock(initial = false) {
   panel.hidden = !open; toggle.setAttribute('aria-expanded', String(open));
   document.body.classList.toggle('docked', open && !narrow.matches);
-  if (parts.length) { fit(); draw(); }
+  if (parts.length) { if (!initial || !viewState.restored) fit(); draw(); }
 }
 toggle.onclick = () => { open = !open; dock(); };
 narrow.addEventListener('change', () => { open = !narrow.matches; dock(); });
@@ -20,8 +22,9 @@ function tree() {
   const main = [], small = [];
   for (const p of parts) (FASTENER.test(p.name) ? small : main).push(p);
   // What was picked in the model is brought into sight in the tree.
-  if (picked && picked.part !== shownPick) { root = true; if (small.some(p => p.name === picked.part)) fasteners = true; }
+  if (picked && picked.part !== shownPick) { groups.assembly = true; if (small.some(p => p.name === picked.part)) groups.fasteners = true; }
   shownPick = picked?.part ?? null;
+  const { assembly: root, fasteners } = groups;
   const row = depth => p => ({ depth, kind: 'part', parts: [p], name: written(p.name) }), all = [{ depth: 0, kind: root ? 'open' : 'shut', parts, name: design.title }];
   if (!root) return all;
   all.push(...main.map(row(1)));
@@ -34,12 +37,13 @@ const line = r => [r.depth, r.kind, +r.parts.every(p => hidden.has(p.name)), +(r
 function clicked(action) {
   const r = rows[(action - 1) >> 1]; if (!r) return;
   if (action % 2 === 0) {
+    isolation = null;
     const show = r.parts.every(p => hidden.has(p.name));
     for (const p of r.parts) if (show) hidden.delete(p.name); else hidden.add(p.name);
     if (picked && hidden.has(picked.part)) choosePart(null);
   } else if (r.kind === 'part') return choosePart(picked?.whole && picked.part === r.parts[0].name ? null : r.parts[0].name);
-  else if (r.depth) fasteners = !fasteners;
-  else root = !root;
+  else if (r.depth) groups.fasteners = !groups.fasteners;
+  else groups.assembly = !groups.assembly;
   tell(); draw();
 }
 
@@ -54,6 +58,6 @@ try {
     },
     afterStep(ui) { const action = ui.takeAction(); if (action) queueMicrotask(() => clicked(action)); },
   });
-  document.body.classList.add('sidebar-ready'); dock();
+  document.body.classList.add('sidebar-ready'); dock(true);
   addEventListener('assembly-change', () => surface.refresh());
 } catch (error) { panel.hidden = true; console.warn('The parts tree is not there. scripts/build-view-sidebar.sh builds it.', error); }

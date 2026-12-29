@@ -1,6 +1,6 @@
 // Measuring, as in other CAD programs: a click on an edge or a face says at the bottom right how large it is, and a second one with Shift,
 // Ctrl or Cmd how the two lie to each other. The sizes come with the model from its true curves and surfaces: nothing here is read off the
-// triangles. Also the list of the sizes that the design was made with.
+// triangles.
 const NEAR = 6, WIDE = 4.5, INKS = [[.18, .49, .96], [.96, .55, .1]];
 document.head.insertAdjacentHTML('beforeend', `<style>
   .plate { position: fixed; box-sizing: border-box; background: var(--bar); border: 1px solid var(--rule); font-variant-numeric: tabular-nums; }
@@ -8,17 +8,14 @@ document.head.insertAdjacentHTML('beforeend', `<style>
   #size { right: calc(var(--pane) + 10px); bottom: calc(var(--strip) + 10px); width: 252px; height: 146px; padding: 6px 12px; overflow: hidden; }
   #size > * { display: flex; justify-content: space-between; gap: 10px; height: 22px; line-height: 22px; white-space: nowrap; }
   #size .what { justify-content: start; font-weight: 600; } #size .what::before { content: ''; flex: none; width: 10px; height: 10px; margin-top: 6px; background: var(--hue); }
-  #size span, #sizes span { color: var(--soft); overflow: hidden; text-overflow: ellipsis; } #size b, #sizes b { font-weight: 500; white-space: nowrap; }
+  #size span { color: var(--soft); overflow: hidden; text-overflow: ellipsis; } #size b { font-weight: 500; white-space: nowrap; }
   #size .hint b { color: var(--soft); font-weight: 400; }
-  #sizes { top: var(--ribbon); right: 0; bottom: var(--strip); width: 300px; overflow-y: auto; padding: 0 12px 12px; border-width: 0 0 0 1px; }
-  #sizes h2 { margin: 10px -12px 4px; padding: 3px 12px; font-size: 12.5px; font-weight: 600; background: #e4e6ea; } #sizes header { position: sticky; top: 0; margin: 0 -12px; padding: 3px 12px; text-align: center; font-weight: 600; background: var(--head); } #sizes header + h2 { margin-top: 0; } #sizes h2 small { font-weight: 400; color: var(--soft); }
-  #sizes div { display: flex; justify-content: space-between; gap: 12px; padding: 2px 0; }
   body:has(#apart:not([hidden])) #size { bottom: calc(var(--strip) + 54px); }
 </style>`);
-document.body.insertAdjacentHTML('beforeend', '<div id="size" class="plate" role="status" aria-label="Size of what is picked" hidden></div><aside id="sizes" class="plate" aria-label="Dimensions" hidden></aside>');
+document.body.insertAdjacentHTML('beforeend', '<div id="size" class="plate" role="status" aria-label="Size of what is picked" hidden></div>');
 
 /** What is picked: at most two, each { part, mark, edge or face (its number), at }. */
-let chosen = [], known = null, bands = [];
+let bands = [];
 
 // ---- what the sizes say
 const figure = (x, places = 3) => `${+x.toFixed(places) || 0}`;
@@ -66,8 +63,8 @@ function between(a, b) {
 }
 /** The lines for how two lie to each other. */
 function both(one, two) {
-  const [a, b] = [one, two].map(c => place_of(thing(c))), rows = [], apart = sub(two.at, one.at);
-  const loose = [['Clicked points', mm(Math.hypot(...apart), false)]];
+  const [a, b] = [one, two].map(c => place_of(thing(c))), rows = [];
+  const loose = one.at && two.at ? [['Clicked points', mm(Math.hypot(...sub(two.at, one.at)), false)]] : [['Pick the points again']];
   if (!a || !b) return loose;
   let level = false;
   if (a.d && b.d) {
@@ -90,12 +87,12 @@ function both(one, two) {
   return rows.length > 1 || rows[0] && rows[0][0] !== 'Angle' ? rows : [...rows, ...loose];
 }
 function say() {
-  const box = $('size'); box.hidden = !chosen.length; box.replaceChildren();
+  const box = $('size'); box.hidden = !measured.length; box.replaceChildren();
   const line = (kind, ...words) => { const d = document.createElement('div'); d.className = kind; words.forEach((w, i) => { const s = document.createElement(i || kind ? 'b' : 'span'); s.textContent = w; d.append(s); }); box.append(d); return d; };
-  chosen.forEach((c, i) => line('what', called(thing(c))).style.setProperty('--hue', `rgb(${INKS[i].map(x => x * 255)})`));
-  if (!chosen.length) return;
-  for (const r of chosen.length > 1 ? both(...chosen) : told(thing(chosen[0]))) line('', ...r);
-  if (chosen.length === 1) line('hint', 'Shift or Ctrl click a second one');
+  measured.forEach((c, i) => line('what', called(thing(c))).style.setProperty('--hue', `rgb(${INKS[i].map(x => x * 255)})`));
+  if (!measured.length) return;
+  for (const r of measured.length > 1 ? both(...measured) : told(thing(measured[0]))) line('', ...r);
+  if (measured.length === 1) line('hint', 'Shift or Ctrl click a second one');
 }
 
 // ---- finding what was clicked
@@ -127,19 +124,18 @@ function edge_at(x, y) {
 picks.push(e => {
   const edge = edge_at(e.clientX, e.clientY), more = e.shiftKey || e.ctrlKey || e.metaKey;
   let now = edge;
-  if (edge) picked = { part: edge.part, face: edge.part, far: edge.far, at: add(edge.at, home(edge).shift) };
-  else if (picked) { const p = home(picked); now = { part: p.name, mark: p.mark, face: picked.index, at: sub(picked.at, p.shift) }; }
+  if (!edge && picked) { const p = home(picked); now = { part: p.name, mark: p.mark, face: picked.index, at: sub(picked.at, p.shift) }; }
   const same = c => now && c.part === now.part && c.edge === now.edge && c.face === now.face;
-  if (more && chosen.length) {
-    if (now) chosen = chosen.some(same) ? chosen.filter(c => !same(c)) : [chosen[0], now];
-    if (chosen.length && !now) picked = { part: chosen[0].part, face: chosen[0].part };
-  } else chosen = now ? [now] : [];
-  if (!chosen.length) picked = null;
+  if (more && measured.length) {
+    if (now) measured = measured.some(same) ? measured.filter(c => !same(c)) : [measured[0], now];
+  } else measured = now ? [now] : [];
+  picked = viewState.pickOf(measured.at(-1));
   light(); say();
 });
-addEventListener('keydown', e => { if (e.key === 'Escape' && chosen.length && e.target.tagName !== 'INPUT') { chosen = []; picked = null; light(); say(); tell(); draw(); } });
+addEventListener('keydown', e => { if (e.key === 'Escape' && measured.length && e.target.tagName !== 'INPUT') { measured = []; picked = null; light(); say(); tell(); draw(); } });
 
-addEventListener('part-chosen', () => { chosen = []; light(); say(); });
+addEventListener('part-chosen', () => { measured = []; light(); say(); });
+addEventListener('model-loaded', () => { light(); say(); });
 
 // ---- showing what is picked
 const band = program(`
@@ -152,7 +148,7 @@ const band = program(`
 /** Makes the broad lines for the edges that are picked. */
 function light() {
   for (const b of bands) if (b) { gl.deleteVertexArray(b.vao); gl.deleteBuffer(b.buffer); }
-  bands = chosen.map(c => {
+  bands = measured.map(c => {
     if (c.edge === undefined) return null;
     const p = home(c), first = p.seams.slice(0, c.edge).reduce((s, e) => s + e.lines, 0), out = [];
     for (let k = first; k < first + p.seams[c.edge].lines; k++) for (const [x, y] of [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]]) out.push(...p.linesData.subarray(6 * k, 6 * k + 6), x, y);
@@ -164,12 +160,11 @@ function light() {
   });
 }
 painted.push(() => {
-  if (known !== design) renew();
   // What is put out of sight is no longer picked.
-  if (chosen.some(c => hidden.has(c.part))) { chosen = chosen.filter(c => !hidden.has(c.part)); light(); say(); }
+  if (measured.some(c => hidden.has(c.part))) { measured = measured.filter(c => !hidden.has(c.part)); light(); say(); }
   const r = rig(), m = matrix(r), ready = (prog, p, ink) => { gl.useProgram(prog()); gl.uniformMatrix4fv(prog('cam'), false, m); gl.uniform3fv(prog('eye'), r.eye); gl.uniform3fv(prog('shift'), p.shift); gl.uniform4fv(prog('ink'), ink); };
   gl.depthMask(false);
-  chosen.forEach((c, i) => {
+  measured.forEach((c, i) => {
     const p = home(c);
     if (bands[i]) {
       ready(band, p, [...INKS[i], 1]); gl.uniform2f(band('per'), WIDE / canvas.clientWidth, WIDE / canvas.clientHeight); gl.bindVertexArray(bands[i].vao); gl.drawArrays(gl.TRIANGLES, 0, bands[i].count);
@@ -183,17 +178,4 @@ painted.push(() => {
   gl.bindVertexArray(null);
 });
 
-// ---- the sizes of the design
-/** After a new model: what is picked stays while its part is the same. */
-function renew() {
-  known = design; chosen = chosen.filter(c => home(c)?.mark === c.mark); light(); say();
-  if (!known) return;
-  const box = $('sizes'), up = box.scrollTop, row = (name, value) => { const d = document.createElement('div'), s = document.createElement('span'), b = document.createElement('b'); s.textContent = name; b.textContent = value; d.append(s, b); box.append(d); };
-  const head = (text, more) => { const h = document.createElement('h2'); h.textContent = text; if (more) { const s = document.createElement('small'); s.textContent = ` ${more}`; h.append(s); } box.append(h); };
-  box.innerHTML = '<header>Design Dimensions</header>'; head('Overall', 'put together'); const axes = known.y_up ? [0, 2, 1] : [0, 1, 2]; ['Width', 'Depth', 'Height'].forEach((name, k) => row(name, mm(known.whole[axes[k]], known.sharp[axes[k]])));
-  let last = '';
-  for (const s of known.sizes) { if (s.group !== last) head(last = s.group); row(s.name, `${figure(s.value, 4)} ${s.unit}`); }
-  box.scrollTop = up;
-}
-$('list').onclick = () => { const on = $('sizes').hidden; $('sizes').hidden = !on; document.body.classList.toggle('paned', on); fit(); draw(); $('list').setAttribute('aria-pressed', on); };
 draw();

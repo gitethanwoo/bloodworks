@@ -35,7 +35,7 @@ addEventListener('keydown', e => {
     const all = parts.filter(p => hidden.has(p.name)).map(p => p.name), before = new Set(hidden);
     if (e.shiftKey) { hidden.clear(); for (const p of parts) if (!all.includes(p.name)) hidden.add(p.name); }
     const hit = cast(...over).first?.part;
-    hidden = before; if (hit) { if (e.shiftKey) hidden.delete(hit); else hidden.add(hit); if (picked?.part === hit) choosePart(null); }
+    hidden = before; if (hit) { isolation = null; if (e.shiftKey) hidden.delete(hit); else hidden.add(hit); if (picked?.part === hit) choosePart(null); }
     tell(); draw();
   } else return;
   e.preventDefault();
