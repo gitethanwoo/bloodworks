@@ -1,0 +1,238 @@
+// Bound the dimensionless viscous rate of the test-only grouped stage.
+// The nonnegative operators below are applied together with their
+// transposes. See docs/cascade-shear-ceiling.md for the weighted bound.
+namespace bw.flow
+
+// Round short nonnegative products and accumulations outwards. This
+// leaves room for several binary64 roundings and for tiny underflows.
+priv fn ceiling_up(x: f64) -> f64 { x*(1.0+16.0*std.f64.EPSILON)+1e-280 }
+
+priv fn ceiling_abs(v: bw.math.Vec2) -> bw.math.Vec2 { bw.math.Vec2.new(v.x.abs(),v.y.abs()) }
+
+priv fn ceiling_plus(a: bw.math.Vec2, b: bw.math.Vec2) -> bw.math.Vec2 {
+    bw.math.Vec2.new(ceiling_up(a.x+b.x),ceiling_up(a.y+b.y))
+}
+
+// Keep signed coefficients while accumulating a row. Taking absolute
+// values before subtracting the affine part of a trace is much looser.
+@derive(Copy)
+priv struct CeilingValue { v: f64 = 0.0, err: f64 = 0.0 }
+
+priv fn ceiling_value(v: f64, err: f64) -> CeilingValue {
+    CeilingValue { v, err: ceiling_up(err+std.f64.EPSILON*v.abs()) }
+}
+
+priv fn CeilingValue.plus(a: CeilingValue, b: CeilingValue) -> CeilingValue {
+    ceiling_value(a.v+b.v,a.err+b.err)
+}
+
+priv fn CeilingValue.times(a: CeilingValue, b: f64) -> CeilingValue {
+    ceiling_value(a.v*b,a.err*b.abs())
+}
+
+priv fn CeilingValue.over(a: CeilingValue, b: f64) -> CeilingValue {
+    ceiling_value(a.v/b,a.err/b)
+}
+
+priv fn CeilingValue.upper(a: CeilingValue) -> f64 { ceiling_up(a.v.abs()+a.err) }
+
+@derive(Copy)
+priv struct CeilingEntry {
+    trace: CeilingValue = CeilingValue {}
+    x: CeilingValue = CeilingValue {}
+    z: CeilingValue = CeilingValue {}
+    abs: f64 = 0.0
+    seen: bool = false
+}
+
+priv struct CeilingLinks { head: Vec<u64>, next: Vec<u64> }
+
+priv struct CeilingRow { entries: Vec<CeilingEntry>, used: Vec<u64> }
+
+priv fn ceiling_add(mut row: CeilingRow, i: u64, t: CeilingValue) {
+    if !row.entries[i].seen {
+        row.entries[i].seen = true
+        row.used.push(i)
+    }
+    row.entries[i].trace = row.entries[i].trace.plus(t)
+}
+
+// Scalar coefficients of Y_face - U_cell. The same interpolation acts
+// on each velocity component. Prescribed wall values have zero variation.
+priv fn ceiling_trace(p: ShearPlan, list: CeilingLinks, side: u64, mut row: CeilingRow) {
+    let s = p.sides[side]
+    if s.face >= p.links {
+        ceiling_add(mut row,s.i,CeilingValue { v: -1.0 })
+        return
+    }
+    ceiling_add(mut row,s.i,CeilingValue { v: -0.5 })
+    ceiling_add(mut row,s.j,CeilingValue { v: 0.5 })
+    let other = p.sides[if side%2 == 0 { side+1 } else { side-1 }]
+    let x = ceiling_value(s.arm.x+other.arm.x,0.0).times(0.25)
+    let z = ceiling_value(s.arm.y+other.arm.y,0.0).times(0.25)
+    for cell in [s.i,s.j] {
+        let k = list.head[cell]
+        while k != std.u64.MAX {
+            let t = p.sides[k]
+            let a = x.times(t.fit.x).plus(z.times(t.fit.y))
+            if t.face < p.links { ceiling_add(mut row,t.j,a) }
+            ceiling_add(mut row,cell,CeilingValue { v: -a.v, err: a.err })
+            k = list.next[k]
+        }
+    }
+}
+
+// Apply |B|^T |B| to u and accumulate the contribution for this cell.
+// B maps group means to the square roots of the terms of D / nu.
+// Only the stencil of the current cell is live.
+priv fn ceiling_cell(p: ShearPlan, list: CeilingLinks, i: u64, u: [bw.math.Vec2],
+                      mut row: CeilingRow, mut adj: Vec<bw.math.Vec2>) {
+    let area = p.area[i]
+    let k = list.head[i]
+    while k != std.u64.MAX {
+        ceiling_trace(p,list,k,mut row)
+        let m = p.sides[k].normal
+        for j in row.used {
+            let a = row.entries[j]
+            a.x = a.x.plus(a.trace.times(m.x).over(area))
+            a.z = a.z.plus(a.trace.times(m.y).over(area))
+            a.trace = CeilingValue {}
+            row.entries[j] = a
+        }
+        k = list.next[k]
+    }
+    let xx = 0.0f64
+    let zz = 0.0f64
+    let xz = 0.0f64
+    for j in row.used {
+        let x = row.entries[j].x.upper()
+        let z = row.entries[j].z.upper()
+        xx = ceiling_up(xx+x*u[j].x)
+        zz = ceiling_up(zz+z*u[j].y)
+        xz = ceiling_up(xz+x*u[j].y+z*u[j].x)
+    }
+    for j in row.used {
+        let x = row.entries[j].x.upper()
+        let z = row.entries[j].z.upper()
+        let t = bw.math.Vec2.new(2.0*x*xx+z*xz,2.0*z*zz+x*xz)
+        adj[j] = ceiling_plus(adj[j],t.scale(area))
+    }
+    k = list.head[i]
+    while k != std.u64.MAX {
+        ceiling_trace(p,list,k,mut row)
+        let s = p.sides[k]
+        let v = bw.math.Vec2.zero()
+        for j in row.used {
+            let a = row.entries[j]
+            let r = a.trace.plus(a.x.times(-s.arm.x)).plus(a.z.times(-s.arm.y))
+            row.entries[j].abs = r.upper()
+            row.entries[j].trace = CeilingValue {}
+            v = ceiling_plus(v,u[j].scale(r.upper()))
+        }
+        for j in row.used { adj[j] = ceiling_plus(adj[j],v.scale(2.0*s.width*row.entries[j].abs)) }
+        k = list.next[k]
+    }
+    for j in row.used { row.entries[j] = CeilingEntry {} }
+    row.used.clear()
+}
+
+// Positive comparison map C for the group mean, including the first
+// moment differences. Each opening contributes to both incident groups.
+priv fn ceiling_means(op: ShearTransfer, q: [f64]) -> Vec<bw.math.Vec2> {
+    let p = op.plan
+    let u = Vec.filled(p.area.len(),bw.math.Vec2.zero())
+    for k in 0..p.links {
+        let sum = 0.0f64
+        for j in op.first[k]..op.first[k+1] {
+            let a = op.terms[j]
+            sum = ceiling_up(sum+a.value.abs()*(q[a.face]+q[k]))
+        }
+        let tangent = ceiling_abs(shear_along(p.sides[2*k]))
+        for b in [2*k,2*k+1] {
+            let s = p.sides[b]
+            let v = ceiling_abs(s.arm).scale(s.width*q[k]).add(tangent.scale(sum))
+            u[s.i] = ceiling_plus(u[s.i],v.scale(1.0/p.area[s.i]))
+        }
+    }
+    u
+}
+
+// W^-1 C^T. The width in the denominator belongs to the receiving
+// opening. It can be much smaller than the one supplying the slope.
+priv fn ceiling_adjoint(op: ShearTransfer, adj: [bw.math.Vec2]) -> Vec<f64> {
+    let p = op.plan
+    let out = Vec.filled(p.links,0.0f64)
+    for k in 0..p.links {
+        let t = ceiling_abs(shear_along(p.sides[2*k]))
+        let sum = 0.0f64
+        for b in [2*k,2*k+1] {
+            let s = p.sides[b]
+            let a = adj[s.i].scale(1.0/p.area[s.i])
+            sum = ceiling_up(sum+t.dot(a))
+            out[k] = ceiling_up(out[k]+ceiling_abs(s.arm).dot(a)*s.width)
+        }
+        for j in op.first[k]..op.first[k+1] {
+            let a = op.terms[j]
+            let v = sum*a.value.abs()
+            out[k] = ceiling_up(out[k]+v)
+            out[a.face] = ceiling_up(out[a.face]+v)
+        }
+    }
+    for k in 0..out.len() { out[k] = ceiling_up(out[k]/p.sides[2*k].width) }
+    out
+}
+
+priv fn ceiling_links(op: ShearTransfer) -> CeilingLinks fails { Error } {
+    let p = op.plan
+    if !(op.h > 0.0 && op.h.is_finite()) || p.links == 0 || p.links > p.sides.len()/2 || p.sides.len()-2*p.links != p.walls ||
+       op.first.len() != p.links+1 || op.first[0] != 0 || op.first[p.links] != op.terms.len() { fail .InvalidGrid }
+    let head = Vec.filled(p.area.len(),std.u64.MAX)
+    let next: Vec<u64> = []
+    for area in p.area { if !(area >= 0.5 && area.is_finite()) { fail .InvalidGrid } }
+    for k in 0..p.sides.len() {
+        let s = p.sides[k]
+        if !(s.width > 0.0 && s.width.is_finite()) || s.i >= head.len() ||
+           !(s.arm.norm_sq()+s.fit.norm_sq()+s.normal.norm_sq()).is_finite() { fail .InvalidGrid }
+        if k < 2*p.links {
+            let other = p.sides[if k%2 == 0 { k+1 } else { k-1 }]
+            if s.face != k/2 || s.j != other.i || s.i == s.j || s.width != other.width ||
+               op.first[s.face] > op.first[s.face+1] { fail .InvalidGrid }
+        } else if s.face != k-p.links || s.j != head.len()+(k-2*p.links) { fail .InvalidGrid }
+        next.push(head[s.i])
+        head[s.i] = k
+    }
+    for t in op.terms { if t.face >= p.links || !t.value.is_finite() { fail .InvalidGrid } }
+    CeilingLinks { head: move head, next: move next }
+}
+
+priv fn ceiling_pass(op: ShearTransfer, list: CeilingLinks, q: [f64]) -> Vec<f64> {
+    let u = ceiling_means(op,q)
+    let adj = Vec.filled(u.len(),bw.math.Vec2.zero())
+    let row = CeilingRow { entries: Vec.filled(u.len(),CeilingEntry {}), used: [] }
+    for i in 0..u.len() { ceiling_cell(op.plan,list,i,u,mut row,mut adj) }
+    ceiling_adjoint(op,adj)
+}
+
+// Any strictly positive q gives an upper bound. Use four fixed passes
+// and keep the best certificate. No convergence or spectral gap needed.
+// Multiply by nu/h² to get an inverse time for the viscous term alone.
+fn shear_ceiling(op: ShearTransfer) -> f64 fails { Error } {
+    let list = ceiling_links(op)?
+    let q = Vec.filled(op.plan.links,1.0f64)
+    let best = std.f64.INFINITY
+    for pass in 0..4 {
+        let v = ceiling_pass(op,list,q)
+        let bound = 0.0f64
+        let peak = 0.0f64
+        for k in 0..q.len() {
+            let ratio = ceiling_up(v[k]/q[k])
+            if !ratio.is_finite() { fail .Unstable }
+            bound = bound.max(ratio)
+            peak = peak.max(v[k])
+        }
+        if !(peak > 0.0) { fail .Unstable }
+        best = best.min(bound)
+        for k in 0..q.len() { q[k] = (v[k]/peak).max(1e-3) }
+    }
+    best
+}
