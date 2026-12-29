@@ -1,0 +1,116 @@
+/// Reproducible solids for independent checks of open and closed surface intersections.
+namespace bw.samples
+
+/// The walls run past both skins. Intersect each with the untrimmed skins,
+/// then keep the region containing z = 1 mm, whichever way each cut runs.
+priv fn saddle_wall(a: bw.solid.V3, b: bw.solid.V3, top: bw.solid.Nurbs, base: bw.solid.Nurbs) -> bw.solid.Trimmed fails { bw.solid.Error } {
+    let k = bw.solid.Knots.uniform(1,2)?
+    let dz = bw.solid.V3.Z
+    let wall = bw.solid.Nurbs { u: k.clone(), v: k,
+        net: [a.sub(dz),a.add(dz.scale(3.0)),b.sub(dz),b.add(dz.scale(3.0))] }
+    let face = wall.trim(bw.solid.Sketch.rect(width: 1.0, depth: 1.0, at: (0.5,0.5)))?
+    for cap in [top.clone(),base.clone()] {
+        let cuts = wall.intersections(cap,0.01)?
+        if cuts.len() != 1 || cuts[0].closed { fail bw.solid.Error.Stuck { message: "expected one open wall cut" } }
+        let (left,right) = face.split_by(cuts[0],.First)?
+        if left.contains(0.5,0.5) == right.contains(0.5,0.5) {
+            fail bw.solid.Error.Stuck { message: "the wall witness must pick exactly one side" }
+        }
+        face = if left.contains(0.5,0.5) { left } else { right }
+    }
+    face
+}
+
+/// Saddle z = 2 + xy/24 over an 8 by 6 plate with a 2 by 2 through-hole.
+/// The xy term integrates to zero on each rectangle, so V = 2(48 - 4) = 88 mm³.
+priv fn saddle_plate() -> bw.io.RhinoItem fails { bw.solid.Error } {
+    let k = bw.solid.Knots.uniform(1,2)?
+    let base = bw.solid.Nurbs { u: k.clone(), v: k, net: [] }
+    for x in [-5.0f64,5.0] { for y in [-4.0f64,4.0] { base.net.push(bw.solid.v3(x,y,0.0)) } }
+    let top = base.clone()
+    for p in mut top.net { p.z = 2.0+p.x*p.y/24.0 }
+    let rim = bw.solid.Sketch.rect(width: 0.8, depth: 0.75, at: (0.5,0.5))
+        .hole(bw.solid.Sketch.rect(width: 0.2, depth: 0.25, at: (0.5,0.5)))
+    let bottom = base.trim(rim)?
+    let model: Vec<bw.io.RhinoFace> = [bw.io.RhinoFace.from_trimmed(top.trim(rim)?)?,bw.io.RhinoFace.from_trimmed(bottom,true)?]
+    // Use the oriented rims themselves for wall locations. The clockwise hole
+    // gives inward-facing walls, and the outer loop gives outward-facing walls.
+    for ring in bottom.polygon_loops()? {
+        for i in 0..ring.len() {
+            let (a,b) = (ring[i],ring[(i+1)%ring.len()])
+            let wall = saddle_wall(base.at(a.0,a.1)?.p,base.at(b.0,b.1)?.p,top,base)?
+            model.push(corners(wall)?)
+        }
+    }
+    .Brep { faces: model }
+}
+
+/// The paraboloid z = (x² + y²)/4 cuts a radius 2 circle out of z = 1.
+/// Extrude the retained region by 2 mm for a reference volume of 8π mm³.
+priv fn disk() -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let q = bw.solid.Knots.uniform(2,3)?
+    let a = bw.solid.Nurbs { u: q.clone(), v: q, net: [] }
+    for x in [-3.0f64,0.0,3.0] { for y in [-3.0f64,0.0,3.0] {
+        let h = if x == 0.0 { -2.25f64 } else { 2.25f64 }
+        let k = if y == 0.0 { -2.25f64 } else { 2.25f64 }
+        a.net.push(bw.solid.v3(x,y,h+k))
+    } }
+    let k = bw.solid.Knots.uniform(1,2)?
+    let b = bw.solid.Nurbs { u: k.clone(), v: k, net: [bw.solid.v3(-4.0,-4.0,1.0),bw.solid.v3(-4.0,4.0,1.0),bw.solid.v3(4.0,-4.0,1.0),bw.solid.v3(4.0,4.0,1.0)] }
+    let curves = a.intersections(b,0.001)?
+    if curves.len() != 1 || !curves[0].closed { fail bw.solid.Error.Stuck { message: "one loop expected" } }
+    let disk = b.trim(curves[0].outline(.Second)?)?
+    disk.extrude(bw.solid.v3(0.0,0.0,2.0))?
+}
+
+priv fn checked(label: str, part: bw.solid.Solid, holes: u64, expected: f64) -> str
+    needs { std.tasks.Tasks } fails { bw.solid.Error }
+{
+    let step = bw.step.trace(part)?.step(label)
+    let model = bw.step.read(step,0.001) catch {
+        bw.step.ReadError { message, .. } => fail bw.solid.Error.Stuck { message }
+    }
+    if model.parts.len() != 1 || !model.notes.is_empty() {
+        fail bw.solid.Error.Stuck { message: "incomplete readback of $label" }
+    }
+    let h = model.parts[0].solid.inspect()
+    let m = bw.mass.weigh(model.parts[0].solid,density_kg_m3: 1000.0)?
+    if !h.sound || h.bodies != 1 || h.touches != 0 || h.holes != .Some(holes)
+        || !((m.volume_mm3-expected).abs() < 0.0001*expected) {
+        fail bw.solid.Error.Stuck { message: "$label failed its topology or volume check" }
+    }
+    step
+}
+
+fn samples(out: str) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { bw.solid.Error, std.sys.IoError }
+{
+    if std.sys.Fs.exists(out)? {
+        std.sys.Stdio.eprintln("Choose a new directory. $out already exists.")
+        return 2
+    }
+    let archive = bw.io.encode_3dm([saddle_plate()?])?
+    let model = bw.io.read_3dm(archive)?
+    let plate = checked("saddle",model.items[0].sew()?,1,88.0)?
+    let circle = checked("disk",disk()?,0,8.0*std.f64.PI)?
+    std.sys.Fs.make_dir_all(out)?
+    std.sys.Fs.write_atomic("$out/saddle.3dm",archive)?
+    std.sys.Fs.write_atomic("$out/saddle.step",std.bytes.of_str(plate))?
+    std.sys.Fs.write_atomic("$out/disk.step",std.bytes.of_str(circle))?
+    std.sys.Stdio.write_out("Wrote saddle.3dm, saddle.step and disk.step in $out\n")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() != 1 || args[0].is_empty() || args[0].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: blood run bw.samples.main --release -- NEW_DIR")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        samples(args[0]) catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot write $path"); 1 }
+            e => { std.sys.Stdio.eprintln("$e"); 1 }
+        }
+    }
+}

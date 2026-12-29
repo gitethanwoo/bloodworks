@@ -3,11 +3,12 @@ namespace bw
 
 fn rhino_spec() -> CommandSpec {
     CommandSpec {
-        name: "rhino", usage: "bw rhino FILE.3dm [--json] [--controls] [--out NEW.3dm]"
+        name: "rhino", usage: "bw rhino FILE.3dm [--json] [--controls] [--out NEW.3dm | --step NEW.step]"
         about: "Reads Rhino NURBS and trimmed B-reps in Y-up millimetres. Lists unsupported objects and refuses incomplete exports."
         flags: [JSON_FLAG, Flag { name: "--controls", help: "include full knots, weights, control points and UV trim loops with --json" },
-            Flag { name: "--out", value: "NEW.3dm", help: "write a new geometry-only Rhino 3 archive in mm, without attributes or layers" }]
-        examples: ["bw rhino hull.3dm", "bw rhino hull.3dm --controls --json"]
+            Flag { name: "--out", value: "NEW.3dm", help: "write a new geometry-only Rhino 3 archive in mm, without attributes or layers" },
+            Flag { name: "--step", value: "NEW.step", help: "sew a single closed B-rep, check the STEP readback and save it in Y-up mm" }]
+        examples: ["bw rhino hull.3dm", "bw rhino hull.3dm --controls --json", "bw rhino plate.3dm --step checked.step"]
         exits: "0 complete, 2 called wrongly, 3 unsupported objects, 4 damaged or unsupported file"
     }
 }
@@ -46,6 +47,7 @@ struct RhinoObject {
 @derive(std.Json)
 struct RhinoReport {
     command: str = "rhino", file: str, version: u64, mm_per_unit: f64, up: str = "Y"
+    @std.Json(omit_empty) step_volume_mm3: Option<f64> = .None
     objects: Vec<RhinoObject> = [], unsupported: u64 = 0
     @std.Json(omit_empty)
     geometry_only_out: str = ""
@@ -94,10 +96,11 @@ priv fn rhino_info(item: bw.io.RhinoItem, controls: bool) -> RhinoObject {
     }
 }
 
-fn rhino_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CommandError, std.sys.IoError } {
+fn rhino_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { CommandError, std.sys.IoError } {
     let spec = rhino_spec()
     let args = spec.read(words)?
     let paths = args.operands_of(spec, 1)?
+    if args.all("--out").len() + args.all("--step").len() > 1 { fail called_wrong("choose one output file", spec.usage) }
     if args.has("--controls") && !args.has("--json") { fail called_wrong("--controls needs --json", spec.usage) }
     let data = std.sys.Fs.read(paths[0]) catch { _ => fail called_wrong("cannot read ${paths[0]}", "check the path") }
     let model = bw.io.read_3dm(data) catch { e => fail bad_file(why(e), "check the archive, model units and NURBS support in docs/rhino.md") }
@@ -114,6 +117,16 @@ fn rhino_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
         std.sys.Fs.write_atomic(out, bytes)?
         report.geometry_only_out = out.clone()
     }
+    if args.last("--step") is .Some(out) && report.unsupported == 0 {
+        let path = out.lower()
+        if !(path.ends_with(".step") || path.ends_with(".stp")) || std.sys.Fs.exists(out)? {
+            fail called_wrong("expected a new STEP file", "choose an unused .step or .stp path")
+        }
+        let (step, volume) = rhino_step(model.items)?
+        std.sys.Fs.write_atomic(out, std.bytes.of_str(step))?
+        report.step_volume_mm3 = .Some(volume)
+        report.geometry_only_out = out.clone()
+    }
     if args.has("--json") { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? } else {
         let text = "3DM ${model.version}, ${model.mm_per_unit} mm/unit, ${model.items.len()} objects, ${report.unsupported} unsupported\n"
         for o in report.objects {
@@ -125,6 +138,7 @@ fn rhino_command(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
             }
             else { text.push("  ${o.kind}  degree ${std.json.encode(o.degree)}  controls ${std.json.encode(o.counts)}  rational ${o.rational}\n") }
         }
+        if report.step_volume_mm3 is .Some(volume) { text.push("STEP readback volume $volume mm³\n") }
         if !report.geometry_only_out.is_empty() { text.push("Wrote geometry only to ${report.geometry_only_out}\n") }
         std.sys.Stdio.write_out(text)?
     }

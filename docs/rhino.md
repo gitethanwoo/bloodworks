@@ -6,7 +6,10 @@ Use `bw rhino` when a design starts with curves, surfaces or trimmed B-reps from
 ./target/bw rhino hull.3dm
 ./target/bw rhino hull.3dm --json --controls
 ./target/bw rhino hull.3dm --out hull-geometry.3dm
+./target/bw rhino part.3dm --step checked.step --json
 ```
+
+Choose one output. `--step` requires exactly one closed, supported B-rep. It checks the sewn solid and rereads the generated STEP before writing a new file. The [worked exchange](freeform-exchange.md) includes measured results for a trimmed plate with a through-hole.
 
 Start with the summary. For a B-rep, `--json` lists faces with their orientation and loop sizes. Add `--controls` for the ordered UV loops, full knot vectors, Cartesian controls and optional weights. The surface layout has v varying fastest. Coordinates use the Bloodworks CAD frame in millimetres. Rhino (x,y,z) becomes (x,z,−y), followed by the unit scale. UV loops keep their original parameter values. Export uses the inverse rotation and writes millimetres.
 

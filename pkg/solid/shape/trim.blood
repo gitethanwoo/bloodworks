@@ -174,7 +174,8 @@ priv fn trim_sample(p: Patch, e: ShapesEdge, a: f64, b: f64, step: V3, depth: u6
 }
 
 /// The mesh and the ruled walls share the same boundary vertices, in the order of the original sketch.
-priv fn trim_rings(p: Patch, loops: Vec<Vec<ShapesEdge>>, step: V3, by: Option<V3>, name: str) -> (ShapesRings,Vec<Surface>) fails { Error } {
+priv fn trim_rings(p: Patch, loops: Vec<Vec<ShapesEdge>>, step: V3, by: Option<V3>, name: str,
+    affine_way: Option<V3> = .None) -> (ShapesRings,Vec<Surface>) fails { Error } {
     let sides: Vec<Surface> = []
     let cuts: Vec<ShapesCuts> = []
     let count: u64 = 0
@@ -185,10 +186,16 @@ priv fn trim_rings(p: Patch, loops: Vec<Vec<ShapesEdge>>, step: V3, by: Option<V
         count += ts.len()-1
         shapes_need([shapes_crowd_fault("trim",count,"split the surface or raise tolerance")])?
         if by is .Some(d) {
-            let low = [trim_lift(p,e,t) for t in ts]
-            let high = [(q.0.add(d),q.1) for q in low]
-            let wall = patch_ruled(ts,low,high)
-            sides.push(Surface { kind: .Free, name: "$name ${shapes_title(e)}", patch: .Some(wall) })
+            let label = "$name ${shapes_title(e)}"
+            if affine_way is .Some(way) && e.kind == .Line {
+                let (a,b) = (trim_lift(p,e,0.0).0,trim_lift(p,e,1.0).0)
+                sides.push(trim_plane(label,a,b.sub(a).cross(way).unit()))
+            } else {
+                let low = [trim_lift(p,e,t) for t in ts]
+                let high = [(q.0.add(d),q.1) for q in low]
+                let wall = patch_ruled(ts,low,high)
+                sides.push(Surface { kind: .Free, name: label, patch: .Some(wall) })
+            }
         }
         cuts.push(ShapesCuts { ts: [ts[i] for i in 1..ts.len()-1] })
     } }
@@ -254,7 +261,26 @@ pub fn Trimmed.mesh(s: Trimmed, tolerance: f64 = 0.02) -> Mesh fails { Error } {
     trim_fill(rings.pts,rings.loops,step,p)?
 }
 
-/// Translate the trimmed region by a vector to enclose a solid with spline caps and ruled side walls.
+// A single unweighted bilinear cell is affine exactly when its mixed term
+// vanishes. Compare both halves of the differences, so a small warp on
+// large coordinates cannot disappear by rounding. Then a line in UV maps
+// to a line in space. Coplanarity alone would not imply this.
+priv fn trim_affine(s: Nurbs) -> bool {
+    if s.u.degree != 1 || s.v.degree != 1 || s.net.len() != 4 || !s.weights.is_empty() { return false }
+    for i in 0..3 {
+        let a = bw.math.two_diff(s.net[1].along(i),s.net[0].along(i))
+        let b = bw.math.two_diff(s.net[3].along(i),s.net[2].along(i))
+        if !a.0.is_finite() || a.0 != b.0 || a.1 != b.1 { return false }
+    }
+    true
+}
+
+priv fn trim_plane(name: str, p: V3, normal: V3) -> Surface {
+    Surface { name: name.clone(), kind: .Plane { normal, offset: normal.dot(p) } }
+}
+
+/// Translate the trimmed region to enclose a solid. Preserve exact planes
+/// for affine supports and their straight walls. Other walls remain ruled patches.
 pub fn Trimmed.extrude(s: Trimmed, by: V3, tolerance: f64 = 0.02, name: str = "trim") -> Solid fails { Error } {
     shapes_need([shapes_tolerance_fault("trim",tolerance), shapes_size_fault("trim","by",by.length())])?
     let p = s.surface.patch()?
@@ -264,14 +290,21 @@ pub fn Trimmed.extrude(s: Trimmed, by: V3, tolerance: f64 = 0.02, name: str = "t
     p.check_projection(way)?
     let (nu,nv) = p.steps(tolerance-1e-6)?
     let step = v3(trim_step(p.us,nu),trim_step(p.vs,nv),tolerance-1e-6)
-    let (rings,sides) = trim_rings(p,s.loops,step,.Some(by),name)?
+    let linear = trim_affine(s.surface)
+    let (rings,sides) = trim_rings(p,s.loops,step,.Some(by),name,if linear { .Some(way) } else { .None })?
     let cap = trim_fill(rings.pts,rings.loops,step,p)?
     let n = cap.verts.len()
     let out = Solid { verts: cap.verts.clone(), tris: [], faces: [], face: [] }
     for point in cap.verts { out.verts.push(point.add(by)) }
-    let high = Patch { us: p.us.clone(), vs: p.vs.clone(), net: [point.add(by) for point in p.net] }
-    out.faces.push(Surface { name: "$name start", kind: .Free, patch: .Some(p) })
-    out.faces.push(Surface { name: "$name end", kind: .Free, patch: .Some(high) })
+    if linear {
+        let normal = q.du.cross(q.dv).unit().scale(if flip { -1.0 } else { 1.0 })
+        out.faces.push(trim_plane("$name start",q.p,normal.scale(-1.0)))
+        out.faces.push(trim_plane("$name end",q.p.add(by),normal))
+    } else {
+        let high = Patch { us: p.us.clone(), vs: p.vs.clone(), net: [point.add(by) for point in p.net] }
+        out.faces.push(Surface { name: "$name start", kind: .Free, patch: .Some(p) })
+        out.faces.push(Surface { name: "$name end", kind: .Free, patch: .Some(high) })
+    }
     for f in sides { out.faces.push(f.clone()) }
     for t in cap.tris {
         let a = cap.verts[t.a]
@@ -287,5 +320,20 @@ pub fn Trimmed.extrude(s: Trimmed, by: V3, tolerance: f64 = 0.02, name: str = "t
     }
     if flip { for t in mut out.tris { t = Tri { a: t.a, b: t.c, c: t.b } } }
     shapes_apart("trim",out)?
+    out
+}
+
+/// Exact polygon trims in the knot domain, without duplicate closing points.
+/// A curve is never replaced by the line between its endpoints.
+pub fn Trimmed.polygon_loops(s: Trimmed) -> Vec<Vec<(f64,f64)>> fails { Error } {
+    let out: Vec<Vec<(f64,f64)>> = []
+    for loop_ in s.loops {
+        let vertices: Vec<(f64,f64)> = []
+        for e in loop_ {
+            if e.kind != .Line { fail shapes_bad("trim: a curved edge needs a curve-aware format") }
+            vertices.push((e.a.x,e.a.y))
+        }
+        out.push(vertices)
+    }
     out
 }
