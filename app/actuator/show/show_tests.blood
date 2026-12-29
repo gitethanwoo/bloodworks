@@ -1,0 +1,104 @@
+/// Compare the preview to the same solved, placed parts used in the inspection and export.
+namespace actuator.show
+
+fn at(shown: Vec<bw.show.Piece>, name: str) -> u64 fails { bw.solid.Error } {
+    let .Some(i) = shown.find_index({ q => q.name == name }) else { fail bw.solid.Error.BadInput { message: "missing $name" } }
+    i
+}
+
+fn matches(shown: Vec<bw.show.Piece>, s: actuator.Actuator, pose: actuator.Standing) fails { bw.solid.Error } {
+    let parts = s.placed(pose)?
+    assert shown.len() == s.pieces.len()
+    for k in 0..s.pieces.len() {
+        let p = s.pieces[k]
+        let q = shown[at(shown, p.name)?]
+        let a = parts[k]
+        let b = q.solid
+        assert p.colour == q.colour
+        assert a.face == b.face && a.verts.len() == b.verts.len() && a.tris.len() == b.tris.len()
+        for i in 0..a.verts.len() { assert a.verts[i].sub(b.verts[i]).length() == 0.0 }
+        for i in 0..a.tris.len() {
+            let (u, v) = (a.tris[i], b.tris[i])
+            assert u.a == v.a && u.b == v.b && u.c == v.c
+        }
+    }
+}
+
+test "actuator preview has all 100 solids, the front datum and the solved set screw axis" {
+    provide { std.tasks.PoolTasks } {
+        let p = actuator.Params {}
+        let s = p.build()?
+        let pose = s.standing(0.0)?
+        let shown = ordered(s, pose)?
+        assert shown.len() == 100 && shown[0].name == "front housing" && shown[0].way.is_none()
+        matches(shown, s, pose)?
+        let sequence = ["output bearing 2", "outer spacer", "inner spacer", "output bearing 1", "bearing retainer", "second carrier",
+            "output flange", "ring gear", "second planet 1", "second planet 3", "second bush 1", "first carrier", "first planet 1",
+            "first planet 3", "first bush 1", "motor", "rear housing", "washer 6", "housing screw 1", "encoder cap", "cap screw 1"]
+        for k in 1..sequence.len() { assert at(shown, sequence[k - 1])? < at(shown, sequence[k])? }
+        for i in 1..shown.len() {
+            let q = shown[i]
+            let .Some(w) = q.way else { std.test.fail_msg("missing direction for ${q.name}"); return }
+            if q.name == "set screw" {
+                let x = pose.poses[s.find(q.name)?].direction(bw.solid.V3.X)
+                assert w.add(x).length() < 1e-10 && w.z.abs() < 1e-10
+            } else if q.name.starts_with("flange ") || q.name.starts_with("insert M4 ") || q.name.starts_with("nut ") || q.name == "output flange" {
+                assert w.z == -1.0
+            } else { assert w.z == 1.0 }
+        }
+    }
+}
+
+test "actuator preview rebuilds all real gears and seats at a wider second stage" {
+    provide { std.tasks.PoolTasks } {
+        let initial = actuator.Params {}
+        let p = params_of(initial, bw.show.Request { edits: ["second_width=13"] })?
+        let shown = pieces_of(p)?
+        let source = (actuator.Params { second_width: 13.0 }).build()?
+        matches(shown, source, source.standing(0.0)?)?
+        for (name, height) in [("second planet 1", 13.0f64), ("second planet 3", 13.0), ("second pin 2", 24.0), ("first planet 1", 8.0)] {
+            let (a, b) = shown[at(shown, name)?].solid.mesh().bounds()
+            assert (b.z - a.z - height).abs() < 1e-8
+        }
+        let l = initial.layout()?
+        assert (l.second_pin - 20.0).abs() < 1e-8 && (source.layout.z.flange_top - l.z.flange_top - 4.0).abs() < 1e-8
+        let sizes = sizes_of(initial, p)?
+        let model = bw.show.filled(shown, "[]")?.model("Actuator", sizes)?
+        assert std.json.encode(bw.show.sizes_in(model)?) == std.json.encode(sizes)
+    }
+}
+
+test "actuator preview follows the design keys and rejects unsupported or ambiguous edits" {
+    let initial = actuator.Params {}
+    let sizes = sizes_of(initial, initial)?
+    assert sizes[0].edit is .Some(e) && e.key == "second_width" && e.min == 11.0 && e.max == 13.0 && e.step == 0.5 && e.initial == 12.0
+    assert sizes[1].edit is .Some(e) && e.key == "rear_wall" && e.min == 3.9 && e.max == 4.1 && e.step == 0.1 && e.initial == 4.0
+    for value in [11.0f64, 11.5, 12.0, 12.5, 13.0] {
+        let p = params_of(initial, bw.show.Request { edits: ["second_width=$value"] })?
+        assert p.second_width == value && p.ratio == initial.ratio && p.tolerance == initial.tolerance
+        assert sizes_of(initial, p)?[0].value == value
+    }
+    for bad in ["second_width=10.5", "second_width=11.1", "second_width=13.5", "second_width=nan", "second_width=inf", "rear_wall=4.01", "rear_wall=4.2", "motor=3", "ratio=12", "tolerance=0.02", "width=11"] {
+        assert (try params_of(initial, bw.show.Request { edits: [bad.clone()] })).is_err()
+    }
+    assert (try params_of(initial, bw.show.Request { edits: ["second_width=11", "second_width=12"] })).is_err()
+    assert (try bw.show.changed(sizes, "second_width", 12.5, .Some("deg"))).is_err()
+    let failed = sizes_of(initial, actuator.Params { torque: 60.0 })?
+    assert failed.any({ s => s.name == "Failed formula checks" && s.value > 0.0 })
+}
+
+test "actuator preview uses the milled drive without printed inserts and refuses an impossible wall" {
+    provide { std.tasks.PoolTasks } {
+        let initial = actuator.Params { motor: .Bldc5010, housing: .Al6061 }
+        let p = params_of(initial, bw.show.Request { edits: ["rear_wall=3.9", "second_width=11.5"] })?
+        let s = p.build()?
+        let shown = ordered(s, s.standing(0.0)?)?
+        assert shown.len() == s.pieces.len() && shown.len() == 76
+        assert !shown.any({ q => q.name.starts_with("insert ") || q.name.starts_with("nut ") })
+        assert s.layout.motor.length == 27.0 && p.rear_wall == 3.9 && p.second_width == 11.5
+        let thin = actuator.Params { rear_wall: 2.0 }
+        let bad = params_of(thin, bw.show.Request { edits: ["rear_wall=1.9"] })?
+        let refused: Option<Vec<bw.show.Piece>> = try pieces_of(bad)
+        assert (try sizes_of(thin, bad)).is_err() && refused.is_none()
+    }
+}
