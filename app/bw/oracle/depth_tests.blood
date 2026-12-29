@@ -1,0 +1,180 @@
+/// A 4.25 mm pin in a 4 mm bore, both radii, gives 0.25 mm radial interference.
+/// The overlap volume also depends on length. The depth comparison must ignore it.
+namespace bw
+
+priv fn press_fit() -> (str, StepMeasurements, FitFile, MeasuredInterference) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let blank = bw.solid.Solid.cylinder(radius: 6.0, height: 4.0)?
+    let ring = blank.cut(bw.solid.Solid.cylinder(radius: 4.0, height: 6.0, at: bw.solid.v3(0.0, 0.0, -1.0))?)?
+    let pin = bw.solid.Solid.cylinder(radius: 4.25, height: 4.0)?
+    let text = bw.step.assembly("press fit", [
+        bw.step.Item { name: "A", solid: bw.step.trace(ring)? }, bw.step.Item { name: "B", solid: bw.step.trace(pin)? }
+    ])
+    let m = observed(text)
+    let parts = m.components.clone() ?? []
+    parts[0].bounds_mm = .Some([-4.25, -4.25, 0.0, 4.25, 4.25, 4.0])
+    parts[0].volume_mm3 = .Some(72.25 * std.f64.PI)
+    parts[1].bounds_mm = .Some([-6.0, -6.0, 0.0, 6.0, 6.0, 4.0])
+    parts[1].volume_mm3 = .Some(80.0 * std.f64.PI)
+    m.components = .Some(parts)
+    let q = MeasuredInterference { complete: true, pairs: [
+        MeasuredOverlap {
+            first: "B", second: "A", volume_mm3: 8.25 * std.f64.PI
+            depth_mm: .Some(MeasuredDepth { kind: "radial", method: "coaxial_radii", value: 0.25 })
+        }
+    ] }
+    m.interference = .Some(q.clone())
+    let f = FitFile { schema: "bw.step.fits.v1", step_sha256: m.step_sha256.clone(), pairs: [
+        DeclaredFit { first: "A", second: "B", reason: "pin in bore"
+            depth_mm: .Some(DepthLimits { kind: "radial", nominal: .Some(0.25), min: .Some(0.2), max: .Some(0.3) }) }
+    ] }
+    (text, m, f, q)
+}
+
+test "STEP oracle depth compares independently supplied radii without clearing interference" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (text, m, f, q) = press_fit()?
+        std.sys.write_text("a.step", text)?
+        let good = explained(m, std.json.encode(f), 1)?
+        assert good.fits is .Some(r) && r.depth_verified && r.status == "SAME_PAIRS" &&
+            r.depth is .Some(t) && t.measured == 1 && t.within_limits == 1 && t.outside_limits == 0 &&
+            r.matched[0].depth_mm is .Some(d) && d.status == "WITHIN_LIMITS" &&
+            d.measured is .Some(v) && v.value == 0.25 && d.design is .Some(lim) && lim.max == .Some(0.3)
+        let failures = good.checks.filter({ c => c.status == "FAILED" })
+        assert failures.len() == 1 && failures[0].check == "interference"
+        for value in [0.2f64, 0.3, 0.199999999, 0.300000001] {
+            q.pairs[0].depth_mm = .Some(MeasuredDepth { kind: "radial", method: "coaxial_radii", value })
+            m.interference = .Some(q.clone())
+            let r = explained(m, std.json.encode(f), 1)?
+            let inside = value >= 0.2 && value <= 0.3
+            assert r.fits is .Some(s) && s.depth_verified == inside && s.depth is .Some(t) && t.measured == 1 && (t.outside_limits == 1) != inside
+            assert r.checks.any({ c => c.check == "fit_depth" && c.status == "FAILED" }) != inside
+        }
+        q.pairs[0].depth_mm = .None
+        m.interference = .Some(q)
+        let absent = explained(m, std.json.encode(f), 1)?
+        assert absent.fits is .Some(r) && !r.depth_verified && r.depth is .Some(t) && t.unavailable == 1 && t.measured == 0
+        assert absent.checks.any({ c => c.check == "fit_depth" && c.status == "UNAVAILABLE" })
+    }
+}
+
+test "STEP oracle depth treats nominal dimensions as information and compares only the stated sides" {
+    let reading: Option<MeasuredDepth> = .Some(MeasuredDepth { kind: "per_side", method: "offset_radii", value: 0.32 })
+    let design = DepthLimits { kind: "per_side", nominal: .Some(0.3) }
+    assert compare_depth(.None, reading) is .Some(d) && d.status == "NO_LIMITS"
+    assert compare_depth(.Some(design.clone()), reading) is .Some(d) && d.status == "NO_LIMITS"
+    design.min = .Some(0.0)
+    assert compare_depth(.Some(design.clone()), reading) is .Some(d) && d.status == "NO_LIMITS"
+    design.max = .Some(0.31)
+    assert compare_depth(.Some(design.clone()), reading) is .Some(d) && d.status == "OUTSIDE_LIMITS"
+    design.max = .Some(0.32)
+    assert compare_depth(.Some(design.clone()), reading) is .Some(d) && d.status == "WITHIN_LIMITS"
+    design.min = .Some(0.29)
+    design.max = .None
+    assert compare_depth(.Some(design.clone()), reading) is .Some(d) && d.status == "WITHIN_LIMITS"
+    design.kind = "radial"
+    assert compare_depth(.Some(design), reading) is .Some(d) && d.status == "INVALID"
+}
+
+test "STEP oracle depth rejects invalid methods, mismatched kinds, unsafe limits and self certification" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (text, m, f, q) = press_fit()?
+        std.sys.write_text("a.step", text)?
+        let fits = std.json.encode(f)
+        let original = std.json.encode(m)
+        for wrong in [
+            MeasuredDepth { kind: "radial", method: "coaxial_radii", value: -0.1 }
+            MeasuredDepth { kind: "radial", method: "coaxial_radii", value: 0.0 }
+            MeasuredDepth { kind: "radial", method: "from_volume", value: 0.25 }
+            MeasuredDepth { kind: "radial", method: "offset_radii", value: 0.25 }
+            MeasuredDepth { kind: "per_side", method: "offset_radii", value: 0.25 }
+        ] {
+            let bad = q.clone()
+            bad.pairs[0].depth_mm = .Some(wrong.clone())
+            m.interference = .Some(bad)
+            let r = explained(m, fits, 1)?
+            assert r.fits is .Some(x) && !x.depth_verified && x.depth is .Some(t) && t.invalid == 1 && t.measured == 0
+            assert r.checks.any({ c => c.check == "interference" && c.status == "FAILED" })
+            assert r.checks.filter({ c => c.check == "fit_depth" && c.status == "FAILED" }).len() == 1
+        }
+        m.interference = .Some(q)
+        for bad in [
+            DepthLimits { kind: "radial" }, DepthLimits { kind: "radial", min: .Some(-0.1) },
+            DepthLimits { kind: "radial", max: .Some(0.0) }, DepthLimits { kind: "radial", nominal: .Some(-0.25) },
+            DepthLimits { kind: "radial", min: .Some(0.4), max: .Some(0.3) }, DepthLimits { kind: "unknown", max: .Some(0.3) },
+            DepthLimits { kind: "radial", nominal: .Some(0.25), max: .Some(0.2) }
+        ] {
+            f.pairs[0].depth_mm = .Some(bad.clone())
+            let r = explained(m, std.json.encode(f), 1)?
+            assert r.fits is .Some(x) && x.status == "INVALID" && !x.depth_verified && x.matched.is_empty()
+        }
+        for bogus in ["\"depth_verified\":true,", "\"value\":0.25,", "\"m\\u0061x\":1,"] {
+            let r = explained(m, fits.replace("\"kind\":", "$bogus\"kind\":"), 1)?
+            assert r.fits is .Some(x) && x.status == "INVALID" && !x.depth_verified
+        }
+        for bogus in ["\"depth_verified\":true,", "\"max\":1,", "\"v\\u0061lue\":0.25,"] {
+            std.sys.write_text("bad.json", original.replace("\"kind\":", "$bogus\"kind\":"))?
+            assert replay_call(["--step", "a.step", "--replay", "bad.json"])?.0 == 4
+        }
+    }
+}
+
+test "STEP oracle depth requires a complete unambiguous inventory and the original digest" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (text, m, f, q) = press_fit()?
+        std.sys.write_text("a.step", text)?
+        let fits = std.json.encode(f)
+        let incomplete = q.clone()
+        incomplete.complete = false
+        m.interference = .Some(incomplete)
+        let partial = explained(m, fits, 1)?
+        assert partial.fits is .Some(r) && !r.depth_verified && r.status == "INCOMPLETE" && r.depth is .Some(t) && t.within_limits == 1
+        let repeated = q.clone()
+        repeated.pairs.push(q.pairs[0].clone())
+        m.interference = .Some(repeated)
+        let duplicate = explained(m, fits, 1)?
+        assert duplicate.fits is .Some(r) && !r.depth_verified && r.status == "AMBIGUOUS" && r.depth.is_none()
+        m.interference = .Some(q)
+        let previous = oracle_digest(std.bytes.of_str("previous"))
+        let stale = explained(m, fits.replace(f.step_sha256, previous), 1)?
+        assert stale.fits is .Some(r) && !r.depth_verified && r.status == "STALE" && r.depth.is_none()
+        m.step_sha256 = previous
+        let other = explained(m, fits, 1)?
+        assert other.fits is .Some(r) && !r.depth_verified && r.status == "STALE" && r.depth.is_none()
+    }
+}
+
+test "STEP oracle depth in a batch requires all matched pairs including legacy records" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (text, m, f, q) = press_fit()?
+        for stem in ["first", "second"] {
+            std.sys.write_text("$stem.step", text)?
+            std.sys.write_text("$stem.measurements.json", std.json.encode(m))?
+            std.sys.write_text("$stem.fits.json", std.json.encode(f))?
+        }
+        std.sys.write_text("request.json", batch_call(["request", "first.step", "second.step"], 0)?)?
+        let args: Vec<str> = ["check", "request.json", "--with-fits"]
+        let full = std.json.decode<BatchCoverage>(batch_call(args, 1)?)?
+        assert full.totals.failed == 2 && full.fits is .Some(r) && r.depth_verified && r.depth is .Some(t) && t.within_limits == 2
+        for row in full.files {
+            assert row.failed.lookup("interference") == .Some(1) && row.fits is .Some(entry) && entry.depth_verified == .Some(true)
+        }
+        let previous = oracle_digest(std.bytes.of_str("old"))
+        std.sys.write_text("second.fits.json", std.json.encode(f).replace(f.step_sha256, previous))?
+        let stale = std.json.decode<BatchCoverage>(batch_call(args, 1)?)?
+        assert stale.fits is .Some(r) && r.stale == 1 && !r.depth_verified && r.depth is .Some(t) && t.measured == 1
+        f.pairs[0].depth_mm = .None
+        std.sys.write_text("second.fits.json", std.json.encode(f))?
+        let no_limits = std.json.decode<BatchCoverage>(batch_call(args, 1)?)?
+        assert no_limits.fits is .Some(r) && !r.depth_verified && r.depth is .Some(t) && t.no_limits == 1 && t.measured == 2
+        q.pairs[0].depth_mm = .None
+        m.interference = .Some(q)
+        std.sys.write_text("second.measurements.json", std.json.encode(m))?
+        let mixed = std.json.decode<BatchCoverage>(batch_call(args, 1)?)?
+        assert mixed.fits is .Some(r) && !r.depth_verified && r.depth is .Some(t) && t.unavailable == 1 && t.within_limits == 1
+        assert mixed.files[1].fits is .Some(row) && row.depth.is_none()
+        std.sys.write_text("first.measurements.json", std.json.encode(m))?
+        std.sys.write_text("first.fits.json", std.json.encode(f))?
+        let legacy = std.json.decode<BatchCoverage>(batch_call(args, 1)?)?
+        assert legacy.fits is .Some(r) && !r.depth_verified && r.depth.is_none()
+    }
+}
