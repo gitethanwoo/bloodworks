@@ -21,12 +21,39 @@ ellipses, one cylinder and six planes on the example plates.
 The writer in `pkg/step/seams/cylinder_uv.blood` requires an inward wall
 with two complete, parallel elliptical sections related by translation
 along the cylinder. One straight generator must connect their existing
-markers, traversed both ways in the same loop. Each ellipse must also
-appear alone in the opposite direction on its planar neighbour. The
-writer checks the marker degrees, section geometry and orientation before
-emitting either representation. It leaves both curves alone on failure.
+markers. Each ellipse must also appear alone in the opposite direction on
+its planar neighbour. The writer checks the number of incident edge
+ends, section geometry and orientation before emitting either representation.
+It leaves both curves alone on failure.
 This excludes partial arcs, mixed spline and ellipse rims, windows, shared
 junctions and the circular control.
+
+## Writing the imported solid again
+
+The initial plate has a generator traversed both ways in one loop. The
+native reader removes this temporary cut, so `bw.step.trace` recovers
+fourteen edges and two independent elliptical loops on the cylinder.
+The writer can also start from this shape. It requires precisely these
+two loops, one use per loop, and two unchanged, isolated markers on one
+generator. Moving just one marker to the opposite side of its ellipse
+fails this test. The writer reuses the markers supplied for each export
+and does not depend on imported names. During retracing, the existing
+choice of a start on a closed edge can select a different point on the
+same ellipse. Deliberately moving both markers by half a turn before
+the initial write demonstrates this distinction.
+
+To add a cut, the separation of the section centres along the first
+plane normal must exceed `FIT` (1e-5 mm). The tilt of the opposite
+ellipse out of parallel must displace its rim by less than `SAME`
+(1e-7 mm). This keeps the sections apart over the entire turn. Both
+coordinate checks must succeed before the writer emits a straight
+`mouth seam`, with opposite uses on the cylinder, as the fifteenth edge.
+
+The text audit counts this extra edge only for a single reversed cylinder
+loop with the correct incidence and two separate planar neighbours. It
+follows both master ellipses and the two auxiliary definitions through
+their two-dimensional poles and checks the common cylinder reference.
+This is a structural check. The numerical tests below evaluate the curves.
 
 ## Matching parameters
 
@@ -51,8 +78,10 @@ the vertex nor the direction of travel changes.
 
 Mapping these functions back through the cylinder gives another constant,
 cosine and sine coefficient. The sum of the norms of the three differences
-bounds the geometric discrepancy for every parameter. The writer includes
-the marker and axis residuals as well.
+bounds the geometric discrepancy for every parameter. The writer also adds
+the marker residual and twice the major vector's component along the
+ellipse normal, allowing for the frame's projection and normalization.
+The angular zero uses the same reference direction as the saved cylinder.
 
 The spline represents `u` linearly. On each of 24 equal spans of width
 `h = 2π/24`, a polynomial of degree seven matches the value of `v` and its
@@ -82,6 +111,9 @@ parameters per rim, including both endpoints, and try markers on either
 side of zero. Reversing the seam incorrectly, moving only one marker,
 changing the minor radius while keeping the major endpoint fixed, adding
 a junction or removing the planar neighbour disqualifies the pair.
+The audit tests alter references while preserving edge counts and
+orientation tallies. They include an incorrect basis surface, a repeated
+master, a reused definition and a non-point in the control net.
 
 An independent OCCT 7.9.3.1 check on the six rotated oblique plates and
 one round control transferred all seven without warnings. Each contained
@@ -90,3 +122,9 @@ one solid, seven faces, nine loops, fifteen edges and ten vertices. In
 with edge tolerance still 1e-7 mm. The largest volume error was below
 1.1e-12 mm³ and the largest centre of mass error below 6.4e-14 mm.
 These measurements are a separate experiment outside the automated tests.
+
+Three successive native read, trace and write cycles on the same seven
+plates also transferred without warnings. Across those 21 additional
+files the maximum sampled discrepancy was below 3.34e-12 mm and the
+volume error below 1e-11 mm³. Entity numbers and loop order can change
+on re-export. The checks use geometry and topology.
