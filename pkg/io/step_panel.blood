@@ -1,0 +1,174 @@
+// A panel cut replaces three splines and adds two longitudinal edges.
+// Count it once, only after tracing both children and all three neighbours.
+namespace bw.io
+
+struct PanelAudit {
+    seams: Vec<u64> = []
+    edges: u64 = 0
+    joints: u64 = 0
+    faces: Vec<u64> = []
+    shells: Map<u64, u64> = Map.new()
+    broken: bool = false
+}
+
+fn PanelAudit.record(mut p: PanelAudit, id: u64, body: str, refs: [u64]) {
+    if body.starts_with("EDGE_CURVE('panel ") {
+        p.edges += 1
+        if body.starts_with("EDGE_CURVE('panel seam',") { p.seams.push(id) }
+    } else if body.starts_with("VERTEX_POINT('panel ") { p.joints += 1 }
+    else if body.starts_with("ADVANCED_FACE(") { p.faces.push(id) }
+    else if body.starts_with("CLOSED_SHELL(") {
+        for face in refs {
+            if p.shells.contains(face) { p.broken = true }
+            p.shells.insert(face, id)
+        }
+    }
+}
+
+fn PanelAudit.paired(p: PanelAudit) -> bool {
+    !p.broken && p.edges == 8 * p.seams.len() && p.joints == 3 * p.seams.len()
+}
+
+priv fn Crossing.panel_vertex(at: Crossing, data: SweepAudit, id: u64) -> Option<bw.solid.V3> {
+    data.point(data.refs(id, "VERTEX_POINT", 1, at.degree.lookup(id)?)?[0])
+}
+
+priv fn Crossing.panel_edge(at: Crossing, data: SweepAudit, id: u64, label: str, mut seen: Set<u64>) -> Option<SweepNet> {
+    if !seen.insert(id) { return .None }
+    let refs = data.refs(id, "EDGE_CURVE", 3, 2)?
+    if data.entry(id) != "EDGE_CURVE('panel $label',#${refs[0]},#${refs[1]},#${refs[2]},.T.);" { return .None }
+    let net = data.net(refs[2], false)?
+    if refs[0] == refs[1] || !patch_equal(at.panel_vertex(data, refs[0])?, net.pts[0]) ||
+        !patch_equal(at.panel_vertex(data, refs[1])?, net.pts[net.pts.len() - 1]) { return .None }
+    .Some(net)
+}
+
+// The first piece leaves the split vertex in the child walks. Its
+// opposing use must therefore enter the vertex just before the second.
+priv struct PanelRim {
+    out: SweepNet, back: SweepNet, forward: bool, other: u64, bound: u64, index: u64
+}
+
+priv fn Crossing.panel_rim(at: Crossing, a: SeamAudit, s: SplitAudit, data: SweepAudit, rings: Vec<Vec<u64>>,
+    first: (u64, bool), last: (u64, bool), label: str, mut seen: Set<u64>) -> Option<PanelRim> {
+    let (x, f) = first
+    let (y, g) = last
+    let other = at.owner.lookup((x, !f))?
+    if f != g || at.owner.lookup((y, !g)) != .Some(other) { return .None }
+    let (before, after) = if f { (y, x) } else { (x, y) }
+    let (start, joint, _) = a.ends.lookup(before)?
+    let (mid, end, _) = a.ends.lookup(after)?
+    if joint != mid || (start == end) != (label == "base") || at.degree.lookup(joint) != .Some(3) ||
+        !seen.insert(joint) || !data.entry(joint).starts_with("VERTEX_POINT('panel $label',") { return .None }
+    let left = at.panel_edge(data, before, "$label before", mut seen)?
+    let right = at.panel_edge(data, after, "$label after", mut seen)?
+    let wall = data.panel_axis(s.faces[other].surface, label != "base")?
+    if left.pts[left.pts.len() - 1].sub(right.pts[0]).length() != 0.0 ||
+        !left.removable(right) || !wall.matches(left) || !wall.matches(right) { return .None }
+    for k in rings[other] {
+        let ring = a.loops[k]
+        for i in 0..ring.len() {
+            if a.uses.lookup(ring[i]) != .Some((x, !f)) { continue }
+            if a.uses.lookup(ring[(i + 1) % ring.len()]) != .Some((y, !g)) { return .None }
+            let (out, back) = if f { (right, left) } else { (left, right) }
+            return .Some(PanelRim { out, back, forward: f, other, bound: k, index: i })
+        }
+    }
+    .None
+}
+
+enum PanelColumn { Closed, Opened { seam: u64 } }
+
+// A two-edge bound undoes to one closed spline. With a column seam
+// the halves must be precisely the return path to its negative use.
+priv fn CrossAudit.panel_column(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing,
+    base: PanelRim, origin: u64, data: SweepAudit) -> Option<PanelColumn> {
+    if !c.cylinders.contains(s.faces[base.other].surface) || !data.entry(origin).starts_with("VERTEX_POINT('',") { return .None }
+    let ring = a.loops[base.bound]
+    let degree = at.degree.lookup(origin)?
+    if ring.len() == 2 && degree == 3 { return .Some(.Closed) }
+    if ring.len() != 5 || base.index != 2 || degree != 4 { return .None }
+    let (line, positive) = a.uses.lookup(ring[1])?
+    if !positive || !c.seams.contains(line) || !data.entry(line).starts_with("EDGE_CURVE('bore seam',") { return .None }
+    let (start, end, path) = a.ends.lookup(line)?
+    let refs = data.refs(path, "LINE", 2)?
+    let direction = data.refs(refs[1], "VECTOR", 1)?[0]
+    if data.entry(refs[1]) != "VECTOR('',#$direction,1.);" { return .None }
+    let from = at.panel_vertex(data, start)?
+    let d = at.panel_vertex(data, origin)?.sub(from)
+    let wall = data.panel_axis(s.faces[base.other].surface, false)?
+    if end != origin || !patch_equal(data.point(refs[0])?, from) ||
+        !patch_equal(data.point(direction, "DIRECTION")?, d.unit()) ||
+        !(d.length() > bw.step.FIT && d.cross(wall.axis).length() < 1e-7) { return .None }
+    .Some(.Opened { seam: line })
+}
+
+priv fn PanelAudit.walk(panels: PanelAudit, at: Crossing, a: SeamAudit, ring: Vec<u64>, plus: u64, minus: u64,
+    mut vertices: Set<u64>) -> Option<Vec<(u64, bool)>> {
+    if ring.len() < 5 { return .None }
+    let shell = panels.shells.lookup(panels.faces[plus])?
+    let steps: Vec<(u64, bool)> = []
+    for i in 0..ring.len() {
+        let (e, f) = a.uses.lookup(ring[i])?
+        let (p, q, arc) = a.ends.lookup(e)?
+        let mate = at.owner.lookup((e, !f))?
+        if p == q || !a.open_splines.contains(arc) || panels.shells.lookup(panels.faces[mate]) != .Some(shell) { return .None }
+        if i >= 2 && i + 1 < ring.len() {
+            if mate == plus || mate == minus || !vertices.insert(if f { p } else { q }) { return .None }
+        }
+        steps.push((e, f))
+    }
+    .Some(steps)
+}
+
+priv fn CrossAudit.panel_opening(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing,
+    data: SweepAudit, ring: Vec<u64>, shell: u64, w: SweepNet, other: SweepNet) -> bool {
+    if ring.len() != 1 { return false }
+    let .Some((e, f)) = a.uses.lookup(ring[0]) else { return false }
+    let .Some(mate) = at.owner.lookup((e, !f)) else { return false }
+    let .Some((p, q, arc)) = a.ends.lookup(e) else { return false }
+    if p != q || !c.cylinders.contains(s.faces[mate].surface) || c.panels.shells.lookup(c.panels.faces[mate]) != .Some(shell) { return false }
+    if at.alone.contains((e, !f)) {
+        if at.degree.lookup(p) != .Some(2) { return false }
+    } else if !at.bores.contains(mate) || at.degree.lookup(p) != .Some(3) { return false }
+    if data.entry(e) != "EDGE_CURVE('',#$p,#$q,#$arc,.T.);" { return false }
+    let .Some(rim) = data.net(arc, false, .Closed) else { return false }
+    let .Some(point) = at.panel_vertex(data, p) else { return false }
+    let .Some(wall) = data.panel_axis(s.faces[mate].surface, false) else { return false }
+    patch_equal(point, rim.pts[0]) && patch_equal(point, rim.pts[rim.pts.len() - 1]) && wall.matches(rim) &&
+        w.meets_aperture(rim) && !other.meets_aperture(rim)
+}
+
+fn CrossAudit.panel_pair(c: CrossAudit, a: SeamAudit, s: SplitAudit, at: Crossing,
+    rings: Vec<Vec<u64>>, data: SweepAudit, seam: u64, mut seen: Set<u64>) -> Option<PanelColumn> {
+    let plus = at.owner.lookup((seam, true))?
+    let minus = at.owner.lookup((seam, false))?
+    let f = s.faces[plus]
+    let g = s.faces[minus]
+    if plus == minus || f.label != g.label || f.forward != g.forward || f.surface == g.surface ||
+        c.panels.faces.len() != s.faces.len() || rings[plus].len() + rings[minus].len() > 3 { return .None }
+    let vertices: Set<u64> = Set.new()
+    let x = c.panels.walk(at, a, a.loops[rings[plus][0]], plus, minus, mut vertices)?
+    let y = c.panels.walk(at, a, a.loops[rings[minus][0]], plus, minus, mut vertices)?
+    let divide = y[1].0
+    if x[1] != (seam, true) || x[x.len() - 1] != (divide, false) ||
+        !y[1].1 || y[y.len() - 1] != (seam, false) { return .None }
+    let first = at.panel_edge(data, seam, "seam", mut seen)?
+    let second = at.panel_edge(data, divide, "divide", mut seen)?
+    let base = at.panel_rim(a, s, data, rings, x[0], y[0], "base", mut seen)?
+    let start = at.panel_rim(a, s, data, rings, x[2], y[y.len() - 2], "start", mut seen)?
+    let end = at.panel_rim(a, s, data, rings, y[2], x[x.len() - 2], "end", mut seen)?
+    let shell = c.panels.shells.lookup(c.panels.faces[plus])?
+    if start.other == end.other || !c.cones.contains(s.faces[start.other].surface) ||
+        !c.cones.contains(s.faces[end.other].surface) { return .None }
+    let w = data.net(f.surface, true)?
+    let z = data.net(g.surface, true)?
+    if !w.panel_rows(f.forward, first, second, base.out, base.forward, start.out, start.forward, end.back, end.forward) ||
+        !z.panel_rows(f.forward, second, first, base.back, base.forward, end.out, end.forward, start.back, start.forward) { return .None }
+    if rings[plus].len() == 2 && !c.panel_opening(a, s, at, data, a.loops[rings[plus][1]], shell, w, z) { return .None }
+    if rings[minus].len() == 2 && !c.panel_opening(a, s, at, data, a.loops[rings[minus][1]], shell, z, w) { return .None }
+    let (lo, hi) = if f.forward { (z, w) } else { (w, z) }
+    if !lo.removable(hi) { return .None }
+    let (origin, _, _) = a.ends.lookup(seam)?
+    c.panel_column(a, s, at, base, origin, data)
+}

@@ -1,0 +1,104 @@
+// Open bicubic halves. Recover only the controls needed to compare
+// the lips and bound an aperture. A double knot omits its joint.
+namespace bw.io
+
+priv fn panel_joint(u: Vec<f64>, i: u64, a: bw.solid.V3, b: bw.solid.V3) -> bw.solid.V3 {
+    let t = (u[i] - u[i - 1]) / (u[i + 1] - u[i - 1])
+    a.scale(1.0 - t).add(b.scale(t))
+}
+
+priv fn SweepNet.in_row(w: SweepNet, i: u64, j: u64) -> bw.solid.V3 {
+    if w.v.is_empty() { return w.pts[i] }
+    let k = 2 * (w.v.len() * i + j / 3)
+    if j == 0 { return w.pts[k] }
+    if j == 3 * (w.v.len() - 1) { return w.pts[k + 1] }
+    if j % 3 != 0 { return w.pts[k + j % 3] }
+    panel_joint(w.v, j / 3, w.pts[k], w.pts[k + 1])
+}
+
+fn SweepNet.pole(w: SweepNet, i: u64, j: u64 = 0) -> bw.solid.V3 {
+    let k = 2 * (i / 3)
+    if i == 0 { return w.in_row(0, j) }
+    if i == 3 * (w.u.len() - 1) { return w.in_row(k + 1, j) }
+    if i % 3 != 0 { return w.in_row(k + i % 3, j) }
+    panel_joint(w.u, i / 3, w.in_row(k, j), w.in_row(k + 1, j))
+}
+
+priv fn SweepNet.lip(w: SweepNet, last: bool, edge: SweepNet, end: bool) -> bool {
+    for i in 0..4 {
+        let p = w.pole(if last { 3 * (w.u.len() - 1) - i } else { i }, 3 * (w.v.len() - 1))
+        let q = edge.pole(if end { 3 * (edge.u.len() - 1) - i } else { i })
+        if !patch_equal(p, q) { return false }
+    }
+    true
+}
+
+// Walk from the positive longitudinal edge to the negative one.
+// On a forward face the upper trims traverse decreasing U.
+fn SweepNet.panel_rows(w: SweepNet, forward: bool, path: SweepNet, next: SweepNet,
+    base: SweepNet, direct: bool, first: SweepNet, out: bool, last: SweepNet, back: bool) -> bool {
+    if w.u.len() < 3 || w.u.len() != base.u.len() || w.v != path.u || w.v != next.u { return false }
+    let width = 2 * w.v.len()
+    let end = w.pts.len() - width
+    for j in 0..width {
+        if path.pts[j].sub(w.pts[if forward { end + j } else { j }]).length() != 0.0 ||
+            next.pts[j].sub(w.pts[if forward { j } else { end + j }]).length() != 0.0 { return false }
+    }
+    for i in 0..w.u.len() {
+        let u = if direct == forward { base.u[i] } else { -base.u[w.u.len() - 1 - i] }
+        if u != w.u[i] { return false }
+    }
+    for i in 0..base.pts.len() {
+        let p = base.pts[if direct == forward { i } else { base.pts.len() - 1 - i }]
+        // Original handles were copied. The new endpoint was calculated
+        // independently from its two sides, possibly in reverse order.
+        let gap = p.sub(w.pts[i * width]).length()
+        if !(gap < SWEEP_MATCH) || (i > 0 && i + 1 < base.pts.len() && gap != 0.0) { return false }
+    }
+    w.lip(forward, first, !out) && w.lip(!forward, last, back)
+}
+
+// An optional closed aperture must intersect the bounds of its assigned
+// half and clear every cell of the other. The reader checks trim fit.
+fn SweepNet.meets_aperture(w: SweepNet, rim: SweepNet) -> bool {
+    let (x, y) = (rim.pts[0], rim.pts[0])
+    for p in rim.pts { x = x.low(p); y = y.high(p) }
+    for i in 0..w.u.len() - 1 { for j in 0..w.v.len() - 1 {
+        let p = w.pole(3 * i, 3 * j)
+        let (a, b) = (p, p)
+        for h in 0..4 { for k in 0..4 {
+            let q = w.pole(3 * i + h, 3 * j + k)
+            a = a.low(q)
+            b = b.high(q)
+        } }
+        if bw.solid.boxes_meet((a, b), (x, y), bw.step.FIT) { return true }
+    } }
+    false
+}
+
+// Independent check of the opposite analytic face at every written
+// spline knot. The writer and reader bound the complete spans separately.
+@derive(Copy)
+struct PanelAxis { origin: bw.solid.V3, axis: bw.solid.V3, radius: f64, slope: f64 }
+
+fn SweepAudit.panel_axis(data: SweepAudit, id: u64, cone: bool) -> Option<PanelAxis> {
+    let kind = if cone { "CONICAL_SURFACE" } else { "CYLINDRICAL_SURFACE" }
+    let frame = data.refs(id, kind, 1)?[0]
+    let values = torus_numbers(data.entry(id), "$kind('',#$frame,", ");", if cone { 2 } else { 1 })?
+    let refs = data.refs(frame, "AXIS2_PLACEMENT_3D", 3)?
+    let axis = data.point(refs[1], "DIRECTION")?
+    let side = data.point(refs[2], "DIRECTION")?
+    if !((axis.length() - 1.0).abs() < 1e-12 && (side.length() - 1.0).abs() < 1e-12 &&
+        axis.dot(side).abs() < 1e-12 && values[0] >= 0.0 && (cone || values[0] > bw.step.FIT)) { return .None }
+    let slope = if cone { values[1].tan() } else { 0.0 }
+    .Some(PanelAxis { origin: data.point(refs[0])?, axis, radius: values[0], slope })
+}
+
+fn PanelAxis.matches(c: PanelAxis, net: SweepNet) -> bool {
+    for k in 0..net.u.len() {
+        let d = net.pole(3 * k).sub(c.origin)
+        let r = c.radius + c.slope * d.dot(c.axis)
+        if !(r > 0.0 && (d.cross(c.axis).length() - r).abs() < bw.step.FIT * c.slope.hypot(1.0)) { return false }
+    }
+    true
+}
