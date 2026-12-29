@@ -36,7 +36,8 @@ no stability guarantee for the high-order reconstruction.
 
 The cosine fringe uses separate positions for the two velocities, half a cell
 apart. Both reset and optional quadratic traction now use the stage input,
-as advection and diffusion do. For pure relaxation with `x = rate × dt`,
+as advection and diffusion do. For pure relaxation with `x` equal to the
+local relaxation rate times `dt`,
 Heun multiplies the deviation from equilibrium by `1 − x + x²/2`.
 The old split update gave `(1 + (1 + x)⁻²)/2`, which has a quadratic
 coefficient of 3/2 instead of 1/2. The [stage tests](../pkg/flow/cascade_stage_tests.blood)
@@ -56,9 +57,9 @@ transport, zero explicit traction and 16 passages. They discard passages
 | Earlier | 32 | 2,521 | 0.487095 | 0.160700 | 1.2645 |
 | Earlier | 64 | 5,502 | 0.845357 | 0.134157 | 0.9487 |
 | Earlier | 128 | 12,202 | 0.980291 | 0.096157 | 0.5804 |
-| Corrected | 32 | 2,634 | 0.486983 | 0.160597 | 1.2645 |
-| Corrected | 64 | 5,771 | 0.848077 | 0.134234 | 0.9492 |
-| Corrected | 128 | 12,848 | 0.980374 | 0.096163 | 0.5805 |
+| Corrected | 32 | 2,634 | 0.486983 | 0.160597 | 1.2659 |
+| Corrected | 64 | 5,771 | 0.848077 | 0.134234 | 0.9497 |
+| Corrected | 128 | 12,848 | 0.980374 | 0.096163 | 0.5798 |
 
 | 128-cell change | Earlier CL | Earlier CD | Corrected CL | Corrected CD |
 | --- | ---: | ---: | ---: | ---: |
@@ -112,7 +113,7 @@ divergence-free. The `a b` and `b c` terms of the second line cancel between
 adjacent faces. Shifting the first difference of the last line by one face
 leaves a sum of `(|L|+|U|) (b−a)²/24` on each periodic line. With constant
 positive speed, the last two lines reduce to `−U (b−a)/6`. Negative speed
-gives the corresponding downstream stencil.
+gives `−U (c−b)/6`.
 
 The [regression](../pkg/flow/cascade_dissipation_tests.blood) forms a discrete
 curl of `cos(x+z) + cos(x) − cos(2x+z)/4` plus uniform flow `(1.25, 2.5)`
@@ -138,7 +139,37 @@ Its mesh, shrinking drag increment, shifted lift, shifted between-point
 normal velocity and spacing drag checks still fail. Nonnegative advection
 loss alone does not establish more accurate forces.
 
-## Sensitivity to the nose
+## Resolving the blade profile
+
+The [CAD samples](../app/bw/fan01_sections.blood) put the trailing endpoints
+0.30494 mm apart. The circle through zero-based samples 31, 32 and 33
+has radius 0.46974 mm. This estimates the local scale around the nominal
+nose. It is sensitive to sample choice. Using 30, 32 and 34 gives 0.52011 mm.
+
+| Cells per pitch | Cell (mm) | Three-point radius (cells) | Blunt base (cells) |
+| ---: | ---: | ---: | ---: |
+| 128 | 1.03084 | 0.456 | 0.296 |
+| 256 | 0.51542 | 0.911 | 0.592 |
+| 384 | 0.34361 | 1.367 | 0.887 |
+| 512 | 0.25771 | 1.823 | 1.183 |
+
+### Curved wall quadrature
+
+Each panel's quarter points use the cumulative length `s` of the input
+polygon as the parameter of the Hermite curve `r(s)`. Between input
+samples the curve can stretch or contract. Normal velocity RMS and optional
+tangential traction now use the physical length element `|r′(s)| ds`.
+The [right-angle test](../pkg/flow/cascade_tests.blood) checks the weighted
+normal against a polynomial derivative. The integrated flux constraint
+still follows from the endpoints alone.
+
+At 128 cells this changed the baseline between-point RMS from 0.58045 to
+0.57978 m/s. All six mean forces were identical with `cf=0`. At 64 cells
+with `cf=0.00365` the lift changed from 0.84556848 to 0.84556833 and drag
+from 0.13545538 to 0.13545548. The following nose and spline diagnostics
+used the earlier point weights and zero explicit traction.
+
+### Sensitivity to the nose
 
 One diagnostic run kept the corrected upwind method, the same contour,
 panel count and trailing-edge treatment. It moved the nearest panel
@@ -154,3 +185,44 @@ and spacing still changed drag by 8.38%. This large effect at fixed panel
 count is a reason to resolve the nose in future comparisons. The diagnostic
 placement was discarded. Neither these trials nor the energy identity
 validate a physical wall model.
+
+### Spline smoothness
+
+A second diagnostic raised both cardinal spline degrees by two to quintic
+along and quartic across each component. The filter `[−1, 14, −1]/12`
+on both axes cancels the added second moment of 1/6 cell². Three-point
+Gauss quadrature integrates each polynomial interval of the transverse
+kernel. The diagnostic passed the flat-plate impulse and discrete flux tests.
+With the original contour spacing and 16-passage windows at 128 cells,
+the half-cell lift change fell to 0.658%, but the half-cell drag change
+rose to 5.00129%, above the 5% limit. The mesh drag change reached 47.59%
+and spacing changed drag by 12.28%. The original spline remains in use.
+
+### The blunt trailing edge
+
+Each grid uses `ceil(base length / (spacing × cell size))` base panels.
+The last constraint follows from the other fluxes around the closed
+contour. At 512 cells, switching from 1.25 to 1.0 cell spacing brings the
+base from one to two panels, introducing an independent flux constraint.
+Both spacings give one base panel through 384 cells. A [manufactured
+linear shear](../pkg/flow/cascade_tests.blood) crosses a 1.2-cell base with
+zero net flux but opposite normal speeds of ±0.3 m/s averaged over its halves.
+
+To isolate that change on the smaller grids, a diagnostic split only the
+single closing panel into two equal panels. All skin boundaries, integration
+settings and 16-passage windows stayed fixed. Each case used the corrected
+upwind method with `spacing=1.25` and `cf=0`.
+
+| Cells | CL, one base panel | CL, two | CD, one | CD, two |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 0.486983 | 0.799065 | 0.160597 | 0.146429 |
+| 64 | 0.848077 | 1.030531 | 0.134234 | 0.121362 |
+| 128 | 0.980374 | 1.057532 | 0.096163 | 0.092252 |
+
+At 128 cells one additional constraint changed lift by +7.87% and drag
+by −4.07%. The two-panel diagnostic still failed the mesh checks at 2.55%
+in lift and 31.55% in drag. Shifting the blade changed lift by 5.67%.
+The solver retains the original spacing rule. These results identify a
+sensitivity on the coarse grids. The 512-cell spacing check also moves
+the skin boundaries, so isolating the base contribution there requires
+another matched run at that resolution.
