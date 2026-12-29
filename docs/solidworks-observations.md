@@ -1,5 +1,7 @@
 # Convert SOLIDWORKS observations offline
 
+Before sending exports, `sw-observations --preflight BUNDLE` checks the [blind package](solidworks-handoff.md#check-the-outgoing-bundle). That mode only inspects local files and writes a receipt. Use the two-file command below for returned observations.
+
 Use this helper after an independent operator has [imported the STEP and collected measurements](solidworks-handoff.md#collect-one-record-per-file). It reads two local files, checks the SHA-256 against the exact STEP bytes and writes one [oracle measurement record](step-oracle.md#collecting-measurements) to standard output. It never opens CAD or computes expected geometry.
 
 ```sh

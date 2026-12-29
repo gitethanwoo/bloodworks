@@ -1,6 +1,10 @@
 # Hand off seven sconce STEP files for SOLIDWORKS measurement
 
-This offline request covers five baseline parts, the baseline assembly and the [as-drawn plate variant](sconce-verification.md). An independent SOLIDWORKS operator must still import the files. The current Astra bridge has no documented STEP import and measurement operation. `bw oracle REPORT --live` rebuilds a bracket and `--step FILE --live` reports `UNAVAILABLE`.
+This offline request covers five baseline parts, the baseline assembly and the [as-drawn plate variant](sconce-verification.md). An independent SOLIDWORKS operator must still import the files.
+
+The current Astra bridge can inspect a worker part with `sw.measure()`, compare two of its bodies with `sw.clearance()` and return the saved native part with `sw.cad.copyToMac()`. It has no documented operation for sending a STEP into SOLIDWORKS, running Import Diagnostics or measuring an imported assembly. `bw oracle REPORT --live` rebuilds a bracket and `--step FILE --live` reports `UNAVAILABLE`.
+
+Future automation needs an isolated import of each exact file, a digest computed on the receiving side and an actual reader build. Return the [SI observations](solidworks-observations.md), leaving unobserved fields absent. A rounded part box, a view orientation and selected body clearances cannot establish root-frame extrema, occurrence poses or exhaustive interference coverage.
 
 ## Prepare a blind request
 
@@ -25,7 +29,22 @@ Build `./target/bw` with `blood build bw.main -o ./target/bw`. Set `EXPORT_ROOT`
 )
 ```
 
-Before transfer, run the [replay command below](#replay-the-returns) with `target/solidworks-preflight.json` as the output. Expect exit 3, seven distinct exports, seven `MISSING` rows for `measurements`, seven `UNCHECKED` reader matches and zero replays. Stop on any other outcome. Keep the original request and STEP bytes with the reviewer. Give the operator only `request.json` and the seven named files, preserving the relative paths. Exclude reference results, test fixtures and previous measurements.
+## Check the outgoing bundle
+
+Run this on the stable directory that will be transferred. Write the receipt outside that directory.
+
+```sh
+blood build bw.sw_observations.main -o ./target/sw-observations
+./target/sw-observations --preflight target/solidworks-handoff > target/solidworks-preflight.json
+```
+
+Exit 0 means the directory contains exactly `request.json` and its named STEP files in the required subdirectories. Each file has the expected length, SHA-256 and STEP header and trailer. The check rejects extra files and directories, including hidden entries, old answers under other suffixes, links, aliased inputs, case collisions and common reserved device names. Changed bytes give 1, incorrect usage 2 and invalid bundles 4. On error, discard the redirected output. A [batch check](step-oracle.md#reviewing-a-batch) with missing answers alone cannot discover other files.
+
+- Compare `request_sha256` with the reviewer's original request digest. For this handoff require `files` and `distinct_exports` both equal to seven and `repeated` empty. Other requests can legitimately contain separate copies of identical bytes. Each later copy appears in `repeated`. `bytes` sums all STEP files.
+- `isolate` lists every ID sharing a case-insensitive filename stem with another export. For this request expect both `wall-sconce.step` paths. Use separate clean sessions and working directories for them.
+- `cad_checked` stays false. Preflight checks the package inventory and bytes only. It cannot detect substitution of the entire request with matching files or review the content of the STEP itself.
+
+Keep the original request, receipt and STEP bytes with the reviewer. Give the operator only `request.json` and the seven named exports, preserving the relative paths. If an archive is used, repeat preflight on a fresh extraction and compare the receipt.
 
 ## Collect one record per file
 

@@ -1,0 +1,112 @@
+/// Check the exact contents of an outgoing blind bundle, without opening any unlisted file.
+namespace bw
+
+@derive(std.Json)
+struct SwPreflight {
+    request_sha256: str, files: u64, bytes: u64 = 0, distinct_exports: u64 = 0
+    repeated: Vec<str> = [], isolate: Vec<str> = [], cad_checked: bool = false
+}
+
+priv fn sw_bundle_error(move message: str) -> CommandError {
+    bad_file(message, "use a fresh directory containing only request.json and the requested STEP files")
+}
+
+/// Keep the whole relative path, including parent directories, unambiguous on the receiving side.
+priv struct SwTree {
+    directories: Vec<str> = [""]
+    entries: Map<str, bool> = Map.new()
+    spellings: Set<str> = Set.new()
+}
+
+priv fn sw_device(part: str) -> bool {
+    let word = std.text.lower(part.split(".")[0].trim())
+    let reserved: Vec<str> = ["con", "prn", "nul", "aux", "conin$", "conout$"]
+    if reserved.contains(word) { return true }
+    if !word.starts_with("com") && !word.starts_with("lpt") { return false }
+    let numbers: Vec<str> = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"]
+    numbers.contains(word[3..word.len()])
+}
+
+priv fn SwTree.allow(mut tree: SwTree, id: str) fails { CommandError } {
+    let path = ""
+    for part in id.split("/") {
+        if sw_device(part) { fail sw_bundle_error("reserved device name in transfer path") }
+        if !path.is_empty() { path.push("/") }
+        path.push(part)
+        let folder = path != id
+        if tree.entries.lookup(path) is .Some(existing) && folder && existing { continue }
+        if !tree.spellings.insert(std.text.lower(path)) { fail sw_bundle_error("ambiguous transfer paths") }
+        tree.entries.insert(path.clone(), folder)
+        if folder { tree.directories.push(path.clone()) }
+    }
+}
+
+priv fn SwTree.check(tree: SwTree, root: str) needs { std.sys.Fs } fails { CommandError, std.sys.IoError } {
+    let found = 0u64
+    // Visit only declared directories, parents first. Never follow a link in the bundle.
+    for folder in tree.directories {
+        let path = std.path.join(root, folder)
+        let before = std.sys.Fs.lstat(path)?
+        if !(before.kind is .Dir) { fail sw_bundle_error("expected an ordinary directory") }
+        for entry in std.sys.Fs.list(path)? {
+            let id = if folder.is_empty() { entry.name.clone() } else { "$folder/${entry.name}" }
+            let .Some(dir) = tree.entries.lookup(id) else { fail sw_bundle_error("unlisted file or directory in transfer bundle") }
+            if (dir && entry.kind != .Dir) || (!dir && entry.kind != .File) {
+                fail sw_bundle_error("linked or unexpected entry in transfer bundle")
+            }
+            found += 1
+        }
+        if before != std.sys.Fs.lstat(path)? { fail sw_bundle_error("bundle changed during preflight") }
+    }
+    if found != tree.entries.len() { fail sw_bundle_error("missing transfer file or directory") }
+}
+
+priv fn sw_stem(id: str) -> str {
+    let parts = id.split("/")
+    std.text.lower(sidecar_id(parts[parts.len() - 1], ""))
+}
+
+priv fn sw_bundle(root: str) -> SwPreflight needs { std.sys.Fs } fails { CommandError, std.sys.IoError } {
+    if root.is_empty() || !(std.sys.Fs.lstat(root)?.kind is .Dir) { fail sw_bundle_error("expected a bundle directory") }
+    let bytes = local_file(std.path.join(root, "request.json"))?
+    let request = read_request(bytes)?
+    let tree = SwTree {}
+    tree.allow("request.json")?
+    for file in request.files { tree.allow(file.id)? }
+    tree.check(root)?
+    // Use the same byte reads, distinct file identities and envelope checks as the original request.
+    let actual = make_request(root, [f.id.clone() for f in request.files]) catch {
+        CommandError { .. } => fail sw_bundle_error("expected separate, complete STEP files matching the request")
+    }
+    let result = SwPreflight { request_sha256: oracle_digest(bytes), files: request.files.len() }
+    let exports: Set<str> = Set.new()
+    let stems: Set<str> = Set.new()
+    let shared: Set<str> = Set.new()
+    for i in 0..result.files {
+        let item = actual.files[i]
+        if item.bytes != request.files[i].bytes || item.step_sha256 != request.files[i].step_sha256 {
+            fail CommandError { exit: FOUND_FAULTS, message: "STEP bytes differ from request at row ${i + 1}", next: "check the original export and request" }
+        }
+        result.bytes += item.bytes
+        if !exports.insert(item.step_sha256.clone()) { result.repeated.push(item.id.clone()) }
+        let stem = sw_stem(item.id)
+        if !stems.insert(stem.clone()) { let _ = shared.insert(stem) }
+    }
+    result.distinct_exports = exports.len()
+    for item in actual.files {
+        if shared.contains(sw_stem(item.id)) { result.isolate.push(item.id.clone()) }
+    }
+    result
+}
+
+fn sw_preflight(directory: str) -> SwPreflight needs { std.sys.Fs } fails { CommandError } {
+    // A trailing slash or "/." would make lstat follow a link at the root.
+    let root = directory.clone()
+    while root.len() > 1 && (root.ends_with("/") || root.ends_with("/.")) {
+        root = root[0..root.len() - 1].clone()
+    }
+    sw_bundle(root) catch {
+        std.sys.IoError { .. } => fail sw_bundle_error("cannot read the transfer bundle")
+        e => fail e
+    }
+}
