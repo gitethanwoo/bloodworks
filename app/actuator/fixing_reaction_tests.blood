@@ -1,0 +1,161 @@
+/// Support load fixtures close the same global free body, even with large self-equilibrated additions.
+namespace actuator
+
+fn symmetric_fixings(s: Actuator) -> Vec<bw.fea.Grip> {
+    let (bore, length) = if s.layout.process.printed() { (5.6f64, 8.1f64) } else { (3.3f64, 6.0f64) }
+    let z = s.layout.z.front_end - 0.5 * length
+    let force = s.params.radial_load / 6.0
+    let side = s.params.torque * 1000.0 / (6.0 * s.layout.r.fix)
+    let pull = 2.0 * force * (s.layout.z.flange_top - z) / s.layout.r.fix
+    let out: Vec<bw.fea.Grip> = []
+    for k in 0u64..6 {
+        let theta = k.to_f64() * PI / 3.0
+        let (x, y) = (theta.cos(), theta.sin())
+        out.push(bw.fea.Grip {
+            face: "fixing thread ${k + 1} wall", area_mm2: PI * bore * length
+            at: point(s.layout.r.fix * x, s.layout.r.fix * y, z)
+            force: point(-force - side * y, side * x, pull * x), torque: bw.solid.ORIGIN
+        })
+    }
+    out
+}
+
+fn fixing_report(s: Actuator, grips: Vec<bw.fea.Grip>) -> Report {
+    let r = Report {}
+    r.check_support_ratings(s, grips)
+    r
+}
+
+test "fixing reactions retain nominal factors and read actual supports by name" {
+    for p in [Params { first_width: 6.0, second_width: 11.0 }, Params { housing: .Al6061 }, Params { radial_load: 0.0 }] {
+        let s = load_case(p)?
+        let nominal = Report {}
+        nominal.check_fixing(p, s.layout)?
+        assert nominal.findings.len() == 3 && nominal.failures() == 0 && nominal.notes.is_empty()
+        assert nominal.findings.all({ f => f.check == "calculation" })
+        let grips = symmetric_fixings(s)
+        grips.swap(0, 4)
+        let actual = fixing_report(s, grips)
+        assert actual.findings.len() == 3 && actual.failures() == 0
+        assert actual.findings.all({ f => f.check == "strength" && f.what.contains("transverse") && f.what.contains("axial") })
+        let (wide, length, yield) = if p.housing == .PetgCf { (6.3f64, 8.1f64, 26.0f64) } else { (4.0f64, 6.0f64, 276.0f64) }
+        let along = 2.0 * p.radial_load * (s.layout.z.flange_top - s.layout.z.front_end) / (6.0 * s.layout.r.fix)
+        let across = 15000.0 / (6.0 * s.layout.r.fix) + p.radial_load / 6.0
+        let area = wide * length
+        assert nominal.findings[0].measured == bw.report.fixed(640.0 * 8.78 / (along * along + 3.0 * across * across).sqrt(), 2)
+        assert nominal.findings[1].measured == bw.report.fixed(yield * area / across, 2)
+        assert nominal.findings[2].measured == bw.report.fixed(0.577 * yield / (along / (PI * area)).max(0.0001), 2)
+        let axial = 2.0 * p.radial_load * (8.5 + 0.5 * length) / (6.0 * s.layout.r.fix)
+        assert actual.findings[2].measured == bw.report.fixed(0.577 * yield / (axial / (PI * area)).max(0.0001), 2)
+        assert actual.notes.len() == 1 && actual.notes[0].contains("remains unresolved")
+    }
+}
+
+test "fixing reactions reveal wall screw and pullout overloads invisible to equal sharing" {
+    let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+    let nominal = Report {}
+    nominal.check_fixing(s.params, s.layout)?
+    assert nominal.failures() == 0
+    let g = symmetric_fixings(s)
+    // Opposite radial pushes along the line joining 1 and 4 have zero sum and zero moment.
+    for force in [560.0f64, 1500.0] {
+        let a = g.clone()
+        a[0].force.x -= force
+        a[3].force.x += force
+        let r = fixing_report(s, a)
+        assert r.findings.len() == 3 && !r.findings[1].passed && r.findings[2].passed
+        assert r.findings[0].passed == (force == 560.0)
+        assert r.findings[1].what.starts_with("fixing 1,") && r.findings[1].what.contains("wall pressure")
+        assert r.findings[1].advice.any({ hint => hint.key == "torque" })
+        let across = (a[0].force.x * a[0].force.x + a[0].force.y * a[0].force.y).sqrt()
+        assert r.findings[1].measured == bw.report.fixed(26.0 * 6.3 * 8.1 / across, 2)
+        assert r.notes[0].contains("Fixing 1") && r.notes[0].contains(bw.report.fixed(4.05 * across, 2))
+    }
+    // Opposite pairs carry opposite axial loads. The largest magnitude happens to be negative.
+    for i in [0u64, 3] { g[i].force.z -= 1100.0 }
+    for i in [1u64, 4] { g[i].force.z += 1100.0 }
+    let pulled = fixing_report(s, g)
+    assert pulled.findings.len() == 3 && pulled.failures() == 1
+    assert !pulled.findings[2].passed && pulled.findings[2].what.starts_with("fixing 4,") && pulled.findings[2].what.contains("pullout")
+}
+
+test "fixing reactions never combine the axial and transverse maxima of different screws" {
+    let s = load_case(Params {})?
+    let g = symmetric_fixings(s)
+    g[0].force.x -= 1100.0
+    g[3].force.x += 1100.0
+    for i in [1u64, 4] { g[i].force.z += 1300.0 }
+    for i in [2u64, 5] { g[i].force.z -= 1300.0 }
+    let r = fixing_report(s, g)
+    assert r.findings.len() == 3 && r.findings[0].passed && r.failures() == 2
+    let across2 = g[0].force.x * g[0].force.x + g[0].force.y * g[0].force.y
+    let real = 640.0 * 8.78 / (3.0 * across2 + g[0].force.z * g[0].force.z).sqrt()
+    let mixed = 640.0 * 8.78 / (3.0 * across2 + g[1].force.z * g[1].force.z).sqrt()
+    assert r.findings[0].measured == bw.report.fixed(real, 2) && real > 2.5 && mixed < 2.5
+}
+
+test "fixing reactions translate a seat couple to the mounting plane and report it separately" {
+    let s = load_case(Params { radial_load: 0.0 })?
+    let g = symmetric_fixings(s)
+    let base = fixing_report(s, g)
+    // Opposite couples cancel globally. Fixing 1 carries a +Y force 4.05 mm below the face.
+    g[0].torque = point(700.0, 0.0, -50.0)
+    g[1].torque = point(-700.0, 0.0, 50.0)
+    let r = fixing_report(s, g)
+    let x = 700.0 + 4.05 * 15000.0 / (6.0 * s.layout.r.fix)
+    assert r.failures() == 0 && r.notes[0].contains("fixing 1 ${point(x, 0.0, -50.0).text()}")
+    assert r.notes[0].contains("Fixing 1 has the largest transverse moment, ${bw.report.fixed(x, 2)} N mm")
+    for i in 0u64..3 { assert r.findings[i].measured == base.findings[i].measured }
+}
+
+test "fixing reactions refuse missing foreign misaligned and unbalanced evidence" {
+    let s = load_case(Params {})?
+    assert fixing_report(s, []).failures() == 1
+    for fault in 0u64..11 {
+        let g = symmetric_fixings(s)
+        match fault {
+            0 => { let _ = g.pop()? }
+            1 => { g[5].face = "fixing thread 1 wall" }
+            2 => { g[1].face = "flange face" }
+            3 => { g[0].at.z -= 1.0 }
+            4 => { g[5].area_mm2 *= 10.0 / 8.1 }
+            5 => { g[5].force.x = std.f64.NAN }
+            6 => { g[2].torque.y = std.f64.INFINITY }
+            7 => { g[1].force.z += 5.0 }
+            8 => { g[0].torque.z += 2.0 }
+            9 => { g[3].area_mm2 = std.f64.NAN }
+            _ => { g[3].at.y = std.f64.INFINITY }
+        }
+        let r = fixing_report(s, g)
+        assert r.findings.len() == 1 && r.failures() == 1 && !r.check_passed("strength")
+        assert r.findings[0].what.contains("fixing reactions")
+    }
+    let g = symmetric_fixings(s)
+    s.params.housing = .Al6061
+    assert fixing_report(s, g).failures() == 1
+}
+
+test "fixing reactions in the six by eleven production housing" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let s = load_case(Params { first_width: 6.0, second_width: 11.0 })?
+        let g = symmetric_fixings(s)
+        let study = s.housing_study(s.params.loads(s.layout)?)?
+        assert study.supports.len() == g.len() && g.len() == 6
+        for i in 0..g.len() {
+            let .Fixed { face, within: .Some(.Box { centre, size, .. }) } = study.supports[i] else { fail refusal("missing engagement") }
+            assert g[i].face == face && (g[i].at.z - centre.z).abs() < 1e-10 && (size.z - 8.1).abs() < 1e-10
+        }
+        if std.sys.Env.var("BW_FIXING_REACTIONS") is .Some("1") {
+            let b = loaded_body(s, true, SHELL_FINER)?
+            let r = Report {}
+            r.check_balance(s, b, true)
+            for f in r.findings { std.sys.Stdio.eprintln("${f.what} = ${f.measured} (${f.limit})") }
+            for n in r.notes { std.sys.Stdio.eprintln(n) }
+            assert r.findings.len() == 5 && r.failures() == 0
+            assert r.findings[2].what.starts_with("fixing 1,") && r.findings[3].what.starts_with("fixing 1,")
+            assert r.findings[4].what.starts_with("fixing 2,")
+            assert r.findings[2].measured == "13.45" && r.findings[3].measured == "5.54" && r.findings[4].measured == "38.63"
+            assert r.notes[0].contains("1151.88") && r.notes[0].contains("fixing 2 (14.006, 407.459, -114.271)")
+        }
+    }
+}
