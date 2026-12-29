@@ -4,6 +4,8 @@ Use `bw.solid.Nurbs` to design a fairing, cover or sculpted face by its control 
 
 For a drilled plate, bearing seat or other shape with a simple exact construction, start with the corresponding primitive or sketch. For an organic outline with a regular cross section, try a sweep or a loft. Reach for a control net when the shape needs independent control in two directions.
 
+For a single [elliptical opening](ellipse-trim.md) on a flat rectangular patch, supply a rational trim in surface coordinates. An oblique cut can give a circular bore when viewed down its axis.
+
 | Goal | Start here |
 | --- | --- |
 | Add controls while keeping the shape | [Degree elevation and knot insertion](degree.md) |

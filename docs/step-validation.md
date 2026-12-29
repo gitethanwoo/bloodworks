@@ -23,7 +23,18 @@ Both passes through the warped triangle produced identical STEP bytes. The test 
 | Four enclosure configurations | 10 each | 8 fastener interfaces and 2 cable contacts per enclosure |
 | [Desk fan](fan-handoff.md) | 8 | 3 M2 and 5 M3 inserts, nominal radial depths of 0.20 and 0.30 mm |
 
-The [stand](fan-stand-volume.md) is incomplete because it received ten transfer warnings even though the shape and volume passed. The assembled fan also received eighteen warnings, including those for the stand. The two lead exports had none. The second stud insert's transverse centroid in the common solid differed from its analytic value by 0.00230 mm under adaptive Gauss integration. The repeat with Gauss–Kronrod agreed within 10⁻⁸ mm. Centroid precision is a separate diagnostic and did not change the interference decision.
+The [stand](fan-stand-volume.md) is incomplete because four transfer warnings remain. The complete fan received six warnings including those four. The two leads, rotor and stator imported cleanly. At revision `d6ec832`, the new [seams on fitted slots](step-slot-seams.md) and rim cuts reduced the assembly count from 18 to six. The common volume at the second stud insert previously had a transverse centroid discrepancy of 0.00230 mm with adaptive Gauss integration. After the new cuts, both the adaptive Gauss and Gauss–Kronrod centroids differ from their analytic values by less than 10⁻⁸ mm at all eight inserts. The interference verdict is unchanged.
+
+## Coverage beyond the main request
+
+The [additional inventory](step-extended.csv) records every remaining STEP path in the same review set, including repeated part exports from drawings and the three [elliptical trim examples](ellipse-trim.md). We measured the 179 [contact cases](step-contacts.md) separately against their own reference volumes.
+
+| Request | Paths | Distinct SHA-256 values | Solids | Faces | Passed | Incomplete | Failed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Additional | 285 | 167 | 307 | 7,501 | 284 | 1 | 0 |
+| Both together | 324 | 195 | 904 | 19,717 | 312 | 2 | 10 |
+
+Each path contributes once to the solid and face counts. Ten byte sequences are shared across requests. The additional request contains 284 single parts and one 23-component assembly. The assembly has no positive-volume intersections. Single-part checks skip component interference. The drum's two seam warnings account for the additional incomplete result. There were no faulty faces, missing measurements or stale input hashes. Neither reader received the other reader's volume results as input.
 
 ## Reproduce and interpret the measurements
 
@@ -36,6 +47,7 @@ The [stand](fan-stand-volume.md) is incomplete because it received ten transfer 
 ```sh
 blood build bw.main --release -o target/bw
 target/bw oracle --batch check review/request.json --suffix .measured.json --with-fits
+target/bw oracle --batch check review/additional-request.json --suffix .measured.json
 target/bw oracle --step review/actuator/actuator.step \
   --replay review/actuator/actuator.measured.json --fits review/actuator/actuator.fits.json
 ```
