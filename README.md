@@ -139,6 +139,8 @@ blood run sconce.show.main --release -- target/sconce-pages --pages
 blood run turntable.main --release -- target/turntable
 ```
 
+**R3 turntable purchasing and machining are on hold.** The [bearing shoulders](docs/turntable-bearing.md) conflict with the mounting limits. The example above creates a review packet. Run the [separate release check](docs/turntable.md#check-the-hold) before acting on a drawing. For R3 it returns exit code 3 and denies both actions.
+
 Build the enclosure, printed or milled, and check it. `--params` lists the sizes that `--set SIZE=VALUE` can change:
 
 ```sh

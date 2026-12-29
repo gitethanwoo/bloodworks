@@ -1,5 +1,7 @@
 # Inspect the R3 turntable metal parts
 
+**R3 is on hold. Do not buy or machine.** See the [bearing conflict](turntable-bearing.md) and [release check](turntable.md#check-the-hold). Keep `HOLD.md` and `release.json` with the drawings.
+
 Generate the [viewer drawings](turntable-view.md) and the [checked shop export](turntable.md) from the same checkout. Use new directories.
 
 ```sh

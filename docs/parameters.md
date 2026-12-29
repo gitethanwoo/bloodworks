@@ -7,6 +7,7 @@ Start the viewer at the repository root with `blood run view.main --release -- s
 | `sconce.show` | `plate_width`, `plate_grown`, `glass_wall`, `glass_lip`, `lamp_radius`, `lamp_length` |
 | `fan.show` | `blades`, `tip_radius`, `blade_turn`, `lid` |
 | [`enclosure.show`](enclosure-view.md) | `height`, `wall` for the printed design |
+| [`enclosure.best.show` and `enclosure.alternative.show`](enclosure-view.md) | Saved printed or milled results, with pinned dimensions read-only. Recheck any edited design. |
 | [`planetary.show`](planetary-view.md) | `sun_teeth` and `width` for the single planetary stage |
 | [`turntable.show`](turntable-view.md) | `angle` in 15° steps from 0 to 360° for reviewing the moving parts |
 | [`actuator.show`](actuator-view.md) | `second_width`, `rear_wall` for the default drive |

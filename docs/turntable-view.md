@@ -1,5 +1,7 @@
 # Review the R3 turntable
 
+**R3 is on hold. Do not buy or machine.** See the [bearing conflict](turntable-bearing.md) and [release check](turntable.md#check-the-hold). Keep `HOLD.md` and `release.json` with the drawings.
+
 Run `blood run view.main --release -- turntable.show` at the repository root and open the loopback address it prints. A source save rebuilds the model and keeps the current angle. A refused edit leaves the last good model in place.
 
 1. Open **Design Dimensions** and set **Platter rotation** to 90°. The round top looks much the same at any angle. Hide the photo surface and platter or use **Exploded View** to see the drive flat and the three flange screws.

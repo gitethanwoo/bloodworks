@@ -1,5 +1,7 @@
 # Turntable R3 alignment tools
 
+**R3 is on hold. Do not buy or machine.** See the [bearing conflict](turntable-bearing.md) and [release check](turntable.md#check-the-hold). Keep `HOLD.md` and `release.json` with the drawings.
+
 The [R3 shop guide](../app/turntable/shop.blood) calls for one temporary steel setting sleeve and one temporary steel mandrel. They share the same axis during different operations. Each drawing uses the solid that writes its original STEP file. Neither tool belongs in the 42-body product assembly.
 
 ```sh
