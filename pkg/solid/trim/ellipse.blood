@@ -1,0 +1,131 @@
+/// A single elliptical opening in a rectangular affine NURBS face.
+namespace bw.solid
+
+/// Keep the supplied rational UV loop and the original surface. A second
+/// parameter chart sends the ellipse to a unit circle for triangulation.
+pub struct EllipseTrim {
+    priv source: Nurbs
+    priv hole: Spline
+    priv centre: V3
+    priv radii: V3
+    priv chart: Trimmed
+}
+
+priv fn ellipse_controls(c: V3, r: V3) -> Spline {
+    let (u, v) = (v3(r.x, 0.0, 0.0), v3(0.0, r.y, 0.0))
+    Spline {
+        knots: Knots { degree: 2, values: [0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0] }
+        points: [c.add(u), c.add(u).sub(v), c.sub(v), c.sub(u).sub(v), c.sub(u),
+            c.sub(u).add(v), c.add(v), c.add(u).add(v), c.add(u)]
+        // [1,1,2] gives (1-t², -2t)/(1+t²) on the first clockwise quarter.
+        // Reverse the weights on alternate quarters to share each endpoint.
+        weights: [1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0]
+    }
+}
+
+// The two displacements must agree as real differences, including the
+// roundoff terms. Never take the mean of two different semi-axes.
+priv fn ellipse_radius(high: f64, centre: f64, low: f64) -> f64 fails { Error } {
+    let (a, b) = (bw.math.two_diff(high, centre), bw.math.two_diff(centre, low))
+    if a != b || a.1 != 0.0 || !(a.0 > 1e-4) {
+        fail shapes_bad("ellipse trim: use symmetric controls and radii above 0.0001 in UV")
+    }
+    a.0
+}
+
+// The control net and weights establish each complete rational quadrant.
+priv fn ellipse_axes(hole: Spline) -> (V3, V3) fails { Error } {
+    if hole.knots.degree != 2 || hole.knots.values.len() != 12 || hole.points.len() != 9 || hole.weights.len() != 9 {
+        fail shapes_bad("ellipse trim: expected four rational quadratic quarters")
+    }
+    hole.check()?
+    let p = hole.points
+    let c = v3(p[2].x, p[0].y, 0.0)
+    let r = v3(ellipse_radius(p[0].x, c.x, p[4].x)?, ellipse_radius(p[6].y, c.y, p[2].y)?, 0.0)
+    if r.x == r.y { fail shapes_bad("ellipse trim: use Sketch.circle for a circular UV opening") }
+    let canonical = ellipse_controls(c, r)
+    let k = hole.knots.values
+    for i in [3u64, 5, 7] {
+        if k[i] != k[i + 1] { fail shapes_bad("ellipse trim: separate the four quadrants with double knots") }
+    }
+    for i in [2u64, 4, 6, 8] {
+        if !(k[i + 1] - k[i] >= 1e-12 && k[i + 1] - k[i] <= 1e12) {
+            fail shapes_bad("ellipse trim: rescale the spline knot spans")
+        }
+    }
+    for i in 0..9 {
+        let q = canonical.points[i]
+        if p[i].x != q.x || p[i].y != q.y || p[i].z != q.z {
+            fail shapes_bad("ellipse trim: expected clockwise axis-aligned quadrants starting at positive u")
+        }
+        if !(hole.weights[i] >= 1e-8 && hole.weights[i] <= 1e8) { fail shapes_bad("ellipse trim: rescale the weights") }
+    }
+    // In a normalized quadrant with homogeneous weights A,B,C including
+    // the Bernstein factors, (A+B)²+(B+C)²-(A+B+C)² = B²-2AC.
+    // Comparing both halves of each product proves this identity for all t.
+    let w = hole.weights
+    for i in [0u64, 2, 4, 6] {
+        if bw.math.two_prod(2.0 * w[i + 1], w[i + 1]) != bw.math.two_prod(w[i], w[i + 2]) {
+            fail shapes_bad("ellipse trim: weights do not describe exact quadrants")
+        }
+    }
+    (c, r)
+}
+
+/// Rational quadratic hole in UV, starting at the positive u extremum and running clockwise.
+/// Give the two unequal semi-axes in the original u and v units.
+pub fn Spline.ellipse_uv(centre: (f64, f64), radii: (f64, f64)) -> Spline fails { Error } {
+    let hole = ellipse_controls(v3(centre.0, centre.1, 0.0), v3(radii.0, radii.1, 0.0))
+    let _ = ellipse_axes(hole)?
+    hole
+}
+
+priv fn ellipse_axis(k: Knots, centre: f64, radius: f64) -> Knots fails { Error } {
+    let (lo, hi) = ((k.low() - centre) / radius, (k.high() - centre) / radius)
+    if !(lo < -1.0 && hi > 1.0 && lo > -SHAPES_FAR && hi < SHAPES_FAR) {
+        fail shapes_bad("ellipse trim: keep the opening strictly inside the face and rescale extreme domains")
+    }
+    Knots { degree: 1, values: [lo, lo, hi, hi] }
+}
+
+/// Keep the full rectangular face with one strictly interior rational opening.
+/// Supply the nine-control clockwise convention of Spline.ellipse_uv.
+pub fn Nurbs.trim_ellipse(s: Nurbs, hole: Spline) -> EllipseTrim fails { Error } {
+    s.check()?
+    if !trim_affine(s) { fail shapes_bad("ellipse trim: expected one unweighted affine cell") }
+    let (x, y) = (s.net[2].sub(s.net[0]), s.net[1].sub(s.net[0]))
+    if !(x.cross(y).length() > SHAPES_TINY * x.length().max(y.length())) {
+        fail shapes_bad("ellipse trim: need independent face directions")
+    }
+    let (c, r) = ellipse_axes(hole)?
+    let u = ellipse_axis(s.u, c.x, r.x)?
+    let v = ellipse_axis(s.v, c.y, r.y)?
+    let outline = Sketch.start(u.low(), v.low()).line(u.high(), v.low()).line(u.high(), v.high())
+        .line(u.low(), v.high()).hole(Sketch.circle(radius: 1.0))
+    let unit = Nurbs { u, v, net: s.net.clone() }
+    let chart = unit.trim(outline)?
+    EllipseTrim { source: s.clone(), hole: hole.clone(), centre: c, radii: r, chart }
+}
+
+/// The original clockwise rational loop in the source surface's knot domain.
+pub fn EllipseTrim.opening(t: EllipseTrim) -> Spline { t.hole.clone() }
+
+/// The original NURBS surface with no trim.
+pub fn EllipseTrim.untrim(t: EllipseTrim) -> Nurbs { t.source.clone() }
+
+/// Membership in the original UV coordinates, including the rim and outer edges.
+pub fn EllipseTrim.contains(t: EllipseTrim, u: f64, v: f64) -> bool {
+    let s = t.source
+    if !(u >= s.u.low() && u <= s.u.high() && v >= s.v.low() && v <= s.v.high()) { return false }
+    ((u - t.centre.x) / t.radii.x).hypot((v - t.centre.y) / t.radii.y) >= 1.0 - 1e-12
+}
+
+/// Position and derivatives on the original surface, absent inside the hole.
+pub fn EllipseTrim.at(t: EllipseTrim, u: f64, v: f64) -> Option<PatchSpot> fails { Error } {
+    if t.contains(u, v) { .Some(t.source.at(u, v)?) } else { .None }
+}
+
+/// Triangulate the open face, with tolerance in millimetres.
+pub fn EllipseTrim.mesh(t: EllipseTrim, tolerance: f64 = 0.02) -> Mesh fails { Error } {
+    t.chart.mesh(tolerance)?
+}
