@@ -1,0 +1,114 @@
+namespace bw.flow
+
+test "fitted cascade integrates the two windows, wall loads and matching wake" {
+    let s = fitted_case(16)
+    s.probes = 16
+    s.pitches = 2
+    let r = solve_fitted(s)?
+    let f = r.field
+    assert r.reynolds > 132200.0 && r.reynolds < 132210.0 && (r.chord_mm-64.33246).abs() < 1e-5
+    assert f.samples > 0 && f.samples < r.steps
+    assert (f.start_s-0.004486316733961418).abs() < 1e-15
+    assert (f.end_s-r.duration_s).abs() < 1e-15 && (f.end_s-2.0*f.start_s).abs() < 1e-15
+    assert (f.dynamic_pa-574.5682962203916).abs() < 1e-10
+    assert (r.axial_m_s-s.axial_m_s).abs() < 1e-11 && r.divergence_s < 1e-7 && r.wall_speed_m_s == 0.0
+    assert r.between_rms_m_s > 0.0 && r.wall_trace_rms_m_s >= r.between_rms_m_s
+    assert r.min_wall_height_mm > 0.0 && r.min_wall_height_mm < r.max_wall_height_mm && r.max_wall_height_mm < r.longest_edge_mm
+    assert r.mean.momentum_residual_n_m < 1e-9 && r.early.momentum_residual_n_m < 1e-9 && r.late.momentum_residual_n_m < 1e-9
+    assert r.energy.residual_w_m.abs() < 1e-8 && r.energy.viscous_w_m > 0.0 && r.energy.upwind_w_m > 0.0
+    assert (2.0*r.mean.pitch_n_m-r.early.pitch_n_m-r.late.pitch_n_m).abs() < 1e-10
+    assert (2.0*r.mean.axial_n_m-r.early.axial_n_m-r.late.axial_n_m).abs() < 1e-10
+    assert r.wall.len() == 34 && r.base_panels == 2 && f.pressure.len() == 65
+    let x: f64 = 0.0
+    let z: f64 = 0.0
+    for e in r.wall {
+        let ds = e.length_mm/1000.0
+        x += ds*(e.normal_x*e.cp*f.dynamic_pa+e.normal_z*e.shear_pa)
+        z += ds*(e.normal_z*e.cp*f.dynamic_pa-e.normal_x*e.shear_pa)
+    }
+    assert x < 0.0 && z > 0.0 && (x-r.mean.pitch_n_m).abs() < 1e-10 && (z-r.mean.axial_n_m).abs() < 1e-10
+    assert f.upstream.profile.len() == s.probes && f.wake.profile.len() == s.probes
+    let p: f64 = 0.0
+    let deficit: f64 = 0.0
+    for j in 0..s.probes {
+        p += f.upstream.profile[j].pressure_pa
+        deficit += f.wake.profile[j].pitch_deficit_pa
+    }
+    assert p.abs() < 1e-9 && (deficit*0.001*s.pitch_mm/s.probes.to_f64()-f.wake.pitch_deficit_n_m).abs() < 1e-10
+}
+
+test "fitted cascade dual transport has independent energy and momentum closure" {
+    let s = fitted_case(16)
+    s.probes = 32
+    s.pitches = 2
+    s.trace = false
+    s.upwind = 0.05
+    let r = solve_fitted(s)?
+    assert !r.trace && r.field.wake.profile.len() == 32
+    assert r.energy.residual_w_m.abs() < 1e-8 && r.energy.viscous_w_m > 0.0 && r.energy.upwind_w_m > 0.0
+    assert r.mean.momentum_residual_n_m < 1e-9
+}
+
+test "fitted cascade rejects controls outside its physical or numerical domain" {
+    let s = fitted_case(16)
+    s.probes = std.u64.MAX
+    assert (try solve_fitted(s)) is .Err(.InvalidLimit)
+    s.probes = 16
+    s.pitches = 1
+    assert (try solve_fitted(s)) is .Err(.InvalidLimit)
+    s.pitches = 2
+    s.cfl = 0.0
+    assert (try solve_fitted(s)) is .Err(.InvalidLimit)
+    s.cfl = 0.5
+    s.upwind = 1.1
+    assert (try solve_fitted(s)) is .Err(.InvalidLimit)
+    s.upwind = 0.0
+    s.fluid.viscosity_pa_s = 0.0
+    assert (try solve_fitted(s)) is .Err(.InvalidFluid)
+    s.fluid = air()
+    s.axial_m_s = -2.0
+    assert (try solve_fitted(s)) is .Err(.InvalidDrive)
+    s.axial_m_s = 1.0
+    s.tangential_m_s = 0.0
+    assert (try solve_fitted(s)) is .Err(.InvalidDrive)
+}
+
+test "fitted traction recovers exact wall shear and the force from a uniform pressure gradient" {
+    let s = fitted_case(16)
+    let g = fitted_mesh(s)?
+    let i = 9u64
+    let e = g.edges[g.wall[i]]
+    let n = e.normal.scale(1.0/e.normal.norm())
+    let t = bw.math.Vec2.new(-n.y,n.x)
+    let slope: f64 = 2100.0
+    let q = [t.scale(-slope*n.dot(b.mid.sub(e.mid))) for b in g.edges]
+    let nu = s.fluid.viscosity_pa_s/s.fluid.density_kg_m3
+    let sum = fitted_sum(g)
+    let work = fitted_work(g)
+    let step = FittedStage { dt: 0.01, cfl: 0.3, drive: 0.0, reset: bw.math.Vec2.zero() }
+    fitted_collect(g,q,work,step,1.0,nu,mut sum)
+    let pa = FittedGauge { upstream: g.start, mean: 0.0, drive: 0.0, scale: s.fluid.density_kg_m3/step.dt }
+    let surface = fitted_surface(g,sum,pa,1.0)?
+    assert (surface[i].shear_pa+s.fluid.viscosity_pa_s*slope).abs() < 1e-13
+    let gradient: f64 = 340.0
+    pa.drive = -gradient/pa.scale
+    pa.mean = 3.0
+    let wall = fitted_surface(g,fitted_sum(g),pa,1.0)?
+    let m = fitted_mean(s,g,fitted_sum(g),wall,pa.scale,row_chord(s.section)?)?
+    let area = g.pitch*g.height
+    for c in g.cells { area -= c.area }
+    assert area > 0.0 && m.pitch_n_m.abs() < 1e-12 && (m.axial_n_m-gradient*area).abs() < 1e-12
+}
+
+test "fitted wake averages products before summing the velocity samples" {
+    let s = fitted_case(16)
+    let g = fitted_mesh(s)?
+    let samples = fitted_samples(s,g)?
+    let inlet = bw.math.Vec2.new(10.0,5.0)
+    fitted_sample(g,mut samples,Vec.filled(g.edges.len(),bw.math.Vec2.new(3.0,1.0)),1.0,inlet)
+    fitted_sample(g,mut samples,Vec.filled(g.edges.len(),bw.math.Vec2.new(5.0,2.0)),3.0,inlet)
+    for v in samples.velocity {
+        assert (v.u-18.0).abs() < 1e-12 && (v.w-7.0).abs() < 1e-12
+        assert (v.du-37.0).abs() < 1e-12 && (v.dw-22.0).abs() < 1e-12
+    }
+}

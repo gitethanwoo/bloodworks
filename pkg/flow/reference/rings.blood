@@ -1,0 +1,202 @@
+/// Fitted cascade geometry. Reuse only the section and skin interpolation.
+/// Each blunt corner and the nominal nose are explicit wall vertices.
+namespace bw.flow
+
+/// The same translating frame and operating data as CascadeStudy. The mesh
+/// has panels on each skin, plus panels/8 segments across the finite base.
+pub struct FittedStudy {
+    pub section: BladeSection
+    pub pitch_mm: f64
+    pub axial_m_s: f64
+    pub tangential_m_s: f64
+    pub fluid: Fluid
+    /// Multiples of 16 from 16 to 128.
+    pub panels: u64 = 32
+    /// Pitch stations and the grid defining the two-cell probe offset.
+    pub probes: u64 = 256
+    pub pitches: u64 = 16
+    /// Target CFL at the start of the step. Every stage must stay below 1.
+    pub cfl: f64 = 0.5
+    /// Upwind fraction in the selected flux. Zero gives centered transport.
+    pub upwind: f64 = 1.0
+    /// Use affine traces across triangle edges instead of dual-cell fluxes.
+    pub trace: bool = true
+}
+
+fn fitted_point(s: BladeSection, i: u64) -> bw.math.Vec2 {
+    bw.math.Vec2.new(-0.001*s.arc_mm[i],0.001*s.axial_mm[i])
+}
+
+// Reject crossings in both the input polygon and the sampled wall.
+priv fn simple_wall(p: [bw.math.Vec2]) fails { Error } {
+    let n = p.len()
+    let area: f64 = 0.0
+    for i in 0..n {
+        let a = p[i]
+        let b = p[(i+1)%n]
+        if !(b.sub(a).norm_sq() > 0.0) { fail .InvalidMask }
+        area += a.sub(p[0]).cross(b.sub(p[0]))
+        for j in i+2..n {
+            if i == 0 && j+1 == n { continue }
+            let c = p[j]
+            let d = p[(j+1)%n]
+            if a.x.max(b.x) < c.x.min(d.x) || c.x.max(d.x) < a.x.min(b.x) ||
+               a.y.max(b.y) < c.y.min(d.y) || c.y.max(d.y) < a.y.min(b.y) { continue }
+            let u = bw.math.orient2d(a,b,c)
+            let v = bw.math.orient2d(a,b,d)
+            let w = bw.math.orient2d(c,d,a)
+            let x = bw.math.orient2d(c,d,b)
+            if (u > 0.0 && v > 0.0) || (u < 0.0 && v < 0.0) ||
+               (w > 0.0 && x > 0.0) || (w < 0.0 && x < 0.0) { continue }
+            fail .InvalidMask
+        }
+    }
+    if !(area < 0.0 && area.is_finite()) { fail .InvalidMask }
+}
+
+priv fn fitted_skin(points: [bw.math.Vec2], h: u64) -> Vec<FittedVertex> fails { Error } {
+    let last = points.len()-1
+    let distance: Vec<f64> = [0.0]
+    for i in 1..=last { distance.push(distance[i-1]+points[i].sub(points[i-1]).norm()) }
+    let x = [p.x for p in points]
+    let z = [p.y for p in points]
+    let middle = distance[last/2]
+    let wall: Vec<FittedVertex> = []
+    for i in 0..2*h+h/8 {
+        let p = if i >= 2*h {
+            points[last].add(points[0].sub(points[last]).scale((i-2*h).to_f64()/(h/8).to_f64()))
+        } else {
+            let t = (i%h).to_f64()/h.to_f64()
+            let a = 0.16*t+0.42*(1.0-(std.f64.PI*t).cos())
+            let d = if i < h { a*middle } else { middle+a*(distance[last]-middle) }
+            let (u,_) = skin_point(distance,x,d)
+            let (w,_) = skin_point(distance,z,d)
+            bw.math.Vec2.new(u,w)
+        }
+        wall.push(FittedVertex { id: i, point: p })
+    }
+    simple_wall([w.point for w in wall])?
+    wall
+}
+
+// Fan the radial lines at the nose and both tail corners. The trailing
+// edge keeps its own strip. A folded strip is an unsupported geometry.
+priv fn fitted_directions(wall: [FittedVertex], h: u64) -> Vec<bw.math.Vec2> {
+    let chord = wall[0].point.add(wall[2*h].point).scale(0.5).sub(wall[h].point)
+    let axis = chord.y.atan2(chord.x)
+    let v: Vec<bw.math.Vec2> = []
+    let corner: f64 = 0.75
+    for i in 0..wall.len() {
+        let a = if i >= 2*h {
+            axis+corner*(1.0-2.0*(i-2*h).to_f64()/(h/8).to_f64())
+        } else {
+            let t = (i%h).to_f64()/h.to_f64()
+            let f = t+0.075*(std.f64.TAU*t).sin()
+            axis-(if i < h { corner } else { std.f64.PI })-(std.f64.PI-corner)*f
+        }
+        v.push(bw.math.Vec2.new(a.cos(),a.sin()))
+    }
+    v
+}
+
+// Opposite boundary vertices have identical IDs but physical coordinates
+// one pitch or one axial period apart. The four corners identify one point.
+priv fn fitted_rectangle(g: FittedMesh, n: u64, offset: u64) -> Vec<FittedVertex> {
+    let ring: Vec<FittedVertex> = []
+    for i in 0..6*n {
+        let (j,k) = if i < n { (n-i,0u64) }
+            else if i < 3*n { (0u64,i-n) }
+            else if i < 4*n { (i-3*n,2*n) }
+            else { (n,6*n-i) }
+        let x = g.center+g.pitch*(j.to_f64()/n.to_f64()-0.5)
+        let z = g.start+g.pitch*k.to_f64()/n.to_f64()
+        ring.push(FittedVertex { id: offset+j%n+n*(k%(2*n)), point: bw.math.Vec2.new(x,z) })
+    }
+    ring
+}
+
+// Fill the gap from the blade collar to the outer polar mesh. Its radial
+// width varies strongly with direction. Only the last O(1/h) gap is left
+// to the strip that connects unequal numbers of circumferential points.
+priv fn fitted_annulus(mut b: FittedBuilder, collar: [FittedVertex], origin: bw.math.Vec2,
+                       radius: f64, start: u64, h: u64) -> Vec<FittedVertex> fails { Error } {
+    let gap = 0.6*b.mesh.pitch/h.to_f64()
+    for i in 0..collar.len() {
+        let p = collar[i].point
+        let q = collar[(i+1)%collar.len()].point
+        if bw.math.orient2d(origin,p,q) >= 0.0 { fail .InvalidGrid }
+        gap = gap.min(0.5*(radius-p.sub(origin).norm()))
+    }
+    if !(gap > 0.0) { fail .InvalidGrid }
+    let last = radius-gap
+    let earlier = collar.to_vec()
+    let id = start
+    for k in 1..=h/8 {
+        let t = (8*k).to_f64()/h.to_f64()
+        let ring: Vec<FittedVertex> = []
+        for p in collar {
+            let d = p.point.sub(origin)
+            let point = p.point.add(d.scale(t*(last/d.norm()-1.0)))
+            ring.push(FittedVertex { id, point })
+            id += 1
+        }
+        fitted_strip(mut b,earlier,ring)?
+        earlier = ring
+    }
+    earlier
+}
+
+fn fitted_mesh(s: FittedStudy) -> FittedMesh fails { Error } {
+    let h = s.panels
+    if h < 16 || h > 128 || h%16 != 0 { fail .InvalidGrid }
+    let pitch = 0.001*s.pitch_mm
+    let chord = row_chord(s.section)?
+    if !(pitch > 1.8*chord && pitch < 4.0*chord && pitch.is_finite()) { fail .InvalidGrid }
+    let pts = [fitted_point(s.section,i) for i in 0..s.section.arc_mm.len()]
+    let low = pts[0].x
+    let high = low
+    let nose = pts[0].y
+    for p in pts {
+        if !(p.x+p.y).is_finite() { fail .InvalidMask }
+        low = low.min(p.x)
+        high = high.max(p.x)
+        nose = nose.min(p.y)
+    }
+    simple_wall(pts)?
+    let wall = fitted_skin(pts,h)?
+    let v = fitted_directions(wall,h)
+    let center = (low+high)*0.5
+    let b = FittedBuilder { mesh: FittedMesh { pitch, start: nose-0.75*pitch, center, height: 2.0*pitch } }
+    let previous = wall.clone()
+    let id = wall.len()
+    for k in 1..=h/2 {
+        let f = ((7.0*k.to_f64()/h.to_f64()).exp()-1.0)/((3.5f64).exp()-1.0)
+        let ring = [FittedVertex { id: id+i, point: wall[i].point.add(v[i].scale(0.145*pitch*f)) } for i in 0..wall.len()]
+        fitted_strip(mut b,previous,ring)?
+        id += wall.len()
+        previous = ring
+    }
+    let n = h/2
+    let layers = h/4
+    let origin = bw.math.Vec2.new(center,wall[0].point.y*0.5+wall[h].point.y*0.5)
+    let radius = 0.43*pitch
+    previous = fitted_annulus(mut b,previous,origin,radius,id,h)?
+    id += h/8*wall.len()
+    let rectangle = fitted_rectangle(b.mesh,n,id+6*n*layers)
+    for k in 0..layers {
+        let t = k.to_f64()/layers.to_f64()
+        let ring: Vec<FittedVertex> = []
+        for p in rectangle {
+            let d = p.point.sub(origin)
+            let point = origin.add(d.scale(t+(1.0-t)*radius/d.norm()))
+            ring.push(FittedVertex { id, point })
+            id += 1
+        }
+        if k == 0 { fitted_bridge(mut b,previous,ring)? }
+        else { fitted_strip(mut b,previous,ring)? }
+        previous = ring
+    }
+    fitted_strip(mut b,previous,rectangle)?
+    fitted_finish(mut b,wall,rectangle[0..n+1])?
+    b.mesh
+}

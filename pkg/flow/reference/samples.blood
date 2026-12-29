@@ -1,0 +1,192 @@
+/// Matched off-body probes for the body-fitted calculation. Sample velocity
+/// on accepted steps and pressure impulses with the force quadrature.
+namespace bw.flow
+
+@derive(Copy, std.Json)
+pub struct FittedPressure {
+    pub x_mm: f64, pub z_mm: f64
+    pub probe_x_mm: f64, pub probe_z_mm: f64
+    pub pressure_pa: f64, pub cp: f64
+}
+
+@derive(Copy, std.Json)
+pub struct FittedVelocity {
+    pub x_mm: f64
+    pub pitch_m_s: f64, pub axial_m_s: f64
+    pub pitch_deficit_pa: f64, pub axial_deficit_pa: f64
+    pub pressure_pa: f64
+}
+
+@derive(std.Json)
+pub struct FittedStation {
+    pub z_mm: f64
+    pub pitch_deficit_n_m: f64, pub axial_deficit_n_m: f64
+    pub profile: Vec<FittedVelocity>
+}
+
+/// The same pressure gauge, physical probe coordinates and averaging
+/// window as the Cartesian cascade field with grid equal to probes.
+@derive(std.Json)
+pub struct FittedField {
+    pub start_s: f64, pub end_s: f64, pub samples: u64
+    pub density_kg_m3: f64
+    pub inlet_pitch_m_s: f64, pub inlet_axial_m_s: f64
+    pub dynamic_pa: f64, pub gradient_pa_m: f64, pub offset_mm: f64
+    pub pressure: Vec<FittedPressure>
+    pub upstream: FittedStation
+    pub wake: FittedStation
+}
+
+@derive(Copy)
+struct FittedProbe {
+    cell: u64
+    point: bw.math.Vec2
+    a: f64, b: f64, c: f64
+}
+
+struct FittedSample {
+    probe: FittedProbe
+    u: f64 = 0.0, w: f64 = 0.0
+    du: f64 = 0.0, dw: f64 = 0.0
+}
+
+struct FittedSamples {
+    upstream: f64
+    wake: f64
+    velocity: Vec<FittedSample> = []
+    skin: Vec<FittedProbe> = []
+    steps: u64 = 0
+    wall_square: f64 = 0.0
+    normal_square: f64 = 0.0
+}
+
+fn fitted_probe(g: FittedMesh, point: bw.math.Vec2) -> FittedProbe fails { Error } {
+    let p = point
+    p.x -= g.pitch*((p.x-g.center)/g.pitch+0.5).floor()
+    if !(p.y >= g.start && p.y < g.start+1.5*g.pitch) { fail .InvalidGrid }
+    for i in 0..g.cells.len() {
+        let t = g.cells[i]
+        let r = t.opposite
+        if bw.math.orient2d(t.p,t.q,p) < 0.0 || bw.math.orient2d(t.q,r,p) < 0.0 ||
+           bw.math.orient2d(r,t.p,p) < 0.0 { continue }
+        // Affine edge functions equal one at their own midpoint, zero
+        // at the other two. At the opposite vertex they are (-1,1,1).
+        let d = p.sub(r).scale(1.0/t.area)
+        return FittedProbe { cell: i, point, a: t.na.dot(d)-1.0, b: t.nb.dot(d)+1.0, c: t.nc.dot(d)+1.0 }
+    }
+    fail .InvalidGrid
+}
+
+fn fitted_samples(s: FittedStudy, g: FittedMesh) -> FittedSamples fails { Error } {
+    let n = s.section.arc_mm.len()
+    let tail = s.section.axial_mm[0]
+    for z in s.section.axial_mm { tail = tail.max(z) }
+    let samples = FittedSamples { upstream: g.start+0.5*g.pitch, wake: 0.001*tail+0.25*g.pitch }
+    for z in [samples.upstream,samples.wake] {
+        for i in 0..s.probes {
+            let x = g.center+g.pitch*((i.to_f64()+0.5)/s.probes.to_f64()-0.5)
+            let probe = fitted_probe(g,bw.math.Vec2.new(x,z))?
+            samples.velocity.push(FittedSample { probe })
+        }
+    }
+    let offset = 2.0*g.pitch/s.probes.to_f64()
+    for i in 0..n {
+        let a = fitted_point(s.section,if i == 0 { i } else { i-1 })
+        let b = fitted_point(s.section,if i+1 == n { i } else { i+1 })
+        let d = b.sub(a)
+        if !(d.norm() > 0.0) { fail .InvalidMask }
+        let p = fitted_point(s.section,i).add(bw.math.Vec2.new(-d.y,d.x).scale(offset/d.norm()))
+        samples.skin.push(fitted_probe(g,p)?)
+    }
+    samples
+}
+
+fn fitted_sample(g: FittedMesh, mut samples: FittedSamples, q: [bw.math.Vec2], dt: f64, inlet: bw.math.Vec2) {
+    for v in mut samples.velocity {
+        let p = v.probe
+        let t = g.cells[p.cell]
+        let u = q[t.a].scale(p.a).add(q[t.b].scale(p.b)).add(q[t.c].scale(p.c))
+        v.u += dt*u.x
+        v.w += dt*u.y
+        v.du += dt*u.y*(inlet.x-u.x)
+        v.dw += dt*u.y*(inlet.y-u.y)
+    }
+    // Although both components vanish at each wall midpoint, the
+    // nonconforming velocity trace varies linearly between endpoints.
+    // Integrate its square and sample the normal at both quarter points.
+    for i in g.wall {
+        let e = g.edges[i]
+        let (a,b) = trace_pair(g.cells[e.left],i)
+        let d = q[a].sub(q[b])
+        let length = e.normal.norm()
+        let flux = e.normal.dot(d)
+        samples.wall_square += dt*length*d.norm_sq()/3.0
+        samples.normal_square += dt*0.25*flux*flux/length
+    }
+    samples.steps += 1
+}
+
+fn fitted_gauge(samples: FittedSamples, n: u64, phi: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..n { sum += phi[samples.velocity[i].probe.cell] }
+    sum/n.to_f64()
+}
+
+@derive(Copy)
+struct FittedGauge {
+    upstream: f64
+    mean: f64
+    drive: f64
+    scale: f64
+}
+
+fn FittedGauge.pressure(pa: FittedGauge, phi: f64, z: f64) -> f64 {
+    pa.scale*(phi-pa.mean-pa.drive*(z-pa.upstream))
+}
+
+priv fn fitted_station(s: FittedStudy, samples: [FittedSample], phi: [f64], pa: FittedGauge,
+                      time: f64, z: f64) -> FittedStation fails { Error } {
+    let profile: Vec<FittedVelocity> = []
+    let du: f64 = 0.0
+    let dw: f64 = 0.0
+    for v in samples {
+        let u = v.u/time
+        let w = v.w/time
+        let x = pa.scale*v.du
+        let y = pa.scale*v.dw
+        let pressure = pa.pressure(phi[v.probe.cell],z)
+        if !(u+w+x+y+pressure).is_finite() { fail .Unstable }
+        profile.push(FittedVelocity {
+            x_mm: 1000.0*v.probe.point.x
+            pitch_m_s: u, axial_m_s: w, pitch_deficit_pa: x, axial_deficit_pa: y, pressure_pa: pressure
+        })
+        du += x
+        dw += y
+    }
+    let width = s.pitch_mm*0.001/s.probes.to_f64()
+    FittedStation { z_mm: 1000.0*z, pitch_deficit_n_m: du*width, axial_deficit_n_m: dw*width, profile }
+}
+
+fn fitted_field(s: FittedStudy, samples: FittedSamples, phi: [f64], pa: FittedGauge,
+                duration: f64, dynamic: f64) -> FittedField fails { Error } {
+    let pressure: Vec<FittedPressure> = []
+    for i in 0..samples.skin.len() {
+        let p = samples.skin[i]
+        let value = pa.pressure(phi[p.cell],p.point.y)
+        if !(value/dynamic).is_finite() { fail .Unstable }
+        pressure.push(FittedPressure {
+            x_mm: -s.section.arc_mm[i], z_mm: s.section.axial_mm[i]
+            probe_x_mm: p.point.x*1000.0, probe_z_mm: p.point.y*1000.0
+            pressure_pa: value, cp: value/dynamic
+        })
+    }
+    let time = duration*0.5
+    FittedField {
+        start_s: time, end_s: duration, samples: samples.steps
+        density_kg_m3: s.fluid.density_kg_m3, inlet_pitch_m_s: s.tangential_m_s, inlet_axial_m_s: s.axial_m_s
+        dynamic_pa: dynamic, gradient_pa_m: -pa.scale*pa.drive, offset_mm: 2.0*s.pitch_mm/s.probes.to_f64()
+        pressure
+        upstream: fitted_station(s,samples.velocity[0..s.probes],phi,pa,time,samples.upstream)?
+        wake: fitted_station(s,samples.velocity[s.probes..2*s.probes],phi,pa,time,samples.wake)?
+    }
+}
