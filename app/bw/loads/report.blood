@@ -1,0 +1,163 @@
+/// Reproducible inputs and measured results, shared by verify and pick.
+namespace bw
+
+@derive(std.Json)
+struct SupportReport {
+    face: str
+    kind: str
+    @std.Json(omit_empty)
+    direction: Option<Vec<f64>>
+    area_mm2: f64
+    centre_mm: Vec<f64>
+    reaction_n: Vec<f64>
+    torque_n_mm: Vec<f64>
+}
+
+@derive(std.Json)
+struct FaceLoad {
+    face: str
+    @std.Json(omit_empty)
+    force_n: Option<Vec<f64>> = .None
+    @std.Json(omit_empty)
+    pressure_mpa: Option<f64> = .None
+}
+
+@derive(std.Json)
+struct ClearPeak {
+    distance_mm: f64
+    excluded: Vec<str>
+    nodes_skipped: u64
+    peak_mpa: f64
+    peak_at_mm: Vec<f64>
+    @std.Json(omit_empty)
+    warning: Option<str>
+}
+
+@derive(std.Json)
+struct LoadReport {
+    part: str
+    material: str
+    youngs_modulus_mpa: f64
+    poisson_ratio: f64
+    yield_strength_mpa: f64
+    supports: Vec<SupportReport>
+    loads: Vec<FaceLoad>
+    element: str = "TET10"
+    step_tolerance_mm: f64
+    mesh_mm: f64
+    automatic_mesh: bool
+    tetrahedra: u64
+    nodes: u64
+    curved_edges: u64
+    least_angle_deg: f64
+    greatest_angle_deg: f64
+    max_aspect_ratio: f64
+    min_openness: f64
+    unknowns: u64
+    steps: u64
+    residual: f64
+    force_n: Vec<f64>
+    reaction_n: Vec<f64>
+    imbalance_n: f64
+    max_displacement_mm: f64
+    max_displacement_at_mm: Vec<f64>
+    peak_mpa: f64
+    peak_at_mm: Vec<f64>
+    @std.Json(omit_empty)
+    peak_safety: Option<f64>
+    @std.Json(omit_empty)
+    peak_warning: Option<str>
+    @std.Json(omit_empty)
+    clear: Option<ClearPeak> = .None
+    limitations: Vec<str>
+}
+
+/// Keep small displacements, residual forces and the exact load inputs in JSON.
+fn components(p: bw.solid.V3) -> Vec<f64> { [p.x, p.y, p.z] }
+
+priv fn warning_at(s: Option<bw.fea.Suspect>) -> Option<str> {
+    if s is .Some(why) { .Some("$why") } else { .None }
+}
+
+fn LoadSolution.report(s: LoadSolution, c: LoadCase, part: NamedPart) -> LoadReport {
+    let r = s.result
+    let mat = c.study.material
+    let quality = s.mesh.quality()
+    let out = LoadReport {
+        part: part.name.clone(), material: mat.name.clone(), youngs_modulus_mpa: mat.youngs_modulus_mpa
+        poisson_ratio: mat.poisson_ratio, yield_strength_mpa: mat.yield_strength_mpa
+        supports: [], loads: [], step_tolerance_mm: c.tolerance_mm, mesh_mm: s.size, automatic_mesh: c.wanted is .None
+        curved_edges: s.mesh.middles.len(), least_angle_deg: quality.least_angle, greatest_angle_deg: quality.greatest_angle
+        max_aspect_ratio: quality.aspect, min_openness: quality.openness
+        tetrahedra: s.mesh.tets.len(), nodes: r.nodes.len(), unknowns: r.unknowns, steps: r.steps, residual: r.residual
+        force_n: components(r.load), reaction_n: components(r.reaction), imbalance_n: r.load.add(r.reaction).length()
+        max_displacement_mm: r.most_moved.value, max_displacement_at_mm: components(r.most_moved.place)
+        peak_mpa: r.most_stressed.value, peak_at_mm: components(r.most_stressed.place)
+        peak_safety: r.safety_factor, peak_warning: warning_at(r.suspect)
+        limitations: [
+            "One isolated solid, linear static elasticity, small displacements and isotropic material. No contact, plasticity or fatigue."
+            "Von Mises stress uses volume-averaged nodal tensors. Compare finer meshes away from supports, load edges and sharp corners before using a value."
+            "The yield ratio is a screen on this mesh. It does not establish a safe working load."
+        ]
+    }
+    if mat.kind == .Plastic { out.limitations.push("Layer direction, infill, temperature and creep can change the response of a printed part.") }
+    if part.solid.faces.any({ f => f.kind is .Free }) { out.limitations.push("Stresses on free-form faces lack independent validation.") }
+    for k in 0..r.grips.len() {
+        let g = r.grips[k]
+        let way: Option<Vec<f64>> = if c.study.supports[k] is .Along { direction, .. } { .Some(components(direction)) } else { .None }
+        out.supports.push(SupportReport {
+            face: g.face.clone(), kind: if way is .Some(_) { "along" } else { "fixed" }, direction: way
+            area_mm2: g.area_mm2, centre_mm: components(g.at), reaction_n: components(g.force), torque_n_mm: components(g.torque)
+        })
+    }
+    for l in c.study.loads {
+        match l {
+            .Force { face, total, .. } => out.loads.push(FaceLoad { face: face.clone(), force_n: .Some(components(total)) })
+            .Pressure { face, mpa, .. } => out.loads.push(FaceLoad { face: face.clone(), pressure_mpa: .Some(mpa) })
+            _ => {}
+        }
+    }
+    if r.clear is .Some(q) {
+        out.clear = .Some(ClearPeak {
+            distance_mm: q.distance, excluded: q.left_out.clone(), nodes_skipped: q.skipped
+            peak_mpa: q.most_stressed.value, peak_at_mm: components(q.most_stressed.place), warning: warning_at(q.suspect)
+        })
+    }
+    out
+}
+
+/// Keep small deflections and force imbalances visible without printing every digit of the solve.
+fn stress_number(x: f64) -> str {
+    let out = ""
+    if (x != 0.0 && x.abs() < 0.001) || x.abs() >= 1e7 { std.text.push_f64_sci(mut out, x, 5) }
+    else { out.push_f64_trimmed(x, 6) }
+    out
+}
+
+fn stress_vector(v: Vec<f64>) -> str { "(${stress_number(v[0])}, ${stress_number(v[1])}, ${stress_number(v[2])})" }
+
+fn LoadReport.text(r: LoadReport) -> str {
+    let out = "\nload    ${r.part}, ${r.material}, E ${r.youngs_modulus_mpa} MPa, Poisson ratio ${r.poisson_ratio}, yield ${r.yield_strength_mpa} MPa\n"
+    for s in r.supports {
+        let how = if s.direction is .Some(d) { "held along ${stress_vector(d)}" } else { "fixed" }
+        out.push("support \"${s.face}\" $how, reaction ${said_three(s.reaction_n)} N, torque ${said_three(s.torque_n_mm)} N mm about ${said_three(s.centre_mm)} mm\n")
+    }
+    for l in r.loads {
+        if l.force_n is .Some(f) { out.push("force   ${stress_vector(f)} N over \"${l.face}\"\n") }
+        if l.pressure_mpa is .Some(p) { out.push("pressure $p MPa on \"${l.face}\" (positive inward)\n") }
+    }
+    out.push("mesh    ${r.element}, ${stress_number(r.mesh_mm)} mm${if r.automatic_mesh { " automatic" } else { "" }}, ${r.tetrahedra} tetrahedra, ${r.nodes} nodes, ${r.curved_edges} curved edges\n")
+    out.push("quality angles ${bw.report.trimmed(r.least_angle_deg)} to ${bw.report.trimmed(r.greatest_angle_deg)} degrees, max aspect ${stress_number(r.max_aspect_ratio)}\n")
+    out.push("solve   ${r.unknowns} unknowns, ${r.steps} steps, relative residual ${stress_number(r.residual)}\n")
+    out.push("balance applied ${said_three(r.force_n)} N, reaction ${said_three(r.reaction_n)} N, imbalance ${stress_number(r.imbalance_n)} N\n")
+    out.push("motion  maximum ${stress_number(r.max_displacement_mm)} mm at ${said_three(r.max_displacement_at_mm)} mm\n")
+    let ratio = if r.peak_safety is .Some(x) { ", yield / peak ${stress_number(x)}" } else { "" }
+    out.push("peak    ${stress_number(r.peak_mpa)} MPa von Mises at ${said_three(r.peak_at_mm)} mm$ratio\n")
+    if r.peak_warning is .Some(w) { out.push("warning $w\n") }
+    if r.clear is .Some(q) {
+        out.push("clear   ${stress_number(q.peak_mpa)} MPa at ${said_three(q.peak_at_mm)} mm beyond ${q.distance_mm} mm from ${std.text.join(q.excluded, ", ")} (${q.nodes_skipped} nodes omitted)\n")
+        if q.warning is .Some(w) { out.push("warning $w\n") }
+    }
+    for note in r.limitations { out.push("limit   $note\n") }
+    out
+}

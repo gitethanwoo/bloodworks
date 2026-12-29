@@ -1,111 +1,118 @@
-/// How hard a part is stressed at one place, for a load case given in words.
+/// The same load case for a whole part in verify and a point in pick.
 namespace bw
 
 const MATERIAL_FLAG: Flag = Flag { name: "--material", value: "NAME", help: "what the part is made of; `bw catalog material` lists them" }
 
 fn load_flags() -> Vec<Flag> {
     [
-        Flag { name: "--hold", value: "FACE", help: "a face that is held still, for the stress; may be repeated" }
-        Flag { name: "--push", value: "FACE=X,Y,Z", help: "a force in N, spread over a face; may be repeated" }
-        Flag { name: "--press", value: "FACE=MPA", help: "a pressure on a face; may be repeated" }
-        Flag { name: "--mesh", value: "MM", help: "how large the tetrahedra are; by default an eighth of the part, finer at thin walls" }
+        Flag { name: "--hold", value: "FACE", help: "fix a whole face in all directions, repeat for other faces" }
+        Flag { name: "--rest", value: "FACE=WAY", help: "restrain only this direction, such as +x or 1,1,0, repeat for other faces" }
+        Flag { name: "--push", value: "FACE=X,Y,Z", help: "total force in N in file axes, spread evenly over the face, repeat for other faces" }
+        Flag { name: "--press", value: "FACE=MPA", help: "uniform pressure in MPa, positive inward, repeat for other faces" }
+        Flag { name: "--mesh", value: "MM", help: "nominal edge length of ten-node tetrahedra, default cube root of volume / 8 or finer" }
+        Flag { name: "--clear-of", value: "MM", help: "also report the peak beyond this distance from fixed faces and load edges" }
     ]
 }
 
-/// The stress at a place, and the worst of the part for comparison. MPa and mm.
-@derive(std.Json)
-struct StressThere {
-    material: str
-    von_mises_mpa: f64
-    /// Yield strength over the stress there.
-    @std.Json(omit_empty)
-    safety: Option<f64>
-    moved_mm: Vec<f64>
-    peak_mpa: f64
-    peak_at: Vec<f64>
-    @std.Json(omit_empty)
-    peak_safety: Option<f64>
-    mesh_mm: f64
-    tetrahedra: u64
+/// One selected solid, one material, support faces and load faces. No contact with other parts.
+struct LoadCase { study: bw.fea.StressStudy, wanted: Option<f64>, tolerance_mm: f64 }
+
+fn asked_for_stress(args: Args) -> bool {
+    args.has("--hold") || args.has("--rest") || args.has("--push") || args.has("--press") || args.has("--mesh") || args.has("--clear-of")
 }
 
-/// The load case of the command line, or nothing if it has none.
-fn study_of(args: Args, part: NamedPart) -> Option<bw.fea.StressStudy> fails { CommandError } {
-    let (hold, push, press) = (args.all("--hold"), args.all("--push"), args.all("--press"))
-    if hold.is_empty() && push.is_empty() && press.is_empty() {
-        if args.has("--mesh") { fail called_wrong("--mesh is for a load case, and there is none", "add --hold FACE and --push FACE=X,Y,Z") }
-        return .None
+fn study_of(args: Args, m: PartFile) -> Option<LoadCase> fails { CommandError } {
+    if !asked_for_stress(args) { return .None }
+    if m.parts.len() != 1 { fail called_wrong("a load case needs exactly one part, got ${m.parts.len()}", "select one solid with --part NAME from ${listed(m.names(), 12)}") }
+    let part = m.parts[0]
+    if !args.has("--hold") && !args.has("--rest") { fail called_wrong("a load case needs something that holds the part", "add --hold FACE or --rest FACE=WAY") }
+    if !args.has("--push") && !args.has("--press") { fail called_wrong("a load case needs a load", "add --push FACE=X,Y,Z in N, or --press FACE=MPA") }
+    for flag in ["--material", "--mesh", "--clear-of"] {
+        if args.all(flag).len() > 1 { fail called_wrong("$flag was given more than once", "give one value for this load case") }
     }
-    if hold.is_empty() { fail called_wrong("a load case needs something that holds the part", "add --hold FACE") }
-    if push.is_empty() && press.is_empty() { fail called_wrong("a load case needs a load", "add --push FACE=X,Y,Z in N, or --press FACE=MPA") }
     let .Some(material) = material_for(args)? else { fail called_wrong("stress needs a material", "add --material, for example --material al6061_t6") }
-    let supports: Vec<bw.fea.Support> = []
-    for face in hold { supports.push(.Fixed { face: known_face(part, face)? }) }
-    let loads: Vec<bw.fea.Load> = []
-    for text in push {
-        let (face, force) = split_last(text, "--push", "--push FACE=X,Y,Z")?
-        loads.push(.Force { face: known_face(part, face)?, total: read_point(force, "--push")? })
+    let wanted = args.size("--mesh")?
+    if wanted is .Some(size) && size >= 1e6 { fail called_wrong("--mesh must be below 1000000 mm", "give the nominal edge length in mm") }
+    let study = bw.fea.StressStudy { material, supports: [], loads: [], clear_of: args.size("--clear-of")? }
+    let selected: Set<str> = Set.new()
+    for (flag, text) in args.given {
+        if flag != "--hold" && flag != "--rest" && flag != "--push" && flag != "--press" { continue }
+        let form = match flag { "--rest" => "WAY", "--push" => "X,Y,Z", _ => "MPA" }
+        let (face, value) = if flag == "--hold" { (text.clone(), "") } else { split_last(text, flag, "$flag FACE=$form")? }
+        check_face(part, face)?
+        if !selected.insert(face.clone()) {
+            fail called_wrong("face \"$face\" was selected twice", "combine forces on one face, and hold and load distinct faces")
+        }
+        match flag {
+            "--hold" => study.supports.push(.Fixed { face })
+            "--rest" => study.supports.push(.Along { face, direction: read_direction(value, flag)? })
+            "--push" => {
+                let total = read_point(value, "--push (N)") catch { CommandError { message, .. } => fail called_wrong(message, "give a force in N, for example --push \"block top=0,0,-500\"") }
+                if !(total.length() > 0.0) { fail called_wrong("--push has zero force", "give a nonzero vector in N") }
+                study.loads.push(.Force { face, total })
+            }
+            _ => {
+                let mpa = number(value, "--press (MPa)") catch { CommandError { message, .. } => fail called_wrong(message, "give a pressure in MPa, for example --press \"block top=2.5\"") }
+                if mpa == 0.0 { fail called_wrong("--press has zero pressure", "give a nonzero pressure in MPa") }
+                study.loads.push(.Pressure { face, mpa })
+            }
+        }
     }
-    for text in press {
-        let (face, mpa) = split_last(text, "--press", "--press FACE=MPA")?
-        loads.push(.Pressure { face: known_face(part, face)?, mpa: number(mpa, "--press")? })
-    }
-    .Some(bw.fea.StressStudy { material, supports, loads })
+    .Some(LoadCase { study, wanted, tolerance_mm: args.size("--tolerance")? ?? 0.01 })
 }
 
-fn known_face(part: NamedPart, face: str) -> str fails { CommandError } {
-    if !part.solid.faces.any({ f => f.name == face }) {
-        fail called_wrong("part \"${part.name}\" has no face \"$face\"", "it has ${listed([f.name.clone() for f in part.solid.faces], 15)}; `bw inspect FILE --faces` lists them all, and `bw pick` names the one at a place")
+priv fn check_face(part: NamedPart, face: str) fails { CommandError } {
+    let names = [f.name.clone() for f in part.solid.faces]
+    let matches = [i for i in 0..names.len() if names[i] == face && part.solid.face.contains(i)]
+    if matches.is_empty() || face.trim().is_empty() {
+        fail called_wrong("part \"${part.name}\" has no named face \"$face\"", "it has ${listed(names, 15)}. `bw inspect FILE --faces --all` lists them all")
     }
-    face.clone()
+    if matches.len() > 1 { fail called_wrong("part \"${part.name}\" has ${matches.len()} faces called \"$face\"", "give each face a unique name and export again") }
 }
 
-/// Fills the part, finer each time a wall is too thin for the size.
-fn mesh_for(part: NamedPart, wanted: Option<f64>) -> (bw.tet.TetMesh, f64) fails { CommandError } {
+fn unchecked_stress(move message: str, move next: str) -> CommandError {
+    CommandError { message, next, exit: NOT_ALL_CHECKED }
+}
+
+/// Try smaller elements for an automatic mesh only. Never change a requested size.
+priv fn mesh_for(part: NamedPart, wanted: Option<f64>) -> (bw.tet.TetMesh, f64) fails { CommandError } {
     let size = wanted ?? part.solid.mesh().volume().cbrt() / 8.0
     let tries: u64 = if wanted is .Some(_) { 1 } else { 4 }
     let last = ""
     for _ in 0..tries {
         match try bw.tet.TetMesh.fill(part.solid, size: size) {
             .Ok(m) => return (m, size)
-            .Err(e) => { last = "$e" }
+            .Err(e) => {
+                last = "mesh $size mm on \"${part.name}\" failed. $e"
+                if e is .BadInput(_) { break }
+            }
         }
         size *= 0.5
     }
-    fail called_wrong("the stress of \"${part.name}\" cannot be worked out, because it cannot be filled with tetrahedra: $last", "give a smaller --mesh, or thicken that wall")
+    fail unchecked_stress(last, "check the wall thickness and --mesh size in mm")
 }
 
-/// The stress at a place on the part, or in it.
-fn stress_there(part: NamedPart, study: bw.fea.StressStudy, at: bw.solid.V3, wanted: Option<f64>) -> StressThere needs { std.tasks.Tasks } fails { CommandError } {
-    let (mesh, size) = mesh_for(part, wanted)?
-    let r = bw.fea.solve_stress_parallel(mesh, study) catch { e => fail called_wrong("the stress of \"${part.name}\" cannot be worked out: $e", "hold the part so that it cannot move, and load a face that is not held") }
-    // The tetrahedron that the place lies in, or lies least outside of.
-    let (best, shares): (f64, [f64; 4]) = (-1e300, [0.0, 0.0, 0.0, 0.0])
-    let nodes: [u64; 4] = [0, 0, 0, 0]
-    for t in mesh.tets {
-        let (a, b, c, d) = (mesh.nodes[t.a], mesh.nodes[t.b], mesh.nodes[t.c], mesh.nodes[t.d])
-        let whole = b.sub(a).cross(c.sub(a)).dot(d.sub(a))
-        let of_a = b.sub(at).cross(c.sub(at)).dot(d.sub(at)) / whole
-        let of_b = at.sub(a).cross(c.sub(a)).dot(d.sub(a)) / whole
-        let of_c = b.sub(a).cross(at.sub(a)).dot(d.sub(a)) / whole
-        let of_d = 1.0 - of_a - of_b - of_c
-        // In mm and not in shares, so that a large neighbour does not win over a small one that is nearer.
-        let least = of_a.min(of_b).min(of_c).min(of_d) * whole.abs().cbrt()
-        if least > best {
-            best = least
-            shares = [of_a, of_b, of_c, of_d]
-            nodes = [t.a, t.b, t.c, t.d]
+struct LoadSolution { mesh: bw.tet.TetMesh, size: f64, result: bw.fea.StressResult }
+
+fn LoadCase.solve(c: LoadCase, m: PartFile) -> LoadSolution needs { std.tasks.Tasks } fails { CommandError } {
+    let part = m.parts[0]
+    if !m.left_out.is_empty() { fail unchecked_stress("the reader left out geometry", "export only the solid to be loaded") }
+    let health = part.solid.inspect()
+    if !health.sound || health.bodies != 1 { fail unchecked_stress("stress requires one connected, sound body", "split or repair the solid and export again") }
+    let (mesh, size) = mesh_for(part, c.wanted)?
+    let r = bw.fea.solve_stress_parallel(mesh, c.study) catch { e => {
+        let next = match e {
+            .Loose { .. } => "restrain all translations and rotations with --hold or more --rest faces"
+            .BadLoad { .. } => "check the load faces and reduce --clear-of if no nodes remain"
+            _ => "inspect the support faces and try another --mesh size"
         }
+        fail unchecked_stress("stress on \"${part.name}\" with mesh $size mm failed. $e", next)
+    } }
+    if !(r.most_moved.value > 0.0) {
+        fail unchecked_stress("the load caused no displacement", "check for fully restrained loads or extreme values")
     }
-    let there = r.stress[nodes[0]].scale(shares[0])
-    let moved = r.moved[nodes[0]].scale(shares[0])
-    for k in 1u64..4 {
-        there = there.add(r.stress[nodes[k]].scale(shares[k]))
-        moved = moved.add(r.moved[nodes[k]].scale(shares[k]))
+    if !(r.most_moved.value.is_finite() && r.most_stressed.value.is_finite() && r.residual.is_finite() && r.load.add(r.reaction).length().is_finite()) {
+        fail unchecked_stress("the solve gave a nonfinite result", "check the force or pressure and the mesh")
     }
-    let mises = there.von_mises()
-    StressThere {
-        material: study.material.name.clone(), von_mises_mpa: tidy(mises), safety: if mises > 1e-9 { .Some(tidy(study.material.yield_strength_mpa / mises)) } else { .None }
-        moved_mm: three(moved), peak_mpa: tidy(r.most_stressed.value), peak_at: three(r.most_stressed.place), peak_safety: r.safety_factor, mesh_mm: tidy(size), tetrahedra: mesh.tets.len()
-    }
+    LoadSolution { mesh, size, result: r }
 }
