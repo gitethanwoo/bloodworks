@@ -1,8 +1,8 @@
 /// How strong the output and the housing are, as solids of tetrahedra under the whole load.
 ///
 /// The output is the second carrier with its pins and the flange as one piece of aluminium, held at the face of the flange, where
-/// the machine is bolted on. The planets push on the pins, the two bearings on the hub. These forces are in balance with the load, so what the
-/// flange has to be held with must come out as that load again, and that is checked.
+/// the machine is bolted on. The planets push on the pins, the two bearings on the hub. Check the force and moment that hold each
+/// body, including the side force left by the unequal shares of the planets.
 namespace actuator
 
 /// What a print keeps of its strength across its layers. An estimate, and a usual one.
@@ -18,6 +18,27 @@ const BODY_FINER: f64 = 2.0
 const SHELL_COARSE: f64 = 2.0
 const SHELL_FINER: f64 = 1.4
 
+/// Press over the supported axial strip only. The box clears the entire diameter in both transverse directions.
+fn press_on(face: str, total: bw.solid.V3, centre: bw.solid.V3, diameter: f64, depth: f64) -> bw.fea.Load {
+    let size = bw.solid.v3(2.0 * diameter, 2.0 * diameter, depth)
+    .Bearing { face: face.clone(), total, within: .Some(.Box { centre, size }) }
+}
+
+/// Use the widest strip centred on the bearing midplane that clears both chamfers and the end of the seat.
+fn Layout.bearing_loads(l: Layout, c: Loads, housing: bool) -> Vec<bw.fea.Load> {
+    let (name, way) = if housing { ("housing", 1.0f64) } else { ("carrier", -1.0f64) }
+    let b = l.output_bearing.clone()
+    let front = if housing { b.corner } else { b.corner.max(l.z.lip - l.hub_end()) }
+    let rear = if housing { b.corner.max(CLAMP) } else { b.corner }
+    [
+        press_on("$name front seat", bw.solid.V3.X.scale(way * c.front_bearing), on_axis(l.z.front_bearing + 0.5 * b.width), b.outside, b.width - 2.0 * front)
+        press_on("$name rear seat", bw.solid.V3.X.scale(0.0 - way * c.rear_bearing), on_axis(l.z.rear_bearing + 0.5 * b.width), b.outside, b.width - 2.0 * rear)
+    ]
+}
+
+/// Length below the plate belonging to the pin root, above the face on which the planet pushes.
+const PIN_ROOT: f64 = 1.0
+
 /// The output as one piece, without the holes for screws and dowels. Each pin has a face of its own for its planet.
 fn Actuator.output_body(s: Actuator) -> bw.solid.Solid fails { bw.solid.Error } {
     let (p, l, z) = (Params { ..s.params.clone() }, s.layout.clone(), s.layout.z.clone())
@@ -28,7 +49,7 @@ fn Actuator.output_body(s: Actuator) -> bw.solid.Solid fails { bw.solid.Error } 
     let low = z.second_plate - z.second_pin
     for k in 0..PLANETS {
         let at = bw.solid.V3.around(l.second.reach, k, PLANETS, 0.0, z.second_pin)
-        body = body.join(bw.solid.Solid.cylinder(radius: 0.5 * PIN, height: z.second_top - SIDE - z.second_plate + 1.0, at: point(at.x, at.y, z.second_plate - 1.0), name: "pin ${k + 1}")?)?
+        body = body.join(bw.solid.Solid.cylinder(radius: 0.5 * PIN, height: z.second_top - SIDE - z.second_plate + PIN_ROOT, at: point(at.x, at.y, z.second_plate - PIN_ROOT), name: "pin ${k + 1}")?)?
         body = body.join(bw.solid.Solid.cylinder(radius: 0.5 * PIN, height: low - 0.5, at: at, name: "push ${k + 1}")?)?
     }
     body
@@ -36,12 +57,14 @@ fn Actuator.output_body(s: Actuator) -> bw.solid.Solid fails { bw.solid.Error } 
 
 /// The planets push the pins round, the worst one with its full share. The bearings hold what the radial load does.
 fn Actuator.output_study(s: Actuator, c: Loads) -> bw.fea.StressStudy {
-    let loads: Vec<bw.fea.Load> = [.Force { face: "carrier front seat", total: bw.solid.v3(0.0 - c.front_bearing, 0.0, 0.0) }, .Force { face: "carrier rear seat", total: bw.solid.v3(c.rear_bearing, 0.0, 0.0) }]
+    let loads = s.layout.bearing_loads(c, false)
+    let middle = s.layout.z.second_bush + SIDE + 0.5 * s.layout.second_width
+    let depth = 2.0 * (middle - s.layout.z.second_pin).min(s.layout.z.second_plate - PIN_ROOT - middle)
     let even = c.pin / SHARE
     for k in 0..PLANETS {
         let push = if k == 0 { c.pin } else { even * (1.5 - 0.5 * SHARE) }
-        let a = 2.0 * PI * k.to_f64() / PLANETS.to_f64()
-        loads.push(.Force { face: "push ${k + 1} side", total: bw.solid.v3(0.0 - push * a.sin(), push * a.cos(), 0.0) })
+        let at = bw.solid.V3.around(s.layout.second.reach, k, PLANETS, 0.0, middle)
+        loads.push(press_on("push ${k + 1} side", bw.solid.V3.Z.cross(at.outward()).scale(push), at, PIN, depth))
     }
     bw.fea.StressStudy { material: bw.fea.Material.al_7075_t6(), supports: [.Fixed { face: "flange face" }], loads }
 }
@@ -55,12 +78,25 @@ fn Actuator.housing_body(s: Actuator) -> bw.solid.Solid needs { std.tasks.Tasks 
     body
 }
 
-/// It is held by its fixing threads. The bearings push it aside, and the pins of the ring turn it.
+/// Radial force per tangential force for one-sided pressure in a groove. Angle a runs from the back of the
+/// groove to the lip. With pressure proportional to sin(angle), integrate sin cos and sin squared from 0 to a.
+fn Layout.groove_ratio(l: Layout) -> f64 {
+    let (r, g, b) = (l.r.ring, l.groove(), l.r.ring + 0.5 * l.process.slide)
+    let a = ((b * b - r * r - g * g) / (2.0 * r * g)).acos()
+    a.sin() * a.sin() / (a - a.sin() * a.cos())
+}
+
+/// Held at the fixing threads. The radial components at the three ring pins cancel, leaving the specified torque.
 fn Actuator.housing_study(s: Actuator, c: Loads) -> bw.fea.StressStudy {
-    let loads: Vec<bw.fea.Load> = [.Force { face: "housing front seat", total: bw.solid.v3(c.front_bearing, 0.0, 0.0) }, .Force { face: "housing rear seat", total: bw.solid.v3(0.0 - c.rear_bearing, 0.0, 0.0) }]
+    let loads = s.layout.bearing_loads(c, true)
+    // Match the pin start and stock length in pieces.blood. The groove extends beyond both ends.
+    let long = s.layout.ring_pin_length()
+    let middle = SPIGOT + 0.2 + 0.5 * long
+    let radial = c.ring_pin * s.layout.groove_ratio()
     for k in 0..RING_PINS {
-        let a = 2.0 * PI * k.to_f64() / RING_PINS.to_f64()
-        loads.push(.Force { face: "pin groove ${k + 1} side", total: bw.solid.v3(c.ring_pin * a.sin(), 0.0 - c.ring_pin * a.cos(), 0.0) })
+        let at = bw.solid.V3.around(s.layout.r.ring, k, RING_PINS, 0.0, middle)
+        let force = at.outward().cross(bw.solid.V3.Z).scale(c.ring_pin).add(at.outward().scale(radial))
+        loads.push(press_on("pin groove ${k + 1} side", force, at, 2.0 * s.layout.groove(), long))
     }
     let supports: Vec<bw.fea.Support> = [.Fixed { face: "fixing thread ${k + 1} wall" } for k in 0..FIX_SCREWS]
     bw.fea.StressStudy { material: s.layout.process.material(), supports, loads }
@@ -119,26 +155,46 @@ fn Report.check_bodies(mut r: Report, s: Actuator, c: Loads) -> Vec<BodyStress> 
     let (output, study) = (s.output_body()?, s.output_study(c))
     let made = [try solved("output", output, study, size, { v => v.z < z.flange_top - 1.0 && !in_pin(s, v) }) for size in [BODY_COARSE, BODY_FINER]]
     if r.judge("output carrier with its flange", [p.lever("second_seat", .Grows), p.lever("flange", .Grows), p.lever("output_bearing", .Grows), p.lever("torque", .Shrinks), p.lever("radial_load", .Shrinks)], 1.0, made, bw.fea.Material.al_7075_t6().yield_strength_mpa) is .Some(b) {
-        r.check_balance(s, b)
+        r.check_balance(s, b, false)
         out.push(b)
     }
     let (housing, load) = (s.housing_body()?, s.housing_study(c))
     let (shell, keep) = (s.layout.process.material(), if s.layout.process.printed() { LAYERS } else { 1.0 })
     let both = [try solved("front housing", housing, load, size, { v => !near_hold(s, v) }) for size in [SHELL_COARSE, SHELL_FINER]]
-    if r.judge("front housing${if keep < 1.0 { ", across its layers" } else { "" }}", [p.lever("wall", .Grows), p.lever("housing", .Another), p.lever("torque", .Shrinks), p.lever("radial_load", .Shrinks)], keep, both, shell.yield_strength_mpa) is .Some(b) { out.push(b) }
+    if r.judge("front housing${if keep < 1.0 { ", across its layers" } else { "" }}", [p.lever("wall", .Grows), p.lever("housing", .Another), p.lever("torque", .Shrinks), p.lever("radial_load", .Shrinks)], keep, both, shell.yield_strength_mpa) is .Some(b) {
+        r.check_balance(s, b, true)
+        out.push(b)
+    }
     out
 }
 
-/// What holds the flange must be the load at the output: the radial load, and the torque about the axis.
-fn Report.check_balance(mut r: Report, s: Actuator, b: BodyStress) {
-    let (side, turn) = (0.0f64, 0.0f64)
-    for i in 0..b.stress.nodes.len() {
-        let (p, f) = (b.stress.nodes[i], b.stress.reactions[i])
-        side += f.x
-        turn += p.x * f.y - p.y * f.x
+/// Moments about the centre of the flange face. The bearings alone have no moment here.
+fn reaction_moment(stress: bw.fea.StressResult, about: bw.solid.V3) -> bw.solid.V3 {
+    let moment = bw.solid.ORIGIN
+    for i in 0..stress.nodes.len() { moment = moment.add(stress.nodes[i].sub(about).cross(stress.reactions[i])) }
+    moment
+}
+
+/// Derive the required reactions from the rated load, independently of the named faces and the bearing forces.
+fn Report.check_balance(mut r: Report, s: Actuator, b: BodyStress, housing: bool) {
+    let (p, t) = (s.params.radial_load, s.params.torque * 1000.0)
+    let (force, moment) = (b.stress.reaction, reaction_moment(b.stress, on_axis(s.layout.z.flange_top)))
+    // Three tangents 120 degrees apart. The two equal pushes together oppose one of their own size.
+    let extra = 1.5 * (SHARE - 1.0) * t / (PLANETS.to_f64() * s.layout.second.reach)
+    let arm = s.layout.z.flange_top - s.layout.z.second_plate + 0.5 * s.params.second_width + 2.0 * SIDE
+    let hold = if housing { bw.solid.v3(0.0 - p, 0.0, 0.0) } else { bw.solid.v3(p, 0.0 - extra, 0.0) }
+    let turn = if housing { bw.solid.v3(0.0, 0.0, t) } else { bw.solid.v3(0.0 - arm * extra, 0.0, 0.0 - t) }
+    if !housing {
+        r.between("strength", "output: what holds the flange against the radial load, N", force.x, 0.98 * p, 1.02 * p, 1)
+        r.between("strength", "output: the torque that holds the flange, N m", 0.0 - moment.z / 1000.0, 0.98 * s.params.torque, 1.02 * s.params.torque, 2)
     }
-    r.between("strength", "output: what holds the flange against the radial load, N", side.abs(), 0.98 * s.params.radial_load, 1.02 * s.params.radial_load, 1)
-    r.between("strength", "output: the torque that holds the flange, N m", turn.abs() / 1000.0, 0.98 * s.params.torque, 1.02 * s.params.torque, 2)
+    // The same 0.001 mm moment arm per pressure load as in the FEA pin benchmark, added by the triangle inequality.
+    let over = s.layout.z.flange_top - s.layout.z.front_bearing - 0.5 * s.layout.output_bearing.width
+    let bearings = p * (1.0 + 2.0 * over / (s.layout.z.front_bearing - s.layout.z.rear_bearing))
+    let ratio = s.layout.groove_ratio()
+    let pins = if housing { t * (1.0 + ratio * ratio).sqrt() / s.layout.r.ring } else { t / s.layout.second.reach }
+    r.between("strength", "${b.name}: reaction force error from ${hold.text()}, N", force.sub(hold).length(), 0.0, 1e-6 * (bearings + pins), 6)
+    r.between("strength", "${b.name}: moment error about the flange centre from ${turn.text()}, N mm", moment.sub(turn).length(), 0.0, 0.001 * (bearings + pins), 6)
 }
 
 /// Everything that carries the load.
@@ -154,6 +210,7 @@ pub fn Report.check_strength(mut r: Report, s: Actuator, out: str) needs { std.s
         let from = if b.name == "output" { bw.solid.v3(0.5, -0.8, -0.7) } else { bw.solid.v3(0.5, -0.8, 0.7) }
         std.sys.Fs.write_atomic("$out/stress-${b.name.replace(" ", "-")}.png", bw.solid.stress_picture(b.stress.nodes, b.stress.skin, b.stress.von_mises, title: title.clone(), from: .Some(from))?.png())?
     }
-    r.notes.push("strength: parts that are bolted or pressed together count as one piece, and forces of bearings are spread evenly around. So the edges of joints were not looked at here; the dowels, pins and threads are in the calculation.")
+    r.notes.push("strength: bolted and pressed parts count as one piece. Bearing and pin pressures follow an assumed cosine on the loaded side. Unequal planet loads leave a side force at the flange. The calculation covers dowels, pins and threads separately.")
+    r.notes.push("strength: each groove takes ${bw.report.fixed(c.ring_pin, 2)} N tangentially and an estimated ${bw.report.fixed(c.ring_pin * s.layout.groove_ratio(), 2)} N radially outwards over the pin length. The actual contact area and pressure remain unknown.")
     r.notes.push("strength: the rear housing, the motor mount and the cap carry only the motor. They were calculated by formula, for a push and a blow that nobody asked for.")
 }
