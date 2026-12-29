@@ -179,6 +179,7 @@ for (const b of document.querySelectorAll('[data-colour]')) b.onclick = () => { 
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => { [cam.turn, cam.tilt] = JSON.parse(b.dataset.view); fit(); draw(); };
 $('clear').onclick = () => set([]);
 addEventListener('keydown', e => {
+  if (e.target.matches?.('#sizes input')) return;
   if (e.key === ' ') { space = true; if (e.target === document.body) e.preventDefault(); return; }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); return again(e.shiftKey); }
   if (e.metaKey || e.ctrlKey || e.altKey) return;

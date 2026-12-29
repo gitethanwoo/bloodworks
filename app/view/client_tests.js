@@ -1,0 +1,205 @@
+// From the repository root: osascript -l JavaScript app/view/client_tests.js
+// Use the system WebKit and the real page, without a server, library or browser profile.
+ObjC.import('AppKit');
+ObjC.import('WebKit');
+
+function fixture(stage) {
+  const fail = why => { window.result = 'Failed: ' + why; };
+  addEventListener('error', e => fail(e.message + ' at ' + e.lineno));
+  addEventListener('unhandledrejection', e => fail(e.reason));
+  const edit = { key: 'wall', min: 2.5, max: 3.5, step: .1, initial: 3 };
+  const size = { name: 'Wall', group: 'Glass', unit: 'mm', value: stage === 1 ? 3.1 : 3, edit };
+  const sizes = [size, { ...size, edit: null }, { ...size, edit: { ...edit, key: 'invalid', step: 0 } }];
+  const piece = (name, way) => {
+    const flat = n => ({ name: n, kind: 'plane', nums: [0, 0, 1, 0, 0, 0], tris: 1, area: 50, round: 40, exact: true });
+    const faces = [flat('top'), flat('side')];
+    const seams = [{ between: [0, 1], kind: 'line', nums: [0, 0, 0, 10, 0, 0], lines: 1, length: 10 }];
+    return { name, way, faces, seams, colour: [.5, .5, .5], clear: false, mark: 'A', corners: 3, tris: 2, lines: 1 };
+  };
+  const parts = [piece('base', []), piece('arm', [0, 1, 0]), piece('glass', [0, 0, 1]), piece('nut', [0, -1, 0])];
+  const model = { title: 'Shared title', parts, sizes, whole: [10, 12, 14], sharp: [true, false, true], y_up: true, astray: [], added: [] };
+  const state = { design: stage === 2 ? 'other.show' : 'test.show', version: 1, busy: false, trouble: '' };
+  const encode = () => {
+    const text = new TextEncoder().encode(JSON.stringify(model)), padded = (text.length + 3) & ~3;
+    const data = new ArrayBuffer(4 + padded + parts.length * (48 + 24 + 24));
+    new DataView(data).setUint32(0, padded, true);
+    new Uint8Array(data, 4, padded).fill(32).set(text);
+    let at = 4 + padded;
+    for (const p of parts) {
+      new Float32Array(data, at, 12).set([-5, -5, 0, 0, 5, -5, 0, 0, 0, 5, 0, 0]);
+      at += 48;
+    }
+    for (const p of parts) { new Uint32Array(data, at, 6).set([0, 1, 2, 2, 1, 0]); at += 24; }
+    for (const p of parts) { new Float32Array(data, at, 6).set([-5, -5, 0, 5, -5, 0]); at += 24; }
+    return data;
+  };
+  function rebuild(value) {
+    size.value = value; state.version++;
+    const glass = parts[2];
+    glass.mark = 'B'; glass.faces.reverse(); glass.seams[0].between.reverse();
+    parts.push(piece('cap', [1, 0, 0]));
+  }
+  if (stage === 1) rebuild(3.1);
+  const mock = window.mock = { model, state, encode, orders: [] };
+  // Let the optional parts tree finish starting after the model arrives.
+  window.startTree = async hooks => {
+    await new Promise(ready => { mock.start = ready; });
+    const refresh = () => hooks.beforeStep({ setAssembly: text => { mock.tree = text; return true; } });
+    refresh();
+    return { refresh };
+  };
+  // Advance the real poller explicitly for deterministic build races.
+  const later = window.setTimeout;
+  window.setTimeout = (fn, delay) => { if (fn !== window.follow) return later(fn, delay); };
+  window.fetch = async (path, request) => {
+    if (path === '/state') {
+      if (mock.down) throw Error('Disconnected');
+      return { json: async () => ({ ...state }) };
+    }
+    if (path === '/model') {
+      const model = encode();
+      if (mock.race) state.version++;
+      return { arrayBuffer: async () => model };
+    }
+    if (path !== '/parameters') throw Error('Unexpected request ' + path);
+    const order = JSON.parse(request.body);
+    mock.orders.push({ request, order });
+    if (mock.reject) return { ok: false, json: async () => ({ error: mock.reject }) };
+    if (mock.lost) throw Error('Offline');
+    rebuild(order.value);
+    if (mock.early) await follow();
+    return { ok: true, json: async () => ({ ...state, sizes }) };
+  };
+}
+
+async function check(stage) {
+  const assert = (ok, label) => { if (!ok) throw Error(label); };
+  const same = (a, b, label) => assert(JSON.stringify(a) === JSON.stringify(b), label + ' got ' + JSON.stringify(a));
+  const slider = () => document.querySelector('#sizes input[type=range]');
+  const number = () => document.querySelector('#sizes input[type=number]');
+  const status = () => document.querySelector('#sizes output').textContent;
+  const fire = (el, type) => el.dispatchEvent(new Event(type));
+  const key = name => number().dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true }));
+  const pose = () => [cam.turn, cam.tilt, cam.far, cam.focus, chosen];
+  const expected = [.75, -.25, 220, [3, 2, -1], { part: 'glass', at: [1, 2, 3] }];
+  const redraw = () => load(mock.encode(), ++mock.state.version);
+  const settle = () => new Promise(ready => setTimeout(ready, 0));
+  mock.start(); await settle();
+  function retained() {
+    same(pose(), expected, 'camera or pivot');
+    same([...hidden], ['base', 'arm', 'nut', 'cap'], 'new parts must remain outside isolation');
+    assert(isolation?.part === 'glass' && $('isolate').getAttribute('aria-pressed') === 'true', 'isolation');
+    assert(!$('sizes').hidden && number().valueAsNumber === 3.1, 'dimensions open and rebuilt');
+    assert(!viewState.groups.assembly && viewState.groups.fasteners, 'parts tree groups');
+    assert(mock.tree.split('\n').length === 1 && mock.tree.includes('shut'), 'selection must not reopen a folded group');
+    assert(!$('apart').hidden && $('step').textContent === '2 of 4: glass' && spread === 2.5 / 6, 'step progress');
+    assert(picked?.index === 1 && picked.face === 'top' && $('crumb-face').textContent === 'top', 'face rebound by name');
+    assert(measured.length === 2 && measured[0].edge === 0 && measured[1].at === null, 'edge and face refresh');
+    assert(!$('size').hidden && !$('size').textContent.includes('Clicked points'), 'measurements refreshed');
+    paint();
+    assert(gl.getError() === gl.NO_ERROR, 'WebGL draw');
+  }
+  if (stage === 2) {
+    assert(!picked && !measured.length && !hidden.size && !isolation && !spread && $('sizes').hidden, 'another design inherited state');
+    assert(cam.turn === .65 && viewState.groups.assembly, 'another design inherited camera or tree');
+    mock.down = true; await follow(); mock.down = false;
+    mock.model.sizes[0].value = 2.9;
+    await follow();
+    assert(version === 1 && number().value === '2.9', 'reconnect with same revision number');
+    mock.early = true;
+    number().value = '3.2'; key('Enter'); await settle();
+    assert(version === 2 && number().value === '3.2' && !slider().disabled && status().includes('saved'), 'poll arrived before POST');
+    const retired = number();
+    mock.state.version++; mock.race = true; await follow(); mock.race = false;
+    assert(version === 2 && retired.isConnected, 'mixed model revisions');
+    mock.model.sizes.push({ ...mock.model.sizes[0] }); await follow();
+    assert(version === 4 && !slider() && !number(), 'duplicate edit keys must be read-only');
+    retired.value = '3.3'; fire(retired, 'change');
+    assert(mock.orders.length === 1, 'stale field submitted an edit');
+    return;
+  }
+  if (stage === 1) {
+    retained();
+    $('isolate').click();
+    same([...hidden], ['nut'], 'exit isolation restores earlier hidden set');
+    const glass = mock.model.parts[2];
+    glass.mark = 'C'; glass.faces[0].name = 'top';
+    redraw();
+    assert(!measured.length && picked?.whole && picked.part === 'glass', 'ambiguous face must fall back to part');
+    $('isolate').click();
+    mock.model.parts.splice(2, 1); redraw();
+    assert(!picked && !isolation && hidden.has('nut') && hidden.size === 1, 'deleted isolated part');
+    mock.model.parts.forEach(p => { p.way = []; });
+    mock.model.y_up = false; redraw();
+    same(cam.focus, [-3, -1, 2], 'axis change');
+    assert(spread === 0 && $('apart').hidden && $('take').disabled, 'empty plan');
+    return;
+  }
+  $('list').click();
+  assert(document.querySelectorAll('#sizes input').length === 2, 'only declared edits');
+  for (const bad of ['', '3.6', '2.55']) {
+    number().value = bad; fire(number(), 'change');
+    assert(status().includes('Restored') && number().value === '3' && !mock.orders.length, 'invalid value ' + bad);
+  }
+  choosePart('nut'); $('hide').click();
+  choosePart('glass'); $('isolate').click();
+  Object.assign(cam, { turn: 0, tilt: 0, far: 35, focus: [0, 0, 0] });
+  const clientX = canvas.clientWidth / 2, clientY = canvas.clientHeight / 2;
+  pick({ clientX, clientY: clientY + 5 * LENS * clientY / cam.far });
+  pick({ clientX, clientY, shiftKey: true });
+  assert(measured.length === 2 && measured[0].edge === 0 && picked.index === 0, 'click edge and face');
+  number().value = '3.4'; key('Escape');
+  assert(number().value === '3' && !mock.orders.length && picked.index === 0, 'Escape cancels typing only');
+  $('take').click(); $('spread').value = '.3'; fire($('spread'), 'input');
+  assert($('step').textContent === '2 of 3: glass', 'original step');
+  Object.assign(cam, { turn: .75, tilt: -.25, far: 220, focus: [3, 2, -1] });
+  chosen = { part: 'glass', at: [1, 2, 3] };
+  Object.assign(viewState.groups, { assembly: false, fasteners: true });
+  mock.reject = 'Rebuild refused <script>';
+  number().value = '3.2'; fire(number(), 'change');
+  await settle();
+  assert(status().includes(mock.reject) && !number().disabled && number().value === '3', 'server refusal and recovery');
+  mock.reject = ''; mock.lost = true;
+  number().value = '3.2'; fire(number(), 'change');
+  await settle();
+  assert(status().includes('Could not confirm') && number().value === '3', 'network recovery');
+  mock.lost = false;
+  for (const n of ['2.9', '3', '3.1']) { slider().value = n; fire(slider(), 'input'); }
+  assert(mock.orders.length === 2 && number().value === '3.1', 'drag must only preview');
+  fire(slider(), 'change');
+  assert(number().disabled && slider().disabled, 'single in-flight request');
+  await settle();
+  assert(mock.orders.length === 3 && number().disabled, 'wait for the model after acceptance');
+  const { order, request } = mock.orders.at(-1);
+  same(order, { design: 'test.show', version: 1, key: 'wall', value: 3.1, unit: 'mm' }, 'request');
+  assert(request.method === 'POST' && request.headers['X-Bloodworks'] === 'edit' && request.headers['Content-Type'] === 'application/json', 'edit headers');
+  await follow();
+  assert(!number().disabled && status().includes('saved'), 'successful retry');
+  retained();
+}
+
+function run() {
+  $.NSApplication.sharedApplication;
+  const cfg = $.WKWebViewConfiguration.alloc.init;
+  cfg.websiteDataStore = $.WKWebsiteDataStore.nonPersistentDataStore;
+  const view = $.WKWebView.alloc.initWithFrameConfiguration($.NSMakeRect(0, 0, 1200, 800), cfg);
+  const read = file => ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError('app/view/' + file, $.NSUTF8StringEncoding, null));
+  const policy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">`;
+  const page = read('page.html').replace('<title>', policy + '<title>')
+    .replace(/<script([^>]*) src="\/([\w.-]+\.js)"><\/script>/g, (_, attrs, file) => '<script' + attrs + '>' + read(file) + '</script>')
+    .replace("import('/sidebar/host.js')", 'Promise.resolve({ start: window.startTree })');
+  const spin = () => $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(.03));
+  for (const stage of [0, 1, 2]) {
+    const setup = `<script>(${fixture})(${stage})</script>`;
+    const test = `<script type="module">(${check})(${stage}).then(() => window.result ||= 'ok${stage}', e => window.result = e.message + ' ' + e.stack)</script>`;
+    view.loadHTMLStringBaseURL(page.replace('<script>', () => setup + '<script>').replace('</html>', () => test + '</html>'), $.NSURL.URLWithString('https://viewer.invalid/'));
+    for (let i = 0; i < 100 && view.loading; i++) spin();
+    let result;
+    for (let i = 0; i < 100 && !result; i++) {
+      view.evaluateJavaScriptCompletionHandler("window.result || ''", (data, error) => { if (data) result = ObjC.unwrap(data); });
+      spin();
+    }
+    if (result !== 'ok' + stage) throw Error('Page ' + stage + ' · ' + (result || 'timed out'));
+  }
+  return 'Viewer edits, reload and design switch passed';
+}
