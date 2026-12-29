@@ -1,6 +1,6 @@
 # Rounding a four-way saddle
 
-A step with three sharp edges already rounds by taking the odd turn first. A saddle has **four straight edges** meeting in a ring of four planes. Two opposite edges are outer ridges and the other two are inner valleys. Select all four together. Use `bw.blend.fillet` for one radius, or `bw.blend.fillet_sized` for a constant ridge radius and a different constant valley radius. Opposite edges must agree exactly.
+A step with three sharp edges already rounds by taking the odd turn first. A saddle has **four straight edges** meeting in a ring of four planes. Two opposite edges are outer ridges and the other two are inner valleys. Select all four together. Use `bw.blend.fillet` for one radius, or `bw.blend.fillet_sized` for a constant ridge radius and a different constant valley radius. On the symmetric saddle below, opposite edges must agree exactly. For a pair of [unequal slopes](blend-offset.md), choose two radii that give the same contact width.
 
 The example in [saddle_tests.blood](../pkg/blend/saddle_tests.blood) has a flat base at zero and a roof at `z = 14 + 0.75|x| − 0.5|y|` mm. Each roof quadrant is named by its two signs, with 0 for negative and 1 for positive. Given that solid as `roof`, round the middle of its roof with
 
