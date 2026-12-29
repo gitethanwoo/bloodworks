@@ -1,0 +1,191 @@
+/// Transport volumes only. The pressure operator keeps the original
+/// pieces, apertures and wall segments. See docs/cascade-groups.md.
+namespace bw.flow
+
+struct PieceGroups {
+    grid: OpenGrid
+    group: Vec<u64> // original pressure piece -> transport volume
+    links: Vec<u64> // retained link -> original pressure link
+}
+
+priv fn group_margin(n: u64, cell: u64) -> bool {
+    cell%n == 0 || cell%n+1 == n || cell/n == 0 || cell/n+1 == 2*n
+}
+
+priv fn group_local(g: OpenGrid, cell: u64, p: bw.math.Vec2) -> bw.math.Vec2 {
+    let j = (cell%g.n).to_f64()
+    let k = (cell/g.n).to_f64()
+    p.sub(g.origin).scale(1.0/g.h).sub(bw.math.Vec2.new(j,k))
+}
+
+priv fn group_inside(p: bw.math.Vec2) -> bool {
+    p.x >= -1e-11 && p.x <= 1.0+1e-11 && p.y >= -1e-11 && p.y <= 1.0+1e-11
+}
+
+// Require original oriented faces. The clipping pass supplies topology.
+priv fn group_check_link(g: OpenGrid, e: OpenLink) fails { Error } {
+    if e.a >= g.pieces.len() || e.b >= g.pieces.len() || e.a == e.b ||
+       !(e.length > 0.0 && e.length <= g.h*(1.0+1e-12)) { fail .InvalidGrid }
+    let n = g.n
+    let a = g.pieces[e.a].cell
+    let j = a%n
+    let k = a/n
+    let other = if e.axial { j+n*((k+1)%(2*n)) } else { (j+1)%n+n*k }
+    if g.pieces[e.b].cell != other { fail .InvalidGrid }
+    let p = group_local(g,a,e.centre)
+    let level = if e.axial { p.y } else { p.x }
+    let along = if e.axial { p.x } else { p.y }
+    let half = 0.5*e.length/g.h
+    if !((level-1.0).abs() <= 1e-11 && along >= half-1e-11 &&
+         along <= 1.0-half+1e-11) { fail .InvalidGrid }
+}
+
+@derive(Copy)
+priv struct GroupPath {
+    piece: u64
+    via: u64
+    anchor: u64
+    width: f64
+}
+
+priv struct GroupPlan {
+    // Anchors are original pieces at or above the threshold. The linked
+    // member list begins at the anchor. Untouched anchors are singletons.
+    owner: Vec<u64>
+    next: Vec<u64>
+    width: Vec<f64>
+    pending: u64 = 0
+}
+
+// A member can neither repeat an original square nor sit beside another
+// member across a closed face. Every group stays a local tree with at most
+// five distinct squares and a single path to the anchor.
+priv fn group_room(g: OpenGrid, plan: GroupPlan, path: GroupPath) -> bool {
+    let n = g.n
+    let a = g.pieces[path.piece].cell
+    let i = path.anchor
+    let size: u64 = 0
+    while i != std.u64.MAX {
+        size += 1
+        let b = g.pieces[i].cell
+        if size >= 5 || a == b { return false }
+        if i != path.via && (a+n == b || b+n == a || a+1 == b || b+1 == a) { return false }
+        i = plan.next[i]
+    }
+    true
+}
+
+// Widest bottleneck first. On ties prefer the more substantial anchor.
+// Final tie breaks are stable under reordering of the aperture vector.
+priv fn group_take(g: OpenGrid, mut plan: GroupPlan, mut paths: Vec<GroupPath>) {
+    paths.sort_by { a,b =>
+        let x = g.pieces[a.anchor].area
+        let y = g.pieces[b.anchor].area
+        if a.width != b.width { if a.width > b.width { .Less } else { .Greater } }
+        else if x != y { if x > y { .Less } else { .Greater } }
+        else if a.piece != b.piece { if a.piece < b.piece { .Less } else { .Greater } }
+        else if a.anchor != b.anchor { if a.anchor < b.anchor { .Less } else { .Greater } }
+        else if a.via < b.via { .Less } else if a.via > b.via { .Greater } else { .Equal }
+    }
+    for p in paths {
+        if plan.owner[p.piece] != std.u64.MAX || !group_room(g,plan,p) { continue }
+        plan.owner[p.piece] = p.anchor
+        plan.width[p.piece] = p.width
+        // Descending member indices give a canonical summation order.
+        let at = p.anchor
+        while plan.next[at] != std.u64.MAX && plan.next[at] > p.piece { at = plan.next[at] }
+        plan.next[p.piece] = plan.next[at]
+        plan.next[at] = p.piece
+        plan.pending -= 1
+    }
+}
+
+// Capture candidates before accepting any of them. The second pass can
+// therefore go through a direct member, never through another second hop.
+priv fn group_plan(g: OpenGrid, minimum: f64) -> GroupPlan fails { Error } {
+    let size = g.pieces.len()
+    let plan = GroupPlan {
+        owner: Vec.filled(size,std.u64.MAX), next: Vec.filled(size,std.u64.MAX)
+        width: Vec.filled(size,g.h)
+    }
+    for i in 0..size {
+        let p = g.pieces[i]
+        group_check_piece(g,p)?
+        if p.area >= minimum { plan.owner[i] = i }
+        else {
+            if group_margin(g.n,p.cell) { fail .InvalidMask }
+            plan.pending += 1
+        }
+    }
+    let paths: Vec<GroupPath> = []
+    for stage in 0..2u64 {
+        paths.clear()
+        for e in g.links {
+            if stage == 0 { group_check_link(g,e)? }
+            for (i,j) in [(e.a,e.b),(e.b,e.a)] {
+                if plan.owner[i] != std.u64.MAX { continue }
+                let root = plan.owner[j]
+                if root == std.u64.MAX || group_margin(g.n,g.pieces[root].cell) { continue }
+                if stage == 1 && root == j { continue }
+                paths.push(GroupPath { piece: i, via: j, anchor: root, width: e.length.min(plan.width[j]) })
+            }
+        }
+        group_take(g,mut plan,mut paths)
+        if plan.pending == 0 { return plan }
+    }
+    fail .InvalidMask
+}
+
+// Accumulate first moments about the anchor to preserve singleton values.
+priv fn group_volume(g: OpenGrid, next: [u64], root: u64) -> OpenPiece fails { Error } {
+    let p = g.pieces[root]
+    let moment = bw.math.Vec2.zero()
+    let i = next[root]
+    while i != std.u64.MAX {
+        let part = g.pieces[i]
+        p.area += part.area
+        moment = moment.add(part.centroid.sub(p.centroid).scale(part.area))
+        i = next[i]
+    }
+    if next[root] != std.u64.MAX { p.centroid = p.centroid.add(moment.scale(1.0/p.area)) }
+    if !(p.area+p.centroid.x+p.centroid.y).is_finite() { fail .InvalidGrid }
+    p
+}
+
+// Cell identifiers are used only for periodic wrapping in transport.
+// All seam rows and columns keep their original volumes and identifiers.
+fn piece_groups(g: OpenGrid, least: f64 = 0.5) -> PieceGroups fails { Error } {
+    let minimum = group_minimum(g,least)?
+    let plan = group_plan(g,minimum)?
+    let out = PieceGroups {
+        grid: OpenGrid {
+            n: g.n, h: g.h, origin: g.origin, wall: []
+            pieces: Vec.with_capacity(g.pieces.len()), links: Vec.with_capacity(g.links.len())
+        }
+        group: Vec.filled(g.pieces.len(),std.u64.MAX)
+        links: Vec.with_capacity(g.links.len())
+    }
+    for root in 0..g.pieces.len() {
+        if plan.owner[root] != root { continue }
+        out.group[root] = out.grid.pieces.len()
+        let i = plan.next[root]
+        while i != std.u64.MAX {
+            out.group[i] = out.grid.pieces.len()
+            i = plan.next[i]
+        }
+        out.grid.pieces.push(group_volume(g,plan.next,root)?)
+    }
+    for i in 0..g.links.len() {
+        let e = g.links[i]
+        e.a = out.group[e.a]
+        e.b = out.group[e.b]
+        if e.a == e.b { continue }
+        out.grid.links.push(e)
+        out.links.push(i)
+    }
+    for wall in g.wall {
+        group_check_wall(g,wall)?
+        out.grid.wall.push(ClosedSide { piece: out.group[wall.piece], start: wall.start, end: wall.end })
+    }
+    out
+}
