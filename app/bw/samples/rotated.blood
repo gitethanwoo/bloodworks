@@ -1,0 +1,102 @@
+// Checked closed plates from rotated and phase-shifted UV quarters.
+namespace bw.samples.rotated
+
+priv fn v(x: f64, y: f64, z: f64 = 0.0) -> bw.solid.V3 { bw.solid.v3(x, y, z) }
+
+priv fn rotated_plate(label: str) -> (bw.step.Brep, f64) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let k = bw.solid.Knots { degree: 1, values: [-8.0, -8.0, 8.0, 8.0] }
+    let tilted = label == "tilted" || label == "round"
+    let skew = if label == "skew" || tilted { 0.5f64 } else { 0.0 }
+    let sign = if label == "mirror" { -1.0f64 } else { 1.0 }
+    let net: Vec<bw.solid.V3> = []
+    for u in [-8.0f64, 8.0] { for w in [-8.0f64, 8.0] {
+        let z = if label == "tilted" { u/4.0 - w/8.0 } else { 0.0 }
+        net.push(v(sign*(u+skew*w), w, z).add(v(7.0, -13.0, 4.0)))
+    } }
+    let face = bw.solid.Nurbs { u: k.clone(), v: k, net }
+    // On the horizontal plates the principal direction and the phase
+    // both use the (3,4,5) triangle. Shear the UV basis back on skew.
+    let (a, b) = if tilted { (v(0.25, 2.0), v(-2.625, 1.25)) }
+        else if label == "axes" { (v(2.4375, 3.25), v(-3.0, 2.25)) }
+        else { (v(-0.9375-skew*3.75, 3.75), v(-3.75+skew*1.25, -1.25)) }
+    let hole = bw.solid.Spline.circle_uv((0.0, 0.0), 1.0)?
+    for p in mut hole.points { p = v(-0.25, 0.5).add(a.scale(p.x)).add(b.scale(p.y)) }
+    let by = if tilted { v(0.0, 0.0, 4.0) } else { v(sign*0.75, 1.0, 3.0) }
+    if label == "back" { by = by.scale(-1.0) }
+    let plate = bw.step.ellipse_plate(face.trim_ellipse(hole)?, by, 0.001, label)?
+    let area = if tilted { 89.0/16.0 } else { 65.0*60.0/256.0 }
+    (plate, by.z.abs() * (256.0 - std.f64.PI*area))
+}
+
+priv fn analytical_plate(b: bw.step.Brep, round: bool) -> bool {
+    if b.faces.len() != 7 || b.corners.len() != 10 { return false }
+    let (planes, pipes, rims) = (0u64, 0u64, 0u64)
+    for f in b.faces {
+        if f.surface.kind is .Plane { .. } { planes += 1 }
+        if f.surface.kind is .Cylinder { .. } { pipes += 1 }
+    }
+    for e in b.edges {
+        if e.curve is .Line { continue }
+        if e.from != e.to || !(if round { e.curve is .Circle { .. } } else { e.curve is .Ellipse { .. } }) { return false }
+        rims += 1
+    }
+    planes == 6 && pipes == 1 && rims == 2
+}
+
+priv fn exchange(label: str) -> str needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let (b, expected) = rotated_plate(label)?
+    let text = b.step(label)
+    let audit = bw.io.audit_step_text(text, b.faces.len(), b.edges.len())
+    if !audit.ok || audit.edge_curve_count != 15 || !analytical_plate(b, label == "round") {
+        fail bw.solid.Error.Stuck { message: "$label lost its two analytic rims or its seam" }
+    }
+    let model = bw.step.read(text, 0.001) catch {
+        bw.step.ReadError { message, .. } => fail bw.solid.Error.Stuck { message }
+    }
+    if model.parts.len() != 1 || !model.notes.is_empty() {
+        fail bw.solid.Error.Stuck { message: "incomplete exchange of $label" }
+    }
+    let part = model.parts[0].solid
+    let health = part.inspect()
+    let back = bw.step.trace(part)?
+    if !health.sound || health.bodies != 1 || health.holes != .Some(1) || health.touches != 0 ||
+        back.edges.len() != 14 || !analytical_plate(back, label == "round") {
+        fail bw.solid.Error.Stuck { message: "$label did not retain its through-hole" }
+    }
+    for q in [b, back] {
+        let m = bw.mass.weigh_brep(q, density_kg_m3: 1000.0)?
+        if !m.met || !((m.volume_mm3 - expected).abs() < 1e-9 * expected) {
+            fail bw.solid.Error.Stuck { message: "$label does not match its analytic volume" }
+        }
+    }
+    text
+}
+
+fn samples(out: str) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { bw.solid.Error, std.sys.IoError }
+{
+    if std.sys.Fs.exists(out)? {
+        std.sys.Stdio.eprintln("Choose a new directory. $out already exists.")
+        return 2
+    }
+    let names = ["axes", "phase", "skew", "mirror", "back", "tilted", "round"]
+    let files = [exchange(name)? for name in names]
+    std.sys.Fs.create_dir(out)?
+    for i in 0..names.len() { std.sys.Fs.write_atomic("$out/${names[i]}.step", std.bytes.of_str(files[i]))? }
+    std.sys.Stdio.write_out("Checked and wrote ${names.len()} rotated ellipse plates in $out\n")?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() != 1 || args[0].is_empty() || args[0].starts_with("-") {
+        std.sys.Stdio.eprintln("usage: blood run bw.samples.rotated.main --release -- NEW_DIR")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        samples(args[0]) catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot write $path"); 1 }
+            e => { std.sys.Stdio.eprintln("$e"); 1 }
+        }
+    }
+}
