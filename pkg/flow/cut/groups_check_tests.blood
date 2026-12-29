@@ -1,0 +1,195 @@
+/// Independent conservation and topology controls for transport groups.
+namespace bw.flow
+
+@derive(Copy, std.Json)
+priv struct GroupStats {
+    original: u64, volumes: u64
+    combined: u64 = 0, largest: u64 = 0, depth_two: u64 = 0
+    removed_links: u64 = 0
+    minimum_before: f64 = std.f64.INFINITY, minimum_after: f64 = std.f64.INFINITY
+    maximum_after: f64 = 0.0
+    bound_before: f64, bound_after: f64
+}
+
+priv fn group_bound(g: OpenGrid) -> f64 {
+    // For a balanced carrier the outward rate is half the sum of the
+    // absolute fluxes. Bound every face speed by the same magnitude U.
+    let lengths = Vec.filled(g.pieces.len(),0.0f64)
+    for f in g.links {
+        lengths[f.a] += f.length
+        lengths[f.b] += f.length
+    }
+    let peak: f64 = 0.0
+    for i in 0..lengths.len() { peak = peak.max(0.5*g.h*lengths[i]/g.pieces[i].area) }
+    peak
+}
+
+priv fn group_shapes(g: OpenGrid, r: PieceGroups, least: f64, mut stats: GroupStats) {
+    let h = g.h
+    let n = g.n
+    let cells = r.grid.pieces.len()
+    let head = Vec.filled(cells,std.u64.MAX)
+    let next = Vec.filled(g.pieces.len(),std.u64.MAX)
+    for i in 0..g.pieces.len() {
+        let id = r.group[i]
+        assert id < cells
+        next[i] = head[id]
+        head[id] = i
+    }
+    for j in 0..cells {
+        let p = r.grid.pieces[j]
+        let size: u64 = 0
+        let anchors: u64 = 0
+        let area: f64 = 0.0
+        let moment = bw.math.Vec2.zero()
+        let i = head[j]
+        while i != std.u64.MAX {
+            let q = g.pieces[i]
+            let other = next[i]
+            while other != std.u64.MAX {
+                assert q.cell != g.pieces[other].cell
+                other = next[other]
+            }
+            if q.area >= least*(h*h) {
+                assert p.cell == q.cell
+                anchors += 1
+            }
+            if q.cell%n == 0 || q.cell%n+1 == n || q.cell/n == 0 || q.cell/n+1 == 2*n {
+                assert i == head[j] && next[i] == std.u64.MAX
+            }
+            area += q.area
+            moment = moment.add(q.centroid.scale(q.area))
+            stats.minimum_before = stats.minimum_before.min(q.area/(h*h))
+            size += 1
+            i = next[i]
+        }
+        assert anchors == 1 && size >= 1 && size <= 5
+        if size == 1 {
+            let original = g.pieces[head[j]]
+            assert p.area == original.area && blade_same(p.centroid,original.centroid)
+        } else { stats.combined += 1 }
+        assert p.area >= least*(h*h) && (p.area-area).abs() < 1e-13*h*h
+        assert moment.sub(p.centroid.scale(p.area)).norm() < 3e-12*h*h*h
+        stats.minimum_after = stats.minimum_after.min(p.area/(h*h))
+        stats.maximum_after = stats.maximum_after.max(p.area/(h*h))
+        stats.largest = std.num.max(stats.largest,size)
+    }
+}
+
+// Reconstruct distances from the original links, independently of the
+// grouping plan. Check all retained apertures in their original order.
+priv fn group_paths(g: OpenGrid, r: PieceGroups, least: f64, mut stats: GroupStats) {
+    let large = [p.area >= least*(g.h*g.h) for p in g.pieces]
+    let direct = large.clone()
+    let k: u64 = 0
+    for i in 0..g.links.len() {
+        let e = g.links[i]
+        let a = r.group[e.a]
+        let b = r.group[e.b]
+        if a == b {
+            if large[e.a] { direct[e.b] = true }
+            if large[e.b] { direct[e.a] = true }
+            stats.removed_links += 1
+            continue
+        }
+        assert k < r.links.len() && r.links[k] == i
+        let f = r.grid.links[k]
+        assert f.a == a && f.b == b && f.axial == e.axial
+        assert f.length == e.length && blade_same(f.centre,e.centre)
+        let old = g.pieces[e.a].cell
+        let new = r.grid.pieces[a].cell
+        let n = g.n
+        // High-side seam tests in transport_offsets and link_lever.
+        assert (old%n+1 == n) == (new%n+1 == n)
+        assert (old/n+1 == 2*n) == (new/n+1 == 2*n)
+        k += 1
+    }
+    assert k == r.links.len() && k == r.grid.links.len()
+    let seen = direct.clone()
+    for e in g.links {
+        if r.group[e.a] == r.group[e.b] {
+            if direct[e.a] { seen[e.b] = true }
+            if direct[e.b] { seen[e.a] = true }
+        }
+    }
+    for i in 0..seen.len() {
+        assert seen[i]
+        if !direct[i] { stats.depth_two += 1 }
+    }
+    assert r.grid.wall.len() == g.wall.len()
+    for i in 0..g.wall.len() {
+        let e = g.wall[i]
+        let f = r.grid.wall[i]
+        assert f.piece == r.group[e.piece]
+        assert blade_same(f.start,e.start) && blade_same(f.end,e.end)
+    }
+}
+
+@derive(Copy)
+priv struct GroupMoment {
+    volume: f64 = 0.0
+    first: bw.math.Vec2 = bw.math.Vec2.zero()
+}
+
+priv fn group_flux(mut sums: Vec<GroupMoment>, g: OpenGrid, e: OpenLink, k: u64) {
+    let q = ((k*11+3)%67).to_f64()/32.0-1.0
+    let flow = e.length*q
+    let a = g.pieces[e.a]
+    let b = g.pieces[e.b]
+    let centre = e.centre
+    if e.axial {
+        if a.cell/g.n == 2*g.n-1 { centre.y -= 2.0*g.n.to_f64()*g.h }
+    } else if a.cell%g.n == g.n-1 { centre.x -= g.n.to_f64()*g.h }
+    sums[e.a].volume += flow
+    sums[e.b].volume -= flow
+    sums[e.a].first = sums[e.a].first.add(e.centre.sub(a.centroid).scale(flow))
+    sums[e.b].first = sums[e.b].first.sub(centre.sub(b.centroid).scale(flow))
+}
+
+// Feed deliberately unbalanced signed fluxes to both graphs. The first
+// moment changes reference from each piece centroid to its group centroid.
+// This correction vanishes for a locally solenoidal carrier.
+priv fn group_moments(g: OpenGrid, r: PieceGroups) {
+    let old = Vec.filled(g.pieces.len(),GroupMoment {})
+    for k in 0..g.links.len() { group_flux(mut old,g,g.links[k],k) }
+    let change = Vec.filled(r.grid.pieces.len(),GroupMoment {})
+    for k in 0..r.links.len() { group_flux(mut change,r.grid,r.grid.links[k],r.links[k]) }
+    for i in 0..old.len() {
+        let k = r.group[i]
+        let arm = g.pieces[i].centroid.sub(r.grid.pieces[k].centroid)
+        change[k].volume -= old[i].volume
+        change[k].first = change[k].first.sub(old[i].first).sub(arm.scale(old[i].volume))
+    }
+    for c in change {
+        assert c.volume.abs() < 1e-13*g.h
+        assert c.first.norm() < 1e-13*g.h*g.h
+    }
+}
+
+priv fn group_check(g: OpenGrid, r: PieceGroups, least: f64 = 0.5) -> GroupStats {
+    assert g.h == r.grid.h && g.n == r.grid.n && blade_same(g.origin,r.grid.origin)
+    assert r.group.len() == g.pieces.len() && r.links.len() == r.grid.links.len()
+    let stats = GroupStats {
+        original: g.pieces.len(), volumes: r.grid.pieces.len()
+        bound_before: group_bound(g), bound_after: group_bound(r.grid)
+    }
+    group_shapes(g,r,least,mut stats)
+    group_paths(g,r,least,mut stats)
+    group_moments(g,r)
+    assert stats.bound_after <= stats.bound_before*(1.0+1e-12)
+    stats
+}
+
+test "piece groups preserve centroids, signed fluxes and openings at blade and seam" {
+    for n in [16u64,24,32,48,64] {
+        for phase in [0.0f64,0.25,0.5] {
+            let g = open_blade(station_case(n,phase))?
+            let r = piece_groups(g)?
+            validate_piece_groups(g,r)?
+            let check = group_check(g,r)
+            assert check.minimum_before < 0.5 && check.minimum_after >= 0.5
+            assert check.combined > 0 && check.bound_after < check.bound_before
+            if n == 64 && phase == 0.0 { assert check.depth_two > 0 }
+        }
+    }
+}
