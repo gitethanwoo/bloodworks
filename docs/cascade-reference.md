@@ -156,6 +156,29 @@ The reaction uses periodic pressure. The wall integral restores the mean pressur
 
 Each pair is ordered pitch, axial. The Cartesian calculation has a much smaller drag even though the two upstream profiles are quite close. Its zero explicit tangential traction differs from the fitted no-slip edge condition. Separation, dissipation, wall resolution and the short sampling window all remain possible contributors. This comparison cannot isolate their individual effects.
 
+### How much force do the two traverses account for?
+
+The [comparison](../app/bw/fitted/traverse.blood) also reports `first_flux` and `second_flux` for the two cases separately. Within a case, Δ means wake minus upstream. With Q = ∫⟨w⟩ dx and D the pair of integrated momentum deficits, the station contributions to force on the fluid are
+
+```text
+convective = ρ (u₁, w₁) ΔQ − ΔD
+pressure   = (0, Δ∫⟨p⟩ dx)
+remainder  = wall force − convective − pressure
+```
+
+The reported ΔQ fraction uses the inlet discharge as denominator. Sampling the linear velocity across triangles can give different discharges at two traverses even with exact integrated edge continuity. The remainder includes momentum storage, viscous transport across the stations, quadrature and discretization errors. It is separate from the global momentum residual below.
+
+| Case | ΔQ fraction | Convective (N/m) | Axial pressure (N/m) | Remainder (N/m) |
+| --- | ---: | ---: | ---: | ---: |
+| H16 | 0.545% | −7.742 / 0.390 | 11.530 | −0.386 / −0.255 |
+| H32 | 0.476% | −12.381 / 3.566 | 16.804 | 0.411 / −0.253 |
+| H48 | 0.193% | −13.174 / 3.859 | 19.821 | 0.221 / −0.135 |
+| H64 | 0.333% | −13.000 / 3.531 | 21.737 | −0.355 / −0.087 |
+| H64 half | 0.170% | −13.626 / 2.215 | 23.240 | 0.572 / −0.043 |
+| Cartesian 256 | 0.000% | −12.083 / 1.038 | 28.638 | 0.007 / 0.003 |
+
+The Cartesian station pressure term exceeds the H64 result by 6.900 N/m. A 2.493 N/m smaller axial convective contribution offsets part of that difference. The net axial wall-force difference is 4.497 N/m.
+
 ### Mesh, window and time-step sensitivity
 
 The longest edge is measured over the full mesh. Heights are the minimum and maximum altitudes of triangles adjacent to the wall. The second step count gives the number of accepted samples in the averaging window. The last column lists the RMS vector speed on the linear wall trace and its RMS normal component at the quarter points.
