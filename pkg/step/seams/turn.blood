@@ -1,0 +1,150 @@
+/// A profile of cubic pieces makes an especially simple surface of revolution.
+/// Leave the meridian alone. Only the angular direction needs a fit.
+namespace bw.step
+
+/// Restore the shared Bezier endpoints of a clamped cubic row with double interior
+/// knots. At a joint the handles meet with equal derivative in knot coordinates.
+fn Spline.turn_profile(c: Spline) -> Option<(Vec<f64>, Vec<bw.solid.V3>)> {
+    if c.along.degree != 3 || c.net.len() < 4 { return .None }
+    let ts = c.along.joints()
+    if ts.len() < 2 || ts.len() > PIECES / 25 || c.net.len() != 2 * ts.len() { return .None }
+    let ks = c.along.knots
+    let n = ks.len()
+    if n != c.net.len() + 4 || ks[0] != ts[0] || ks[n - 1] != ts[ts.len() - 1] { return .None }
+    for j in 0..ts.len() { if ks[2 + 2*j] != ts[j] || ks[3 + 2*j] != ts[j] { return .None } }
+    let w = c.net[0].w
+    if !(w > 0.0) { return .None }
+    let row: Vec<bw.solid.V3> = []
+    for i in 0..c.net.len() {
+        if w != c.net[i].w { return .None }
+        let p = c.net[i].p.scale(1.0 / w)
+        if i > 1 && i + 1 < c.net.len() && i % 2 == 1 {
+            let j = i / 2
+            let last = row[row.len() - 1]
+            let t = (ts[j] - ts[j - 1]) / (ts[j + 1] - ts[j - 1])
+            row.push(last.add(p.sub(last).scale(t)))
+        }
+        row.push(p)
+    }
+    .Some((ts, row))
+}
+
+/// For the circular cubic b(t), |b|²−1 has double roots at 0, 1/2 and 1.
+/// Its leading coefficient is |b₃−3b₂+3b₁−b₀|². The product of the three
+/// squared factors peaks at 1/432. At 15 degrees this bounds radial error
+/// by 5.83e−9 times the radius, including between the sampled meridians.
+/// Positive radii of the controls bound the whole Bezier profile by convexity.
+fn Spindle.turn_grid(a: Spindle, ts: Vec<f64>, row: Vec<bw.solid.V3>) -> Option<bw.solid.Patch> {
+    let (_, _, x) = about(a.at, a.z, row[0])
+    let y = a.z.cross(x)
+    let rad: Vec<f64> = []
+    let base: Vec<bw.solid.V3> = []
+    for p in row {
+        let q = p.sub(a.at)
+        let r = q.dot(x)
+        if !(r > SAME && r * 5.83e-9 < FIT * 0.5 && q.dot(y).abs() < SAME * 0.1) { return .None }
+        rad.push(r)
+        base.push(a.at.add(a.z.scale(q.dot(a.z))))
+    }
+    let step = std.f64.TAU / 24.0
+    let h = (step * 0.25).tan() * (4.0 / 3.0)
+    let us = [i.to_f64() * step for i in 0..25]
+    let net: Vec<bw.solid.V3> = []
+    for k in 0..73 {
+        let theta = us[((k + 1) / 3) % 24]
+        let tangent = if k % 3 == 1 { h } else if k % 3 == 2 { 0.0 - h } else { 0.0 }
+        let along = x.scale(theta.cos() - tangent * theta.sin()).add(y.scale(theta.sin() + tangent * theta.cos()))
+        for j in 0..row.len() { net.push(base[j].add(along.scale(rad[j]))) }
+    }
+    .Some(bw.solid.Patch { us, vs: ts.clone(), net })
+}
+
+/// Recover a sketch turn only if *every* control point belongs to the product
+/// of the same cubic profile and 24 equal circular cubics. Merely finding round
+/// end sections would also accept twisted lofts and eccentric walls.
+fn turn_of(p: bw.solid.Patch) -> Option<Spindle> {
+    if p.us.len() != 25 || p.vs.len() < 2 || p.vs.len() > PIECES / 25 { return .None }
+    let n = p.row()
+    if p.net.len() != 73 * n { return .None }
+    let at = p.net[0].add(p.net[36 * n]).scale(0.5)
+    let cross = p.net[0].sub(at).cross(p.net[18 * n].sub(at))
+    if !(cross.length() > SAME * SAME) { return .None }
+    let a = Spindle { at, z: cross.unit() }
+    for j in 1..p.vs.len() {
+        let dt = p.vs[j] - p.vs[j - 1]
+        if !(dt > 0.0 && dt.is_finite()) { return .None }
+        if j + 1 == p.vs.len() { break }
+        let left = p.net[3*j - 1]
+        let knot = left.add(p.net[3*j + 1].sub(left).scale(dt / (p.vs[j + 1] - p.vs[j - 1])))
+        if !(knot.sub(p.net[3*j]).length() < SAME * 0.1) { return .None }
+    }
+    let .Some(check) = a.turn_grid(p.vs, p.net[0..n].to_vec()) else { return .None }
+    for i in 0..25 { if !((check.us[i] - p.us[i]).abs() < 1e-12) { return .None } }
+    for i in 0..p.net.len() { if !(check.net[i].sub(p.net[i]).length() < SAME * 0.1) { return .None } }
+    .Some(a)
+}
+
+/// Only the boundary circles of the recovered sketch turn are eligible.
+/// Require the other face to be a plane normal to this same axis.
+fn turn_rim(s: bw.solid.Surface, other: bw.solid.Surface, point: bw.solid.V3) -> Option<Spindle> {
+    let .Plane { normal, .. } = other.kind else { return .None }
+    let .Some(p) = s.patch else { return .None }
+    let .Some(a) = turn_of(p) else { return .None }
+    let (h, r, _) = about(a.at, a.z, point)
+    if !(normal.cross(a.z).length() * r < SAME) { return .None }
+    for i in [0u64, p.row() - 1] {
+        let (end, radius, _) = about(a.at, a.z, p.net[i])
+        if (h - end).abs() < SAME && (r - radius).abs() < SAME { return .Some(a) }
+    }
+    .None
+}
+
+/// A whole turn with only the two original circles as trims. The same cubic
+/// runs along the seam and generates the surface in the STEP file.
+struct Profile { spindle: Spindle, cut: Seam, curve: Curve }
+
+fn Brep.profile(b: Brep, f: Face, corners: Vec<bw.solid.V3>) -> Option<Profile> {
+    if !(f.surface.kind is .Free) || f.loops.len() != 2 { return .None }
+    let .Some(p) = f.surface.patch else { return .None }
+    let .Some(a) = turn_of(p) else { return .None }
+    let (first, last) = (p.net[0], p.net[p.row() - 1])
+    let (_, _, ref) = about(a.at, a.z, first)
+    let start = 0u64
+    let from = bw.solid.ORIGIN
+    let found = false
+    for i in 0..2 {
+        if f.loops[i].len() != 1 { return .None }
+        let u = f.loops[i][0]
+        let e = b.edges[u.edge]
+        let .Circle { centre, axis, radius } = e.curve else { return .None }
+        if e.from != e.to || !(axis.cross(a.z).length() * radius < SAME) { return .None }
+        let forward = u.forward == (axis.dot(a.z) > 0.0)
+        let low = forward != f.flipped
+        let (h, r, _) = about(a.at, a.z, if low { first } else { last })
+        if !(centre.sub(a.at.add(a.z.scale(h))).length() < SAME && (r - radius).abs() < SAME) { return .None }
+        let (height, size, side) = about(a.at, a.z, corners[e.from])
+        if !((h - height).abs() < SAME && (size - r).abs() < SAME) { return .None }
+        if i == 0 { from = side } else if !(side.sub(from).length() * r < SAME) { return .None }
+        if low {
+            if found { return .None }
+            start = i
+            found = true
+        }
+    }
+    if !found { return .None }
+    let net: Vec<bw.solid.V3> = []
+    for j in 0..p.row() {
+        let q = p.net[j].sub(a.at)
+        net.push(a.at.add(a.z.scale(q.dot(a.z))).add(from.scale(q.dot(ref))))
+    }
+    let cut = Seam { from: b.start(f.loops[start][0]), to: b.start(f.loops[1-start][0]), first: start }
+    if cut.from == cut.to || net[0].sub(net[net.len() - 1]).length() <= SAME { return .None }
+    .Some(Profile { spindle: a, cut, curve: .Spline { at: p.vs.clone(), net } })
+}
+
+fn Sheet.revolution(mut s: Sheet, a: Spindle, curve: u64) -> u64 {
+    let o = s.point(a.at)
+    let z = s.direction(a.z)
+    let axis = s.add("AXIS1_PLACEMENT('',#$o,#$z)")
+    s.add("SURFACE_OF_REVOLUTION('',#$curve,#$axis)")
+}
