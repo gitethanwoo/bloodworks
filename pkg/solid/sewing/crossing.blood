@@ -1,0 +1,159 @@
+// Adaptive witnesses for a polygonally trimmed NURBS against a finite
+// affine face. Unresolved cells cannot establish a crossing.
+namespace bw.solid
+
+priv struct TrimBarrier { base: Vec<bw.math.Vec3>, gap: f64, axis: u64 }
+
+priv fn trim_polygon_closed(f: Trimmed) -> bool {
+    if !trim_small_polygon(f) { return false }
+    for ring in f.loops { for i in 0..ring.len() {
+        let (a,b) = (ring[i].b,ring[(i+1)%ring.len()].a)
+        if a.x != b.x || a.y != b.y { return false }
+        if a.x < f.surface.u.low() || a.x > f.surface.u.high() || a.y < f.surface.v.low() || a.y > f.surface.v.high() { return false }
+    } }
+    true
+}
+
+priv fn trim_net_bounds(net: Vec<V3>) -> (V3,V3) {
+    let (lo,hi) = (net[0],net[0])
+    for p in net { lo = lo.low(p); hi = hi.high(p) }
+    (lo,hi)
+}
+
+// A positive-weight surface lies in its original control hull. Skip
+// one-sided and distant pairs before extracting any rational spans.
+priv fn trim_barrier(net: Vec<V3>, plane: Vec<V3>) -> Option<TrimBarrier> {
+    let n = plane[2].sub(plane[0]).cross(plane[1].sub(plane[0]))
+    let gap = TRIM_GAP*n.length()
+    if !(gap > 0.0) { return .None }
+    let (above,below) = (false,false)
+    for p in net {
+        let d = p.sub(plane[0]).dot(n)
+        above = above || d > gap
+        below = below || d < -gap
+        if above && below {
+            if !boxes_meet(trim_net_bounds(net),trim_net_bounds(plane),TRIM_GAP) { return .None }
+            let base = [bw.math.Vec3.new(q.x,q.y,q.z) for q in plane]
+            return .Some(TrimBarrier { base,gap,axis: trim_axis(n) })
+        }
+    }
+    .None
+}
+
+priv fn trim_signed(b: TrimBarrier, p: V3) -> f64 {
+    bw.math.orient3d(b.base[0],b.base[2],b.base[1],bw.math.Vec3.new(p.x,p.y,p.z))
+}
+
+// Express each homogeneous control in two projected coordinates and
+// scaled signed distance. Positive weights preserve all three convex bounds.
+priv fn trim_frame(t: ProjectTile, b: TrimBarrier) -> ProjectTile {
+    let q = t.clone()
+    for i in 0..q.net.w.c.len() {
+        let p = v3(t.net.x.c[i],t.net.y.c[i],t.net.z.c[i])
+        let w = t.net.w.c[i]
+        q.net.x.c[i] = p.along((b.axis+1)%3)
+        q.net.y.c[i] = p.along((b.axis+2)%3)
+        q.net.z.c[i] = trim_signed(b,p.scale(1.0/w))*w
+    }
+    q
+}
+
+priv fn trim_subtiles(t: ProjectTile, u: bool) -> (ProjectTile,ProjectTile) {
+    let (x,a) = proj_divide(t.net.x,u)
+    let (y,b) = proj_divide(t.net.y,u)
+    let (z,c) = proj_divide(t.net.z,u)
+    let (w,d) = proj_divide(t.net.w,u)
+    let mid = t.lo.add(t.hi.sub(t.lo).scale(0.5))
+    let hi = if u { v3(mid.x,t.hi.y,0.0) } else { v3(t.hi.x,mid.y,0.0) }
+    let lo = if u { v3(mid.x,t.lo.y,0.0) } else { v3(t.lo.x,mid.y,0.0) }
+    let left = ProjectTile { lo: t.lo,hi,net: ProjectNet { x,y,z,w } }
+    let right = ProjectTile { lo,hi: t.hi,net: ProjectNet { x: a,y: b,z: c,w: d } }
+    (left,right)
+}
+
+// The extrema of orientation with respect to a segment occur at opposite
+// corners of the box. Test its two coordinate axes and the segment normal.
+priv fn trim_cuts_box(a: bw.math.Vec2, b: bw.math.Vec2, low: V3, high: V3) -> bool {
+    if a.x.max(b.x) < low.x || a.x.min(b.x) > high.x || a.y.max(b.y) < low.y || a.y.min(b.y) > high.y { return false }
+    let (x,y) = (a.y < b.y,a.x > b.x)
+    let p = bw.math.Vec2.new(if x { high.x } else { low.x },if y { high.y } else { low.y })
+    let q = bw.math.Vec2.new(if x { low.x } else { high.x },if y { low.y } else { high.y })
+    bw.math.orient2d(a,b,p) <= 0.0 && bw.math.orient2d(a,b,q) >= 0.0
+}
+
+// The hull guides the search. Confirm the side and the clearance on
+// the original surface, strictly inside the retained UV polygon.
+priv fn trim_witness(f: Trimmed, b: TrimBarrier, t: ProjectTile, positive: bool, depth: u64, mut work: u64) -> bool {
+    if work == 0 { return false }
+    work -= 1
+    let bounds = proj_box(t.net)
+    if (if positive { bounds.high.z } else { -bounds.low.z }) <= b.gap { return false }
+    let mid = t.lo.add(t.hi.sub(t.lo).scale(0.5))
+    if trim_interior(f,mid.x,mid.y) {
+        let s = f.surface
+        let h = s.lift(mid.x,mid.y,s.u.span(mid.x),s.v.span(mid.y))
+        if (try h.project()) is .Ok(q) {
+            let d = trim_signed(b,q.p)
+            if (if positive { d } else { -d }) > b.gap { return true }
+        }
+    } else {
+        let cut = false
+        for ring in f.loops { for e in ring {
+            if trim_cuts_box(trim_drop(e.a,2),trim_drop(e.b,2),t.lo,t.hi) { cut = true; break }
+        } }
+        if !cut { return false }
+    }
+    if depth >= 32 { return false }
+    let (left,right) = trim_subtiles(t,depth%2 == 0)
+    trim_witness(f,b,left,positive,depth+1,mut work) || trim_witness(f,b,right,positive,depth+1,mut work)
+}
+
+priv fn trim_project_rim(s: Nurbs, uv: V3, axis: u64) -> bw.math.Vec2 {
+    let u = (uv.x-s.u.low())/(s.u.high()-s.u.low())
+    let v = (uv.y-s.v.low())/(s.v.high()-s.v.low())
+    let p = s.net[0].add(s.net[2].sub(s.net[0]).scale(u)).add(s.net[1].sub(s.net[0]).scale(v))
+    trim_drop(p,axis)
+}
+
+// If no boundary segment meets a padded rectangle, membership at one
+// corner determines it everywhere, including for nonconvex trims and holes.
+priv fn trim_plate_covers(rim: Vec<(bw.math.Vec2,bw.math.Vec2)>, bounds: ProjectRange) -> bool {
+    let pad = v3(TRIM_GAP,TRIM_GAP,0.0)
+    let (lo,hi) = (bounds.low.sub(pad),bounds.high.add(pad))
+    let inside = false
+    for (a,b) in rim {
+        if trim_cuts_box(a,b,lo,hi) { return false }
+        if (a.y > lo.y) == (b.y > lo.y) { continue }
+        let side = bw.math.orient2d(a,b,trim_drop(lo,2))
+        if (side > 0.0) == (b.y > a.y) { inside = !inside }
+    }
+    inside
+}
+
+// Any continuous retained path between opposite witnesses meets the
+// infinite plane. Cover every possible zero, even on a shared knot line,
+// so that wherever the path crosses, it lies in the finite plate.
+priv fn trim_covers_zeros(rim: Vec<(bw.math.Vec2,bw.math.Vec2)>, gap: f64, t: ProjectTile, depth: u64, mut work: u64) -> bool {
+    if work == 0 { return false }
+    work -= 1
+    let bounds = proj_box(t.net)
+    if bounds.low.z > gap || bounds.high.z < -gap || trim_plate_covers(rim,bounds) { return true }
+    if depth >= 32 { return false }
+    let (left,right) = trim_subtiles(t,depth%2 == 0)
+    trim_covers_zeros(rim,gap,left,depth+1,mut work) && trim_covers_zeros(rim,gap,right,depth+1,mut work)
+}
+
+priv fn trim_span_crossing(f: Trimmed, plane: Trimmed, b: TrimBarrier, spans: Vec<ProjectTile>) -> bool {
+    let tiles = [trim_frame(t,b) for t in spans]
+    let work: u64 = 4096
+    for positive in [false,true] {
+        let found = for tile in tiles { if trim_witness(f,b,tile,positive,0,mut work) { break true } } else { false }
+        if !found { return false }
+    }
+    let rim: Vec<(bw.math.Vec2,bw.math.Vec2)> = []
+    for ring in plane.loops { for e in ring {
+        rim.push((trim_project_rim(plane.surface,e.a,b.axis),trim_project_rim(plane.surface,e.b,b.axis)))
+    } }
+    for tile in tiles { if !trim_covers_zeros(rim,b.gap,tile,0,mut work) { return false } }
+    true
+}
