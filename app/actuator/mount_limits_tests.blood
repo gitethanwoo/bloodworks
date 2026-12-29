@@ -1,0 +1,139 @@
+/// Trial limits for smooth envelopes. No production fastener or tolerance selection.
+namespace actuator
+
+/// Stack includes anything between head and housing. Both depths start at the same housing plane.
+struct BoltWindow { cover: f64, stop: f64 }
+
+fn bolt_window(stack: Span, far_end: f64, first_floor: f64) -> Option<BoltWindow> {
+    if !(stack.low > 0.0 && stack.low <= stack.high && far_end > 0.0 && first_floor.is_finite()) { return .None }
+    let w = BoltWindow { cover: stack.high + far_end, stop: stack.low + first_floor }
+    if w.cover < w.stop && w.stop.is_finite() { .Some(w) } else { .None }
+}
+
+/// Touching the blind floor is a rejection. Reaching the end of the brass envelope is inclusive.
+fn BoltWindow.admits(w: BoltWindow, bolt: Span) -> bool {
+    w.cover <= bolt.low && bolt.low <= bolt.high && bolt.high < w.stop
+}
+
+test "actuator mount stack rejects floor contact and incomplete reach across the whole interval" {
+    let m = bw.parts.Metric.M4
+    let insert = insert_for(m)?
+    let .Some(w) = bolt_window(Span { low: MOUNT_STACK, high: MOUNT_STACK }, insert.length, 10.0) else { fail refusal("no interval") }
+    assert w.admits(Span { low: 13.1, high: 14.99 }) && !w.admits(Span { low: 14.0, high: 15.0 })
+    assert !w.admits(Span { low: 13.09, high: 14.0 }) && !w.admits(Span { low: 14.1, high: 14.0 })
+    for length in m.cap_stock() { assert w.admits(Span { low: length, high: length }) == (length == MOUNT_BOLT) }
+
+    // Independent hypothetical extremes, including a 0.10 setback and a shallow floor.
+    let .Some(trial) = bolt_window(Span { low: 4.9, high: 5.1 }, insert.length + 0.1, 9.9) else { fail refusal("no trial interval") }
+    let bolt = Span { low: 13.9, high: 14.1 }
+    assert trial.admits(bolt) && (bolt.low - trial.cover - 0.60).abs() < SAME_END && (trial.stop - bolt.high - 0.70).abs() < SAME_END
+    let drawing = m.insert_drawing() ?? fail refusal("missing M4 drawing")
+    let shallow = bolt_window(Span { low: 4.9, high: 5.1 }, insert.length, drawing.min_blind_depth_mm) ?? fail refusal("no shallow interval")
+    assert drawing.dimensions.bore_mm > insert.hole && !shallow.admits(bolt) && (shallow.stop - 14.0).abs() < SAME_END
+    assert bolt_window(Span { low: 4.0, high: 6.0 }, insert.length, 10.0).is_none()
+    assert bolt_window(Span { low: 5.1, high: 4.9 }, insert.length, 10.0).is_none()
+    assert bolt_window(Span { low: 4.9, high: 5.1 }, insert.length, std.f64.INFINITY).is_none()
+}
+
+/// The insert fixes the screw axis. A translated and clocked plate changes the hole position, never the thread.
+fn mount_errors(l: Layout, front: bw.solid.Solid, flange: bw.solid.Solid, miss: f64)
+    needs { std.tasks.Tasks, std.test.Asserts, std.sys.Stdio } fails { bw.solid.Error } {
+    let h = mount_head()?
+    let plate = mounting_plate(l, miss)?.rotated(degrees: 0.15)?.moved(point(0.1, 0.0, 0.0))?
+    assert plate.insertion(DOWN, [front, flange], .None, 1e-6)?.seats
+    assert (plate.clearance(flange)?.gap - 0.60).abs() < 0.01 && mount_inner(plate) - l.r.flange >= 0.60 - SAME_END
+    let bore = trial_cylinder(plate, "plate bore", DOWN)?
+    let edge = trial_cylinder(plate, "plate outside", DOWN)?
+    let (worst, site, inner, outer) = (0.0f64, 0u64, std.f64.INFINITY, std.f64.INFINITY)
+    let m = bw.parts.Metric.M4.sizes()
+    for n in 1..7 {
+        let pocket = trial_cylinder(front, "fixing thread $n wall", DOWN)?
+        let hole = trial_cylinder(plate, "bolt $n wall", DOWN)?
+        let at = pocket.centre.add(DOWN.scale(hole.span.low))
+        let screw = bw.parts.Metric.M4.cap_screw(length: MOUNT_BOLT, at: at)?
+        let error = pocket.centre.sub(hole.centre).length()
+        let clears = error < hole.radius - 0.5 * m.diameter
+        assert screw.insertion(DOWN, [plate], .None, 1e-6)?.seats == clears
+        assert clears == (miss == 0.1 || n != 5)
+        if clears { assert screw.clearance(plate)?.contact_area > 0.0 }
+        if error > worst { worst = error; site = n }
+        inner = inner.min(pocket.centre.sub(bore.centre).length() - bore.radius - h.diameter_max * 0.5)
+        outer = outer.min(edge.radius - pocket.centre.sub(edge.centre).length() - h.diameter_max * 0.5)
+    }
+    assert site == 5 && (inner - 0.24).abs() < SAME_END && (outer - 1.34).abs() < SAME_END
+    let gap = 0.5 * (m.loose - m.diameter) - worst
+    let land = 0.5 * (h.diameter_min - m.loose) - worst
+    assert worst <= 0.1 + miss + 2.0 * l.r.fix * (0.15 * PI / 360.0).sin()
+    if miss == 0.1 {
+        assert (gap - 0.1097).abs() < 0.00005 && (land - 0.6997).abs() < 0.00005
+        assert worst > 0.5 * (m.normal - m.diameter)
+    } else { assert (gap + 0.0885).abs() < 0.00005 }
+    std.sys.Stdio.eprintln("drill +$miss at #5, worst #$site, shank ${bw.report.fixed(gap, 4)}, head over hole ${bw.report.fixed(land, 4)}")
+}
+
+test "actuator mount stack distinguishes a local hole miss from a shifted plate" {
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let p = Params {}
+        let l = p.layout()?
+        let flange = p.output_flange(l)?
+        let front = p.front_housing(l)?
+        mount_errors(l, front, flange, 0.3)?
+        // A bolt can still pass while the maximum head runs off the inner edge.
+        let plate = mounting_plate(l)?.moved(point(0.37, 0.0, 0.0))?
+        let at = point(l.r.fix, 0.0, l.z.front_end + MOUNT_STACK)
+        let screw = bw.parts.Metric.M4.cap_screw(length: MOUNT_BOLT, at: at)?
+        assert screw.insertion(DOWN, [plate], .None, 1e-6)?.seats
+        assert l.r.fix - 0.37 - MOUNT_BORE - mount_head()?.diameter_max * 0.5 < 0.0
+        let beyond = plate.moved(point(0.4, 0.0, 0.0))?
+        assert beyond.clearance(flange)?.state == .Overlapping && !beyond.insertion(DOWN, [flange])?.seats
+    }
+}
+
+test "actuator mount stack cross checks catalog lengths against the actual blind floor" {
+    provide { std.tasks.PoolTasks } {
+        let p = Params {}
+        let l = p.layout()?
+        let front = p.front_housing(l)?
+        let plate = mounting_plate(l)?
+        let hole = trial_cylinder(plate, "bolt 1 wall", DOWN)?
+        let seat = hole.centre.add(DOWN.scale(hole.span.low))
+        let m = bw.parts.Metric.M4
+        for (length, state) in [(12.0f64, bw.solid.Contact.Apart), (14.0, .Apart), (15.0, .Touching), (16.0, .Overlapping)] {
+            let screw = m.cap_screw(length: length, at: seat)?
+            assert screw.clearance(front, 1e-6)?.state == state
+            assert screw.insertion(DOWN, [plate, front], .None, 1e-6)?.seats == (state != .Overlapping)
+        }
+    }
+}
+
+test "actuator mount stack catches a trapped plate, a blocked driver and an unsupported washer" {
+    provide { std.tasks.PoolTasks } {
+        let p = Params {}
+        let l = p.layout()?
+        let flange = p.output_flange(l)?
+        let plate = mounting_plate(l)?
+        let m = bw.parts.Metric.M4
+        let at = point(l.r.fix, 0.0, l.z.front_end + MOUNT_STACK)
+        let screw = m.cap_screw(length: MOUNT_BOLT, at: at)?
+        let h = mount_head()?
+        let head = bw.solid.Solid.cylinder(radius: 0.5 * h.diameter_max, height: h.height_max, at: at, facets: .Over)?
+        let washer = m.washer(at: at)?
+        assert (washer.clearance(flange)?.gap - 0.15).abs() < 0.01
+        assert (l.r.fix - MOUNT_BORE - 0.5 * m.sizes().washer.width + 0.55).abs() < SAME_END
+        let shim = MOUNT_STACK + m.sizes().washer.height
+        let .Some(w) = bolt_window(Span { low: shim, high: shim }, insert_for(m)?.length, 10.0) else { fail refusal("no washer interval") }
+        assert (MOUNT_BOLT - w.cover - 0.10).abs() < SAME_END
+
+        // A hypothetical Ø68.2 payload clears the installed plate and the heads but traps the plate.
+        let payload = bw.solid.Solid.cylinder(radius: 34.1, height: 10.0, at: on_axis(l.z.flange_top))?
+        assert (plate.clearance(payload)?.gap - 3.50).abs() < SAME_END && head.clearance(payload)?.state == .Apart
+        assert !plate.insertion(DOWN, [payload], .None, 1e-6)?.seats
+        let wide = bw.solid.Solid.cylinder(radius: 34.5, height: 10.0, at: on_axis(l.z.flange_top))?
+        assert head.clearance(wide)?.state == .Overlapping
+        // A tall Ø66 payload still fits through the plate. The driver handle cannot pass.
+        let column = bw.solid.Solid.cylinder(radius: 33.0, height: 80.0, at: on_axis(l.z.flange_top))?
+        let tool = driver(screw, DOWN, m.sizes().cap.key)?
+        assert plate.insertion(DOWN, [column], .None, 1e-6)?.seats && head.insertion(DOWN, [column], .None, 1e-6)?.seats
+        assert !tool.insertion(DOWN, [column], .None, 1e-6)?.seats && tool.clearance(column)?.state == .Overlapping
+    }
+}
