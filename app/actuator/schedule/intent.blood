@@ -1,0 +1,106 @@
+// Publish design intent for a byte-identical actuator assembly. There is no measurement input.
+namespace actuator
+
+@derive(std.Json)
+struct RadialDepth { kind: str = "radial", nominal: f64, min: f64, max: f64 }
+
+@derive(std.Json)
+struct IntendedPair { first: str, second: str, reason: str, depth_mm: RadialDepth }
+
+@derive(std.Json)
+struct FitSchedule { schema: str = "bw.step.fits.v1", step_sha256: str, pairs: Vec<IntendedPair> }
+
+// Restrict declaration to the geometries checked against independent imports.
+fn Params.supports_schedule(p: Params) -> bool {
+    p.same(Params {}) || p.same(Params { first_width: 6.0, second_width: 11.0 }) ||
+    p.same(Params { output_bearing: "6807", second_width: 8.0 }) ||
+    p.same(Params { output_bearing: "6807", housing_screws: 4, second_width: 8.0 })
+}
+
+// All dimensions in these design rules are whole micrometres. Reject finer limits.
+fn design_mm(x: f64) -> f64 fails { bw.solid.Error } {
+    let y = (x * 1000.0).round() / 1000.0
+    if !(y > 0.0 && (x - y).abs() < 1e-15) { fail refusal("unsupported radial fit dimension $x") }
+    y
+}
+
+// The carrier is the repeated pins' seat but is itself inserted in each output bearing.
+// All other seats listed here occur once. Cap insert count follows the rear housing pattern.
+fn Actuator.intended_pairs(s: Actuator) -> Vec<IntendedPair> fails { bw.solid.Error } {
+    let rules = s.meant_fits()?
+    let bore = bw.report.fixed(s.layout.output_bearing.bore, 0)
+    let groups: Vec<(str, str, u64, str)> = [
+        ("output bearing", "second carrier", 2, "A k6 hub presses into the $bore mm bearing bore.")
+        ("first carrier", "first pin", PLANETS, "A nominal 6 mm planet pin presses into a P7 hole.")
+        ("second carrier", "second pin", PLANETS, "A nominal 6 mm planet pin presses into a P7 hole.")
+        ("motor", "motor screw", 4, "M3 thread uses half the pitch as radial engagement.")
+        ("first sun", "set screw", 1, "M3 thread uses half the pitch as radial engagement.")
+        ("second carrier", "flange screw", FLANGE_SCREWS, "M4 thread uses half the pitch as radial engagement.")
+        ("front housing", "insert M3 (retainer)", RETAINER_SCREWS, "The M3 heat-set insert displaces printed material.")
+        ("rear housing", "insert M3 (cap)", s.params.cap_screws(), "The M3 heat-set insert displaces printed material.")
+        ("encoder cap", "insert M3 (board)", 4, "The M3 heat-set insert displaces printed material.")
+        ("front housing", "insert M4", FIX_SCREWS, "The M4 heat-set insert displaces printed material.")
+    ]
+    if rules.len() != groups.len() { fail refusal("unexpected set of radial fit rules") }
+    let used: Set<u64> = Set.new()
+    let pairs: Vec<IntendedPair> = []
+    for (hole, plug, count, reason) in groups {
+        let .Some(i) = rules.find_index({ f => (f.a == hole && f.b == plug) || (f.a == plug && f.b == hole) }) else {
+            fail refusal("no design rule for $hole and $plug")
+        }
+        if !used.insert(i) || count == 0 { fail refusal("ambiguous radial fit for $hole and $plug") }
+        let f = rules[i]
+        let depth = RadialDepth { nominal: design_mm((f.least + f.most) * 0.5)?, min: design_mm(f.least)?, max: design_mm(f.most)? }
+        if !(depth.min < depth.nominal && depth.nominal < depth.max) { fail refusal("invalid fit limits for $hole and $plug") }
+        for j in 1..count + 1 {
+            let bearing = hole == "output bearing"
+            let first = if bearing { "$hole $j" } else { hole.clone() }
+            let second = if bearing || count == 1 { plug.clone() } else { "$plug $j" }
+            pairs.push(IntendedPair { first, second, reason: reason.clone(), depth_mm: depth.clone() })
+        }
+    }
+    pairs
+}
+
+fn check_occurrences(names: Vec<str>, pairs: Vec<IntendedPair>) fails { bw.solid.Error } {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..names.len() {
+        let name = names[i]
+        if name.trim().is_empty() || name.contains("*") || name.contains("?") || index.contains(name) {
+            fail refusal("missing or ambiguous STEP occurrence $name")
+        }
+        index.insert(name.clone(), i)
+    }
+    let seen: Set<(u64, u64)> = Set.new()
+    for p in pairs {
+        let .Some(i) = index.lookup(p.first) else { fail refusal("missing STEP occurrence ${p.first}") }
+        let .Some(j) = index.lookup(p.second) else { fail refusal("missing STEP occurrence ${p.second}") }
+        if i == j || !seen.insert(if i < j { (i, j) } else { (j, i) }) { fail refusal("invalid or duplicate STEP pair ${p.first} and ${p.second}") }
+    }
+}
+
+fn matched_digest(expected: str, actual: Vec<u8>) -> str fails { bw.solid.Error } {
+    if !expected.starts_with("ISO-10303-21;") || !expected.ends_with("END-ISO-10303-21;\n") { fail refusal("actuator STEP export failed") }
+    if actual != std.bytes.of_str(expected) { fail refusal("STEP bytes differ from the actuator rebuilt with these parameters") }
+    std.text.to_hex(std.crypto.sha256(actual).to_vec())
+}
+
+// Rebuild the nominal pose. A partial assembly must never receive the full schedule.
+pub fn Params.fit_schedule(p: Params, path: str) -> str needs { std.tasks.Tasks, std.sys.Fs }
+    fails { bw.solid.Error, bw.kin.Error, std.json.Bad, std.sys.IoError }
+{
+    if !p.supports_schedule() { fail refusal("no verified fit schedule for these actuator parameters") }
+    let actual = std.sys.Fs.read(path)?
+    let s = p.build()?
+    let pairs = s.intended_pairs()?
+    let solids = s.placed(s.standing(0.0)?)?
+    if solids.len() != s.pieces.len() { fail refusal("incomplete actuator placement") }
+    let report = Report {}
+    report.check_axial(s, solids)?
+    if !report.check_passed("fits") { fail refusal("actuator seat alignment or axial engagement failed") }
+    let items = s.step_items(solids)
+    if items.len() != solids.len() { fail refusal("incomplete actuator STEP trace") }
+    check_occurrences([item.name.clone() for item in items], pairs)?
+    let digest = matched_digest(bw.step.assembly("actuator", items), actual)?
+    std.json.format_pretty(std.json.encode(FitSchedule { step_sha256: digest, pairs }))?
+}
