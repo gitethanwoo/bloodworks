@@ -10,15 +10,17 @@ goal='ratio=64..64, module=0.8, ring_teeth=84, output_bearing=6808, housing_scre
 BLOOD_THREADS=2 ./target/actuator ./output/actuator-width --goal "$goal"
 ```
 
-The two-thread run selected **11.5 mm at 1,879.59 g** after two full checks. All 514 findings passed for that design. The front housing check compares peak stress across the layers on the finer and coarser meshes. The accepted ratio is 0.850 through 1.150.
+The current two-thread run selected **11 mm at 1,870.57 g**. All three widths passed the quick checks. Only the lightest needed the full analysis. The table includes separate full runs for the two heavier widths to check the ranking. Each passed all 518 internal findings. The front housing check compares peak stress across the printed layers on the finer and coarser meshes. It accepts a ratio from 0.850 through 1.150.
 
-| Output stage width | Built mass | Finer / coarser stress | Outcome in this search |
-| --- | --- | --- | --- |
-| 11 mm | 1,870.57 g | 1.157 | Rejected by the mesh check |
-| 11.5 mm | 1,879.59 g | 1.139 | Selected after all checks passed |
-| 12 mm | 1,888.61 g | Unmeasured | Quick checks passed |
+| Output stage width | Built mass | Housing fine / coarse | Output fine / coarse | Housing factor with excluded edges restored |
+| --- | ---: | ---: | ---: | ---: |
+| 11 mm | 1,870.57 g | 0.992 | 1.012 | 2.44 |
+| 11.5 mm | 1,879.59 g | 0.990 | 1.039 | 2.23 |
+| 12 mm | 1,888.61 g | 0.991 | 0.974 | 2.64 |
 
-The formula comparison also found 11 mm lightest, at an estimated 1,871.28 g. The full analysis ruled it out. The difference between the selected design and the 12 mm design is 9.02 g in modeled mass. [Independent builds across five widths](actuator-enumeration.md) check what happens when the choices span two batches. Validate the motor data, fit and load assumptions before making parts.
+**Hold for engineering review.** The checks use a stress screen away from idealized sharp edges. The last column uses the full reported peak, which falls short of the 2.5 design target for two widths. Determine how the stress changes with distance from the edge and with the actual fillet before relying on either design. The [motor](motor-trial.md), [bearing support](seat-lateral.md) and [fits](actuator-fit.md) also require verification.
+
+The formula predicted 1,871.28 g for the lightest candidate. The built model saves 18.04 g over the 12 mm design. [Five independent builds](actuator-enumeration.md) reproduce the selection across two batches. The previous load model rejected 11 mm at 1.157 and selected 11.5 mm at 1.139. The [support correction](actuator-equilibrium.md) changed the forces and restored moment balance. The geometry, mesh limits and safety target stayed fixed.
 
 ## Which candidates reach a full check?
 

@@ -2,7 +2,7 @@
 
 **Goal** — Give an agent a brief or reference photos and get back an editable design, engineering evidence and the files needed to build and inspect it. A failed check should identify the part, the feature and the next useful measurement or edit.
 
-**Review · 29 December 2026 UTC** — All 324 [STEP paths](docs/step-validation.md#coverage-beyond-the-main-request) imported in Open CASCADE. Further checks passed for 312, failed for ten and remain incomplete for two. The next external comparison is the [seven-file SOLIDWORKS handoff](docs/solidworks-handoff.md). **Hold R3 purchasing and machining.** Its [bearing shoulders](docs/turntable-bearing.md) conflict with the manufacturer’s mounting dimensions. The 3D rotor study also remains on hold pending 2D convergence.
+**Review · 29 December 2026 UTC** — All 365 [STEP paths](docs/step-validation.md#coverage-beyond-the-main-request) imported in Open CASCADE. Further checks passed for 353, failed for eleven and remain incomplete for one. The next external comparison is the [seven-file SOLIDWORKS handoff](docs/solidworks-handoff.md). **Hold R3 purchasing and machining.** Its [bearing shoulders](docs/turntable-bearing.md) conflict with the manufacturer’s mounting dimensions. The 3D rotor study also remains on hold pending 2D convergence.
 
 [Current capabilities](#current-capabilities) · [Next milestones](#next-milestones) · [Hardware trials](#hardware-trials) · [How to verify progress](#how-to-verify-progress)
 
@@ -42,7 +42,7 @@ A checked box below records the scope actually exercised. For example, a CAD imp
 - [x] Check [thermal bending and guide moments](docs/thermal-gradient.md) against exact fields. Reproduce the [6808 seat pressure](docs/seat-reference.md) under uniform support and show the end mismatch under partial support.
 - [x] Prepare a [blind request for seven STEP files](docs/solidworks-handoff.md). Detect a deliberate swap of the two same-name assembly exports. Leave unmeasured items open.
 - [ ] Collect [SOLIDWORKS measurements](docs/step-oracle.md#collecting-a-solidworks-record-separately) on this revision, starting with five parts and both sconce assemblies. Add bridge automation for the same evidence contract. The separate live bracket test cannot stand in for a file import.
-- [x] Solve [frictionless contact on the paired actuator seats](docs/seat-contact.md) at the assumed 5 µm radial fit and replay the pressure in 3D. The mean pressures converge while the largest edge value continues to rise.
+- [x] Solve [frictionless contact on the paired actuator seats](docs/seat-contact.md) at the assumed 5 µm radial fit and replay the pressure in 3D. The mean pressures converge while the largest edge value continues to rise. Check [side loading](docs/seat-lateral.md) and [moment balance](docs/actuator-equilibrium.md). The predicted weak-fit opening is below the disagreement between methods.
 - [ ] Check local loads and deformation at the actual bearing seats, press fits and screw supports. Resolve the [partial bearing support](docs/actuator-fit.md) under load and compare with an independent 3D stress solve before relying on peaks.
 
 ### 3. Establish when fan predictions are trustworthy
@@ -51,7 +51,7 @@ A checked box below records the scope actually exercised. For example, a CAD imp
 - [x] Build an independent [body-fitted viscous comparison](docs/cascade-reference.md), a [slip control](docs/cascade-slip.md) and [pressure and wake probes](docs/cascade-field.md). Quantify the [effect of the finite base](docs/cascade-method.md#the-blunt-trailing-edge) and the [pressure sampling error](docs/cascade-gradient.md). Reconstruct the [drag budget](docs/cascade-budget.md) and [locate advection work](docs/cascade-local.md) by two independent sums. Replay the [four-run fitted study](docs/fitted-study.md) and compare [matched stations](docs/cascade-field.md#matched-16-passage-results). [Improving wall pressure on exact cases](docs/cascade-pressure.md) did not improve driven-case drag.
 - [ ] Converge the Cartesian and fitted references at [fixed physical stations](docs/cascade-fine.md) and matched windows. At 512 the corrected time-step change in drag is 0.043%. Grid changes remain **9.47% in lift and 104.58% in drag**, using the finer result as denominator. Require shrinking changes of at most 2% and 5%, half-CFL changes ≤1%, and all other checks.
 - [ ] Only then port the wall treatment to the [3D rotor](docs/moving-blades.md). Compare pressure, shaft power and three wake velocities with [FAN-01](docs/fan01.md), accounting for hub, diffuser and stations.
-- [ ] Run the [desk fan trial](docs/fan-bench.md) at equal breeze 50 cm away. Measure USB input and sound under the recorded conditions before choosing a rotor arrangement.
+- [ ] Resolve the [0.100 mm possible rotor offset](docs/fan-location.md). Run the [desk fan trial](docs/fan-bench.md) at equal breeze 50 cm away. Measure USB input and sound under the recorded conditions before choosing a rotor arrangement.
 
 ### 4. Deliver a production print set
 
@@ -60,7 +60,7 @@ A checked box below records the scope actually exercised. For example, a CAD imp
 - [x] Trace [reviewed supplier options](docs/suppliers.md), reject unsupported length combinations and compare nominal insert drawings. The local catalog includes legacy examples without supplier verification.
 - [x] Use the [bearing survey](docs/bearing-survey.md) to screen two oriented rings against mounting limits. Reject blank evidence and require independent release approval even for a feasible interval.
 - [ ] Revise the [R3 spindle and housing interfaces](docs/turntable-bearing.md). The supplier and clearance intervals do not intersect. Measure actual ring faces and confirm support and shield clearance before any machining release.
-- [ ] Obtain controlled drawings and ratings for remaining purchases. Resolve [motor shaft and encoder conflicts](docs/actuator-motor.md), confirm continuous torque and test insert coupons. Have an independent builder record every ambiguous step and all as-built measurements.
+- [ ] Obtain controlled drawings and ratings for remaining purchases. Resolve [motor shaft and encoder conflicts](docs/actuator-motor.md) after the [direct substitution failed](docs/motor-trial.md), confirm continuous torque and test insert coupons. Have an independent builder record every ambiguous step and all as-built measurements.
 
 ### 5. Generalize autonomous redesign
 
@@ -69,7 +69,7 @@ A checked box below records the scope actually exercised. For example, a CAD imp
 - [x] Repeat design search on the [enclosure](docs/enclosure-search.md). Reopen [selected and alternate results](docs/enclosure-view.md) for dimension edits. A 17 mm room target below 130 g selected a 35 mm printed case with 2.5 mm walls. The 40 mm milled target returned a constrained alternative. The independent enumeration covers the declared grid only.
 - [x] Preview the [100-solid actuator](docs/actuator-view.md), reload a checked search result and edit the output planet width and rear wall. A rebuilt preview still needs a fresh engineering run.
 - [x] Share an [offline 3D review](docs/offline-review.md) in a single HTML file with view rotation, isolation and exploded positions. Inspect the embedded model and metadata before distributing it.
-- [x] Preserve alternatives on [small actuator grids](docs/actuator-search.md) after a failed full check. At 11 mm the front housing stress ratio between meshes exceeded 1.150. The 11.5 mm design passed at 1.139, saving 9.02 g over the 12 mm default.
+- [x] Preserve alternatives on [small actuator grids](docs/actuator-search.md) after a failed full check. After correcting the bearing moments, both three- and five-width searches selected 11 mm, saving 18.04 g over the default. The raw housing peak including excluded edges needs review.
 - [x] Rebuild the [planetary stage](docs/planetary-view.md) across 20 sun tooth count and width combinations. The preview checks placement and static fits. Full motion and load cases require a fresh design run.
 - [x] Reproduce a missed design over [five widths](docs/actuator-enumeration.md) and compare the corrected search with independent builds. Up to eight points now retain every formula survivor for a quick build.
 - [ ] Extend parameter discovery beyond the supported examples. Test larger heuristic searches against independent enumeration and repeat the handoff on a measured physical build.

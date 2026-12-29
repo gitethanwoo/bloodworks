@@ -1,24 +1,33 @@
 # Check the actuator search against five builds
 
-**11.5 mm is the lightest passing output planet width on this five-point grid.** The task fixes the reduction at 64×, the radial load at 200 N and output torque at 15 N·m. The two gear stages each use a 12-tooth sun, 36-tooth planets and the same 84-tooth ring. All five widths share one search root.
+**11 mm is the lightest passing output planet width on this five-point grid.** The task fixes the reduction at 64×, the radial load at 200 N and output torque at 15 N·m. Both gear stages have a 12-tooth sun, 36-tooth planets and the same 84-tooth ring. All five widths share one search root.
 
 ## Direct builds and search result
 
-| Width | Direct parts list sum | Search mass | Output pins | Checks run directly | Front housing stress ratio |
+Tests at `1571040` use the [corrected reaction moments](actuator-equilibrium.md). At each width choose the parameters directly, independent of the search. The builds share the same geometry and analysis code. The front housing ratio compares the peak stress across printed layers on fine and coarse meshes. The acceptance interval is 0.850–1.150.
+
+| Width | Direct parts list sum | Search mass | Output pins | Direct checks passed | Housing ratio |
 | --- | ---: | ---: | ---: | --- | ---: |
-| 11 mm | 1,870.57 g | 1,870.57 g | 20 mm | 513 of 514 passed | 1.157 |
-| 11.5 mm | 1,879.59 g | 1,879.59 g | 20 mm | 514 of 514 passed | 1.139 |
-| 12 mm | 1,888.61 g | 1,888.61 g | 20 mm | 465 quick findings passed | Unmeasured |
-| 12.5 mm | 1,897.61 g | 1,897.63 g | 20 mm | 465 quick findings passed | Unmeasured |
-| 13 mm | 1,939.56 g | 1,939.57 g | 24 mm | 465 quick findings passed | Unmeasured |
+| 11 mm | 1,870.57 g | 1,870.57 g | 20 mm | 518 full | 0.992 |
+| 11.5 mm | 1,879.59 g | 1,879.59 g | 20 mm | 518 full | 0.990 |
+| 12 mm | 1,888.61 g | 1,888.61 g | 20 mm | 518 full | 0.991 |
+| 12.5 mm | 1,897.61 g | 1,897.63 g | 20 mm | 465 quick | Unmeasured |
+| 13 mm | 1,939.56 g | 1,939.57 g | 24 mm | 465 quick | Unmeasured |
 
-The sole rejection at 11 mm was the [front housing mesh check](../app/actuator/strength.blood). It compares the fine and coarse peak stresses across the printed layers and requires a ratio from 0.850 to 1.150. Failure leaves the stress estimate unresolved. The engineering limits and mesh settings stayed fixed.
+The [parts list](../app/actuator/files.blood) rounds 39 group masses to 0.01 g each. The search rounds only the final [model total](../app/actuator/mass.blood). The difference from summing the rounded rows can reach 39 × 0.005 = 0.195 g. The smallest separation between adjacent sums is 9 g, well above the combined 0.39 g allowance. The jump at 13 mm includes the next stocked pin and a heavier carrier.
 
-The [parts list](../app/actuator/files.blood) rounds 39 group masses to 0.01 g each. The search rounds only the final [model total](../app/actuator/mass.blood). Rounding the parts list can change its sum by at most 39 × 0.005 = 0.195 g. The smallest separation between adjacent sums is 9 g, well above the combined 0.39 g rounding allowance. The jump at 13 mm includes the next stocked pin length and a heavier output carrier. Linear extrapolation would miss that change.
+The three-width and five-width searches each checked every point by formula and ran every quick build. Each full analysis stopped at its first passing design. The selected report, parts list and assembly STEP matched the direct 11 mm build byte for byte. The final two direct builds omitted strength, play and turn. Neither can beat 11 mm by mass. The [excluded edge stresses](actuator-search.md), motor and bearing data still require review.
 
-Only 11 mm can beat the passing 11.5 mm design by mass, and it failed a mandatory check. The heavier alternatives cannot improve that result even if they pass. Their quick runs omit strength, play and turn, so their feasibility remains open. The direct enumeration uses the design's own geometry and engineering checks. It independently chooses and ranks the candidates. Physical masses, motor and bearing data, loads and the stress model still need validation.
+| Search | Quick builds | Full checks | Wall time | Peak resident memory |
+| --- | ---: | ---: | ---: | ---: |
+| 11–12 mm | 3 | 1 | 252.67 s | 6.42 GiB |
+| 11–13 mm | 5 | 1 | 260.10 s | 6.34 GiB |
 
-## Where the search stopped
+These two-thread release runs include output time and exclude compilation. Other studies shared the host. The figures are indicative.
+
+## Historical regression before the load correction
+
+The following timings and rejections belong to the earlier support model. At 11 mm, 513 of 514 findings passed and the housing ratio reached 1.157. At 11.5 mm all 514 passed with a ratio of 1.139. The change to [bearing reactions](actuator-equilibrium.md) removed this specific rejection. The earlier case explains why retaining alternatives matters.
 
 At `1c41a32` the five widths were just above the four-design cutoff. The search considered two designs by formula, retained only 11 mm and returned exit code 1 after its full check. The mesh failure offered no direction for a repair, and the other candidates had already been discarded. The direct 11 mm run reproduced the rejected report byte for byte.
 
@@ -49,15 +58,14 @@ target/actuator target/width-search --goal "$goal"
 
 For the winner-first run, change `second_width=11..13` to `second_width=11.5..13.5` and use a new output folder.
 
-Choose the five widths by hand for the independent run. These commands bypass search, its estimates and the choice of candidates. The first run is expected to exit 1, so run it separately in a shell that stops on errors.
+Choose the five widths by hand for the independent run. These commands bypass search, its estimates and the choice of candidates. The three full runs below currently return zero.
 
 ```sh
-target/actuator target/width-11 --set second_width=11
-```
-
-```sh
-target/actuator target/width-11.5 --set second_width=11.5
-for width in 12 12.5 13
+for width in 11 11.5 12
+do
+  target/actuator "target/width-$width" --set "second_width=$width"
+done
+for width in 12.5 13
 do
   target/actuator "target/width-$width" --set "second_width=$width" --quick
 done
