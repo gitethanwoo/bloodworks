@@ -1,0 +1,224 @@
+/// Test-only output stack. Use the production machining operations with a
+/// local datum shift, then form an annular land on the rear of the flange.
+namespace actuator
+
+const NOSE: f64 = 0.5
+const NOSE_LEAD: f64 = 0.15
+const LAND_CLEARANCE: f64 = 0.2
+const PIN_SETBACK: f64 = 0.125
+
+fn relieved_stack(p: Params) -> Actuator needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let l = p.layout()?
+    let b = Bench { all: [] }
+    let raised = l.clone()
+    raised.z.lip += NOSE
+    p.put_output(raised, mut b)?
+    let rim = l.output_bearing.inner_ring() - 0.1
+    let land = bw.solid.Solid.tube(outer_radius: rim, inner_radius: 0.5 * l.output_bearing.bore + LAND_CLEARANCE,
+        height: NOSE, at: on_axis(l.z.lip), name: "land", tolerance: p.tolerance * rim / l.r.flange)?
+    for q in mut b.all {
+        if q.kind == "output flange" { q.solid = q.solid.join(land)? }
+        if q.kind == "flange dowel" { q.solid = q.solid.moved(on_axis(-PIN_SETBACK))? }
+        if q.kind == "second carrier" {
+            let radius = 0.5 * l.output_bearing.shaft_size(.Press)?
+            let outside = radius + 0.5
+            let end = l.z.lip
+            let knife = bw.solid.Sketch.start(outside, end - NOSE_LEAD - 0.5).line(outside, end - NOSE_LEAD + 0.5)
+                .line(radius - 0.5, end - NOSE_LEAD + 0.5).line(outside, end - NOSE_LEAD - 0.5, name: "lead")
+                .revolve(name: "journal", tolerance: p.tolerance * outside / l.r.plate)?
+            q.solid = q.solid.cut(knife)?
+        }
+    }
+    let shell = l.process.material()
+    let alloy = bw.fea.Material.al_6061_t6()
+    b.put("front housing", .Frame, l.process.origin(false), shell, DARK, p.front_housing(l)?)
+    b.put("bearing retainer", .Frame, .Milled, alloy, DARK, p.retainer(l)?)
+    b.put("outer spacer", .Frame, .Milled, alloy, DARK, p.outer_spacer(l)?)
+    for (i, z) in [(1u64, l.z.rear_bearing), (2, l.z.front_bearing)] {
+        b.one("output bearing", i, .Frame, steel(), STEEL, l.output_bearing.body(at: on_axis(z))?)
+    }
+    for k in 0..PLANETS {
+        let at = bw.solid.V3.around(l.second.reach, k, PLANETS, 0.0, l.z.second_pin)
+        b.one("second pin", k + 1, .Output, steel(), DARK, bw.solid.Solid.cylinder(radius: PIN / 2.0,
+            height: l.second_pin, at: at, name: "pin", tolerance: p.tolerance)?)
+    }
+    Actuator { params: p.clone(), layout: l, pieces: b.all }
+}
+
+/// At the front the longitudinal cylindrical wall ends at the start of
+/// the lead, not at the hub end plane. Check both against the finished ring.
+fn relieved_faces(s: Actuator, parts: Vec<bw.solid.Solid>)
+    needs { std.test.Asserts, std.sys.Stdio, std.tasks.Tasks }
+    fails { bw.solid.Error }
+{
+    let (l, up) = (s.layout.clone(), bw.solid.V3.Z)
+    let hub = parts[s.find("second carrier")?]
+    let flange = parts[s.find("output flange")?]
+    let ring = parts[s.find("output bearing 2")?]
+    let .Some(seat) = axial_wall(hub, "carrier front seat", up) else { fail refusal("front journal") }
+    let .Some(rim) = axial_wall(flange, "land outside", up) else { fail refusal("annulus") }
+    let .Some(pocket) = axial_wall(flange, "land bore", up) else { fail refusal("relief") }
+    let .Some(nose) = end_plane(hub, "carrier hub end", up) else { fail refusal("nose") }
+    let .Some(floor) = end_plane(flange, "flange press face", up) else { fail refusal("pocket floor") }
+    let .Some(at) = end_plane(ring, "bearing inner ring end", up) else { fail refusal("ring face") }
+    assert seat.aligned(pocket) && rim.aligned(seat)
+    assert (pocket.radius - seat.radius - 0.195).abs() < SAME_END
+    assert (rim.radius - l.output_bearing.inner_ring() + 0.1).abs() < SAME_END
+    // The Boolean cut intersects facets. Recover the exact common rim of
+    // the two parent surfaces separately from that faceted cylinder span.
+    let .Some(i) = face_of(hub, "journal lead") else { fail refusal("lead") }
+    let .Cone { apex, axis, slope } = hub.faces[i].kind else { fail refusal("lead angle") }
+    assert axis.sub(DOWN).length() < SAME_END && (slope - 1.0).abs() < SAME_END
+    assert apex.sub(on_axis(apex.z)).sub(seat.centre).length() < SAME_END
+    let edge = apex.z - seat.radius / slope
+    assert (nose - at).abs() < SAME_END && (nose - edge - 0.15).abs() < SAME_END
+    assert (pocket.span.low - at).abs() < SAME_END && (pocket.span.high - floor).abs() < SAME_END
+    assert (floor - nose - 0.5).abs() < SAME_END
+    let expected = shoulder_integrals(l.output_bearing.bore / 2.0 + l.output_bearing.corner, rim.radius)
+    let (area, moment) = shoulder_patch(ring, "bearing inner ring end", flange, "land base")?
+    let original = s.params.output_flange(l)?
+    let old = shoulder_patch(ring, "bearing inner ring end", original, "flange press face")?
+    assert (area - old.0).abs() < 1e-8 && (moment - old.1).abs() < 1e-6
+    let sides = bw.solid.Facets.count(l.output_bearing.outside / 2.0, (bw.parts.Bearing.Place {}).tolerance)
+    let hole = (l.output_bearing.bore / 2.0 + l.output_bearing.corner) / (PI / sides.to_f64()).cos()
+    let outer = shoulder_polygon(rim.radius, bw.solid.Facets.count(l.r.flange, s.params.tolerance))
+    assert (area - (outer.0 - shoulder_polygon(hole, sides).0)).abs() < 1e-8 && area < expected.0
+    // Keeping the old flat underside would give a second load path.
+    assert shoulder_patch(hub, "carrier hub end", original, "flange press face")?.0 > area
+    assert shoulder_patch(hub, "carrier hub end", flange, "land base")?.0 == 0.0
+    assert shoulder_patch(ring, "bearing outer ring end", flange, "land base")?.0 == 0.0
+    assert flange.clearance(hub)?.gap > 0.2 && flange.clearance(parts[s.find("front housing")?])?.gap > 0.49
+    let journal = seat
+    for name in ["carrier hub", "carrier rear seat"] {
+        let .Some(w) = axial_wall(hub, name, up) else { fail refusal(name.clone()) }
+        assert w.aligned(journal) && w.radius == seat.radius && (journal.span.low - w.span.high).abs() < SAME_END
+        journal.span.low = w.span.low
+    }
+    for n in 1u64..=2 {
+        let .Some(c) = s.coverage(parts, "output bearing $n", journal) else { fail refusal("bore") }
+        assert (c.pressed - 6.410).abs() < SAME_END && (c.straight - 6.4).abs() < SAME_END
+        if n == 2 { assert (edge - c.bore.high - 0.15).abs() < SAME_END }
+    }
+    std.sys.Stdio.eprintln("${s.params.output_bearing} supported area ${expected.0} mm², polygon $area mm²")
+}
+
+fn relieved_fasteners(s: Actuator, parts: Vec<bw.solid.Solid>) needs { std.test.Asserts } fails { bw.solid.Error } {
+    let (pins, screws) = (0u64, 0u64)
+    let (hub, flange) = ("second carrier", "output flange")
+    for (k, pin) in flange_places() {
+        if pin {
+            pins += 1
+            let id = "dowel hole ${k + 1} side"
+            let .Some(a) = s.wall(parts, hub, id, DOWN) else { fail refusal(id.clone()) }
+            let .Some(b) = s.wall(parts, flange, id, DOWN) else { fail refusal(id.clone()) }
+            let .Some(q) = s.wall(parts, "flange dowel $pins", "dowel side", DOWN) else { fail refusal("dowel") }
+            assert a.aligned(q) && b.aligned(q) && a.radius == b.radius
+            assert (a.radius - q.radius - 0.003).abs() < SAME_END
+            assert (a.span.shared(q.span) - 7.625).abs() < SAME_END && (b.span.shared(q.span) - 5.875).abs() < SAME_END
+            assert (a.span.high - q.span.high - 0.175).abs() < SAME_END && (q.span.low - b.span.low - 0.425).abs() < SAME_END
+        } else {
+            screws += 1
+            let id = "flange screw $screws"
+            let .Some(tap) = s.wall(parts, hub, "flange thread ${k + 1} wall", DOWN) else { fail refusal(id.clone()) }
+            let .Some(bar) = s.wall(parts, id, "screw shank", DOWN) else { fail refusal(id.clone()) }
+            let .Some(clear) = s.wall(parts, flange, "screw hole ${k + 1} wall", DOWN) else { fail refusal(id.clone()) }
+            let .Some(bite) = tap.holds(bar) else { fail refusal(id.clone()) }
+            assert (bite.held - 10.0).abs() < SAME_END && (bite.room - 2.5).abs() < SAME_END
+            assert clear.aligned(bar) && clear.radius > bar.radius && (bar.span.low - clear.span.low).abs() < SAME_END
+        }
+    }
+    assert pins == 2 && screws == 4
+}
+
+test "relieved seat geometry and interference in the two output stacks" {
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.SystemEnv } {
+        let wanted_size = std.sys.Env.var("BW_RELIEVED_STEP") ?? ""
+        assert wanted_size.is_empty() || wanted_size == "6807" || wanted_size == "6808"
+        for p in [Params {}, ring_design("6807", 4)] {
+            let s = relieved_stack(p)?
+            let parts = [q.solid.clone() for q in s.pieces]
+            assert parts.len() == 18
+            for q in s.pieces {
+                if q.kind != "output flange" && q.kind != "second carrier" { continue }
+                let h = q.solid.inspect()
+                assert h.sound && h.bodies == 1 && h.voids == 0
+                let _ = bw.step.trace(q.solid)?
+            }
+            let fits = s.meant_fits()?
+            let overlaps = 0u64
+            for i in 0..parts.len() { for k in i + 1..parts.len() {
+                let (a, b) = (s.pieces[i].kind.clone(), s.pieces[k].kind.clone())
+                let c = parts[i].clearance(parts[k])?
+                let wanted = fits.find_index({ f => (f.a == a && f.b == b) || (f.a == b && f.b == a) })
+                if wanted is .Some(m) {
+                    assert c.state == .Overlapping && c.depth >= fits[m].least && c.depth <= fits[m].most
+                    overlaps += 1
+                } else { assert c.state != .Overlapping }
+            } }
+            assert overlaps == 9
+            relieved_faces(s, parts)?
+            relieved_fasteners(s, parts)?
+            if wanted_size == p.output_bearing {
+                let items = s.step_items(parts)
+                assert items.len() == parts.len()
+                let label = "TEST ONLY, ON HOLD - $wanted_size"
+                for q in mut items { q.name = "$label - ${q.name}" }
+                std.sys.Stdio.write_out(bw.step.assembly(label, items))?
+            }
+        }
+    }
+}
+
+/// Press on the carrier plate from behind and support only the exposed
+/// front inner ring. These are tool envelopes, without strength ratings.
+fn relieved_tools(s: Actuator, parts: Vec<bw.solid.Solid>)
+    needs { std.test.Asserts, std.sys.Stdio, std.tasks.Tasks }
+    fails { bw.solid.Error }
+{
+    let l = s.layout.clone()
+    let up = bw.solid.V3.Z
+    let r = 0.5 * l.output_bearing.bore
+    let anvil = bw.solid.Solid.tube(outer_radius: r + 1.2, inner_radius: r + 0.4, at: on_axis(l.z.lip), height: 20.0, name: "anvil")?
+    let ram = bw.solid.Solid.tube(outer_radius: 14.0, inner_radius: 10.0, at: on_axis(l.z.second_plate), height: 60.0, axis: DOWN, name: "ram")?
+    let frame = Heap { there: ["front housing", "output bearing 2", "outer spacer", "inner spacer", "output bearing 1", "bearing retainer"], moves: [] }
+    let group: Vec<str> = ["second carrier", "small bearing", "second pin 1", "second pin 2", "second pin 3"]
+    let fixed = bw.solid.Group.new()
+    for name in frame.there { fixed.add(name, parts[s.find(name)?])? }
+    assert anvil.insertion(DOWN, fixed.parts)?.seats
+    let ring = parts[s.find("output bearing 2")?]
+    let hub = parts[s.find("second carrier")?]
+    assert shoulder_patch(ring, "bearing inner ring end", anvil, "anvil base")?.0 > 85.0
+    assert shoulder_patch(hub, "carrier inner face", ram, "ram base")?.0 > 295.0
+    for name in group {
+        let q = parts[s.find(name)?]
+        assert q.clearance(anvil)?.gap > 0.35
+        if name != "second carrier" { assert q.clearance(ram)?.gap > 1.9 }
+    }
+    assert ram.insertion(up, fixed.parts)?.seats
+    // Stop before the dowels, remove tooling, then seat the flange.
+    frame.add("press", group, up, PRESS)
+    frame.each(s, "pin", "flange dowel", DOWN, SLIDE)
+    frame.add("flange", ["output flange"], DOWN, SLIDE)
+    frame.each(s, "M4", "flange screw", DOWN, THREAD)
+    assert frame.moves.len() == 8 && frame.there.len() == 18
+    let least = std.f64.INFINITY
+    for m in frame.moves {
+        if s.stopped(m, parts)? is .Some(message) { std.sys.Stdio.eprintln(message); fail refusal(message) }
+        if m.parts[0].starts_with("flange screw") {
+            let .Some(key) = key_of("flange screw") else { fail refusal("M4") }
+            let (room, _) = s.tool_room(m, m.parts[0], key, parts)?
+            least = least.min(room)
+        }
+    }
+    assert least >= 0.2 && least.is_finite()
+    std.sys.Stdio.eprintln("${l.output_bearing.name} least driver clearance $least mm")
+}
+
+test "relieved seat assembly with press tooling, dowels and driver" {
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks } {
+        for p in [Params {}, ring_design("6807", 4)] {
+            let s = relieved_stack(p)?
+            relieved_tools(s, [q.solid.clone() for q in s.pieces])?
+        }
+    }
+}

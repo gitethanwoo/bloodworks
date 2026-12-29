@@ -1,0 +1,117 @@
+/// Contrast the short journal with full straight-bore support, using the
+/// existing frictionless brick model. The ideal hub ends at the last
+/// opposed node. Both free bevels and the small nose beyond it are omitted.
+namespace actuator
+
+fn extended_grid(s: SeatControl, n: u64, sectors: u64) -> JournalGrid
+    needs { std.test.Asserts }
+    fails { bw.math.LinearError }
+{
+    let g = s.journal(n, sectors, n)?
+    let count = g.z.len()
+    let z = g.z.slice(0, g.front + 1)
+    // Retain the same graded edges, extending the front by the missing
+    // width and eliminating both the extra midpoint and unloaded tail.
+    let pitch = (s.width - s.loaded) / (2 * n).to_f64()
+    for k in 1..=2 * n { z.push(s.front + pitch * k.to_f64()) }
+    layers_to(mut z, s.front + s.width / 2.0, n, true)
+    let end = s.front + s.width
+    layers_to(mut z, end - pitch * n.to_f64(), n, false)
+    for k in 1..=n { z.push(end - pitch * (n - k).to_f64()) }
+    g.z = z
+    g.end = g.z.len() - 1
+    assert g.z.len() + n / 2 == count
+    for i in 1..g.z.len() { assert g.z[i] > g.z[i - 1] }
+    assert g.contact.len() - g.width == g.end + 1 - g.front
+    for k in g.width..g.contact.len() { assert g.contact[k] == g.front + (k - g.width) }
+    assert (g.z[g.end] - g.z[g.front] - s.width).abs() < SAME_END
+    g
+}
+
+/// Independent pressure integral at each journal. A force includes its
+/// reflection across the load plane. Moments are about the ring centres.
+fn journal_result(g: JournalGrid, load: SideLoad, fit: JournalFit)
+    -> (f64, f64, u64) needs { std.test.Asserts }
+{
+    let rays = g.sectors / 2 + 1
+    let (normal, opening, gaps) = (0.0f64, 0.0f64, 0u64)
+    for (lo, hi, last, target) in [(0u64, g.width, g.rear + g.width - 1, load.rear), (g.width, g.contact.len(), g.z.len() - 1, load.front)] {
+        let (force, moment) = (0.0f64, 0.0f64)
+        let centre = (g.z[g.contact[lo]] + g.z[last]) / 2.0
+        for i in lo..hi { for k in 0..rays {
+            let index = i * rays + k
+            let (q, d) = (fit.force[index], fit.gap[index])
+            assert (q > 0.0 && d == 0.0) || (q == 0.0 && d > 0.0)
+            let x = q * (2.0 * PI * k.to_f64() / g.sectors.to_f64()).cos()
+            force += x
+            moment += x * (g.z[g.contact[i]] - centre)
+            if lo == g.width { normal += q }
+            if d > 0.0 { assert lo == g.width; gaps += 1; opening = opening.max(d) }
+        } }
+        assert (force - target).abs() < 1e-7 && moment.abs() < 1e-7
+    }
+    let length = g.z[g.end] - g.z[g.front]
+    (normal / (2.0 * PI * g.ring[0] * length), opening * 1e6, gaps)
+}
+
+fn compare_journals(p: Params, n: u64, sectors: u64)
+    needs { std.test.Asserts, std.sys.Stdio }
+    fails { bw.solid.Error, bw.math.LinearError }
+{
+    let l = p.layout()?
+    let s = seat_dimensions(l)?
+    let q = seat_reactions(p, l)?
+    let (low, high) = bw.parts.zone_fit(2.0 * s.radius, "k6", false)?
+    assert (s.width - 6.4).abs() < SAME_END && (s.loaded - 6.2).abs() < SAME_END
+    let floor = seat_peak_floor(q.front, s.radius, s.width, 0.0)
+    assert (floor - q.front / (2.0 * s.radius * s.width)).abs() < SAME_END
+    assert floor < seat_peak_floor(q.front, s.radius, s.loaded, 0.5 * (s.width - s.loaded))
+    for extended in [false, true] {
+        if !extended && sectors == 48 { continue }
+        let g = if extended { extended_grid(s, n, sectors)? } else { s.journal(n, sectors, n)? }
+        let load = q
+        load.couple = load.force * (l.z.flange_top - l.z.rear_bearing - g.z[g.end])
+        assert (load.couple - (if extended { 2160.0 } else { 2200.0 })).abs() < SAME_END
+        // In influence(), width minus loaded selects only the 0.2 mm
+        // edge response cache. The grid supplies every contact station.
+        let model = g.influence(s, load)?
+        for line in [false, true] {
+            let weak = model.contact(line, low, 1.0)?
+            let nominal = model.contact(line, s.interference, 1.0)?
+            let tight = model.contact(line, high + BORE_LESS / 2.0, 1.0)?
+            let (a, b, c) = (journal_result(g, load, weak), journal_result(g, load, nominal), journal_result(g, load, tight))
+            assert b.2 == 0 && c.2 == 0 && c.0 > b.0 && b.0 > a.0
+            assert a.2 > 0 && a.1 > 0.0 && a.1 < 2.0
+            if line && sectors == 48 { g.check_jumps(weak, load, low)? }
+            let (width, lower, upper) = (g.z[g.end] - g.z[g.front], 0.0f64, 0.0f64)
+            for j in 0..model.rays {
+                let (lo, hi) = (0.0f64, 0.0f64)
+                for i in g.width..g.contact.len() - 1 {
+                    let dz = g.z[g.contact[i + 1]] - g.z[g.contact[i]]
+                    let at = i * model.rays + j
+                    let (u, v) = (weak.gap[at] > 0.0, weak.gap[at + model.rays] > 0.0)
+                    if u && v { lo += dz }
+                    if u || v { hi += dz }
+                }
+                lower = lower.max(lo)
+                upper = upper.max(hi)
+            }
+            assert lower > 0.0 && upper >= lower && upper < 0.2
+            assert (width - upper > s.loaded) == extended
+            std.sys.Stdio.eprintln("weakest sampled axial width ${width - upper}–${width - lower} mm")
+            std.sys.Stdio.eprintln("${p.output_bearing} n=$n sectors=$sectors full=$extended line=$line mean ${a.0} ${b.0} ${c.0} MPa, gap ${a.1} nm (${a.2} nodes), full pressure floor $floor MPa")
+        }
+    }
+}
+
+test "relieved seat radial fit over both loaded journals" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        for p in [Params {}, ring_design("6807", 4)] {
+            compare_journals(p, 8, 48)?
+            if std.sys.Env.var("BW_RELIEVED_FINE") is .Some("1") {
+                compare_journals(p, 8, 96)?
+                compare_journals(p, 12, 96)?
+            }
+        }
+    }
+}
