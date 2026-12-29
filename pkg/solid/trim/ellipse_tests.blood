@@ -1,0 +1,126 @@
+namespace bw.solid
+
+priv fn ellipse_plate(width: f64 = 16.0, depth: f64 = 16.0) -> Nurbs fails { Error } {
+    let k = Knots.uniform(1, 2)?
+    Nurbs { u: k.clone(), v: k, net: [ORIGIN, v3(0.0, depth, 0.0), v3(width, 0.0, 0.0), v3(width, depth, 0.0)] }
+}
+
+test "ellipse trim retains the weighted controls and tests the actual rational rim" {
+    let s = ellipse_plate()?
+    let hole = Spline.ellipse_uv((0.4375, 0.5), (0.3125, 0.25))?
+    let t = s.trim_ellipse(hole)?
+    let rim = t.opening()
+    assert rim.points.len() == 9 && rim.weights[2] == 2.0
+    let mid = rim.at(0.125)?
+    assert mid.sub(v3(0.625, 0.3, 0.0)).length() < 1e-12
+    assert !t.contains(0.4375, 0.5) && t.contains(0.0, 1.0) && !t.contains(1.1, 0.0)
+    assert t.at(0.4, 0.5)? is .None
+    let q = t.at(0.75, 0.5)?.get()?
+    assert q.p.sub(v3(12.0, 8.0, 0.0)).length() < 1e-12
+    assert q.du.x == 16.0 && q.dv.y == 16.0 && t.untrim().net.len() == 4
+    for i in 0..101 {
+        let p = rim.at(i.to_f64() / 100.0)?
+        let (x, y) = (p.x - 0.4375, p.y - 0.5)
+        assert ((x / 0.3125).hypot(y / 0.25) - 1.0).abs() < 1e-13
+        assert t.contains(p.x, p.y)
+        assert !t.contains(p.x - 1e-7*x, p.y - 1e-7*y)
+        assert t.contains(p.x + 1e-7*x, p.y + 1e-7*y)
+    }
+    let mesh = t.mesh(0.001)?
+    let area = 0.0f64
+    for tri in mesh.tris {
+        let p = mesh.verts[tri.a]
+        let cross = mesh.verts[tri.b].sub(p).cross(mesh.verts[tri.c].sub(p))
+        assert cross.z > 0.0
+        area += 0.5 * cross.z
+    }
+    assert (area - (256.0 - 20.0*std.f64.PI)).abs() < 0.03
+}
+
+test "ellipse trim extrudes along either bore direction and preserves an exact cylinder" {
+    provide { std.tasks.PoolTasks } {
+        let t = ellipse_plate()?.trim_ellipse(Spline.ellipse_uv((0.4375, 0.5), (0.3125, 0.25))?)?
+        for d in [v3(3.0, 0.0, 4.0), v3(-3.0, 0.0, -4.0)] {
+            let part = t.extrude(d, 0.001, "plate")?
+            let .Cylinder { origin, axis, radius } = part.faces[6].kind else { assert false; return }
+            assert radius == 4.0 && axis.dot(d) == 5.0 && part.faces[6].patch.is_none()
+            assert origin.sub(v3(7.0, 8.0, 0.0)).length() < 1e-12
+            let m = part.inspect()
+            assert m.sound && m.bodies == 1
+            assert (m.volume - 4.0 * (256.0 - 20.0*std.f64.PI)).abs() < 0.12
+        }
+    }
+}
+
+test "ellipse trim keeps nonuniform spans, changed speeds and a shifted knot domain" {
+    let s = ellipse_plate()?
+    s.u = Knots { degree: 1, values: [-7.0, -7.0, 9.0, 9.0] }
+    s.v = Knots { degree: 1, values: [1.0, 1.0, 9.0, 9.0] }
+    let hole = Spline.ellipse_uv((0.0, 5.0), (5.0, 2.0))?
+    hole.knots.values = [-3.0, -3.0, -3.0, -2.0, -2.0, 1.0, 1.0, 3.0, 3.0, 7.0, 7.0, 7.0]
+    hole.weights = [2.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0, 1.0, 2.0]
+    let t = s.trim_ellipse(hole)?
+    let rim = t.opening()
+    assert rim.knots.low() == -3.0 && rim.knots.high() == 7.0 && rim.weights[4] == 2.0
+    assert !t.contains(0.0, 5.0) && t.contains(-7.0, 1.0)
+    for i in 0..100 {
+        let p = rim.at(-3.0 + i.to_f64() * 0.1)?
+        assert t.contains(p.x, p.y) && ((p.x / 5.0).hypot((p.y - 5.0) / 2.0) - 1.0).abs() < 1e-12
+    }
+    let .Cylinder { origin, radius, .. } = t.extrude(v3(3.0, 0.0, 4.0))?.faces[6].kind else { assert false; return }
+    assert origin.sub(v3(7.0, 8.0, 0.0)).length() < 1e-12 && radius == 4.0
+}
+
+test "ellipse trim declines altered handles, weights, winding, knots and boundary contact" {
+    let s = ellipse_plate()?
+    let hole = Spline.ellipse_uv((0.4375, 0.5), (0.3125, 0.25))?
+    for mode in 0..8 {
+        let bad = hole.clone()
+        if mode == 0 { bad.points[3].y += 1e-13 }
+        if mode == 1 { bad.weights[3] += 1e-15 }
+        if mode == 2 { bad.points[3].z = 1e-150 }
+        if mode == 3 { bad.points = [hole.points[8 - k] for k in 0..9] }
+        if mode == 4 { bad.knots.values[4] = 0.3 }
+        if mode == 5 { bad.points[8].x -= 1e-15 }
+        if mode == 6 { bad.weights[4] = std.f64.INFINITY }
+        if mode == 7 { bad.knots.values[3] = 1e-15; bad.knots.values[4] = 1e-15 }
+        assert (try s.trim_ellipse(bad)).is_err()
+    }
+    for x in [0.25f64, 0.3125, 0.875] {
+        assert (try s.trim_ellipse(Spline.ellipse_uv((x, 0.5), (0.3125, 0.25))?)).is_err()
+    }
+    for y in [0.0f64, 1e-7, -0.25, 0.3125] {
+        assert (try Spline.ellipse_uv((0.5, 0.5), (0.3125, y))).is_err()
+    }
+    // Products rounded to a single f64 match in every quadrant. The
+    // low terms still show the conic is different between the endpoints.
+    let a = 1.0f64 + 2.220446049250313e-16
+    let b = 2.0f64 * (1.0 - 2.220446049250313e-16)
+    let bad = hole.clone()
+    bad.weights = [a, 1.0, b, 1.0, a, 1.0, b, 1.0, a]
+    assert a * b == 2.0 && (try s.trim_ellipse(bad)).is_err()
+    assert (try s.trim_ellipse(hole.elevated(3)?)).is_err()
+}
+
+test "ellipse trim refuses concealed warp, collapsed support and inexactly circular projection" {
+    let hole = Spline.ellipse_uv((0.4375, 0.5), (0.3125, 0.25))?
+    let s = ellipse_plate()?
+    let t = s.trim_ellipse(hole)?
+    for d in [ORIGIN, V3.X, V3.Z, v3(3.0, 1e-15, 4.0), v3(3.0 + 1e-15, 0.0, 4.0)] {
+        assert (try t.extrude(d)).is_err()
+    }
+    assert (try t.mesh(0.0)).is_err()
+    assert (try s.edited(0, 0, ORIGIN, .Some(1.0))?.trim_ellipse(hole)).is_err()
+    assert (try ellipse_plate(0.0, 16.0)?.trim_ellipse(hole)).is_err()
+    let warped = s.clone()
+    warped.net[0].z = 1e-18
+    warped.net[1].z = 1.0
+    warped.net[3].z = 1.0
+    assert (try warped.trim_ellipse(hole)).is_err()
+    // These two affine vectors have identical rounded squared lengths
+    // after scaling the radii, but their exact projected lengths differ.
+    let stretched = ellipse_plate(16.0, 20.0)?
+    stretched.net[2].z = 1e-12
+    stretched.net[3].z = 1e-12
+    assert (try stretched.trim_ellipse(hole)?.extrude(v3(-1e-12, 0.0, 16.0))).is_err()
+}
