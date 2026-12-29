@@ -1,0 +1,155 @@
+/// The units and the screening thresholds are specific to one desk-fan comparison.
+namespace fan.bench
+
+const BACKGROUND_MARGIN_DB: f64 = 6.0
+const SOUND_GAP_DB: f64 = 1.0
+const POWER_GAP_W: f64 = 0.01
+
+/// Compare at the CSV's six-place precision. A gap of 1.49 - 1.48 W must not pass a strict 0.01 W test.
+priv fn millionths(value: f64) -> f64 { (value * 1e6).round() }
+
+fn Reading.check(r: Reading) fails { Error } {
+    let c = r.conditions.clone()
+    if c.probe_mm != 500.0 || c.mic_right_mm != 500.0 {
+        fail inconclusive("place the probe 500 mm along the outlet axis and the microphone 500 mm to the right of the outlet")
+    }
+    if c.seconds < 30.0 || c.seconds > 3600.0 { fail inconclusive("use equal 30 to 3600 second windows") }
+    if r.room_c > 50.0 || r.rh_pct > 100.0 { fail Error { message: "check room temperature in C and relative humidity in percent" } }
+    if c.target_m_s <= 0.0 || c.target_m_s > 30.0 || r.speed <= 0.0 || r.speed > 30.0 {
+        fail Error { message: "give positive target and measured air speeds up to 30 m/s" }
+    }
+    if r.watts <= 0.0 || r.watts > 250.0 { fail Error { message: "give positive mean USB input up to 250 W" } }
+    if r.on > 140.0 || r.before > 140.0 || r.after > 140.0 { fail Error { message: "check the three LAeq readings in dBA" } }
+    if c.bound_m_s <= 0.0 || c.bound_w <= 0.0 || c.bound_db <= 0.0 {
+        fail Error { message: "give positive absolute error bounds in m/s, W and dB" }
+    }
+    if c.bound_w >= r.watts { fail inconclusive("the USB measurement must resolve a positive input") }
+    if 40.0 * millionths((r.speed - c.target_m_s).abs() + c.bound_m_s) > millionths(c.target_m_s) {
+        fail inconclusive("the full speed interval must be within 2.5% of ${c.target_m_s} m/s. Repeat at the common target")
+    }
+    if millionths(r.on - r.before.max(r.after) - 2.0 * c.bound_db) < millionths(BACKGROUND_MARGIN_DB) {
+        fail inconclusive("need at least 6 dB above both backgrounds after allowing for both errors. Repeat in a quieter room")
+    }
+}
+
+/// Endpoints cover every individual run including its instrument bounds.
+@derive(Copy, std.Json)
+struct Band { mean: f64, low: f64, high: f64 }
+
+fn band(value: f64, bound: f64) -> Band {
+    Band { mean: value, low: value - bound, high: value + bound }
+}
+
+fn Band.include(mut b: Band, next: Band, count: u64) {
+    b.mean += (next.mean - b.mean) / count.to_f64()
+    b.low = b.low.min(next.low)
+    b.high = b.high.max(next.high)
+}
+
+fn Band.difference(b: Band, a: Band) -> Band {
+    Band { mean: b.mean - a.mean, low: b.low - a.high, high: b.high - a.low }
+}
+
+fn energy(dba: f64) -> f64 { 10.0f64.pow(dba / 10.0) }
+
+fn level(energy_ratio: f64) -> f64 { 10.0 * energy_ratio.ln() / 10.0f64.ln() }
+
+/// Assume uncorrelated background. Bound its level throughout the on window by the two off readings plus their errors.
+fn Reading.sound_energy(r: Reading) -> Band {
+    let e = r.conditions.bound_db
+    Band {
+        mean: energy(r.on) - 0.5 * (energy(r.before) + energy(r.after))
+        low: energy(r.on - e) - energy(r.before.max(r.after) + e)
+        high: energy(r.on + e) - energy(r.before.min(r.after) - e)
+    }
+}
+
+@derive(std.Json)
+struct BuildResult {
+    build: str
+    setting: str
+    runs: Vec<str>
+    speed_m_s: Band
+    usb_w: Band
+    laeq_dba: Band
+}
+
+priv fn summarize(rows: Vec<Reading>, first: Reading) -> BuildResult {
+    let c = first.conditions.clone()
+    let speed = band(first.speed, c.bound_m_s)
+    let power = band(first.watts, c.bound_w)
+    let sound = first.sound_energy()
+    let runs: Vec<str> = []
+    for r in rows {
+        if r.build != first.build { continue }
+        runs.push(r.run.clone())
+        speed.include(band(r.speed, c.bound_m_s), runs.len())
+        power.include(band(r.watts, c.bound_w), runs.len())
+        sound.include(r.sound_energy(), runs.len())
+    }
+    // All windows have equal duration. Return to dB only after averaging the corrected energies.
+    BuildResult {
+        build: first.build.clone(), setting: first.setting.clone(), runs, speed_m_s: speed, usb_w: power
+        laeq_dba: Band { mean: level(sound.mean), low: level(sound.low), high: level(sound.high) }
+    }
+}
+
+@derive(std.Json)
+struct Comparison {
+    conditions: Conditions
+    method: str = "Equal windows, energy subtraction, independent repeats within 2.5% of target including speed error. Ranges include repeat variation and declared bounds."
+    required_gap_db: f64 = SOUND_GAP_DB
+    required_gap_w: f64 = POWER_GAP_W
+    room_c: Band
+    rh_pct: Band
+    background_span_db: f64
+    pairs: u64
+    first: BuildResult
+    second: BuildResult
+    second_minus_first_db: Band
+    second_minus_first_w: Band
+    lower_laeq_build: Option<str>
+    lower_usb_w_build: Option<str>
+    notice: str
+}
+
+/// Require a gap between the full observed ranges after allowing for the declared bounds.
+priv fn lower(a: str, b: str, change: Band, gap: f64) -> Option<str> {
+    if millionths(change.low) > millionths(gap) { .Some(a.clone()) }
+    else if millionths(change.high) < -millionths(gap) { .Some(b.clone()) }
+    else { .None }
+}
+
+fn compare(text: str) -> Comparison fails { Error } {
+    let rows = readings(text)?
+    let c = rows[0].conditions.clone()
+    let room = band(rows[0].room_c, 0.0)
+    let rh = band(rows[0].rh_pct, 0.0)
+    let (low, high) = (rows[0].before, rows[0].before)
+    for i in 0..rows.len() {
+        room.include(band(rows[i].room_c, 0.0), i + 1)
+        rh.include(band(rows[i].rh_pct, 0.0), i + 1)
+        low = low.min(rows[i].before).min(rows[i].after)
+        high = high.max(rows[i].before).max(rows[i].after)
+    }
+    if millionths(room.high - room.low) > millionths(2.0) || millionths(rh.high - rh.low) > millionths(5.0) || millionths(high - low) > millionths(2.0) {
+        fail inconclusive("repeat under stable conditions. Limit drift to 2 C, 5 humidity points and 2 dB across all backgrounds")
+    }
+    let a = summarize(rows, rows[0])
+    let b = summarize(rows, rows[1])
+    // Two groups near opposite ends of the tolerance band can still be systematically different.
+    let speeds = b.speed_m_s.difference(a.speed_m_s)
+    if millionths(speeds.low) > 0.0 || millionths(speeds.high) < 0.0 {
+        fail inconclusive("the builds have disjoint speed ranges even with errors. Repeat at a closer match")
+    }
+    let db = b.laeq_dba.difference(a.laeq_dba)
+    let w = b.usb_w.difference(a.usb_w)
+    let notice = if c.kind == "synthetic" { "Synthetic inputs only. No physical evidence." }
+        else { "Direct runs as declared. Check original logs, calibration and setup before interpreting differences." }
+    Comparison {
+        conditions: c, room_c: room, rh_pct: rh, background_span_db: high - low, pairs: rows.len() / 2
+        lower_laeq_build: lower(a.build, b.build, db, SOUND_GAP_DB)
+        lower_usb_w_build: lower(a.build, b.build, w, POWER_GAP_W)
+        first: a, second: b, second_minus_first_db: db, second_minus_first_w: w, notice
+    }
+}

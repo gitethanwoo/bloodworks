@@ -1,0 +1,112 @@
+/// A run log has one row per independent trial, in acquisition order.
+namespace fan.bench
+
+const HEADER: str = "kind,setup,run,build,setting,target_m_s,probe_mm,mic_right_mm,seconds,room_c,rh_pct,speed_m_s,usb_w,on_laeq_dba,before_laeq_dba,after_laeq_dba,bound_m_s,bound_w,bound_db"
+
+struct Error { message: str, code: u8 = 4 }
+
+fn inconclusive(move reason: str) -> Error { Error { message: reason, code: 3 } }
+
+@derive(std.Eq, std.Json)
+struct Conditions {
+    kind: str
+    setup: str
+    target_m_s: f64
+    probe_mm: f64
+    mic_right_mm: f64
+    seconds: f64
+    bound_m_s: f64
+    bound_w: f64
+    bound_db: f64
+}
+
+struct Reading {
+    conditions: Conditions
+    run: str
+    build: str
+    setting: str
+    room_c: f64
+    rh_pct: f64
+    speed: f64
+    watts: f64
+    on: f64
+    before: f64
+    after: f64
+}
+
+priv fn identifier(word: str) -> bool {
+    if word.is_empty() || word.len() > 64 { return false }
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || (c != '-' && c != '_' && c != '.') { return false }
+    }
+    true
+}
+
+/// Plain decimals keep overflow, unit annotations and ambiguous spreadsheet formats out.
+priv fn number(word: str, name: str) -> f64 fails { Error } {
+    let bad = Error { message: "give $name as a nonnegative decimal with up to six fractional digits" }
+    if word.is_empty() || word.len() > 16 || word.starts_with(".") || word.ends_with(".") { fail bad }
+    let point = false
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c == '.' && !point && word.len() - i <= 7 { point = true }
+        else if !(c >= '0' && c <= '9') { fail bad }
+    }
+    std.num.parse_f64(word) catch { std.Malformed { .. } => fail bad }
+}
+
+priv fn parse_row(line: str, columns: Vec<str>) -> Reading fails { Error } {
+    let cells = line.split(",")
+    if cells.len() != columns.len() { fail Error { message: "expected ${columns.len()} columns from --template" } }
+    if cells[0] != "measured" && cells[0] != "synthetic" {
+        fail Error { message: "use measured for direct runs or synthetic for tests. Interpolated points cannot count as repeats" }
+    }
+    for i in 1..5 {
+        if !identifier(cells[i]) { fail Error { message: "supply a valid ${columns[i]} ID" } }
+    }
+    let c = Conditions {
+        kind: cells[0].clone(), setup: cells[1].clone()
+        target_m_s: number(cells[5], columns[5])?, probe_mm: number(cells[6], columns[6])?
+        mic_right_mm: number(cells[7], columns[7])?, seconds: number(cells[8], columns[8])?
+        bound_m_s: number(cells[16], columns[16])?, bound_w: number(cells[17], columns[17])?, bound_db: number(cells[18], columns[18])?
+    }
+    let row = Reading {
+        conditions: c, run: cells[2].clone(), build: cells[3].clone(), setting: cells[4].clone()
+        room_c: number(cells[9], columns[9])?, rh_pct: number(cells[10], columns[10])?
+        speed: number(cells[11], columns[11])?, watts: number(cells[12], columns[12])?
+        on: number(cells[13], columns[13])?, before: number(cells[14], columns[14])?, after: number(cells[15], columns[15])?
+    }
+    row.check()?
+    row
+}
+
+fn readings(text: str) -> Vec<Reading> fails { Error } {
+    let lines = text.replace("\r\n", "\n").split("\n")
+    if lines.is_empty() || lines[0] != HEADER { fail Error { message: "expected the exact CSV header from --template" } }
+    if lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    if lines.len() < 7 || lines.len() % 2 == 0 {
+        fail inconclusive("record at least three complete pairs, one independent run per build per pair")
+    }
+    let rows: Vec<Reading> = []
+    let seen: Set<str> = Set.new()
+    let columns = HEADER.split(",")
+    for i in 1..lines.len() {
+        let row = parse_row(lines[i], columns) catch { e => fail Error { message: "line ${i+1} — ${e.message}", code: e.code } }
+        if !seen.insert(row.run.clone()) { fail Error { message: "line ${i+1} repeats run ${row.run}. Supply distinct records" } }
+        if i > 1 && row.conditions != rows[0].conditions {
+            fail inconclusive("line ${i+1} changes the kind, setup, target, window or instrument bounds. Use one matched series")
+        }
+        if i == 2 && row.build == rows[0].build { fail inconclusive("the first pair must identify two different as-built revisions") }
+        if i > 2 {
+            // Reverse the order on alternate pairs to reduce bias from drift over time.
+            let k: u64 = if i % 4 == 1 || i % 4 == 0 { 0 } else { 1 }
+            if row.build != rows[k].build || row.setting != rows[k].setting {
+                fail inconclusive("line ${i+1} needs build ${rows[k].build} at ${rows[k].setting}. Repeat in AB BA order")
+            }
+        }
+        rows.push(row)
+    }
+    rows
+}
