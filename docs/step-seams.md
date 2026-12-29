@@ -13,6 +13,7 @@ The [writer](../pkg/step/write_seam.blood) can cut a periodic face open for exch
 | `bore seam` | A cylinder with cross holes gets one generator between its end rims. Each opening remains a separate loop on the same face. |
 | `ribbon seam` | An exact torus meridian joins two [fitted rims](step-ribbons.md) whose starts share the same half-plane through the axis. |
 | `cone ribbon` | Two fitted fillets meet a cone. A fixed generator joins their rims without changing either fitted boundary. |
+| `patch seam` | A [closed bicubic wall](step-patch-seam.md) can use a full row between a lower marker and an existing knot on the upper edge. The neighbouring face shares both resulting halves of the edge. |
 | `cone window` | Two circular rims of a cone already start on one generator. Each opening is a closed spline shared with a checked bore and clear of the line. |
 | `mouth seam` | A smaller bore ends at a closed spline on a crossing cylinder. The line through its fixed start reaches a planar section or an already aligned spline at the other end. |
 | `bore turn` | When the two closed splines start at different angles, two straight generators meet a short circular arc inside a clear section of the bore. |

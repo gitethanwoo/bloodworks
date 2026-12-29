@@ -43,6 +43,8 @@ Pair this trial with a free-ended hub shortened to 6.2 mm and pressurized over i
 
 ## Add the radial load as a separate equilibrium check
 
+The [lateral contact study](seat-lateral.md) solves for circumferential variation on the two seats and checks the first harmonic on independent curved tetrahedra. The formulas below give separate checks on its force and moment.
+
 The [load calculation](../app/actuator/calculation.blood) puts a 200 N side load 14 mm past the front bearing centre. The bearing centres are 11 mm apart, so the front reaction is `F = 200 × (11 + 14)/11 = 454.55 N`. Its line of action lies `e = 0.1 mm` ahead of the supported strip’s centre. A distribution uniform along the strip would miss a moment of 45.45 N·mm.
 
 For a trial that supplies both force and moment, take `L = 6.2 mm`, measure `z` from the strip centre toward the flange and take `θ = 0` along the reaction on the ring. Add `F cos(θ) (1 + 12 e z/L²)/(π R L)` to a uniform background pressure. Integrating the radial traction gives `F` and `Fe`. The largest perturbation is 1.280 MPa. At 1 µm interference the ideal full-width background is only 0.572 MPa, so this trial demands tension. A unilateral fit cannot supply it. At 5 µm the trial stays compressive but still lacks a compatibility check. These loads are separate from the axisymmetric solves above.

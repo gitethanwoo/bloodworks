@@ -121,6 +121,20 @@ done
 
 The [field measurements](cascade-field.md) compare pressure, momentum and wake profiles. The [body-fitted solver](cascade-reference.md) provides an independent discretization at matching incidence and solidity. Its no-slip wall differs from the Cartesian wall. The [fitted slip control](cascade-slip.md) isolates part of that difference. Neither discretization has established mesh-independent drag. Use matched probe coordinates, pressure gauge, operating point and averaging window before comparing local data.
 
+### Does a nonnegative advection loss help?
+
+The [dissipative operator](cascade-method.md#a-spatial-advection-check) reduces the last mesh discrepancy in drag from 104.58% to **90.65%**. It still exceeds the 5% limit by a factor of 18. The 512-cell runs differ in drag by just 3.77% between the two transport schemes, yet each changes far more under grid refinement.
+
+These six-case studies at `2b38375` repeat the 16-passage protocol. In the loop above use `--set transport=dissipative` and a distinct output filename for each grid. All three studies returned exit 1.
+
+| N/2 → N | Fine CL | Fine CD | Mesh CL / CD | Half-CFL CD | Checks passed |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 → 256 | 1.132380 | 0.032598 | 13.46% / 211.58% | 0.0071% | 39/43 |
+| 192 → 384 | 1.200099 | 0.021250 | 9.93% / 148.48% | 0.0090% | 40/43 |
+| 256 → 512 | 1.246676 | 0.017098 | 9.17% / 90.65% | 0.0040% | 40/43 |
+
+At 512 the three failures are lift and drag under refinement and a **3.07% lift change** when tightening the markers. None of the changes to time step, phase or drift at this resolution exceeds its limit. The [drag budget](cascade-budget.md#separate-the-terms-over-16-passages) and [local work maps](cascade-local.md) separate the contributing terms for the baseline upwind method.
+
 ## Earlier transient results
 
 The remaining tables preserve the original [64 runs](cascade-results.csv) for comparison. They predate the stage corrections and use different time integration. Commands run on the current tree exercise the same settings with the new solver.
