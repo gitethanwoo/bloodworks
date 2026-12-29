@@ -1,0 +1,128 @@
+// An outward cylinder between a flat and a closed border of a bicubic patch,
+// with a single transverse bore. The patch and both spline starts stay fixed.
+namespace bw.step
+
+// A clamped border and the edge must write the same knots and control
+// points, possibly in reverse order. Internal double knots hide one joint.
+fn PatchEdge.same_row(r: PatchEdge, net: Vec<bw.solid.V3>, at: Vec<f64>) -> bool {
+    if at.len() < 2 || net.len() != 3 * (at.len() - 1) + 1 { return false }
+    if r.at.len() != at.len() || r.net.len() != net.len() || !r.closes() { return false }
+    if triple(net[0]) != triple(net[net.len() - 1]) { return false }
+    for j in 0..at.len() { if real(r.at[j]) != real(at[j]) { return false } }
+    for j in kept(net.len()) { if triple(r.net[j]) != triple(net[j]) { return false } }
+    for j in 1..at.len() - 1 { if !(net[3 * j].sub(r.net[3 * j]).length() < SAME) { return false } }
+    true
+}
+
+priv fn Face.shares_border(f: Face, edge: Edge) -> bool {
+    let .Spline { net, at } = edge.curve else { return false }
+    let .Some(original) = f.surface.patch else { return false }
+    let .Some(s) = smooth_wall(original) else { return false }
+    let (u, v) = is_closed(s)
+    if u == v || (u, v) != is_closed(original) { return false }
+    let matches = 0u64
+    let borders = rims(original)
+    let first = if u { 2u64 } else { 0u64 }
+    for i in first..first + 2 {
+        let r = borders[i]
+        if r.same_row(net, at) || r.reversed().same_row(net, at) { matches += 1 }
+    }
+    matches == 1
+}
+
+// Bound the squared radius on every cubic reconstructed with the rounded
+// knot intervals. The window must stay on both cylindrical supports.
+priv fn Bore.border_net(c: Bore, e: Edge, other: Option<Bore> = .None) -> Option<Vec<bw.solid.V3>> {
+    let .Spline { net: controls, at: knots } = e.curve else { return .None }
+    if knots.len() > PIECES { return .None }
+    let .Some(at) = wall_knots(knots) else { return .None }
+    let net = controls.clone()
+    for j in 1..at.len() - 1 {
+        net[3 * j] = cross_joint(controls, at, j)
+        if !(net[3 * j].sub(controls[3 * j]).length() < SAME) { return .None }
+    }
+    for j in 0..at.len() - 1 {
+        if !c.fits_piece(net, 3 * j, 0.0) { return .None }
+        if other is .Some(hole) && !hole.fits_piece(net, 3 * j, 0.0) { return .None }
+    }
+    .Some(net)
+}
+
+// A rim may dip below the top of the window elsewhere around the cylinder.
+// At a shared azimuth the radial difference is at most twice FIT. Thus each
+// span entirely behind this plane misses the window, even at equal height.
+// Leave one additional FIT of clearance for the comparison.
+// For every other span, return a lower bound on height over its whole hull.
+priv fn window_clearance(net: Vec<bw.solid.V3>, side: Vec<bw.solid.V3>, base: bw.solid.V3, up: bw.solid.V3, out: bw.solid.V3) -> f64 {
+    let way = out.sub(up.scale(out.dot(up))).unit()
+    let depth = std.f64.INFINITY
+    for p in side { depth = depth.min(p.sub(base).dot(way)) }
+    let height = std.f64.INFINITY
+    for j in 0..(net.len() - 1) / 3 {
+        let (front, low) = (-std.f64.INFINITY, std.f64.INFINITY)
+        for k in 3 * j..3 * j + 4 {
+            let d = net[k].sub(base)
+            front = front.max(d.dot(way))
+            low = low.min(d.dot(up))
+        }
+        if front >= depth - 3.0 * FIT { height = height.min(low) }
+    }
+    height
+}
+
+// The generator through a rim vertex reaches a flat if that rim turns once,
+// monotonically, and the entire window lies below it behind the tangent plane.
+fn Bore.border_seam(c: Bore, b: Brep, k: u64, count: Vec<u64>, beside: Vec<Vec<u64>>, mut corners: Vec<bw.solid.V3>) -> Option<CrossSeam> {
+    let f = b.faces[k]
+    if f.flipped || f.loops.len() != 3 || !(c.radius > FIT && (c.axis.length() - 1.0).abs() < 1e-12) { return .None }
+    let (start, end, opening): (Option<(u64, BandEnd)>, Option<u64>, Option<(Use, Bore)>) = (.None, .None, .None)
+    for n in 0..3 {
+        if f.loops[n].len() != 1 { return .None }
+        let use = f.loops[n][0]
+        let e = b.edges[use.edge]
+        let pair = beside[use.edge]
+        if pair.len() != 2 || pair[0] == pair[1] || e.from != e.to || count[e.from] != 2 { return .None }
+        let other = b.faces[if pair[0] == k { pair[1] } else { pair[0] }]
+        if !(for ring in other.loops {
+            if ring.len() == 1 && ring[0].edge == use.edge && ring[0].forward != use.forward { break true }
+        } else { false }) { return .None }
+        if e.curve is .Circle { .. } {
+            let .Some(base) = b.band_end(use, count, c.origin, c.axis) else { return .None }
+            if !e.planar_marker(other) || !((base.radius - c.radius).abs() < SAME) { return .None }
+            start = .Some((n, base))
+            continue
+        }
+        if !b.closed_crossing(e) { return .None }
+        match other.surface.kind {
+            .Free => {
+                if !other.shares_border(e) { return .None }
+                end = .Some(n)
+            }
+            .Cylinder { origin, axis, radius } => {
+                if !other.flipped || !((axis.length() - 1.0).abs() < 1e-12 && radius > FIT && radius < c.radius - FIT) { return .None }
+                if !(axis.dot(c.axis).abs() < 1e-12 && origin.sub(c.origin).dot(axis.cross(c.axis)).abs() < SAME) { return .None }
+                opening = .Some((use, Bore { origin, axis, radius }))
+            }
+            _ => return .None
+        }
+    }
+    let .Some((first, base)) = start else { return .None }
+    let .Some(second) = end else { return .None }
+    let .Some((window, hole)) = opening else { return .None }
+    let rim = f.loops[second][0]
+    let positive = f.loops[first][0].forward == (base.normal.dot(c.axis) > 0.0)
+    let up = if positive { c.axis } else { c.axis.scale(-1.0) }
+    let .Some(net) = c.border_net(b.edges[rim.edge]) else { return .None }
+    let .Some(limit) = c.turn_limit(net, up.scale(-1.0), rim.forward) else { return .None }
+    if !(-limit - base.centre.sub(c.origin).dot(up) > FIT) { return .None }
+    let .Some(side) = c.border_net(b.edges[window.edge], .Some(hole)) else { return .None }
+    let inward = if side[0].sub(c.origin).dot(hole.axis) > 0.0 { hole.axis.scale(-1.0) } else { hole.axis }
+    if hole.turn_limit(side, inward, window.forward).is_none() { return .None }
+    let height = window_clearance(net, side, base.centre, up, inward.scale(-1.0))
+    if !height.is_finite() { return .None }
+    let q = corners[b.start(rim)]
+    let p = base.facing(q.sub(base.centre))
+    if !c.clear(b, [(window.edge, hole.axis)], base, up, height, p, q) { return .None }
+    corners[base.corner] = p
+    .Some(CrossSeam { first, second })
+}
