@@ -1,0 +1,106 @@
+/// The STEP path may come directly from the command or from a Bloodworks report.
+namespace bw
+
+fn oracle_help() -> CommandSpec {
+    CommandSpec {
+        name: "oracle", usage: "bw oracle (--step FILE | REPORT.json) [--replay MEASUREMENTS.json | --live] [--sw-mcp-dir DIR]"
+        about: "Checks a STEP export against recorded imports or runs the original bracket checks.\nThe output is JSON. See docs/step-oracle.md for the measurement format."
+        flags: [
+            Flag { name: "--step", value: "FILE", help: "read the exact export and show its reference measurements" }
+            Flag { name: "--replay", value: "MEASUREMENTS.json", help: "compare an independent import of FILE or REPORT.json's artifacts.step" }
+            Flag { name: "--live", help: "with --step, report unavailable STEP import. With REPORT.json, create a new bracket in SOLIDWORKS" }
+            Flag { name: "--sw-mcp-dir", value: "DIR", help: "bridge directory for the live bracket reconstruction only" }
+            JSON_FLAG
+        ]
+        examples: ["bw oracle --step assembly.step --replay observed.json", "bw oracle target/bracket/report.json"]
+        exits: "0 passed, 1 faults, 2 called wrongly, 3 incomplete, 4 unreadable file or measurements"
+    }
+}
+
+priv fn read_oracle_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CommandError } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail bad_file("cannot read $path", "check the file path from the working directory") }
+}
+
+/// A report may contain other artifacts. Refuse two different paths to the STEP file.
+priv fn unique_field(c: std.json.Cursor, key: str) -> std.json.Cursor from { c } fails { std.json.Bad } {
+    let fields = c
+    let seen = false
+    while fields.next_field()? is .Some(field) {
+        if !field.key_eq(key) { continue }
+        if seen { fail std.json.Bad { at: fields.offset(), expected: "only one $key", found: .Other } }
+        seen = true
+    }
+    c.field(key)?
+}
+
+fn oracle_step_path(bytes: [u8]) -> str fails { std.json.Bad } {
+    let docs = std.json.Cursor.new(bytes)
+    let .Some(doc) = docs.next_doc()? else { fail std.json.Bad { at: 0, expected: "report", found: .End } }
+    if !docs.at_end() { fail std.json.Bad { at: docs.offset(), expected: "end of report", found: .Other } }
+    unique_field(unique_field(doc, "artifacts")?, "step")?.as_str()?
+}
+
+priv fn step_path(args: Args) -> str needs { std.sys.Fs } fails { CommandError } {
+    if args.last("--step") is .Some(path) && !path.is_empty() && args.operands.is_empty() { return path }
+    if !args.has("--step") && args.operands.len() == 1 && args.has("--replay") {
+        let bytes = read_oracle_file(args.operands[0])?
+        return oracle_step_path(bytes) catch {
+            std.json.Bad { .. } => fail bad_file("expected a single report with one artifacts.step path in ${args.operands[0]}", "use --step FILE for a direct path")
+        }
+    }
+    fail called_wrong("need one STEP export", "use either --step FILE or REPORT.json --replay MEASUREMENTS.json")
+}
+
+priv fn step_report(args: Args) -> StepOracleReport needs { std.tasks.Tasks, std.sys.Fs } fails { CommandError } {
+    if (args.has("--live") && args.has("--replay")) || args.has("--sw-mcp-dir") {
+        fail called_wrong("incompatible flags for STEP comparison", "choose --replay or --live. --sw-mcp-dir is for bracket reconstruction only")
+    }
+    let file = step_path(args)?
+    let reference = step_reference(file, read_oracle_file(file)?)?
+    let sample: Option<StepMeasurements> = .None
+    if args.last("--replay") is .Some(path) {
+        let bytes = read_oracle_file(path)?
+        let input = measurements(bytes) catch {
+            std.json.Bad { at, expected, .. } => fail bad_file("$path at byte $at expected $expected", "supply $MEASUREMENT_SCHEMA as described in docs/step-oracle.md")
+            e => fail e
+        }
+        sample = .Some(input)
+    }
+    let source = if sample.is_some() { "replay" } else if args.has("--live") { "live" } else { "none" }
+    StepOracleReport { source, reference, measurements: sample }
+}
+
+priv fn oracle_args(words: Vec<str>) -> Args fails { CommandError } {
+    let spec = oracle_help()
+    let args = spec.read(words)?
+    for f in spec.flags {
+        if args.all(f.name).len() > 1 { fail called_wrong("repeated ${f.name}", "usage: ${spec.usage}") }
+    }
+    if !args.has("--step") && !args.has("--replay") { let _ = args.operands_of(spec, 1)? }
+    args
+}
+
+fn oracle_command(words: Vec<str>) -> u8
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let report = try {
+        let args = oracle_args(words)?
+        if !args.has("--step") && !args.has("--replay") {
+            let dir = args.last("--sw-mcp-dir") ?? "../astra-solidworks/code-mode"
+            return run_oracle(args.operands[0], args.has("--live"), dir) catch {
+                std.json.Bad { .. } | std.Malformed { .. } => fail bad_file("invalid bracket report or export", "use --step FILE for direct STEP measurements")
+                std.sys.IoError { .. } => fail bad_file("cannot read bracket report or exports", "check the report and all three artifact paths")
+            }
+        }
+        step_report(args)?
+    } catch {
+        CommandError { message, next, exit } => {
+            std.sys.Stdio.write_out("${std.json.encode(ErrorReport { command: "oracle", error: ErrorBody { message, next } })}\n")?
+            return exit
+        }
+    }
+    let exit = report.close()
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    exit
+}

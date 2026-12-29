@@ -1,0 +1,113 @@
+/// Measurements in this report came from a file supplied by the caller. The digest
+/// ties them to the export, but cannot prove who ran the other CAD program.
+namespace bw
+
+@derive(std.Json)
+struct StepOracleReport {
+    command: str = "oracle"
+    mode: str = "step"
+    source: str
+    reference: StepReference
+    measurements: Option<StepMeasurements>
+    checks: Vec<StepCheck> = []
+    verdict: str = "INCOMPLETE"
+    passed: bool = false
+}
+
+@derive(std.Json)
+struct StepCheck {
+    check: str
+    status: str
+    @std.Json(omit_empty) component: str = ""
+    @std.Json(omit_empty) detail: str = ""
+    @std.Json(omit_empty) difference: Option<f64> = .None
+}
+
+fn StepOracleReport.record(mut r: StepOracleReport, check: str, status: str, detail: str = "", component: str = "", difference: Option<f64> = .None) {
+    r.checks.push(StepCheck { check: check.clone(), status: status.clone(), detail: detail.clone(), component: component.clone(), difference })
+}
+
+fn StepOracleReport.count(mut r: StepOracleReport, check: str, want: u64, got: Option<u64>, component: str = "") {
+    let .Some(n) = got else { r.record(check, "UNAVAILABLE", "count missing", component); return }
+    if n == want { r.record(check, "PASSED", "", component) } else { r.record(check, "FAILED", "expected $want, observed $n", component) }
+}
+
+priv fn StepOracleReport.unchecked(mut r: StepOracleReport, status: str, reason: str, include_import: bool) {
+    if include_import { r.record("import", status, reason) }
+    for check in ["diagnostics", "faulty_faces", "component_count", "body_count", "components", "bodies", "volume_mm3", "bounds_mm", "translation_mm", "rotation", "interference"] {
+        r.record(check, status, reason)
+    }
+}
+
+priv fn StepOracleReport.diagnostics(mut r: StepOracleReport, sample: StepMeasurements) {
+    if sample.errors is .Some(errors) && !errors.is_empty() {
+        r.record("diagnostics", "FAILED", "the importer reported errors")
+    } else if sample.errors is .None || sample.warnings is .None {
+        r.record("diagnostics", "UNAVAILABLE", "report both errors and warnings, even when empty")
+    } else if sample.warnings is .Some(warnings) && !warnings.is_empty() {
+        r.record("diagnostics", "UNAVAILABLE", "review import warnings before accepting this file")
+    } else {
+        r.record("diagnostics", "PASSED")
+    }
+    r.count("faulty_faces", 0, sample.faulty_faces)
+}
+
+priv fn StepOracleReport.compare(mut r: StepOracleReport, sample: StepMeasurements) {
+    if sample.step_sha256 != r.reference.step_sha256 {
+        r.record("step_sha256", "FAILED", "measurements belong to different bytes")
+        r.unchecked("SKIPPED", "repeat the import on this export", true)
+        return
+    }
+    r.record("step_sha256", "PASSED")
+    if !sample.imported {
+        r.record("import", "FAILED", "the other kernel could not open this export")
+        r.unchecked("SKIPPED", "import failed", false)
+        return
+    }
+    r.record("import", "PASSED")
+    r.diagnostics(sample)
+    r.count("component_count", r.reference.component_count, sample.component_count)
+    r.count("body_count", r.reference.body_count, sample.body_count)
+    // Keep a separate index so reordering occurrences cannot exchange two volumes or poses.
+    let named: Map<str, u64> = Map.new()
+    for k in 0..r.reference.components.len() { named.insert(r.reference.components[k].name.clone(), k) }
+    let seen: Set<str> = Set.new()
+    if sample.components is .Some(parts) {
+        for p in parts {
+            let .Some(k) = named.lookup(p.name) else { r.record("components", "FAILED", "unexpected component", p.name); continue }
+            if !seen.insert(p.name.clone()) { r.record("components", "FAILED", "duplicate component", p.name); continue }
+            let expected = r.reference.components[k].clone()
+            r.component(expected, p)
+        }
+        for name in named.keys_view() {
+            if !seen.contains(name) { r.record("components", "FAILED", "component missing", name) }
+        }
+        if parts.len() == named.len() && seen.len() == named.len() { r.record("components", "PASSED") }
+    } else {
+        for check in ["components", "bodies", "volume_mm3", "bounds_mm", "translation_mm", "rotation"] {
+            r.record(check, "UNAVAILABLE", "no per-component measurements")
+        }
+    }
+    r.interference(sample.interference, named)
+}
+
+fn StepOracleReport.close(mut r: StepOracleReport) -> u8 {
+    if !r.reference.notes.is_empty() {
+        r.record("reference", "UNAVAILABLE", "review the STEP reader's notes for omissions or repairs")
+    }
+    if r.measurements is .Some(sample) {
+        r.compare(sample)
+    } else if r.source == "live" {
+        r.unchecked("UNAVAILABLE", "the SOLIDWORKS bridge has no documented STEP import operation", true)
+    } else {
+        r.unchecked("SKIPPED", "supply independent measurements with --replay", true)
+    }
+    if r.checks.any({ c => c.status == "FAILED" }) {
+        r.verdict = "FAILED"
+        return FOUND_FAULTS
+    }
+    if r.measurements.is_none() || r.checks.any({ c => c.status == "UNAVAILABLE" }) { return NOT_ALL_CHECKED }
+    r.verdict = "PASSED"
+    r.passed = true
+    0
+}
