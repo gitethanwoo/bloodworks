@@ -1,0 +1,102 @@
+/// A refinement series must use the same measurement as an individual pick at each level.
+namespace bw
+
+priv fn pulled_bar() -> Vec<str> {
+    [
+        "--rest", "block -x side=x", "--rest", "block -y side=y", "--rest", "block base=z"
+        "--push", "block top=0,0,2000", "--material", "al6061_t6"
+    ]
+}
+
+test "mesh refinement follows the same point and Hooke displacement on four meshes" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save_bar()?
+        let line = "pick bar.step 1.3,2.4,9.6"
+        let (code, text) = ran("$line --meshes 5,4,3,2 --json", pulled_bar())?
+        let r = std.json.decode<PickReport>(text)?
+        assert code == 0 && r.load_case is .None && r.stress is .None
+        let .Some(s) = r.refinement else { fail called_wrong("missing refinement", "check mesh options") }
+        assert s.all_probes_found && s.levels.len() == 4 && s.at_mm == [1.3, 2.4, 9.6] && s.at_mm != r.at
+        assert s.note.contains("does not establish convergence") && s.levels[0].change is .None
+        for (i, size) in [(0u64, 5.0f64), (1, 4.0), (2, 3.0), (3, 2.0)] {
+            let level = s.levels[i]
+            assert level.mesh_mm == size && level.error is .None
+            assert level.load_case is .Some(a) && a.mesh_mm == size && !a.automatic_mesh && a.peak_warning is .None
+            let .Some(p) = level.stress else { fail called_wrong("probe missing", "check the bar") }
+            assert p.at_mm == s.at_mm && (p.zz_mpa - 100.0).abs() < 1e-7 && (p.moved_mm[2] - 960.0 / 68900.0).abs() < 1e-11
+            if i > 0 {
+                let .Some(d) = level.change else { fail called_wrong("missing change", "compare adjacent levels") }
+                assert d.from_mesh_mm == size + 1.0 && d.clear_peak_mpa is .None
+                assert d.peak_mpa.abs() < 1e-7 && d.von_mises_mpa.abs() < 1e-7 && d.moved_mm.all({ v => v.abs() < 1e-11 })
+            }
+        }
+        let (code, text) = ran("$line --meshes 4,2", pulled_bar())?
+        assert code == 0 && text.contains("von Mises") && text.contains("change") && text.contains("convergence or safety")
+        let (code, text) = ran("$line --mesh 4 --json", pulled_bar())?
+        assert code == 0 && !text.contains("refinement") && std.json.decode<PickReport>(text)?.stress is .Some(_)
+        // Very close nominal sizes can give exactly the same mesh.
+        let (code, text) = ran("$line --meshes 4,3.999999999 --json", pulled_bar())?
+        assert code == 0 && std.json.decode<PickReport>(text)?.refinement is .Some(t) && t.levels[1].mesh_warning is .Some(_)
+        assert ran("$line --meshes 4,3.999999999", pulled_bar())?.1.contains("3.999999999 mm")
+    }
+}
+
+test "mesh refinement keeps warnings and signed differences from two separate bracket picks" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save("bracket.step", [("bracket", LBracketSpec.default().build()?)])?
+        let line = "pick bracket.step 25,40,8 --json --clear-of 15"
+        let flags: Vec<str> = ["--hold", "bracket web_back", "--push", "bracket flange_tip=0,0,-500", "--material", "al6061_t6"]
+        let (code, text) = ran("$line --meshes 8,6", flags)?
+        let .Some(s) = std.json.decode<PickReport>(text)?.refinement else { fail called_wrong("no series", "compare two meshes") }
+        assert code == 0 && s.levels.len() == 2
+        for (i, size) in [(0u64, "8"), (1, "6")] {
+            let one = std.json.decode<PickReport>(ran("$line --mesh $size", flags)?.1)?
+            let level = s.levels[i]
+            assert level.load_case is .Some(load) && load.peak_warning is .Some(w) && w.contains("sharp inner corner")
+            assert std.json.encode(one.stress) == std.json.encode(level.stress)
+            assert std.json.encode(one.load_case) == std.json.encode(level.load_case)
+        }
+        let .Some(a) = s.levels[0].stress else { fail called_wrong("missing coarse probe", "check the first mesh") }
+        let .Some(b) = s.levels[1].stress else { fail called_wrong("missing finer probe", "check the second mesh") }
+        let .Some(d) = s.levels[1].change else { fail called_wrong("missing differences", "check both probes") }
+        assert d.from_mesh_mm == 8.0 && d.von_mises_mpa == b.von_mises_mpa - a.von_mises_mpa && d.peak_mpa == b.peak_mpa - a.peak_mpa
+        assert d.clear_peak_mpa is .Some(x) && x > 0.0 && x < d.peak_mpa
+        assert d.moved_mm == [b.moved_mm[k] - a.moved_mm[k] for k in 0..3] && d.moved_mm[2] < 0.0
+    }
+}
+
+test "mesh refinement preserves missing probes and refuses to compute differences across failures" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save_bar()?
+        let (code, text) = ran("pick bar.step 2,2,9 --meshes 4,0.00001 --json", pulled_bar())?
+        let .Some(s) = std.json.decode<PickReport>(text)?.refinement else { fail called_wrong("no partial answer", "keep the first result") }
+        assert code == NOT_ALL_CHECKED && !s.all_probes_found && s.levels.len() == 2
+        assert s.levels[0].stress is .Some(_) && s.levels[1].load_case is .None && s.levels[1].change is .None
+        assert s.levels[1].error is .Some(e) && e.message.contains("mesh") && !e.next.is_empty()
+        // Within the surface tolerance but outside the actual tetrahedra. Never move the probe onto the face.
+        let (code, text) = ran("pick bar.step 2,2,20.00005 --meshes 4,3 --json", pulled_bar())?
+        let .Some(t) = std.json.decode<PickReport>(text)?.refinement else { fail called_wrong("missing series", "keep mesh results") }
+        assert code == NOT_ALL_CHECKED && !t.all_probes_found && t.levels.len() == 2
+        for level in t.levels {
+            assert level.stress is .None && level.change is .None && level.error is .Some(e) && e.message.contains("not located")
+            assert level.load_case is .Some(r) && (r.peak_mpa - 100.0).abs() < 1e-7
+        }
+    }
+}
+
+test "mesh refinement rejects malformed or conflicting lists and needs a load case" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        save_bar()?
+        let line = "pick bar.step 2,2,9 --json"
+        for list in ["", ",3", "4,", "4,,2", "4", "5,4,3,2,1", "2,3", "3,3.0", "4,2,3", "4,0", "4,-2", "4,nan", "4,1e500", "1e6,4", "4,2mm"] {
+            let (code, text) = ran("$line --meshes=$list", pulled_bar())?
+            assert code == CALLED_WRONG && !std.json.decode<ErrorSeen>(text)?.error.next.is_empty()
+        }
+        for extra in ["--mesh 3", "--meshes 8,6"] {
+            assert ran("$line --meshes 4,2 $extra", pulled_bar())?.0 == CALLED_WRONG
+        }
+        assert ran("$line --meshes 4,2")?.0 == CALLED_WRONG
+        assert ran("pick bar.step 2,2,21 --meshes 4,2 --json", pulled_bar())?.0 == CALLED_WRONG
+        assert ran("verify bar.step --meshes 4,2 --json", pulled_bar())?.0 == CALLED_WRONG
+    }
+}
