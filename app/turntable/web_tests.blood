@@ -1,0 +1,174 @@
+/// Equilibrated 3D stress trial on the recessed spindle. See docs/turntable-web.md.
+namespace turntable
+
+const WEB_E: f64 = 205000.0
+
+@derive(Copy)
+struct WebPatch {
+    root: f64
+    low: f64
+    high: f64
+    thick: f64
+}
+
+/// Integral of (d-r)^n / r from c to d by polynomial division.
+fn web_integral(c: f64, d: f64, n: u64) -> f64 {
+    let (value, power) = ((d / c).ln(), 1.0f64)
+    for k in 1..=n {
+        power *= d - c
+        value = d * value - power / k.to_f64()
+    }
+    value
+}
+
+/// Upper compliance per radian for unit resultant spread uniformly in radius across [c,d].
+fn WebPatch.flex(p: WebPatch) -> f64 {
+    let (a, c, d, t) = (p.root, p.low, p.high, p.thick)
+    assert a > 0.0 && a < c && c < d && t > 0.0
+    let (b, l, h) = ((c + d) * 0.5, (c / a).ln(), (d / c).ln())
+    let span = b * b * l - 2.0 * b * (c - a) + (c * c - a * a) * 0.5
+    let bend = 12.0 * span / (t * t * t) + 3.6 * l / t
+    let patch = 3.0 * web_integral(c, d, 4) / (t * t * t) + 4.2 * web_integral(c, d, 2) / t + 13.0 * t * h / 35.0
+    (bend + patch / ((d - c) * (d - c))) / WEB_E
+}
+
+/// Independently integrate the stress components through thickness and along both spans.
+fn WebPatch.direct(p: WebPatch, n: u64, bottom: bool) -> f64 {
+    let (c, d, t, count) = (p.low, p.high, p.thick, n.to_f64())
+    let value = 0.0f64
+    for (start, stop) in [(p.root, c), (c, d)] {
+        let dr = (stop - start) / count
+        for i in 0..n {
+            let r = start + (i.to_f64() + 0.5) * dr
+            let w = if r < c { 0.0f64 } else { 1.0 / (d - c) }
+            let force = (d - c.max(r)) / (d - c)
+            let arm = (d + c.max(r)) * 0.5 - r
+            for j in 0..n {
+                let s = (j.to_f64() + 0.5) / count
+                let radial = -12.0 * (s - 0.5) * force * arm / (r * t * t)
+                let shear = 6.0 * s * (1.0 - s) * force / (r * t)
+                let axial = w * ((3.0 - 2.0 * s) * s * s - if bottom { 1.0 } else { 0.0 }) / r
+                value += (radial * radial + axial * axial - radial * axial + 3.0 * shear * shear) * r * dr
+            }
+        }
+    }
+    value * t / (count * WEB_E)
+}
+
+fn web_bolts() -> WebPatch {
+    let low = pocket_corner(false)
+    let r = flange_screw(0, 0.0).length()
+    let half = bw.parts.Metric.M3.sizes().cap.width * 0.5
+    WebPatch { root: WIDE_THRUST.high, low: r - half, high: r + half, thick: low.flange - low.recess }
+}
+
+/// A second admissible traction on the same broad restraint.
+fn WebPatch.inboard(p: WebPatch) -> WebPatch {
+    let high = p.low + 1.0
+    assert high > p.low && high < p.high
+    assert high < flange_screw(0, 0.0).length() - bw.parts.Metric.M3.sizes().normal * 0.5
+    WebPatch { high, ..p }
+}
+
+test "16101 web complementary energy agrees with direct integration of the stresses" {
+    let p = web_bolts()
+    assert (p.thick - 2.25).abs() < 1e-9
+    let inner = WebPatch { low: REGISTER + REGISTER_ROOM, high: RECESS_RADIUS, ..p }
+    let tower = tower_patch(p)
+    for patch in [p, p.inboard(), inner, tower, WebPatch { root: WIDE_THRUST.low, ..p }] {
+        let coarse = (patch.direct(64, patch.low == tower.low) / patch.flex() - 1.0).abs()
+        let fine = (patch.direct(128, patch.low == tower.low) / patch.flex() - 1.0).abs()
+        assert fine < 0.0002 && fine * 3.9 < coarse
+    }
+}
+
+fn tower_patch(p: WebPatch) -> WebPatch {
+    let edge = WIDE_TOWER + METAL_TOL + 0.108
+    assert edge < RECESS_RADIUS - METAL_TOL
+    WebPatch { low: edge - 1.0, high: edge, ..p }
+}
+
+/// Same 15 mm platter strip as Load.check. Continue linearly past the load to the indicator.
+fn strip_drop(offset: f64, clamp: f64, probe: f64) -> f64 {
+    let t = TOP - DECK - platter_limits().dimensions[3].minus_mm
+    let (x, y) = ((offset - clamp).max(0.0), probe - clamp)
+    let short = x.min(y)
+    GRAVITY * PAYLOAD * short * short * (3.0 * x.max(y) - short) / (6.0 * 68900.0 * 15.0 * t * t * t / 12.0)
+}
+
+test "16101 web compares centred, bench and rim moments against remaining space" {
+    provide { std.tasks.PoolTasks, std.sys.SystemStdio } {
+        let t = (PocketStack { s: wide_stack() }).product()?
+        let rotor = t.rotor(t.items()?)?
+        t.pieces = [p.clone() for p in t.pieces if p.name == "Platter" || p.name == "Photo surface"]
+        let disk = t.rotor(t.items()?)?
+        let weight = (PAYLOAD + rotor.mass_g) * GRAVITY
+        let plate = (PAYLOAD + disk.mass_g) * GRAVITY
+        let p = web_bolts()
+        let r = flange_screw(0, 0.0).length()
+        let m3 = bw.parts.Metric.M3.sizes()
+        let hole = 3.0 * (m3.normal * 0.5 / r).asin() / std.f64.PI
+        let narrow = 3.0 * (m3.cap.width * 0.5 / r).asin() / std.f64.PI - hole
+        let low = pocket_corner(false)
+        let high = pocket_corner(true)
+        let head = 63.0 - high.deck() - (TOP - DECK + platter_limits().dimensions[3].plus_mm + 1.10) - tilt_loss(SKIN_RADIUS + 0.60) - 0.080
+        let rim = low.deck() - low.rim - tilt_loss(77.0 + METAL_TOL) - 0.080
+        let gap = low.s.face() + low.s.neck - low.s.tower - tilt_loss(WIDE_TOWER + METAL_TOL) - 0.080
+        let inner = WebPatch { low: REGISTER + REGISTER_ROOM, high: RECESS_RADIUS, ..p }
+        let thick = high.flange - high.recess
+        let edge = 77.0 + METAL_TOL + 0.108
+        assert head > 0.020 && rim > 0.027 && gap > 0.024
+        assert narrow > 0.038 && 1.0 - hole > 0.937 && (thick - 2.45).abs() < 1e-9
+        let shear = Load {}.motor / (std.f64.TAU * inner.low * inner.low * p.thick)
+        assert shear > 0.021 && shear < 0.022
+        std.sys.Stdio.eprintln("rotor=${rotor.mass_g} disk=${disk.mass_g} weight=$weight plate=$plate head=$head rim=$rim gap=$gap")
+        let bias = GRAVITY * disk.mass_g * bw.solid.v3(disk.centre.x, disk.centre.y, 0.0).length()
+        for offset in [0.0f64, 60.0, RADIUS] {
+            let report = bw.report.Report {}
+            Load { offset }.check(rotor, mut report)?
+            assert report.all_passed(["load", "drive"])
+            let moment = GRAVITY * (PAYLOAD * offset + rotor.mass_g * bw.solid.v3(rotor.centre.x, rotor.centre.y, 0.0).length())
+            let tension = (GRAVITY * PAYLOAD * offset - bias - plate * 31.5) / (31.5 + r)
+            assert (tension > 0.30) == (offset > 0.0) && (tension > 2.44) == (offset == RADIUS)
+            std.sys.Stdio.eprintln("offset=$offset moment=$moment tension≥${tension.max(0.0)}")
+            let inset = WebPatch { root: WIDE_THRUST.low, ..p }
+            let strip = strip_drop(offset, p.high, edge)
+            let indicator = strip_drop(offset, p.high, 80.0)
+            for (patch, f) in [(inner, 1.0f64), (p, 1.0 - hole), (p.inboard(), 1.0 - hole),
+                (inset.inboard(), 1.0 - hole), (WebPatch { thick, ..p.inboard() }, 1.0 - hole),
+                (WebPatch { thick, ..inset.inboard() }, 1.0 - hole), (p, narrow)] {
+                let b = (patch.low + patch.high) * 0.5
+                let flex = patch.flex() / (std.f64.PI * f)
+                let z = 0.5 * weight * flex
+                let slope = moment * flex / (b * b)
+                let roof = z + slope * (SKIN_RADIUS + 0.60 + 0.108)
+                let mean = ((z * weight + slope * moment) * tower_patch(patch).flex() / (std.f64.PI / 18.0)).sqrt()
+                let peak = (0.5 * weight + moment / b) / (std.f64.PI * f)
+                let stress = 6.0 * peak * (b - patch.root) / (patch.root * patch.thick * patch.thick)
+                let remaining = rim + patch.thick - p.thick - z - slope * edge
+                let tir = 160.0 * slope + 2.0 * indicator
+                std.sys.Stdio.eprintln("a=${patch.root} b=$b t=${patch.thick} f=$f z=$z slope=$slope roof=$roof mean=$mean trial=$stress")
+                if f == narrow {
+                    assert remaining < 0.0 && (tir > 0.10) == (offset > 0.0)
+                    continue
+                }
+                assert mean < gap && roof < head + thick - patch.thick && tir < 0.10
+                if patch.low == p.low && patch.thick == p.thick {
+                    let lip = remaining - strip
+                    let outer = remaining - strip_drop(offset, 31.5, edge)
+                    let bolt = remaining - strip_drop(offset, r, edge)
+                    std.sys.Stdio.eprintln("lip31.5=$outer lip28.75=$lip lip26=$bolt tir=$tir")
+                    if offset < RADIUS { assert bolt > 0.0 }
+                    if offset == RADIUS && patch.high == p.high { assert outer > 0.0 && lip < 0.0 && bolt < 0.0 }
+                    if offset == RADIUS && patch.high < p.high {
+                        let fraction = f * (z + slope * edge) / (rim - strip)
+                        if patch.root == p.root {
+                            assert bolt > 0.0003 && lip > 0.0024 && lip < 0.0025 && fraction < 0.80
+                            std.sys.Stdio.eprintln("fraction=$fraction stiffness=${moment * edge / lip}")
+                        } else { assert outer < 0.0 && fraction > 1.0 }
+                    }
+                }
+            }
+        }
+    }
+}
