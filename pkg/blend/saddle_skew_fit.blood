@@ -1,0 +1,122 @@
+// Bounds for the envelope of the four cylinder offsets, in normalized
+// slope coordinates. See docs/blend-skew.md for the derivative estimates.
+namespace bw.blend
+
+@derive(Copy)
+priv struct SkewBounds {
+    least: f64
+    second: f64
+    accel: f64
+    fourth: f64
+    span: f64
+}
+
+// Along u, H_uu interpolates the two valley offsets' second derivatives,
+// both positive. Along v use the negative ridge offsets. In each case
+// the first and second directions have lengths at most a and b.
+priv fn skew_bounds(low: SkewSide, high: SkewSide, a: f64, b: f64, name: str) -> SkewBounds fails { bw.solid.Error } {
+    let (least,second,third,fourth,fifth) = (1e300f64,0.0f64,0.0f64,0.0f64,0.0f64)
+    let (slow,fast) = (1e300f64,0.0f64)
+    for g in [low,high] {
+        let edge = g.b.sub(g.a).length()
+        let cross = g.a.cross(g.b).length()
+        let far = g.first.max(g.last)
+        let near = cross/edge
+        // |N| = near * sqrt(1+x²) with dx/dt = edge/near.
+        let k = edge/near
+        let m = g.radius.abs()*edge*k
+        least = least.min(g.radius.abs()*cross*cross/(far*far*far))
+        second = second.max(m)
+        third = third.max(m*k)
+        fourth = fourth.max(3.0*m*k*k)
+        fifth = fifth.max(15.0*m*k*k*k)
+        // dt/df = angle |N|² / |a x b| at angular fraction f.
+        slow = slow.min(g.angle*near*near/cross)
+        fast = fast.max(g.angle*far*far/cross)
+    }
+    // Two slope grids coincide at both ends. Their difference is at
+    // most (fast-slow) times the distance to the nearer end.
+    let shift = 0.5*(fast-slow)
+    if !(slow > shift && least > 0.0) { fail refused("$name: skew saddle angular grid can fold") }
+    SkewBounds {
+        least,second,span: fast+shift
+        accel: a*third+(1.0+b)*second
+        fourth: a*fifth+(3.0+2.0*b)*fourth
+    }
+}
+
+fn SkewTurn.fit(mut t: SkewTurn, tolerance: f64, name: str) -> u64 fails { bw.solid.Error } {
+    let a = t.u0.length().max(t.u0.add(t.z).length())
+    let b = t.v0.length().max(t.v0.sub(t.z).length())
+    let u = skew_bounds(t.bottom,t.top,a,b,name)?
+    let v = skew_bounds(t.left,t.right,b,a,name)?
+    // Projecting P onto x,y gives (H_u,-H_v). Its Jacobian has
+    // positive diagonal and skew off-diagonal, bounding the least speed.
+    let speed = u.least.min(v.least)/(t.x.dot(t.x)+t.y.dot(t.y)).sqrt()
+    let position = (0.5*PATCH_FIT).min(4e-6*speed)
+    t.nu = saddle_spans(1.0,u.fourth,position,4e-5*speed,name,"skew")?
+    t.nv = saddle_spans(1.0,v.fourth,position,4e-5*speed,name,"skew")?
+    // Each side has zero height at both ends, hence its first derivative
+    // is at most half its second derivative bound. Bound the mixed term
+    // in the triangle error using the two parameter variances.
+    let mixed = (1.0+a)*u.second+(1.0+b)*v.second
+    let bound = (u.accel*u.span*u.span+2.0*mixed*u.span*v.span+v.accel*v.span*v.span)/8.0
+    let steps = (bound/(tolerance-PATCH_FIT)).sqrt().ceil()
+    if !(steps > 0.0 && steps <= SADDLE_STEPS.to_f64()) {
+        fail refused("$name: too many facets for the skew saddle, increase tolerance")
+    }
+    steps.to_u64()
+}
+
+// Each edge of the fitted patch is a row of Hermite cubics. Bound
+// every point of the true contact by the control hull plus fit error.
+fn SkewTurn.clear(t: SkewTurn, side: u64, way: bw.solid.V3, length: f64, name: str) fails { bw.solid.Error } {
+    let ridge = side%2 == 0
+    let end = if side < 2 { 1.0f64 } else { 0.0f64 }
+    let count = if ridge { t.nv } else { t.nu }
+    for i in 0..count+1 {
+        let f = i.to_f64()/count.to_f64()
+        let k = if ridge { t.at(end,f) } else { t.at(f,end) }
+        let p = k.p.dot(way)
+        let d = (if ridge { k.dv } else { k.du }).dot(way)/(3.0*count.to_f64())
+        let before = if i > 0 { p-d } else { p }
+        let after = if i < count { p+d } else { p }
+        if !(p.min(before).min(after) > CLOSE+PATCH_FIT) {
+            fail refused("$name: cannot prove positive saddle contact distance, adjust the radii")
+        }
+        if !(p.max(before).max(after) < length-CLOSE-PATCH_FIT) {
+            fail refused("$name: skew saddle may reach the opposite end, use a smaller radius")
+        }
+    }
+}
+
+// Every triangle has one horizontal and one vertical grid edge. Keep
+// their projected directions in disjoint forward cones over the mesh.
+fn SkewTurn.check_grid(t: SkewTurn, verts: Vec<bw.solid.V3>, grid: Vec<u64>, n: u64, name: str) fails { bw.solid.Error } {
+    for i in 0..n+1 { for j in 0..n+1 {
+        let k = i*(n+1)+j
+        for (at,stride,a,b) in [(i,n+1,t.x,t.y),(j,1u64,t.y,t.x)] {
+            if at == n { continue }
+            let d = verts[grid[k+stride]].sub(verts[grid[k]])
+            if !(d.dot(a) > d.dot(b).abs()) { fail refused("$name: skew saddle facets can fold") }
+        }
+    } }
+}
+
+// P is a sum of terms affine in u or affine in v. Tensor Hermite
+// interpolation thus adds just the two one-dimensional errors.
+fn SkewTurn.patch(t: SkewTurn, origin: bw.solid.V3) -> bw.solid.Patch {
+    let us = [i.to_f64()/t.nu.to_f64() for i in 0..t.nu+1]
+    let vs = [j.to_f64()/t.nv.to_f64() for j in 0..t.nv+1]
+    let rows: Vec<Post> = []
+    for u in us {
+        let knots: Vec<Knot> = []
+        for v in vs {
+            let k = t.at(u,v)
+            k.p = k.p.add(origin)
+            knots.push(k)
+        }
+        rows.push(Post { small: 0.0,knots })
+    }
+    net_of(us,vs,rows)
+}

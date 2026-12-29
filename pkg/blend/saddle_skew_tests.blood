@@ -1,0 +1,324 @@
+namespace bw.blend
+
+// X,Y range over [-12,12] x [-8,8]. A point above the oblique base has
+// world coordinates (X+gY,Y,14+max(pX,-qX)-max(rY,-sY)).
+@derive(Copy)
+priv struct SkewRoof {
+    p: f64 = 0.7
+    q: f64 = 0.5
+    r: f64 = 0.45
+    s: f64 = 0.6
+    g: f64 = 0.2
+    right: f64 = 1.0
+    left: f64 = 1.1
+    top: f64 = 0.95
+    bottom: f64 = 1.05
+}
+
+priv fn SkewRoof.roof(c: SkewRoof) -> bw.solid.Solid {
+    let part = saddle_roof(0.5*(c.p+c.q),0.5*(c.r+c.s),c.g,0.5*(c.p-c.q))
+    for i in 0..9 { part.verts[i].z -= 0.5*(c.r-c.s)*part.verts[i].y }
+    for i in 0..4 {
+        let tri = part.tris[2*i]
+        let a = part.verts[tri.a]
+        let normal = part.verts[tri.b].sub(a).cross(part.verts[tri.c].sub(a)).unit()
+        part.faces[i].kind = .Plane { normal,offset: normal.dot(a) }
+    }
+    part
+}
+
+priv fn SkewRoof.edges(c: SkewRoof) -> Vec<Sized> {
+    let list = saddle_sizes(c.left,c.bottom)
+    list[1].sizes[0].1 = c.right
+    list[3].sizes[0].1 = c.top
+    list
+}
+
+// Construct the four axes directly from pairs of unit plane normals.
+// With a positive radius for a valley and a negative one for a ridge,
+// all tangent points have the form centre - radius * unit normal.
+priv fn skew_circle(a: bw.solid.V3, b: bw.solid.V3, n: bw.solid.V3, radius: f64) -> bw.solid.V3 {
+    a.add(b).scale(radius/(1.0+a.dot(b))).sub(n.unit().scale(radius))
+}
+
+priv fn SkewRoof.normal(c: SkewRoof, a: f64, b: f64) -> bw.solid.V3 {
+    v(-a,c.g*a+b,1.0)
+}
+
+// Return the projected contact, the plane offset and the rate of
+// advance of that contact per unit change of the physical slope.
+priv fn SkewRoof.ridge(c: SkewRoof, a: f64, b: f64, radius: f64) -> (f64,f64,f64) {
+    let n = c.normal(a,b)
+    let p = skew_circle(c.normal(a,-c.s).unit(),c.normal(a,c.r).unit(),n,-radius)
+    (p.y,-n.dot(p),radius*(1.0+a*a)/(n.dot(n)*n.length()))
+}
+
+priv fn SkewRoof.valley(c: SkewRoof, a: f64, b: f64, radius: f64) -> (f64,f64,f64) {
+    let n = c.normal(a,b)
+    let p = skew_circle(c.normal(-c.q,b).unit(),c.normal(c.p,b).unit(),n,radius)
+    (p.x-c.g*p.y,-n.dot(p),radius*(1.0+c.g*c.g+b*b)/(n.dot(n)*n.length()))
+}
+
+@derive(Copy)
+priv struct RoofPoint { x: f64,y: f64,z: f64,n: bw.solid.V3,dx: f64,dy: f64,area: f64 }
+
+// Recover the physical X and Y by interpolating projected contacts
+// and translating each section by the difference in the two offsets.
+priv fn SkewRoof.contact(c: SkewRoof, u: f64, w: f64) -> RoofPoint {
+    let a = u*(c.p+c.q)-c.q
+    let b = w*(c.r+c.s)-c.s
+    let (xl,kl,dl) = c.valley(a,-c.s,c.bottom)
+    let (xh,kh,dh) = c.valley(a,c.r,c.top)
+    let (yl,hl,el) = c.ridge(-c.q,b,c.left)
+    let (yh,hh,eh) = c.ridge(c.p,b,c.right)
+    let x = xl+w*(xh-xl)+(hh-hl)/(c.p+c.q)
+    let y = yl+u*(yh-yl)-(kh-kl)/(c.r+c.s)
+    let n = c.normal(a,b).unit()
+    let z = 14.0+a*x-b*y-kl-w*(kh-kl)-hl-u*(hh-hl)
+    let dx = dl+w*(dh-dl)
+    let dy = el+u*(eh-el)
+    let twist = (xh-xl)/(c.r+c.s)-(yh-yl)/(c.p+c.q)
+    RoofPoint { x,y,z,n,dx,dy,area: dx*dy+twist*twist }
+}
+
+// Integrate the roof over its flat rectangles, four cylindrical strips
+// and central patch. Heights are linear along each cylinder generator.
+// Use composite three-point Gauss quadrature for the curved sections.
+priv fn SkewRoof.integral(c: SkewRoof, count: u64) -> (f64,f64,f64) {
+    let (volume,area,flat) = (0.0f64,0.0f64,0.0f64)
+    let samples: Vec<(f64,f64)> = []
+    let d = 0.6f64.sqrt()
+    for i in 0..count {
+        for (x,w) in [(-d,5.0f64),(0.0,8.0),(d,5.0)] {
+            samples.push(((i.to_f64()+0.5*(1.0+x))/count.to_f64(),w/(18.0*count.to_f64())))
+        }
+    }
+    for (i,a,x) in [(0.0f64,-c.q,-12.0f64),(1.0,c.p,12.0)] {
+        for (j,b,y) in [(0.0f64,-c.s,-8.0f64),(1.0,c.r,8.0)] {
+            let p = c.contact(i,j)
+            let width = ((x-p.x)*(y-p.y)).abs()
+            flat += width
+            volume += width*(p.z+0.5*(a*(x-p.x)-b*(y-p.y)))
+        }
+        for (w,f) in samples {
+            let p = c.contact(i,w)
+            let width = f*(c.r+c.s)*p.dy*(x-p.x).abs()
+            area += width
+            volume += width*(p.z+0.5*a*(x-p.x))
+        }
+    }
+    for (j,b,y) in [(0.0f64,-c.s,-8.0f64),(1.0,c.r,8.0)] {
+        for (u,f) in samples {
+            let p = c.contact(u,j)
+            let width = f*(c.p+c.q)*p.dx*(y-p.y).abs()
+            area += width
+            volume += width*(p.z-0.5*b*(y-p.y))
+        }
+    }
+    for (u,f) in samples { for (w,g) in samples {
+        let p = c.contact(u,w)
+        let width = f*g*(c.p+c.q)*(c.r+c.s)*p.area
+        area += width
+        volume += width*p.z
+    } }
+    (volume,area+flat,area)
+}
+
+priv fn roof_unpose(point: bw.solid.V3, pose: u64, normal: bool = false) -> bw.solid.V3 {
+    let p = point
+    if pose == 2 {
+        if !normal { p = p.sub(v(250.0,40.0,-85.0)) }
+        let m = v(0.3,-0.7,0.2).unit()
+        p = p.sub(m.scale(2.0*m.dot(p)))
+    }
+    if pose > 0 {
+        let k = v(2.0,1.0,-3.0).unit()
+        let (s,h) = (-114.0*std.f64.PI/180.0).sin_cos()
+        p = p.scale(h).add(k.cross(p).scale(s)).add(k.scale(k.dot(p)*(1.0-h)))
+    }
+    p
+}
+
+// Identify the slope rectangle by three corners. The ring can start on
+// either ridge, wind either way, or exchange pairs on a recess.
+priv fn SkewRoof.corner(c: SkewRoof, point: bw.solid.V3) -> (f64,f64) {
+    (if point.x-c.g*point.y > 0.0 { 1.0 } else { 0.0 },if point.y > 0.0 { 1.0 } else { 0.0 })
+}
+
+priv fn SkewRoof.graph(c: SkewRoof, b: bw.step.Brep, pose: u64, recess: bool) {
+    let (error,angle) = (0.0f64,0.0f64)
+    let seen = 0u64
+    for f in b.faces {
+        let .Some(patch) = f.surface.patch else { continue }
+        let a = c.corner(roof_unpose(patch.at(0.0,0.0).p,pose))
+        let e = c.corner(roof_unpose(patch.at(1.0,0.0).p,pose))
+        let h = c.corner(roof_unpose(patch.at(0.0,1.0).p,pose))
+        let samples: Vec<Vec<f64>> = []
+        for ts in [patch.us.clone(),patch.vs.clone()] {
+            let row = ts.clone()
+            for k in 1..ts.len() {
+                row.push((ts[k-1]+ts[k])*0.5)
+                row.push(ts[k-1]+(ts[k]-ts[k-1])*(if k%2 == 0 { 0.21 } else { 0.79 }))
+            }
+            samples.push(row)
+        }
+        for u in samples[0] { for w in samples[1] {
+            let p = c.contact(a.0+u*(e.0-a.0)+w*(h.0-a.0),a.1+u*(e.1-a.1)+w*(h.1-a.1))
+            let at = patch.at(u,w)
+            let way = at.du.cross(at.dv).unit().scale(if f.flipped == recess { 1.0 } else { -1.0 })
+            error = error.max(roof_unpose(at.p,pose).sub(v(p.x+c.g*p.y,p.y,p.z)).length())
+            angle = angle.max(roof_unpose(way,pose,true).sub(p.n).length())
+            seen += 1
+        } }
+    }
+    assert seen > 0 && error < PATCH_FIT && angle < 1e-4
+}
+
+priv fn SkewRoof.check(c: SkewRoof, label: str, tolerance: f64, recess: bool = false) needs { std.test.Asserts,std.tasks.Tasks } fails { bw.solid.Error } {
+    let (coarse,_,_) = c.integral(24)
+    let (volume,base,area) = c.integral(48)
+    near(base,384.0,1e-9)
+    near(coarse,volume,1e-9)
+    let plain = 384.0*(14.0+3.0*(c.p+c.q)-2.0*(c.r+c.s))
+    let block = 36.0*32.0*30.0
+    let want = if recess { block-volume } else { volume }
+    for pose in 0..3 {
+        let part = c.roof()
+        let list = c.edges()
+        if recess { part = bw.solid.Solid.block(width: 36.0,depth: 32.0,height: 30.0)?.cut(part)? }
+        if pose > 0 {
+            part = part.rotated(axis: v(2.0,1.0,-3.0),degrees: 114.0)?
+            list.reverse()
+        }
+        if pose == 2 {
+            part = part.mirrored(normal: v(0.3,-0.7,0.2))?.moved(v(250.0,40.0,-85.0))?
+            for e in mut list { e.between = (e.between.1.clone(),e.between.0.clone()) }
+        }
+        let before = part.inspect()
+        assert before.sound && before.touches == 0 && before.bodies == 1
+        near(before.volume,if recess { block-plain } else { plain },1e-8)
+        let solid = if c.right == c.left && c.right == c.top && c.right == c.bottom {
+            let pairs: Vec<(str,str)> = [(e.between.0.clone(),e.between.1.clone()) for e in list]
+            fillet(part,edges: pairs,radius: c.right,tolerance: tolerance)?
+        } else { fillet_sized(part,edges: list,tolerance: tolerance)? }
+        near(proven(solid,"CCCCF")?,want,area*tolerance)
+        let b = bw.step.trace(solid)?
+        saddle_topology(b,recess)
+        c.graph(b,pose,recess)
+        let out = bw.step.read(b.step("$label-$pose"),0.0005) catch { e => { std.test.fail_msg("$e"); return } }
+        assert out.parts.len() == 1
+        let back = out.parts[0].solid
+        let h = back.inspect()
+        assert h.sound && h.touches == 0 && h.bodies == 1 && h.holes == .Some(0)
+        near(h.volume,want,area*0.0005)
+        let traced = bw.step.trace(back)?
+        saddle_topology(traced,recess)
+        c.graph(traced,pose,recess)
+    }
+}
+
+test "skew saddle with four different radii" {
+    provide { std.tasks.PoolTasks } { SkewRoof {}.check("skew",0.002)? }
+}
+
+test "skew saddle with one radius and the opposite slant" {
+    provide { std.tasks.PoolTasks } {
+        let c = SkewRoof { p: 0.4,q: 0.6,r: 0.55,s: 0.42,g: -0.3,left: 1.0,top: 1.0,bottom: 1.0 }
+        c.check("reverse-skew",0.01)?
+    }
+}
+
+test "skew saddle in a recess exchanges the inner and outer fillets" {
+    provide { std.tasks.PoolTasks } { SkewRoof {}.check("skew-recess",0.002,true)? }
+}
+
+test "skew saddle at a stronger slant retains its contact and volume" {
+    provide { std.tasks.PoolTasks } {
+        let c = SkewRoof { p: 0.55,q: 0.45,r: 0.4,s: 0.6,g: 0.75 }
+        c.check("slant",0.01)?
+    }
+}
+
+test "skew saddle bounds both ends of the radius interval at one contact" {
+    provide { std.tasks.PoolTasks } {
+        // At the positive X, negative Y corner, X = x times the bottom
+        // radius and Y = -y. Dot the contact with each actual edge ray.
+        let c = SkewRoof { p: 0.55,q: 0.45,r: 0.4,s: 0.6,g: 0.75 }
+        let point = c.contact(1.0,0.0)
+        let (x,y) = (point.x/c.bottom,-point.y)
+        let cross = c.g+c.p*c.s
+        let low = cross*y/((1.0+c.p*c.p)*x)
+        let high = (1.0+c.g*c.g+c.s*c.s)*y/(cross*x)
+        for tol in [0.002f64,0.2] {
+            for bottom in [low,low+1e-6,high-1e-6,high] {
+                let roof = SkewRoof { bottom,..c }
+                why(try fillet_sized(c.roof(),edges: roof.edges(),tolerance: tol),"positive saddle contact distance")
+            }
+            for bottom in [low+1e-5,high-1e-5] {
+                let roof = SkewRoof { bottom,..c }
+                let solid = fillet_sized(c.roof(),edges: roof.edges(),tolerance: tol)?
+                saddle_topology(bw.step.trace(solid)?,false)
+            }
+        }
+    }
+}
+
+priv fn SkewRoof.wider(c: SkewRoof, scale: f64) -> SkewRoof {
+    SkewRoof { right: c.right*scale,left: c.left*scale,top: c.top*scale,bottom: c.bottom*scale,..c }
+}
+
+priv fn SkewRoof.bottom_run(c: SkewRoof, u: f64) -> f64 {
+    let p = c.contact(u,0.0)
+    (-c.g*(p.x+c.g*p.y)-p.y-c.s*(p.z-14.0))/(8.0*(1.0+c.g*c.g+c.s*c.s))
+}
+
+test "skew saddle catches an exhausted edge between stations" {
+    provide { std.tasks.PoolTasks } {
+        let c = SkewRoof {}.wider(20.27)
+        // Even the quarter-angle stations can miss a maximum. Resolve
+        // the corresponding normal in the two known plane normals.
+        let a = c.normal(-c.q,-c.s)
+        let b = c.normal(c.p,-c.s)
+        let angle = a.cross(b).length().atan2(a.dot(b))
+        for i in 0..5 {
+            let theta = angle*i.to_f64()/4.0
+            let f = a.length()*theta.sin()
+            let u = f/(f+b.length()*(angle-theta).sin())
+            assert c.bottom_run(u) < 1.0
+        }
+        assert c.bottom_run(0.11) > 1.002
+        why(try fillet_sized(c.roof(),edges: c.edges(),tolerance: 10.0),"opposite end")
+    }
+}
+
+test "skew saddle refuses an ambiguous frame and keeps the complete constant ring contract" {
+    provide { std.tasks.PoolTasks } {
+        let c = SkewRoof {}
+        for other in [SkewRoof { g: 1e-11 },SkewRoof { p: c.q+1e-11 },SkewRoof { r: c.s-1e-11 },SkewRoof { q: -0.1 }] {
+            let part = other.roof()
+            assert part.inspect().sound && bw.step.trace(part)?.faces.len() == 9
+            why(try fillet_sized(part,edges: c.edges()),"equal constant radii")
+        }
+        let edges = c.edges()
+        edges[1].sizes = [(v(0.0,0.0,14.0),1.0),(v(12.0,0.0,14.0+12.0*c.p),1.01)]
+        why(try fillet_sized(c.roof(),edges: edges),"equal constant radii")
+        why(try fillet_sized(c.roof(),edges: c.edges().slice(0,3)),"outer and inner edges meet")
+        let stop = Setback { at: v(0.0,0.0,14.0),radius: 0.9,distance: 5.0 }
+        why(try fillet_sized(c.roof(),edges: c.edges(),setbacks: [stop]),"either all outer or all inner")
+    }
+}
+
+test "skew saddle refuses unproved projections, remote contact and excessive work" {
+    provide { std.tasks.PoolTasks } {
+        let c = SkewRoof {}
+        for (other,reason) in [(SkewRoof { g: 1.5 },"angular grid can fold"),
+                              (SkewRoof { g: 1.2 },"128 spans"),
+                              (SkewRoof { bottom: 0.35 },"facets can fold"),
+                              (SkewRoof { g: 0.4,bottom: 0.41 },"projection can fold"),
+                              (c.wider(0.02),"surfaces touch away")] {
+            assert other.roof().inspect().sound
+            why(try fillet_sized(other.roof(),edges: other.edges(),tolerance: 0.2),reason)
+        }
+        why(try fillet_sized(c.roof(),edges: c.wider(7.0).edges(),tolerance: 0.0001),"too many facets")
+    }
+}

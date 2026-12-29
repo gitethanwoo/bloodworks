@@ -18,7 +18,7 @@ let part = bw.blend.fillet_sized(roof, edges: [
 ], tolerance: 0.002)?
 ```
 
-Select all four edges. Each radius must stay constant along its edge. The two computed scales must agree to within 10⁻¹² relative, with the equivalent radius error below 10⁻¹⁰ mm. The engine keeps both requested radii. It checks the four rays, the outward normals of the four planes, the endpoint positions and the slopes. Skew axes, two independently asymmetric pairs and unsupported radius ratios are refused.
+Select all four edges. Each radius must stay constant along its edge. The two computed scales must agree to within 10⁻¹² relative, with the equivalent radius error below 10⁻¹⁰ mm. The engine keeps both requested radii. It checks the four rays, the outward normals of the four planes, the endpoint positions and the slopes. This construction requires perpendicular axes and exactly one asymmetric pair. For oblique axes with two independently asymmetric pairs see [fully skew saddles](blend-skew.md).
 
 ## How the four cylinders meet
 
