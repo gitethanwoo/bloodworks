@@ -1,0 +1,144 @@
+/// Rank the entire grid by measurements on the actual shell. Run the ordinary enclosure checks
+/// in that order until a design passes. Anything still untested then ranks behind it.
+namespace enclosure
+
+@derive(std.Json)
+struct Design {
+    height_mm: f64, wall_mm: f64, headroom_mm: f64
+    base_mm3: f64, lid_mm3: f64, mass_g: f64
+    verified: bool = false, failed: Vec<Finding> = []
+}
+
+@derive(std.Json)
+struct Refusal { height_mm: f64, wall_mm: f64, reason: str }
+
+@derive(std.Json)
+struct Selection {
+    parameters: Params, replay: str, bundle: str
+    headroom_mm: f64, mass_g: f64, limiting: Vec<Finding>
+}
+
+@derive(std.Json)
+struct Search {
+    goal: Goal, domain: Domain, inputs: Params, material: str, density_kg_m3: f64
+    replay: str
+    objective: str = "Least headroom shortfall, then least base and lid mass from facets, then height and wall."
+    ranked: Vec<Design> = [], refused: Vec<Refusal> = []
+    met: bool = false, selected: Option<Selection> = .None
+}
+
+fn volume_of(s: bw.solid.Solid, name: str) -> f64 needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let h = s.inspect()
+    if !h.sound || h.bodies != 1 || h.voids != 0 || !(h.volume > 0.0 && h.volume.is_finite()) {
+        fail bw.solid.Error.BadInput { message: "$name must be a single sound body of positive volume" }
+    }
+    h.volume
+}
+
+fn measure(p: Params) -> Design needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let (b, l) = (volume_of(base(p)?, "base")?, volume_of(lid(p)?, "lid")?)
+    let mass = bw.fea.mass_grams(b + l, p.material())
+    let room = p.joint() - (p.board_seat() + p.board)
+    if !room.is_finite() || !(mass > 0.0 && mass.is_finite()) { fail bw.solid.Error.BadInput { message: "invalid mass or headroom" } }
+    Design { height_mm: p.height, wall_mm: p.wall, headroom_mm: room, base_mm3: b, lid_mm3: l, mass_g: mass }
+}
+
+fn Goal.rank(g: Goal, a: Design, b: Design) -> Ordering {
+    // Comparing covered height avoids subtracting two nearly equal deficits on an oversized request.
+    let (x, y) = (a.headroom_mm.min(g.headroom_mm), b.headroom_mm.min(g.headroom_mm))
+    if x > y { return .Less }
+    if x < y { return .Greater }
+    for (u, v) in [(a.mass_g, b.mass_g), (a.height_mm, b.height_mm), (a.wall_mm, b.wall_mm)] {
+        if u < v { return .Less }
+        if u > v { return .Greater }
+    }
+    .Equal
+}
+
+fn Job.ranked(job: Job, goal: Goal) -> Search needs { std.tasks.Tasks } {
+    let mat = job.p.material()
+    let s = Search {
+        goal, domain: job.domain(), inputs: job.p.clone(), material: mat.name, density_kg_m3: mat.density_kg_m3
+        replay: job.replay(job.p, .Some(goal))
+    }
+    for h in s.domain.heights_mm {
+        for w in s.domain.walls_mm {
+            let p = Params { height: h, wall: w, ..job.p.clone() }
+            let d = measure(p) catch { e => {
+                s.refused.push(Refusal { height_mm: h, wall_mm: w, reason: "$e" })
+                continue
+            } }
+            s.ranked.push(d)
+        }
+    }
+    s.ranked.sort_by { a, b => goal.rank(a, b) }
+    s
+}
+
+/// A second search over the measurements. First find the greatest available headroom, then
+/// minimize mass at the achievable threshold. Include every unchecked design as a competitor.
+fn Search.cross_check(s: Search, chosen: u64) -> bool {
+    let d = s.ranked[chosen]
+    let most = d.headroom_mm
+    for q in s.ranked { if q.failed.is_empty() { most = most.max(q.headroom_mm) } }
+    let threshold = most.min(s.goal.headroom_mm)
+    if d.headroom_mm < threshold || !d.failed.is_empty() { return false }
+    for q in s.ranked {
+        if !q.failed.is_empty() || q.headroom_mm < threshold { continue }
+        if q.mass_g < d.mass_g { return false }
+        if q.mass_g == d.mass_g && (q.height_mm < d.height_mm || (q.height_mm == d.height_mm && q.wall_mm < d.wall_mm)) { return false }
+    }
+    true
+}
+
+fn Goal.missed(g: Goal, d: Design) -> Vec<Finding> {
+    let r = Report { version: "goal" }
+    if d.headroom_mm < g.headroom_mm {
+        r.note("goal", "board headroom, mm", false, std.json.encode(d.headroom_mm), "at least ${std.json.encode(g.headroom_mm)}")
+    }
+    if g.max_g is .Some(cap) && d.mass_g > cap {
+        r.note("goal", "base and lid mass, g", false, std.json.encode(d.mass_g), "at most ${std.json.encode(cap)}")
+    }
+    r.findings
+}
+
+/// A pass must have evidence for every step, including both solve resolutions.
+fn Bundle.complete(b: Bundle) -> bool {
+    for check in ["parts", "files", "making", "fit, nominal", "tolerance", "fit, all at worst, base holes far out", "fit, all at worst, base holes far in", "load"] {
+        if !b.report.findings.any({ f => f.check == check }) { return false }
+    }
+    for name in ["base.step", "base.stl", "base.3mf", "lid.step", "lid.stl", "lid.3mf", "enclosure.step"] {
+        if !b.files.any({ file => file.0 == name && !file.1.is_empty() }) { return false }
+    }
+    MESHES.all({ size => b.loaded.any({ x => x.size == size && x.result.safety_factor.is_some() }) })
+}
+
+/// Never promote a failed trial, even when every other choice fails.
+fn Job.choose(job: Job, mut s: Search) -> Option<Bundle> needs { std.tasks.Tasks, std.sys.Stdio } fails { bw.solid.Error } {
+    for i in 0..s.ranked.len() {
+        let d = s.ranked[i].clone()
+        let p = Params { height: d.height_mm, wall: d.wall_mm, ..job.p.clone() }
+        std.sys.Stdio.eprintln("checking height ${p.height} mm, wall ${p.wall} mm")
+        let b = verify(p) catch { e => {
+            s.ranked[i].failed.push(Finding { check: "verification", what: "complete enclosure", measured: "$e", limit: "can be checked", passed: false })
+            continue
+        } }
+        if !b.report.passed {
+            s.ranked[i].failed = [f.clone() for f in b.report.findings if !f.passed]
+            if s.ranked[i].failed.is_empty() { fail bw.solid.Error.Stuck { message: "empty verification report" } }
+            continue
+        }
+        if !b.complete() { fail bw.solid.Error.Stuck { message: "incomplete files, checks or lid stress results" } }
+        if !s.cross_check(i) { fail bw.solid.Error.Stuck { message: "independent scan disagrees with the selected enclosure" } }
+        if d.base_mm3 != b.assembly.solid("base").inspect().volume || d.lid_mm3 != b.assembly.solid("lid").inspect().volume {
+            fail bw.solid.Error.Stuck { message: "assembled shell volumes differ from the ranking" }
+        }
+        s.ranked[i].verified = true
+        let limiting = s.goal.missed(d)
+        s.met = limiting.is_empty()
+        let bundle = if s.met { "design" } else { "alternative" }
+        s.selected = .Some(Selection { replay: job.replay(p), parameters: p, bundle, headroom_mm: d.headroom_mm, mass_g: d.mass_g, limiting })
+        return .Some(b)
+    }
+    .None
+}
