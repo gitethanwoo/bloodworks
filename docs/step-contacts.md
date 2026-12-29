@@ -17,6 +17,14 @@ When a single closed spline hole touches the outside loop of a flat, some reader
 
 The writer divides the cubic chain at that knot and updates both uses of the edge. Two planar faces retain the old surface name, orientation and shell. They share a straight edge named `split` in opposite directions. The added spline segment is named `split rim`. This changes only the file. Each division adds one face, two edges and one vertex. The traced solid retains its facet ownership and counts. This construction covers the two-loop case and makes no general guarantee for several tangent holes on one face.
 
+## Two disks meeting between shells
+
+When a single planar cut divides two touching balls, the traced disks may be separate while the original mesh still joins them. The triangles assigned to each shell can then form an open group. Summing signed tetrahedron volumes from the world origin can give a different sign after translating the part.
+
+The [tracer](../pkg/step/weave.blood) checks adjacent facets assigned to different shells on the same plane. Where each planar face is bounded by one whole circle and the center distance equals the sum of the two radii, it can recover the contact even when neither circle starts there. Measuring from that point on the common flat makes the flat triangles contribute zero to both volumes. A two-face spherical cap must also have the correct orientation for its role as an outer shell or a hollow. A disagreement stops the trace.
+
+The two caps of `Case.found(1361)` occupy 183.650748 mm³. Subtracting them inside a 30 mm cube must leave one body with two cavities and volume 26816.349252 mm³. Six of nine rigid placements previously produced a spurious second body. All nine now retain both cavities under separate Open CASCADE checks.
+
 ## Regression checks
 
 Run `blood test --release -k 'STEP contact'` for the [writer checks](../pkg/step/contact_write_tests.blood). They inspect the actual file frames and edge uses, compare split curves with the original and read the results back. External measurements are a separate check.
