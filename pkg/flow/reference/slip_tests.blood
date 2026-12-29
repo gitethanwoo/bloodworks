@@ -1,0 +1,118 @@
+namespace bw.flow
+
+test "fitted slip projection on a curved section keeps tangents and removes wall normals" {
+    let s = fitted_case(16)
+    s.laplacian_slip = true
+    let g = fitted_mesh(s)?
+    let p = fitted_projection(g)?
+    let inlet = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let q = Vec.filled(g.edges.len(),inlet)
+    let phi = Vec.filled(g.cells.len(),0.0f64)
+    let drive = fitted_drive(g,p,s.axial_m_s,mut q,mut phi)
+    let expected = inlet.add(bw.math.Vec2.new(0.0,drive))
+    assert drive.abs() > 0.01
+    for j in g.wall {
+        let n = g.edges[j].normal
+        let unit = n.scale(1.0/n.norm())
+        assert unit.dot(q[j]).abs() < 1e-12
+        assert unit.cross(q[j].sub(expected)).abs() < 1e-12
+    }
+    assert (fitted_discharge(g,q)-s.axial_m_s).abs() < 1e-12
+    for c in g.cells { assert fitted_flux(c,q).abs() < 1e-12 }
+    let before = q.clone()
+    for j in g.wall {
+        let n = g.edges[j].normal
+        q[j] = q[j].add(n.scale(5.0/n.norm()))
+    }
+    let again = fitted_drive(g,p,s.axial_m_s,mut q,mut phi)
+    assert again.abs() < 1e-11
+    for i in 0..q.len() { assert before[i].sub(q[i]).norm() < 1e-9 }
+}
+
+test "fitted slip samples distinguish tangential motion and normal leakage on an oblique edge" {
+    let s = fitted_case(16)
+    s.laplacian_slip = true
+    let g = fitted_mesh(s)?
+    let i = g.wall[9]
+    g.wall = [i]
+    let e = g.edges[i]
+    let length = e.normal.norm()
+    let n = e.normal.scale(1.0/length)
+    let t = bw.math.Vec2.new(-n.y,n.x)
+    // Trace components are 3 + 2s and 4s for s in [-1,1]. Their
+    // squared mean is 9 + 20/3, while both quarter normal speeds are 2.
+    let q: Vec<bw.math.Vec2> = []
+    for a in g.edges {
+        let pos = 2.0*t.dot(a.mid.sub(e.mid))/length
+        q.push(t.scale(3.0+2.0*pos).add(n.scale(4.0*pos)))
+    }
+    let samples = FittedSamples { upstream: 0.0, wake: 0.0 }
+    let dt = 0.003
+    fitted_sample(g,mut samples,q,dt,bw.math.Vec2.zero())
+    assert samples.normal_peak < 1e-13
+    assert (samples.tangent_square/(length*dt)-9.0).abs() < 1e-12
+    assert (samples.wall_square/(length*dt)-9.0-20.0/3.0).abs() < 1e-12
+    assert (samples.normal_square/(length*dt)-4.0).abs() < 1e-12
+}
+
+// On a single oblique edge take u_n = a*n and u_t = b-a*t in local
+// coordinates. It is solenoidal, has zero normal speed on that edge
+// and gives a normal viscous load of -mu*a along the blade normal.
+test "fitted slip uses the vector Laplacian for both oblique wall and plane traction" {
+    let s = fitted_case(16)
+    s.laplacian_slip = true
+    let g = fitted_mesh(s)?
+    let i = 9u64
+    let e = g.edges[g.wall[i]]
+    let n = e.normal.scale(1.0/e.normal.norm())
+    let t = bw.math.Vec2.new(-n.y,n.x)
+    let a = 412.0
+    let q: Vec<bw.math.Vec2> = []
+    for b in g.edges {
+        let d = b.mid.sub(e.mid)
+        q.push(n.scale(a*d.dot(n)).add(t.scale(2.0-a*d.dot(t))))
+    }
+    let nu = s.fluid.viscosity_pa_s/s.fluid.density_kg_m3
+    let sum = fitted_sum(g)
+    let work = fitted_work(g)
+    let step = FittedStage { dt: 0.01, cfl: 0.3, drive: 0.0, reset: bw.math.Vec2.zero() }
+    fitted_collect(g,q,work,step,1.0,nu,mut sum)
+    let pa = FittedGauge { upstream: g.start, mean: 0.0, drive: 0.0, scale: s.fluid.density_kg_m3/step.dt }
+    let wall = fitted_surface(g,sum,pa,1.0)?
+    assert wall[i].shear_pa == 0.0
+    assert ((wall[i].normal_viscous_pa ?? 0.0)+s.fluid.viscosity_pa_s*a).abs() < 1e-13
+    let cut = fitted_plane(g,g.start+0.5*g.pitch,s.axial_m_s)?
+    fitted_cross(g,q,1.0,mut cut)
+    let exact = n.scale(n.y).sub(t.scale(t.y)).scale(a*g.pitch)
+    assert cut.strain.sub(exact).norm() < 1e-10
+}
+
+test "fitted slip conserves momentum and energy with a moving tangential degree of freedom" {
+    for trace in [true,false] {
+        let s = fitted_case(16)
+        s.probes = 16
+        s.pitches = 2
+        s.laplacian_slip = true
+        s.trace = trace
+        let r = solve_fitted(s)?
+        assert r.mean.momentum_residual_n_m < 1e-9 && r.early.momentum_residual_n_m < 1e-9 && r.late.momentum_residual_n_m < 1e-9
+        assert r.energy.residual_w_m.abs() < 1e-8 && r.energy.viscous_w_m > 0.0 && r.energy.upwind_w_m > 0.0
+        assert r.divergence_s < 1e-7 && (r.axial_m_s-s.axial_m_s).abs() < 1e-11 && r.control.peak_discharge_error < 1e-10
+        assert r.wall_speed_m_s > 1.0 && r.between_rms_m_s > 0.0
+        if r.slip is .Some(f) {
+            assert f.normal_peak_m_s < 1e-11 && f.tangent_rms_m_s > 1.0
+            assert r.wall_trace_rms_m_s > f.tangent_rms_m_s
+        } else { assert false }
+        let x = 0.0f64
+        let z = 0.0f64
+        for e in r.wall {
+            assert e.shear_pa == 0.0 && e.normal_viscous_pa.is_some()
+            let force = (e.pressure_pa+(e.normal_viscous_pa ?? 0.0))*e.length_mm*0.001
+            x += e.normal_x*force
+            z += e.normal_z*force
+        }
+        assert (x-r.mean.pitch_n_m).abs() < 1e-10 && (z-r.mean.axial_n_m).abs() < 1e-10
+        assert (2.0*x-r.early.pitch_n_m-r.late.pitch_n_m).abs() < 1e-10
+        assert (2.0*z-r.early.axial_n_m-r.late.axial_n_m).abs() < 1e-10
+    }
+}
