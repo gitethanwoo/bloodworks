@@ -85,6 +85,8 @@ Each hole has four clockwise [UV arc records](https://github.com/mcneel/opennurb
 
 The reader checks all four arcs, the closed UV and 3D loops, and the lifted edge curves. A loop may start at any quadrant. The returned face lists polygon loops and circles separately. `face.trimmed()?` recovers a full sketch arc for each circle.
 
+In `bw rhino FILE.3dm --json --controls`, `uv` holds the polygon loops and `circular_holes_uv` holds `[u, v, radius]` per circle. Each circle contributes a 4 to `loop_sizes`. From the modeler, `RhinoFace.from_trimmed` uses `Trimmed.polygon_and_circle_loops` to recover both types. `Trimmed.polygon_loops` still refuses any curved trim.
+
 ## Scope
 
 - The reader understands the narrow and wide chunk layouts of versions 2 through 8. It checks record boundaries, file length and CRCs on the geometry leaves it decodes. It does not validate all ancillary data. The writer creates version 3 geometry archives.
