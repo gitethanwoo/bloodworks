@@ -76,6 +76,8 @@
 - `Insert` — A heat-set threaded insert
 - `Dowel` — A hardened pin that lines two parts up
 - `Shoulder` — A screw with a smooth shoulder to turn on, ordered by that shoulder
+- `Tapping` — A pointed screw that cuts its own thread in sheet
+- `Rivet` — A blind rivet, set from one side; its length goes by what it holds together
 - `RetainingRing` — A spring ring in a groove, on a shaft or in a bore
 - `Gear` — An involute gear, outer or ring
 - `Meshing` — How two gears run together, with any faults named
