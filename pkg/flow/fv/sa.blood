@@ -96,23 +96,45 @@ priv fn fv_grad_sa(g: FvMesh, nt: [f64], mut gnt: Vec<bw.math.Vec2>) {
     }
 }
 
-/// Advance Spalart-Allmaras (SA-neg) one implicit backward-Euler step and update nu_t / nu_eff.
-priv fn fv_sa_step(g: FvMesh, fringe: [f64], nu: f64, dt: f64, flux: [f64],
-                   gux: [bw.math.Vec2], guy: [bw.math.Vec2], mut sa: FvSaState) {
-    let nc = g.cells.len()
-    let inv_dt = 1.0/dt
+/// Production less destruction of nu_tilde per unit area, and the destruction rate.
+priv fn fv_sa_source(nt: f64, nu: f64, d2: f64, omega: f64) -> (f64,f64) {
     let cb1 = 0.1355
-    let sigma = 2.0/3.0
-    let inv_sigma = 1.5
-    let cb2 = 0.622
-    let kappa = 0.41
-    let kappa2 = kappa*kappa
-    let cw1 = cb1/kappa2+(1.0+cb2)/sigma
+    let kappa2 = 0.41*0.41
+    let cw1 = cb1/kappa2+(1.0+0.622)*1.5
     let cw2 = 0.3
     let cw3_6 = 64.0
     let cv2 = 0.7
     let cv3 = 0.9
     let ct3 = 1.2
+    if nt < 0.0 {
+        let damp = -cw1*nt/d2
+        return (cb1*(1.0-ct3)*omega*nt-damp*nt,damp)
+    }
+    let chi = nt/nu
+    let fv2 = 1.0-chi/(1.0+chi*fv_sa_fv1(chi))
+    let kd2 = kappa2*d2
+    let s_bar = nt*fv2/kd2
+    let s_tilde = if s_bar >= -cv2*omega { omega+s_bar }
+        else { omega+omega*(cv2*cv2*omega+cv3*s_bar)/((cv3-2.0*cv2)*omega-s_bar) }
+    let st_safe = s_tilde.max(1e-12)
+    let r = (nt/(st_safe*kd2)).min(10.0)
+    let r2 = r*r
+    let r6 = r2*r2*r2
+    let gg = r+cw2*(r6-r)
+    let g2 = gg*gg
+    let g6 = g2*g2*g2
+    let fw = gg*((1.0+cw3_6)/(g6+cw3_6)).pow(1.0/6.0)
+    let damp = cw1*fw*nt/d2
+    (cb1*st_safe*nt-damp*nt,damp)
+}
+
+/// Advance Spalart-Allmaras (SA-neg) one implicit backward-Euler step and update nu_t / nu_eff.
+priv fn fv_sa_step(g: FvMesh, fringe: [f64], nu: f64, inv_dt: [f64], flux: [f64],
+                   gux: [bw.math.Vec2], guy: [bw.math.Vec2], mut sa: FvSaState,
+                   sweeps: u64 = 40) {
+    let nc = g.cells.len()
+    let inv_sigma = 1.5
+    let cb2 = 0.622
     let cn1 = 16.0
 
     fv_grad_sa(g,sa.nu_tilde,mut sa.gnt)
@@ -124,39 +146,21 @@ priv fn fv_sa_step(g: FvMesh, fringe: [f64], nu: f64, dt: f64, flux: [f64],
         let d2 = d*d
         let omega = (guy[i].x-gux[i].y).abs()
         let grad_sq = sa.gnt[i].norm_sq()
-        let prod: f64 = 0.0
-        let dest_diag: f64 = 0.0
-        let dc_sa: f64 = 0.0
-        if nt >= 0.0 {
-            let chi = nt/nu
-            let fv1 = fv_sa_fv1(chi)
-            let fv2 = 1.0-chi/(1.0+chi*fv1)
-            let kd2 = kappa2*d2
-            let s_bar = nt*fv2/kd2
-            let s_tilde = if s_bar >= -cv2*omega { omega+s_bar }
-                else { omega+omega*(cv2*cv2*omega+cv3*s_bar)/((cv3-2.0*cv2)*omega-s_bar) }
-            let st_safe = s_tilde.max(1e-12)
-            let r = (nt/(st_safe*kd2)).min(10.0)
-            let r2 = r*r
-            let r6 = r2*r2*r2
-            let gg = r+cw2*(r6-r)
-            let g2 = gg*gg
-            let g6 = g2*g2*g2
-            let fw = gg*((1.0+cw3_6)/(g6+cw3_6)).pow(1.0/6.0)
-            prod = cb1*st_safe*nt
-            dest_diag = cw1*fw*nt/d2
-            dc_sa = (nu+nt)*inv_sigma
-        } else {
-            let chi = nt/nu
+        let chi = nt/nu
+        let dc_sa = if nt >= 0.0 { (nu+nt)*inv_sigma } else {
             let chi3 = chi*chi*chi
             let fn_neg = ((cn1+chi3)/(cn1-chi3)).max(0.0)
-            prod = cb1*(1.0-ct3)*omega*nt
-            dest_diag = (-cw1*nt/d2).max(0.0)
-            dc_sa = (nu+fn_neg*nt).max(0.0)*inv_sigma
+            (nu+fn_neg*nt).max(0.0)*inv_sigma
         }
+        // Newton slope: wall damping grows near the seventh power of nu_tilde, so a
+        // fixed coefficient overshoots and bounces at long steps.
+        let (source,damp) = fv_sa_source(nt,nu,d2,omega)
+        let h = 1e-6*nt.abs().max(nu)
+        let (ahead,_) = fv_sa_source(nt+h,nu,d2,omega)
+        let slope = damp.max((source-ahead)/h)
         sa.diff_c[i] = dc_sa
-        sa.diag[i] = a*(inv_dt+fringe[i]+dest_diag)
-        sa.rhs[i] = a*(inv_dt*nt+fringe[i]*sa.inlet_nt+prod+cb2*inv_sigma*grad_sq)
+        sa.diag[i] = a*(inv_dt[i]+fringe[i]+slope)
+        sa.rhs[i] = a*(inv_dt[i]*nt+fringe[i]*sa.inlet_nt+source+slope*nt+cb2*inv_sigma*grad_sq)
     }
 
     // Add implicit upwind convection + implicit orthogonal diffusion to M-matrix diagonal.
@@ -176,9 +180,10 @@ priv fn fv_sa_step(g: FvMesh, fringe: [f64], nu: f64, dt: f64, flux: [f64],
     }
 
     // Strictly diagonally dominant M-matrix Gauss-Seidel sweeps (guaranteed convergent).
-    for _ in 0..40u64 {
+    for pass in 0..sweeps {
         let max_chg: f64 = 0.0
-        for i in 0..nc {
+        for n in 0..nc {
+            let i = if pass%2 == 0 { n } else { nc-1-n }
             let sum = sa.rhs[i]
             let start = g.cells[i].first_face
             let end = start+g.cells[i].face_count

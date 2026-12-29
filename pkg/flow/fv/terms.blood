@@ -1,0 +1,108 @@
+/// Parts of the momentum balance shared by the time stepper and the steady solver,
+/// so both settle on the same discrete flow.
+namespace bw.flow
+
+/// Weight of the cell-to-wall slope in the wall shear: 4/3 for the quadratic
+/// laminar stencil, 1 where the turbulence model keeps the cell in the sublayer.
+priv fn fv_wall_factor(s: FvSolver) -> f64 { if s.sa { 1.0 } else { 4.0/3.0 } }
+
+/// Add the viscous terms left out of the orthogonal implicit operator to scratch.rhs.
+priv fn fv_add_explicit_viscous(g: FvMesh, s: FvSolver, mut st: FvState) {
+    let nc = g.cells.len()
+    let wall_corr_w = fv_wall_factor(s)-1.0
+    if s.nu > 0.0 {
+        fv_grad_u_int(g,st.u,mut st.scratch.gux_int,mut st.scratch.guy_int)
+        for f in g.faces {
+            if f.right != std.u64.MAX {
+                let a = f.alpha
+                let mu_f = a*st.sa.nu_eff[f.left]+(1.0-a)*st.sa.nu_eff[f.right]
+                let avg_gx = st.gux[f.left].scale(a).add(st.gux[f.right].scale(1.0-a))
+                let avg_gy = st.guy[f.left].scale(a).add(st.guy[f.right].scale(1.0-a))
+                let cross = bw.math.Vec2.new(avg_gx.dot(f.non_orth),avg_gy.dot(f.non_orth)).scale(mu_f)
+                st.scratch.rhs[f.left] = st.scratch.rhs[f.left].add(cross)
+                st.scratch.rhs[f.right] = st.scratch.rhs[f.right].sub(cross)
+            } else if !s.slip {
+                let kv = f.non_orth.sub(f.d_lr.scale(wall_corr_w*f.orth))
+                let corr = bw.math.Vec2.new(st.scratch.gux_int[f.left].dot(kv),st.scratch.guy_int[f.left].dot(kv)).scale(s.nu)
+                st.scratch.rhs[f.left] = st.scratch.rhs[f.left].add(corr)
+            }
+        }
+        if s.sa {
+            // Non-stiff exact incompressible transpose Reynolds stress: grad(nu_t) · (grad u)^T.
+            fv_grad_sa(g,st.sa.nu_t,mut st.sa.gnt)
+            for i in 0..nc {
+                let gn = st.sa.gnt[i]
+                let tr_s = bw.math.Vec2.new(gn.x*st.gux[i].x+gn.y*st.guy[i].x,
+                                            gn.x*st.gux[i].y+gn.y*st.guy[i].y).scale(g.cells[i].area)
+                st.scratch.rhs[i] = st.scratch.rhs[i].add(tr_s)
+            }
+        }
+    }
+}
+
+/// Fill scratch.ap_steady with each cell's outflow, sponge and wall rates.
+priv fn fv_steady_rates(g: FvMesh, s: FvSolver, mut st: FvState) {
+    let nc = g.cells.len()
+    let nf = g.faces.len()
+    let wall_factor = fv_wall_factor(s)
+    for i in 0..nc { st.scratch.ap_steady[i] = g.cells[i].area*s.fringe[i] }
+    for fi in 0..nf {
+        let f = g.faces[fi]
+        if f.right != std.u64.MAX {
+            let fl = st.flux[fi]
+            if fl > 0.0 { st.scratch.ap_steady[f.left] += fl } else { st.scratch.ap_steady[f.right] -= fl }
+        } else if !s.slip {
+            st.scratch.ap_steady[f.left] += wall_factor*s.nu*f.orth
+        } else {
+            st.scratch.ap_steady[f.left] += s.nu*f.orth
+        }
+    }
+}
+
+/// Pressure force, viscous force and dissipation of the current state. Forces act
+/// on the fluid, per unit density. Needs scratch.gp_lsq, gux and guy up to date.
+priv fn fv_loads(g: FvMesh, s: FvSolver, mut st: FvState) -> (bw.math.Vec2,bw.math.Vec2,f64) {
+    let nc = g.cells.len()
+    let wall_factor = fv_wall_factor(s)
+    let wall_corr_w = wall_factor-1.0
+    if s.nu > 0.0 && !s.slip { fv_grad_u_int(g,st.u,mut st.scratch.gux_int,mut st.scratch.guy_int) }
+    let pressure_force = bw.math.Vec2.zero()
+    let viscous_force = bw.math.Vec2.zero()
+    for fi in g.wall {
+        let f = g.faces[fi]
+        let pw = fv_wall_p(g,st.p,st.scratch.gp_lsq,fi)
+        // Normal points from fluid into blade; force ON fluid is -pw * normal.
+        pressure_force = pressure_force.sub(f.normal.scale(pw))
+        if s.nu > 0.0 {
+            let uw = fv_wall_u(st.u[f.left],f.normal,s.slip)
+            if !s.slip {
+                let vf = uw.sub(st.u[f.left]).scale(wall_factor*s.nu*f.orth)
+                let kv = f.non_orth.sub(f.d_lr.scale(wall_corr_w*f.orth))
+                let corr = bw.math.Vec2.new(st.scratch.gux_int[f.left].dot(kv),st.scratch.guy_int[f.left].dot(kv)).scale(s.nu)
+                viscous_force = viscous_force.add(vf).add(corr)
+            } else {
+                viscous_force = viscous_force.add(uw.sub(st.u[f.left]).scale(s.nu*f.orth))
+            }
+        }
+    }
+    // Include linear background pressure ramp p_bg(z) = -(drive / dt) * z on blade volume:
+    // force on fluid is grad(p_bg) * blade_area = (0, -(drive/dt) * blade_area).
+    if s.fix_discharge && g.is_blade {
+        let fluid_area: f64 = 0.0
+        for c in g.cells { fluid_area += c.area }
+        let blade_area = g.pitch*g.height-fluid_area
+        pressure_force = bw.math.Vec2.new(pressure_force.x,pressure_force.y-st.mean_drive*blade_area)
+    }
+    let viscous_power: f64 = 0.0
+    if s.nu > 0.0 {
+        for i in 0..nc {
+            let ux = st.gux[i].x
+            let uy = st.gux[i].y
+            let vx = st.guy[i].x
+            let vy = st.guy[i].y
+            let sym = 2.0*ux*ux+2.0*vy*vy+(uy+vx)*(uy+vx)
+            viscous_power += g.cells[i].area*st.sa.nu_eff[i]*sym
+        }
+    }
+    (pressure_force,viscous_force,viscous_power)
+}

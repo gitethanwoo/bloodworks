@@ -1,0 +1,215 @@
+/// Steady solver on the same discrete flow equations as the time stepper. Each cell
+/// takes its own pseudo-time step, transport and viscosity are implicit, and the
+/// settled state does not depend on either.
+namespace bw.flow
+
+priv struct FvSteady {
+    // Pseudo-time rate of each cell.
+    rate: Vec<f64>
+    // The same with outflow, sponge and wall shear added.
+    slow: Vec<f64>
+    du: Vec<bw.math.Vec2>
+    diag: Vec<f64>
+    // Off-diagonal momentum weights seen from the left and right cell of a face.
+    from_right: Vec<f64>
+    from_left: Vec<f64>
+    // Weighted response of the frozen pressure operator to a unit axial force.
+    push_u: Vec<bw.math.Vec2>
+    push_p: Vec<f64>
+    push_flux: Vec<f64>
+    push_flow: f64 = 0.0
+}
+
+priv fn fv_make_steady(g: FvMesh) -> FvSteady {
+    let nc = g.cells.len()
+    let nf = g.faces.len()
+    let zv = bw.math.Vec2.zero()
+    FvSteady {
+        rate: Vec.filled(nc,0.0f64), slow: Vec.filled(nc,0.0f64), du: Vec.filled(nc,zv), diag: Vec.filled(nc,0.0f64)
+        from_right: Vec.filled(nf,0.0f64), from_left: Vec.filled(nf,0.0f64)
+        push_u: Vec.filled(nc,zv), push_p: Vec.filled(nc,0.0f64), push_flux: Vec.filled(nf,0.0f64)
+    }
+}
+
+priv struct FvSettled {
+    cells: u64
+    rounds: u64
+    lift: f64
+    drag: f64
+    pressure_drag: f64
+    viscous_drag: f64
+    mean_y_plus: f64
+    max_y_plus: f64
+    // Sum of every cell's momentum imbalance over the inlet momentum of one pitch.
+    imbalance: f64
+}
+
+/// Symmetric Gauss-Seidel sweeps on the implicit momentum change, rings out and back.
+priv fn fv_sweep_momentum(g: FvMesh, rhs: [bw.math.Vec2], mut w: FvSteady, sweeps: u64) {
+    let nc = g.cells.len()
+    for i in 0..nc { w.du[i] = bw.math.Vec2.zero() }
+    for pass in 0..2*sweeps {
+        for n in 0..nc {
+            let i = if pass%2 == 0 { n } else { nc-1-n }
+            let x = rhs[i].x
+            let y = rhs[i].y
+            let start = g.cells[i].first_face
+            for k in start..start+g.cells[i].face_count {
+                let cf = g.cell_faces[k]
+                let right = g.faces[cf.face].right
+                if right == std.u64.MAX { continue }
+                let (nb,c) = if cf.sign > 0.0 { (right,w.from_right[cf.face]) }
+                    else { (g.faces[cf.face].left,w.from_left[cf.face]) }
+                x += c*w.du[nb].x
+                y += c*w.du[nb].y
+            }
+            w.du[i] = bw.math.Vec2.new(x/w.diag[i],y/w.diag[i])
+        }
+    }
+}
+
+/// Factor the current pressure operator and find its response to a unit axial force.
+priv fn fv_freeze_pressure(g: FvMesh, mut st: FvState, mut w: FvSteady) fails { Error } {
+    let nc = g.cells.len()
+    st.factor_d = fv_pressure_factor_d(g,st.scratch.df)?
+    let unit = bw.math.Vec2.new(0.0,1.0)
+    for fi in 0..g.faces.len() { w.push_flux[fi] = st.scratch.df[fi]*unit.dot(g.faces[fi].normal) }
+    for fi in g.wall { w.push_flux[fi] = 0.0 }
+    let _ = fv_project_flux_d(g,st.factor_d,st.scratch.df,mut w.push_flux,mut w.push_p,mut st.scratch.gphi,
+                              mut st.scratch.b_r,mut st.scratch.b_r0,mut st.scratch.b_p,
+                              mut st.scratch.b_phat,mut st.scratch.b_s,mut st.scratch.b_shat,
+                              mut st.scratch.b_t,mut st.scratch.b_v,mut st.scratch.b_div)
+    fv_grad_p_cons(g,w.push_p,st.scratch.gphi,mut st.scratch.gphi_cons)
+    for i in 0..nc { w.push_u[i] = unit.sub(st.scratch.gphi_cons[i]).scale(st.scratch.dc[i]) }
+    w.push_flow = fv_cut_discharge(g,w.push_flux)
+    if !(w.push_flow > 0.0 && w.push_flow.is_finite()) { fail .Unconverged }
+}
+
+/// One round: implicit momentum, pressure projection, drive and turbulence. Returns
+/// the momentum imbalance relative to the inlet momentum through one pitch.
+priv fn fv_steady_round(g: FvMesh, s: FvSolver, mut st: FvState, mut w: FvSteady,
+                        cfl: f64, refresh: bool) -> f64 fails { Error } {
+    let nc = g.cells.len()
+    let nf = g.faces.len()
+    let wall_factor = fv_wall_factor(s)
+    fv_grad_p(g,st.p,mut st.scratch.gp_lsq)
+    fv_grad_p_cons(g,st.p,st.scratch.gp_lsq,mut st.gp)
+    fv_grad_u(g,st.u,s.slip,mut st.gux,mut st.guy)
+    fv_convection_term(g,s,st.u,st.flux,st.gux,st.guy,mut st.scratch.lim_x,mut st.scratch.lim_y,mut st.scratch.conv)
+    let peak = fv_advective_rate(g,st.flux,mut st.scratch.out)
+
+    // Imbalance of the full equations, driving an implicit upwind change.
+    let total_body = bw.math.Vec2.new(s.body.x,s.body.y+st.mean_drive)
+    for i in 0..nc {
+        let a = g.cells[i].area
+        w.diag[i] = 0.0
+        st.scratch.rhs[i] = total_body.sub(st.gp[i]).add(s.inlet.sub(st.u[i]).scale(s.fringe[i])).scale(a).sub(st.scratch.conv[i])
+    }
+    fv_add_explicit_viscous(g,s,mut st)
+    for fi in 0..nf {
+        let f = g.faces[fi]
+        if f.right == std.u64.MAX {
+            if s.slip { continue }
+            let c = wall_factor*s.nu*f.orth
+            w.diag[f.left] += c
+            st.scratch.rhs[f.left] = st.scratch.rhs[f.left].sub(st.u[f.left].scale(c))
+            continue
+        }
+        let c = (f.alpha*st.sa.nu_eff[f.left]+(1.0-f.alpha)*st.sa.nu_eff[f.right])*f.orth
+        let pull = st.u[f.right].sub(st.u[f.left]).scale(c)
+        st.scratch.rhs[f.left] = st.scratch.rhs[f.left].add(pull)
+        st.scratch.rhs[f.right] = st.scratch.rhs[f.right].sub(pull)
+        let fl = st.flux[fi]
+        let out = fl.max(0.0)
+        let back = (-fl).max(0.0)
+        w.diag[f.left] += c+out
+        w.diag[f.right] += c+back
+        w.from_right[fi] = c+back
+        w.from_left[fi] = c+out
+    }
+    for i in 0..nc {
+        let a = g.cells[i].area
+        w.rate[i] = (w.diag[i]/a).max(1e-6*peak)/cfl
+        w.diag[i] += a*(w.rate[i]+s.fringe[i])
+    }
+    let imbalance: f64 = 0.0
+    for r in st.scratch.rhs { imbalance += r.norm() }
+    imbalance /= s.inlet.norm_sq()*g.pitch
+    fv_sweep_momentum(g,st.scratch.rhs,mut w,4)
+    for i in 0..nc { st.scratch.u_star[i] = st.u[i].add(w.du[i]) }
+
+    // Face flux with the time stepper's settled interpolation, then projection.
+    // The interpolation keeps the time stepper's weight, which counts outflow. The
+    // correction must not: neighbours move together, so counting it overshoots by 1+CFL.
+    fv_steady_rates(g,s,mut st)
+    for i in 0..nc {
+        let a = g.cells[i].area
+        w.slow[i] = w.rate[i]+st.scratch.ap_steady[i]/a
+        st.scratch.dc[i] = 1.0/(w.slow[i]-st.scratch.out[i]/a)
+    }
+    fv_grad_u(g,st.scratch.u_star,s.slip,mut st.scratch.gsx,mut st.scratch.gsy)
+    for fi in 0..nf {
+        let f = g.faces[fi]
+        if f.right == std.u64.MAX { st.scratch.flux_star[fi] = 0.0; st.scratch.df[fi] = 0.0; continue }
+        let a = f.alpha
+        let rate = a*w.rate[f.left]+(1.0-a)*w.rate[f.right]
+        let df = 1.0/(a*w.slow[f.left]+(1.0-a)*w.slow[f.right])
+        st.scratch.df[fi] = 1.0/(a/st.scratch.dc[f.left]+(1.0-a)/st.scratch.dc[f.right])
+        let next = fv_face_vec(f,st.scratch.u_star,st.scratch.gsx,st.scratch.gsy).dot(f.normal)
+        let now = fv_face_vec(f,st.u,st.gux,st.guy).dot(f.normal)
+        let slope = st.gp[f.left].scale(a).add(st.gp[f.right].scale(1.0-a))
+        let rc = slope.dot(f.normal)-f.orth*(st.p[f.right]-st.p[f.left])-f.non_orth.dot(slope)
+        st.scratch.flux_star[fi] = next+df*(rate*(st.flux[fi]-now)+rc)
+    }
+    if refresh { fv_freeze_pressure(g,mut st,mut w)? }
+    let _ = fv_project_flux_d(g,st.factor_d,st.scratch.df,mut st.scratch.flux_star,
+                              mut st.scratch.dp,mut st.scratch.gphi,
+                              mut st.scratch.b_r,mut st.scratch.b_r0,mut st.scratch.b_p,
+                              mut st.scratch.b_phat,mut st.scratch.b_s,mut st.scratch.b_shat,
+                              mut st.scratch.b_t,mut st.scratch.b_v,mut st.scratch.b_div,0.05)
+    fv_grad_p_cons(g,st.scratch.dp,st.scratch.gphi,mut st.scratch.gphi_cons)
+    let push = if s.fix_discharge { (s.inlet.y-fv_cut_discharge(g,st.scratch.flux_star))/w.push_flow } else { 0.0 }
+    st.mean_drive += push
+    for i in 0..nc {
+        st.p[i] += st.scratch.dp[i]+push*w.push_p[i]
+        st.u[i] = st.scratch.u_star[i].sub(st.scratch.gphi_cons[i].scale(st.scratch.dc[i])).add(w.push_u[i].scale(push))
+    }
+    let p_ref = st.p[s.drive.factor.gauge]
+    for i in 0..nc { st.p[i] -= p_ref }
+    for fi in 0..nf { st.flux[fi] = st.scratch.flux_star[fi]+push*w.push_flux[fi] }
+    for v in st.u { if !(v.x+v.y).is_finite() || v.norm() > 1e4 { fail .Unstable } }
+    if s.sa && !s.slip {
+        fv_grad_u(g,st.u,s.slip,mut st.gux,mut st.guy)
+        fv_sa_step(g,s.fringe,s.nu,w.rate,st.flux,st.gux,st.guy,mut st.sa,6)
+    }
+    imbalance
+}
+
+/// Settle the SA-neg flow through one cascade, with no time history. Fails when the
+/// flow does not come to rest, as the laminar wake at low speed does not.
+priv fn fv_settle_cascade(s: FittedStudy, cfl: f64 = 5.0) -> FvSettled fails { Error } {
+    if !(cfl > 0.0 && cfl <= 5.0) { fail .InvalidLimit }
+    let g = fv_blade_mesh(s,5.6,0.04)?
+    let rho = s.fluid.density_kg_m3
+    let nu = s.fluid.viscosity_pa_s/rho
+    let inlet = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let solver = fv_make_solver(g,inlet,nu,false,true,.LimitedUpwind,1.0,bw.math.Vec2.zero(),true,true)?
+    let nc = g.cells.len()
+    let st = fv_init_state(g,solver,Vec.filled(nc,inlet),Vec.filled(nc,0.0f64))
+    let w = fv_make_steady(g)
+    let step = cfl.min(0.5)
+    for k in 0..40*s.panels {
+        if k > 0 { step = cfl.min(1.05*step) }
+        let fresh = k == 10 || k == 30 || k == 60 || k%100 == 0
+        let imbalance = fv_steady_round(g,solver,mut st,mut w,step,fresh)?
+        if imbalance > 1e-6 || step < cfl { continue }
+        fv_grad_p(g,st.p,mut st.scratch.gp_lsq)
+        fv_grad_u(g,st.u,false,mut st.gux,mut st.guy)
+        let (pf,vf,_) = fv_loads(g,solver,mut st)
+        let (lift,drag,pressure_drag,viscous_drag,_) =
+            fv_mixed_loads(s,pf.add(vf).scale(rho),pf.scale(rho),vf.scale(rho),row_chord(s.section)?)
+        let (mean_y_plus,max_y_plus) = fv_y_plus(g,st.u,nu)
+        return FvSettled { cells: nc, rounds: k+1, lift, drag, pressure_drag, viscous_drag, mean_y_plus, max_y_plus, imbalance }
+    }
+    fail .Unconverged
+}

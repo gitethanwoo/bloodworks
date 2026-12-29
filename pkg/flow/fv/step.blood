@@ -169,7 +169,7 @@ priv fn fv_project_flux_d(g: FvMesh, factor: FittedFactor, df: [f64],
                           mut flux: Vec<f64>, mut phi: Vec<f64>, mut gphi: Vec<bw.math.Vec2>,
                           mut r: Vec<f64>, mut r0: Vec<f64>, mut p: Vec<f64>, mut phat: Vec<f64>,
                           mut s: Vec<f64>, mut shat: Vec<f64>, mut t: Vec<f64>,
-                          mut v: Vec<f64>, mut div: Vec<f64>) -> f64 {
+                          mut v: Vec<f64>, mut div: Vec<f64>, tol: f64 = 1e-7) -> f64 {
     let nc = g.cells.len()
     for i in 0..nc { phi[i] = 0.0; r[i] = 0.0 }
     for fi in 0..g.faces.len() {
@@ -181,7 +181,7 @@ priv fn fv_project_flux_d(g: FvMesh, factor: FittedFactor, df: [f64],
     let b_norm_sq: f64 = 0.0
     for val in r { b_norm_sq += val*val }
     if b_norm_sq > 1e-60 {
-        let tol_sq = 1e-14*b_norm_sq
+        let tol_sq = tol*tol*b_norm_sq
         fv_precond_exact(factor,r,mut phi)
         fv_apply_pressure_d(g,df,phi,mut gphi,mut v)
         let r_sq: f64 = 0.0
@@ -480,36 +480,8 @@ priv fn fv_step(g: FvMesh, s: FvSolver, mut st: FvState, until: f64, cfl: f64,
         st.scratch.rhs[i] = hist.sub(st.scratch.c_rhs[i]).add(total_body.sub(st.gp[i]).scale(a)).add(sponge)
         st.scratch.u_star[i] = st.u[i]
     }
-    let wall_factor = if s.sa { 1.0 } else { 4.0/3.0 }
-    let wall_corr_w = wall_factor-1.0
-    if s.nu > 0.0 {
-        fv_grad_u_int(g,st.u,mut st.scratch.gux_int,mut st.scratch.guy_int)
-        for f in g.faces {
-            if f.right != std.u64.MAX {
-                let a = f.alpha
-                let mu_f = a*st.sa.nu_eff[f.left]+(1.0-a)*st.sa.nu_eff[f.right]
-                let avg_gx = st.gux[f.left].scale(a).add(st.gux[f.right].scale(1.0-a))
-                let avg_gy = st.guy[f.left].scale(a).add(st.guy[f.right].scale(1.0-a))
-                let cross = bw.math.Vec2.new(avg_gx.dot(f.non_orth),avg_gy.dot(f.non_orth)).scale(mu_f)
-                st.scratch.rhs[f.left] = st.scratch.rhs[f.left].add(cross)
-                st.scratch.rhs[f.right] = st.scratch.rhs[f.right].sub(cross)
-            } else if !s.slip {
-                let kv = f.non_orth.sub(f.d_lr.scale(wall_corr_w*f.orth))
-                let corr = bw.math.Vec2.new(st.scratch.gux_int[f.left].dot(kv),st.scratch.guy_int[f.left].dot(kv)).scale(s.nu)
-                st.scratch.rhs[f.left] = st.scratch.rhs[f.left].add(corr)
-            }
-        }
-        if s.sa {
-            // Non-stiff exact incompressible transpose Reynolds stress: grad(nu_t) · (grad u)^T.
-            fv_grad_sa(g,st.sa.nu_t,mut st.sa.gnt)
-            for i in 0..nc {
-                let gn = st.sa.gnt[i]
-                let tr_s = bw.math.Vec2.new(gn.x*st.gux[i].x+gn.y*st.guy[i].x,
-                                            gn.x*st.gux[i].y+gn.y*st.guy[i].y).scale(g.cells[i].area)
-                st.scratch.rhs[i] = st.scratch.rhs[i].add(tr_s)
-            }
-        }
-    }
+    let wall_factor = fv_wall_factor(s)
+    fv_add_explicit_viscous(g,s,mut st)
 
     // 4. Solve implicit viscous Helmholtz + sponge for intermediate velocity u*.
     let full_step = fixed_dt > 0.0 || peak <= 1e-12 || dt >= 0.9*cfl/peak
@@ -532,18 +504,7 @@ priv fn fv_step(g: FvMesh, s: FvSolver, mut st: FvState, until: f64, cfl: f64,
     //    Rhie-Chow face flux + consistent momentum-diagonal pressure projection.
     //    Excluding interior diffusion from ap_steady guarantees H >= D_SIMPLEC so
     //    every pressure-update eigenvalue lies in [0, 1) at arbitrarily large Fo / AR.
-    for i in 0..nc { st.scratch.ap_steady[i] = g.cells[i].area*s.fringe[i] }
-    for fi in 0..nf {
-        let f = g.faces[fi]
-        if f.right != std.u64.MAX {
-            let fl = st.flux[fi]
-            if fl > 0.0 { st.scratch.ap_steady[f.left] += fl } else { st.scratch.ap_steady[f.right] -= fl }
-        } else if !s.slip {
-            st.scratch.ap_steady[f.left] += wall_factor*s.nu*f.orth
-        } else {
-            st.scratch.ap_steady[f.left] += s.nu*f.orth
-        }
-    }
+    fv_steady_rates(g,s,mut st)
     for i in 0..nc {
         let a = g.cells[i].area
         st.scratch.dc[i] = a/(a*mass_rate+st.scratch.ap_steady[i])
@@ -616,45 +577,10 @@ priv fn fv_step(g: FvMesh, s: FvSolver, mut st: FvState, until: f64, cfl: f64,
     fv_grad_p(g,st.p,mut st.scratch.gp_lsq)
     fv_grad_p_cons(g,st.p,st.scratch.gp_lsq,mut st.gp)
     fv_grad_u(g,st.u,s.slip,mut st.gux,mut st.guy)
-    if s.sa && !s.slip { fv_sa_step(g,s.fringe,s.nu,dt,st.flux,st.gux,st.guy,mut st.sa) }
-    if s.nu > 0.0 && !s.slip { fv_grad_u_int(g,st.u,mut st.scratch.gux_int,mut st.scratch.guy_int) }
-    let pressure_force = bw.math.Vec2.zero()
-    let viscous_force = bw.math.Vec2.zero()
-    for fi in g.wall {
-        let f = g.faces[fi]
-        let pw = fv_wall_p(g,st.p,st.scratch.gp_lsq,fi)
-        // Normal points from fluid into blade; force ON fluid is -pw * normal.
-        pressure_force = pressure_force.sub(f.normal.scale(pw))
-        if s.nu > 0.0 {
-            let uw = fv_wall_u(st.u[f.left],f.normal,s.slip)
-            if !s.slip {
-                let vf = uw.sub(st.u[f.left]).scale(wall_factor*s.nu*f.orth)
-                let kv = f.non_orth.sub(f.d_lr.scale(wall_corr_w*f.orth))
-                let corr = bw.math.Vec2.new(st.scratch.gux_int[f.left].dot(kv),st.scratch.guy_int[f.left].dot(kv)).scale(s.nu)
-                viscous_force = viscous_force.add(vf).add(corr)
-            } else {
-                viscous_force = viscous_force.add(uw.sub(st.u[f.left]).scale(s.nu*f.orth))
-            }
-        }
+    if s.sa && !s.slip {
+        for i in 0..nc { st.scratch.out[i] = inv_dt }
+        fv_sa_step(g,s.fringe,s.nu,st.scratch.out,st.flux,st.gux,st.guy,mut st.sa)
     }
-    // Include linear background pressure ramp p_bg(z) = -(drive / dt) * z on blade volume:
-    // force on fluid is grad(p_bg) * blade_area = (0, -(drive/dt) * blade_area).
-    if s.fix_discharge && g.is_blade {
-        let fluid_area: f64 = 0.0
-        for c in g.cells { fluid_area += c.area }
-        let blade_area = g.pitch*g.height-fluid_area
-        pressure_force = bw.math.Vec2.new(pressure_force.x,pressure_force.y-(drive*inv_dt)*blade_area)
-    }
-    let viscous_power: f64 = 0.0
-    if s.nu > 0.0 {
-        for i in 0..nc {
-            let ux = st.gux[i].x
-            let uy = st.gux[i].y
-            let vx = st.guy[i].x
-            let vy = st.guy[i].y
-            let sym = 2.0*ux*ux+2.0*vy*vy+(uy+vx)*(uy+vx)
-            viscous_power += g.cells[i].area*st.sa.nu_eff[i]*sym
-        }
-    }
+    let (pressure_force,viscous_force,viscous_power) = fv_loads(g,s,mut st)
     FvStepStats { dt, cfl: peak*dt, max_div, drive, pressure_force, viscous_force, viscous_power, reset_impulse }
 }

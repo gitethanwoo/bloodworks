@@ -1,0 +1,175 @@
+/// Elimination order and fill for the sparse solves. They depend only on which cells
+/// touch, so each grid finds them once and every factorization reuses them.
+namespace bw.flow
+
+@derive(Copy)
+priv struct FvEarlier { pivot: u64, link: u64 }
+
+priv struct FvOrder {
+    // Cells in elimination order. links[starts[n]..starts[n+1]] are the later cells
+    // that the n-th one couples to, by position.
+    cells: Vec<u64> = []
+    starts: Vec<u64> = []
+    links: Vec<u64> = []
+    // earlier[rows[n]..rows[n+1]] are the pivots whose elimination changes the n-th.
+    rows: Vec<u64> = []
+    earlier: Vec<FvEarlier> = []
+}
+
+/// Order a set of cells by cutting it at its middle level of breadth, halves first.
+priv fn fv_dissect(near: [Vec<u64>], set: [u64], mut tag: Vec<u64>, mut next: u64, mut order: Vec<u64>) {
+    if set.len() <= 16 {
+        for c in set { order.push(c) }
+        return
+    }
+    next += 1
+    for c in set { tag[c] = next }
+    // Start the second search from the far end of the first, for more and thinner levels.
+    let seed = set[0]
+    let queue: Vec<u64> = []
+    let levels: Vec<u64> = []
+    for _ in 0..2u64 {
+        next += 1
+        let seen = next
+        queue = [seed]
+        levels = [0u64]
+        tag[seed] = seen
+        let at: u64 = 0
+        while at < queue.len() {
+            let end = queue.len()
+            while at < end {
+                for c in near[queue[at]] {
+                    if tag[c]+1 != seen { continue }
+                    tag[c] = seen
+                    queue.push(c)
+                }
+                at += 1
+            }
+            levels.push(end)
+        }
+        seed = queue[queue.len()-1]
+    }
+    if queue.len() < set.len() {
+        // The set is in pieces: order the piece found, then the rest.
+        let found = next
+        let rest: Vec<u64> = []
+        for c in set { if tag[c] != found { rest.push(c) } }
+        fv_dissect(near,queue,mut tag,mut next,mut order)
+        fv_dissect(near,rest,mut tag,mut next,mut order)
+        return
+    }
+    let n = queue.len()
+    let cut: u64 = 0
+    let width = n+1
+    for k in 0..levels.len()-1 {
+        let w = levels[k+1]-levels[k]
+        if 5*levels[k] >= 2*n && 5*levels[k+1] <= 3*n+5*w && w < width && levels[k] < n { width = w; cut = k }
+    }
+    if levels.len() < 4 || cut == 0 {
+        for c in queue { order.push(c) }
+        return
+    }
+    fv_dissect(near,queue[0..levels[cut]],mut tag,mut next,mut order)
+    fv_dissect(near,queue[levels[cut+1]..n],mut tag,mut next,mut order)
+    for c in queue[levels[cut]..levels[cut+1]] { order.push(c) }
+}
+
+priv fn fv_order(g: FvMesh) -> FvOrder {
+    let n = g.cells.len()
+    let near: Vec<Vec<u64>> = Vec.filled(n,[])
+    for f in g.faces {
+        if f.right == std.u64.MAX { continue }
+        near[f.left].push(f.right)
+        near[f.right].push(f.left)
+    }
+    let cells: Vec<u64> = []
+    let tag: Vec<u64> = Vec.filled(n,0u64)
+    let next: u64 = 0
+    let all = [i for i in 0..n]
+    fv_dissect(near,all,mut tag,mut next,mut cells)
+    let place: Vec<u64> = Vec.filled(n,0u64)
+    for k in 0..n { place[cells[k]] = k }
+
+    // The fill of a pivot is its later neighbours and those of the pivots it follows.
+    let children: Vec<Vec<u64>> = Vec.filled(n,[])
+    let mark: Vec<u64> = Vec.filled(n,n)
+    let starts: Vec<u64> = [0u64]
+    let links: Vec<u64> = []
+    for k in 0..n {
+        let found: Vec<u64> = []
+        mark[k] = k
+        for c in near[cells[k]] {
+            let at = place[c]
+            if at > k && mark[at] != k { mark[at] = k; found.push(at) }
+        }
+        for j in children[k] {
+            for q in starts[j]..starts[j+1] {
+                let at = links[q]
+                if mark[at] != k { mark[at] = k; found.push(at) }
+            }
+        }
+        found.sort()
+        if !found.is_empty() { children[found[0]].push(k) }
+        for at in found { links.push(at) }
+        starts.push(links.len())
+    }
+    let rows: Vec<u64> = Vec.filled(n+1,0u64)
+    for at in links { rows[at+1] += 1 }
+    for k in 0..n { rows[k+1] += rows[k] }
+    let fill = rows.clone()
+    let earlier: Vec<FvEarlier> = Vec.filled(links.len(),FvEarlier { pivot: 0, link: 0 })
+    for j in 0..n {
+        for q in starts[j]..starts[j+1] {
+            earlier[fill[links[q]]] = FvEarlier { pivot: j, link: q }
+            fill[links[q]] += 1
+        }
+    }
+    FvOrder { cells, starts, links, rows, earlier }
+}
+
+/// Factor the symmetric matrix with these couplings across faces and ties to ground
+/// at cells. Without ties the last cell is the zero of the solution.
+priv fn fv_factor(g: FvMesh, weight: [f64], ground: [f64]) -> FittedFactor fails { Error } {
+    let o = g.order
+    let n = o.cells.len()
+    let grounded = !ground.is_empty()
+    let place: Vec<u64> = Vec.filled(n,0u64)
+    for k in 0..n { place[o.cells[k]] = k }
+    let factor = FittedFactor { links: [FittedLink { cell: o.cells[at], value: 0.0 } for at in o.links] }
+    let tie = if grounded { ground.to_vec() } else { Vec.filled(n,0.0f64) }
+    let row: Vec<f64> = Vec.filled(n,0.0f64)
+    for k in 0..n {
+        let cell = o.cells[k]
+        let start = o.starts[k]
+        let end = o.starts[k+1]
+        if start == end && !grounded {
+            if k+1 != n { fail .InvalidGrid }
+            factor.gauge = cell
+            break
+        }
+        let first = g.cells[cell].first_face
+        for q in first..first+g.cells[cell].face_count {
+            let face = g.cell_faces[q].face
+            let f = g.faces[face]
+            if f.right == std.u64.MAX { continue }
+            let at = place[if f.left == cell { f.right } else { f.left }]
+            if at > k { row[at] += weight[face] }
+        }
+        for q in o.rows[k]..o.rows[k+1] {
+            let e = o.earlier[q]
+            let share = factor.links[e.link].value
+            let pull = share/factor.pivots[e.pivot].inverse
+            for t in e.link+1..o.starts[e.pivot+1] { row[o.links[t]] += pull*factor.links[t].value }
+            tie[cell] += share*tie[o.cells[e.pivot]]
+        }
+        let diagonal = tie[cell]
+        for t in start..end { diagonal += row[o.links[t]] }
+        if !(diagonal > 0.0 && diagonal.is_finite()) { fail .Unconverged }
+        for t in start..end {
+            factor.links[t].value = row[o.links[t]]/diagonal
+            row[o.links[t]] = 0.0
+        }
+        factor.pivots.push(FittedPivot { cell, start, end, inverse: 1.0/diagonal })
+    }
+    factor
+}
