@@ -1,0 +1,128 @@
+/// A sealed interior and a finite-panel counterexample on a MAC grid.
+/// The counterexample uses a unit grid spacing. The blade uses metres.
+namespace bw.flow
+
+priv fn interior_velocity(g: RowGrid, q: RowField, p: bw.math.Vec2) -> bw.math.Vec2 {
+    let x = row_gather(row_weights(g,p.x-1.0,p.y-0.5,true),q.v)
+    let z = row_gather(row_weights(g,p.x-0.5,p.y-1.0,false),q.w)
+    bw.math.Vec2.new(x,z)
+}
+
+test "cascade stations distinguish zero panel flux from zero interior momentum" {
+    let g = row_grid(16,16.0,0.0,0.0)
+    let vertices = [bw.math.Vec2.new(4.0,6.0),bw.math.Vec2.new(12.0,6.0),
+                    bw.math.Vec2.new(12.0,14.0),bw.math.Vec2.new(4.0,14.0)]
+    // The MAC spline is at most cubic on each unit square. Two Gauss
+    // points also integrate x times the quadratic boundary flux exactly.
+    let nodes = [0.5-0.5/3.0f64.sqrt(),0.5+0.5/3.0f64.sqrt()]
+    for k in [10u64,6] {
+        let q = row_field(g)
+        // Curl of a unit streamfunction at the grid corner (8,k).
+        // When k=10 the whole vortex is inside. When k=6 it straddles
+        // one edge, away from its endpoints and both quarter points.
+        let i = 7+g.n*(k-1)
+        q.v[i] = 1.0
+        q.v[g.around[i].zp] = -1.0
+        q.w[i] = -1.0
+        q.w[g.around[i].tp] = 1.0
+        assert row_divergence(g,q) == 0.0
+        let total = row_endpoint(q,0.0,0.0)
+        assert total.pitch == 0.0 && total.kinetic == 2.0
+        let integral = bw.math.Vec2.zero()
+        for x in 4..12u64 {
+            for z in 6..14u64 {
+                for u in nodes {
+                    for v in nodes {
+                        let p = bw.math.Vec2.new(x.to_f64()+u,z.to_f64()+v)
+                        integral = integral.add(interior_velocity(g,q,p).scale(0.25))
+                    }
+                }
+            }
+        }
+        let boundary = bw.math.Vec2.zero()
+        for j in 0..4u64 {
+            let a = vertices[j]
+            let b = vertices[(j+1)%4]
+            let t = b.sub(a).scale(0.125)
+            let n = bw.math.Vec2.new(t.y,-t.x)
+            let marker = row_arc(g,a.x,a.y,b.x,b.y,8.0)
+            assert row_normal(marker,q).abs() < 1e-14
+            for d in [2.0f64,6.0] {
+                assert interior_velocity(g,q,a.add(t.scale(d))).dot(n).abs() < 1e-14
+            }
+            for m in 0..8u64 {
+                for u in nodes {
+                    let p = a.add(t.scale(m.to_f64()+u))
+                    let flux = interior_velocity(g,q,p).dot(n)
+                    if k == 10 { assert flux == 0.0 }
+                    boundary = boundary.add(p.scale(0.5*flux))
+                }
+            }
+        }
+        // For div(q)=0, integral_B q = integral_boundary r (q dot n).
+        // In the crossing case the lower edge cuts the cubic spline at
+        // its maximum 2/3. The upper edge lies outside its support.
+        let expected = if k == 10 { 0.0 } else { -2.0/3.0 }
+        assert integral.sub(bw.math.Vec2.new(expected,0.0)).norm() < 1e-13
+        assert integral.sub(boundary).norm() < 1e-13
+    }
+}
+
+@derive(Copy)
+priv struct InteriorMoment {
+    area: f64
+    flux: f64
+    velocity: bw.math.Vec2
+}
+
+// Integrate around the actual Hermite skin, including the straight base.
+// This measures the interpolated spline field. It does not partition the
+// MAC momentum equation into separate interior and exterior equations.
+priv fn interior_moment(g: RowGrid, x: [f64], z: [f64], q: RowField, parts: u64) -> InteriorMoment {
+    let distance: Vec<f64> = [0.0]
+    let last = x.len()-1
+    for j in 0..last {
+        let chord = bw.math.Vec2.new(x[j+1]-x[j],z[j+1]-z[j])
+        distance.push(distance[j]+chord.norm())
+    }
+    let area: f64 = 0.0
+    let flux: f64 = 0.0
+    let velocity = bw.math.Vec2.zero()
+    // Three Gauss points integrate z dx exactly on each cubic. Refine
+    // the panels independently for the sampled velocity and flux.
+    let a = 0.6f64.sqrt()
+    for j in 0..=last {
+        let span = if j == last { 1.0 } else { distance[j+1]-distance[j] }
+        let ds = span/parts.to_f64()
+        for i in 0..parts {
+            for (t,w) in [(-a,5.0f64),(0.0,8.0),(a,5.0)] {
+                let d = ds*(i.to_f64()+0.5*(1.0+t))
+                let (px,tx) = if j == last { (x[j]+d*(x[0]-x[j]),x[0]-x[j]) } else { skin_point(distance,x,distance[j]+d) }
+                let (pz,tz) = if j == last { (z[j]+d*(z[0]-z[j]),z[0]-z[j]) } else { skin_point(distance,z,distance[j]+d) }
+                let p = bw.math.Vec2.new((px+g.offset)/g.h,(pz-g.start)/g.h)
+                let u = interior_velocity(g,q,p)
+                // Clockwise contour, outward normal measure (-dz,dx).
+                let weight = ds*w/18.0
+                let normal = (tx*u.y-tz*u.x)*weight
+                area += tx*pz*weight
+                flux += normal
+                velocity = velocity.add(bw.math.Vec2.new(px,pz).scale(normal))
+            }
+        }
+    }
+    InteriorMoment { area, flux, velocity }
+}
+
+test "cascade stations recover the Hermite blade area and first moment including its finite base" {
+    let s = fitted_case(16)
+    let x = [-0.001*a for a in s.section.arc_mm]
+    let z = [0.001*a for a in s.section.axial_mm]
+    let g = row_grid(24,0.001*s.pitch_mm,0.0,0.035)
+    let q = RowField { v: Vec.filled(g.size,-3.0), w: Vec.filled(g.size,2.0) }
+    let moment = interior_moment(g,x,z,q,1)
+    // Constant velocity u gives boundary moment A u. Equivalently this
+    // tests the two coefficients of a linear pressure integral.
+    let exact = bw.math.Vec2.new(-3.0,2.0).scale(moment.area)
+    assert moment.flux.abs() < 1e-14 && moment.velocity.sub(exact).norm() < 1e-14
+    assert (moment.area*1e6-299.18697125).abs() < 1e-6
+}

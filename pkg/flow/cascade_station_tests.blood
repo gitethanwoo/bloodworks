@@ -1,0 +1,262 @@
+/// Exact strip momentum balance for the Cartesian two-stage upwind scheme.
+/// Integrals use the two physical traverse planes, including partial rows.
+namespace bw.flow
+
+// Interpolate the actual outgoing momentum fluxes between neighboring MAC
+// faces. Return convection and the forward difference for viscous traction.
+// Pitch momentum faces sit at integer z/h, axial ones at half-integers.
+priv fn station_face(g: RowGrid, q: RowField, u: [f64], z: f64, pitch: bool) -> (f64,f64) {
+    let r = (z-g.start)/g.h-(if pitch { 0.0 } else { 0.5 })
+    let row = r.floor().to_u64()-1
+    let t = r-r.floor()
+    let convection: f64 = 0.0
+    let difference: f64 = 0.0
+    for (k,weight) in [(row,1.0-t),(row+1,t)] {
+        for i in k*g.n..(k+1)*g.n {
+            let j = i+g.n
+            let normal = 0.5*(q.w[i]+q.w[if pitch { g.around[i].tp } else { j }])
+            // Independent coefficients for the third-order upwind face.
+            let face = if normal > 0.0 { (-u[i-g.n]+5.0*u[i]+2.0*u[j])/6.0 }
+                else { (2.0*u[i]+5.0*u[j]-u[j+g.n])/6.0 }
+            convection += weight*normal*face
+            difference += weight*(u[j]-u[i])
+        }
+    }
+    (g.h*convection,difference)
+}
+
+priv fn station_stage(g: RowGrid, q: RowField, low: f64, high: f64, dt: f64,
+                      mut convection: bw.math.Vec2, mut stress: bw.math.Vec2) {
+    for (cut,sign) in [(low,-1.0f64),(high,1.0)] {
+        let (cx,vx) = station_face(g,q,q.v,cut,true)
+        let (cz,vz) = station_face(g,q,q.w,cut,false)
+        convection = convection.add(bw.math.Vec2.new(cx,cz).scale(0.5*dt*sign))
+        stress = stress.add(bw.math.Vec2.new(vx,vz).scale(0.5*dt*sign))
+    }
+}
+
+// Face control volumes occupy [k,k+1] and [k+1/2,k+3/2] in grid units.
+priv fn station_change(g: RowGrid, a: RowField, b: RowField, low: f64, high: f64) -> bw.math.Vec2 {
+    let lo = (low-g.start)/g.h
+    let hi = (high-g.start)/g.h
+    let delta = bw.math.Vec2.zero()
+    for k in 0..g.nz {
+        let z = k.to_f64()
+        let x = ((z+1.0).min(hi)-z.max(lo)).max(0.0)
+        let w = ((z+1.5).min(hi)-(z+0.5).max(lo)).max(0.0)
+        for i in k*g.n..(k+1)*g.n {
+            delta.x += x*(b.v[i]-a.v[i])
+            delta.y += w*(b.w[i]-a.w[i])
+        }
+    }
+    delta.scale(g.h*g.h)
+}
+
+priv fn station_pressure(g: RowGrid, samples: [RowPressure]) -> f64 {
+    let change: f64 = 0.0
+    for j in 0..g.n { change += samples[j+g.n].total-samples[j].total }
+    // One factor of h integrates along pitch. The second converts the
+    // two projection potentials to a pressure impulse per density.
+    change*g.h*g.h
+}
+
+test "cascade stations recover a steady embedded force with the correct pressure ramp" {
+    let g = row_grid(24,1.0,0.0,0.0)
+    let rho = 1.25
+    let dt = 0.001
+    let low = 8.25
+    let high = 28.75
+    let fraction = (high-low)/g.nz.to_f64()
+    for kick in [-0.25f64,0.25] {
+        let q = row_field(g)
+        for i in 0..g.size { q.w[i] = 2.0 }
+        let b = q.clone()
+        // A prescribed force on four whole rows. Its periodic part is
+        // a pressure gradient. The discharge constraint cancels its mean.
+        for i in 14*g.n..18*g.n { b.w[i] += kick }
+        let exact = 4.0*g.n.to_f64()*g.h*g.h*rho*kick/dt
+        let phi = Vec.filled(g.size,0.0f64)
+        row_project(g,mut b,mut phi,2.0)
+        for i in 0..g.size { assert b.v[i].abs()+(b.w[i]-2.0).abs() < 1e-13 }
+        let samples: Vec<RowPressure> = []
+        for z in [low,high] {
+            for j in 0..g.n { samples.push(RowPressure { probe: row_probe(g,j.to_f64(),z-0.5)? }) }
+        }
+        for i in 0..g.size { phi[i] += 7.5 }
+        collect_pressure(mut samples,phi,1.0)
+        let periodic = rho*station_pressure(g,samples)/dt
+        assert (periodic-(1.0-fraction)*exact).abs() < 1e-10
+        assert (periodic/(1.0-fraction)-exact).abs() < 1e-10
+    }
+}
+
+priv struct StationBalance {
+    storage: bw.math.Vec2
+    momentum: bw.math.Vec2
+    viscous: bw.math.Vec2
+    periodic: f64
+    force: bw.math.Vec2
+    interior: bw.math.Vec2
+    blade_area: f64
+    flux_error: f64
+    quadrature_change: f64
+}
+
+priv fn station_case(n: u64, phase: f64) -> CascadeStudy {
+    let f = fitted_case(16)
+    CascadeStudy {
+        section: f.section, pitch_mm: f.pitch_mm, fluid: f.fluid, cells: n
+        axial_m_s: f.axial_m_s, tangential_m_s: f.tangential_m_s
+        phase, field: true, pitches: 2
+    }
+}
+
+// Replay just the two-stage contour case. Observe the accepted stage inputs
+// and pressure potentials, independently of the outputs for wall and drive.
+priv fn station_balance(s: CascadeStudy) -> StationBalance fails { Error } {
+    if s.cells < 16 || s.cells > 128 || !transform_size(s.cells) || s.pitches != 2 ||
+       s.wall != .Contour || s.limited || s.dissipative || s.cf != 0.0 ||
+       !s.field || (s.probes ?? s.cells) != s.cells { fail .InvalidLimit }
+    let pitch = 0.001*s.pitch_mm
+    let rho = s.fluid.density_kg_m3
+    let nu = s.fluid.viscosity_pa_s/rho
+    let x = [-0.001*a for a in s.section.arc_mm]
+    let z = [0.001*a for a in s.section.axial_mm]
+    let left = x[0]
+    let right = x[0]
+    let nose = z[0]
+    let tail = z[0]
+    for i in 0..x.len() {
+        left = left.min(x[i])
+        right = right.max(x[i])
+        nose = nose.min(z[i])
+        tail = tail.max(z[i])
+    }
+    let g = row_grid(s.cells,pitch,0.5*(left+right),nose)
+    g.offset += s.phase*g.h
+    let wall = row_wall(g,x,z,.Contour,s.spacing)?
+    let fringe = row_fringe(g,s.axial_m_s)
+    let phi = Vec.filled(g.size,0.0f64)
+    let q = row_initial(g,s,mut wall,mut phi)
+    let start = row_field(g)
+    let a = row_field(g)
+    let b = row_field(g)
+    let samples = row_samples(s,g,x,z,tail,0.0,mut wall.pressure)?
+    let low = samples.upstream
+    let high = samples.wake
+    // Every wall impulse must lie wholly between the cuts, and the
+    // strip must exclude the reset. Otherwise the identity changes.
+    let lo = (low-g.start)/g.h
+    let hi = (high-g.start)/g.h
+    if hi > 1.5*g.n.to_f64() || hi <= lo { fail .InvalidGrid }
+    for p in wall.points {
+        for e in p.v {
+            let row = (e.i/g.n).to_f64()
+            if row < lo || row+1.0 > hi { fail .InvalidGrid }
+        }
+        for e in p.w {
+            let row = (e.i/g.n).to_f64()+0.5
+            if row < lo || row+1.0 > hi { fail .InvalidGrid }
+        }
+    }
+    let fraction = (high-low)/(2.0*pitch)
+    let duration = pitch*s.pitches.to_f64()/s.tangential_m_s
+    let time: f64 = 0.0
+    let steps: u64 = 0
+    let convection = bw.math.Vec2.zero()
+    let stress = bw.math.Vec2.zero()
+    for window in 0..4u64 {
+        if window == 2 { start = q.clone() }
+        let until = (window+1).to_f64()*0.25*duration
+        while time < until-1e-12*duration {
+            if steps >= 5000 { fail .Unconverged }
+            let (_,dt,_) = row_predict(g,s,q,until-time,nu,fringe,mut wall,mut a,mut phi)?
+            if window >= 2 { collect_pressure(mut wall.pressure,phi,0.5) }
+            let _ = row_stage(g,s,a,dt,nu,fringe,mut wall,mut b,mut phi)
+            if window >= 2 {
+                collect_pressure(mut wall.pressure,phi,0.5)
+                station_stage(g,q,low,high,dt,mut convection,mut stress)
+                station_stage(g,a,low,high,dt,mut convection,mut stress)
+            }
+            for i in 0..g.size {
+                q.v[i] = 0.5*(q.v[i]+b.v[i])
+                q.w[i] = 0.5*(q.w[i]+b.w[i])
+            }
+            time += dt
+            steps += 1
+        }
+    }
+    let scale = 2.0*rho/duration
+    let storage = station_change(g,start,q,low,high).scale(scale)
+    let momentum = convection.scale(scale)
+    let viscous = stress.scale(scale*nu)
+    let periodic = station_pressure(g,wall.pressure)*scale
+    // Axial storage and the viscous plane difference vanish separately.
+    // Z/(2P²) is the pressure ramp, so its plane contribution is f Z.
+    let force = bw.math.Vec2.new(storage.x+momentum.x-viscous.x,(momentum.y+periodic)/(1.0-fraction))
+    let before = interior_moment(g,x,z,start,32)
+    let after = interior_moment(g,x,z,q,32)
+    let interior = after.velocity.sub(before.velocity).scale(scale)
+    let coarse = interior_moment(g,x,z,q,16).velocity.sub(interior_moment(g,x,z,start,16).velocity).scale(scale)
+    StationBalance {
+        storage, momentum, viscous, periodic, force, interior
+        blade_area: after.area, flux_error: after.flux.abs().max(before.flux.abs())
+        quadrature_change: interior.sub(coarse).norm()
+    }
+}
+
+test "cascade stations recover both Cartesian blade forces from the finite time strip" {
+    for (n,phase) in [(24u64,0.0f64),(32,0.5),(64,0.0)] {
+        let s = station_case(n,phase)
+        let check = station_balance(s)?
+        let r = solve_cascade(s)?
+        let .Some(f) = r.field else { fail Error.Unconverged }
+        let pitch = 0.001*s.pitch_mm
+        let area = pitch*0.001*(f.wake.z_mm-f.upstream.z_mm)
+        assert check.storage.y.abs() < 1e-10 && check.viscous.y.abs() < 1e-10
+        assert (check.force.x-r.mean.pitch_n_m).abs() < 1e-9
+        assert (check.force.y-r.mean.axial_n_m).abs() < 1e-9
+        assert (check.force.y-2.0*pitch*pitch*f.gradient_pa_m).abs() < 1e-9
+        let rise: f64 = 0.0
+        for j in 0..n { rise += f.wake.profile[j].pressure_pa-f.upstream.profile[j].pressure_pa }
+        assert (pitch*rise/n.to_f64()-check.periodic-area*f.gradient_pa_m).abs() < 1e-9
+        assert check.storage.x.abs() > 0.01 && check.viscous.x.abs() > 1e-7
+        assert check.blade_area > 0.0 && check.blade_area < area
+        assert check.flux_error < 1e-8 && check.quadrature_change < 1e-6
+        assert check.interior.norm() < 0.005
+    }
+    let sparse = station_case(24,0.0)
+    sparse.probes = .Some(16)
+    assert (try station_balance(sparse)) is .Err(.InvalidLimit)
+}
+
+test "cascade stations separate sampled products from upwind flux and pressure quadrature" {
+    let g = row_grid(24,1.0,0.0,0.0)
+    let q = row_field(g)
+    for i in 0..g.size { q.w[i] = 1.0 }
+    let cut = g.start+8.0*g.h
+    let baseline = station_face(g,q,q.v,cut,true)
+    // Preserve both probe velocities and the strip integral of pitch
+    // momentum. Change the curvature on the incoming upwind stencil.
+    for j in 0..g.n {
+        q.v[j+6*g.n] = 3.0
+        q.v[j+5*g.n] = -3.0
+        assert row_probe(g,j.to_f64()-0.5,7.5)?.value(q.v) == 0.0
+        assert row_probe(g,j.to_f64(),7.0)?.value(q.w) == 1.0
+    }
+    let revised = station_face(g,q,q.v,cut,true)
+    assert row_divergence(g,q) == 0.0
+    assert baseline.0 == 0.0 && (revised.0+0.5).abs() < 1e-12
+    assert (baseline.1-revised.1).abs() < 1e-12
+    // The physical grid ratio 384:256 at a smaller size. A repeating
+    // pressure triplet has mean zero, yet every 3:2 sample equals 1/4.
+    let phi = [if i%3 == 1 { -2.0f64 } else { 1.0f64 } for i in 0..g.size]
+    for m in [16u64,24] {
+        let mean: f64 = 0.0
+        for j in 0..m {
+            let a = (j.to_f64()+0.5)*g.n.to_f64()/m.to_f64()
+            mean += row_probe(g,a-0.5,7.5)?.value(phi)
+        }
+        assert mean/m.to_f64() == (if m == g.n { 0.0 } else { 0.25 })
+    }
+}
