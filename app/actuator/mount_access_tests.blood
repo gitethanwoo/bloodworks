@@ -1,0 +1,148 @@
+/// Test-only annular machine mount on the finished printed actuator.
+namespace actuator
+
+/// Radii of the through opening and outer edge, followed by the direct stack and under-head length, mm.
+const MOUNT_BORE: f64 = 34.0
+const MOUNT_EDGE: f64 = 43.0
+const MOUNT_STACK: f64 = 5.0
+const MOUNT_BOLT: f64 = 14.0
+
+/// The test fixture keeps the same pattern on both drives. A local drill error at #5 precedes any placement error.
+fn mounting_plate(l: Layout, miss: f64 = 0.0) -> bw.solid.Solid needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let body = bw.solid.Solid.tube(outer_radius: MOUNT_EDGE, inner_radius: MOUNT_BORE, height: MOUNT_STACK, at: on_axis(l.z.front_end), name: "plate", tolerance: 0.002)?
+    for k in 0..6 {
+        let at = bw.solid.V3.around(37.95, k, 6, 0.0, l.z.front_end + MOUNT_STACK)
+        if k == 4 { at.x += miss }
+        body = body.cut(bw.parts.Metric.M4.clearance_hole(depth: MOUNT_STACK + 1.0, at: at, room: .Loose, name: "bolt ${k + 1}")?)?
+    }
+    body
+}
+
+fn mount_head() -> bw.parts.CapLimits fails { bw.solid.Error } {
+    let row = bw.parts.Metric.M4.cap_supplier(MOUNT_BOLT)?
+    if row.sku != "76066" { fail refusal("unreviewed mounting screw") }
+    row.head ?? fail refusal("missing M4 head limits")
+}
+
+/// The closest radius can fall inside a triangle edge. Checking vertices alone here would overstate clearance.
+fn mount_inner(body: bw.solid.Solid) -> f64 {
+    let nearest = std.f64.INFINITY
+    for t in body.tris {
+        nearest = nearest.min(trial_projection(body.verts[t.a], body.verts[t.b], body.verts[t.c]))
+    }
+    nearest
+}
+
+/// Over a whole turn, every point of a triangle stays inside the largest vertex radius. Check the smooth rim as well.
+priv fn mount_sweep(s: Actuator, plate: bw.solid.Solid, front: bw.solid.Solid, flange: bw.solid.Solid) needs { std.tasks.Tasks, std.test.Asserts } fails { bw.solid.Error } {
+    let z = s.layout.z.front_end
+    let rim = trial_cylinder(flange, "flange rim", DOWN)?
+    let bore = trial_cylinder(plate, "plate bore", DOWN)?
+    assert rim.aligned(bore) && (bore.radius - rim.radius - 0.70).abs() < SAME_END
+    assert mount_inner(plate) - rim.radius >= 0.70 - SAME_END
+    assert (rim.span.shared(bore.span) - 4.50).abs() < SAME_END
+    let (nuts, screws, rotating, high) = (0u64, 0u64, 0u64, 0.0f64)
+    for part in s.pieces {
+        let top = part.solid.mesh().bounds().1.z
+        if part.body == .Output {
+            rotating += 1
+            assert top <= z + 8.5 + SAME_END
+            for v in part.solid.verts { assert v.x.hypot(v.y) <= rim.radius + SAME_END }
+            continue
+        }
+        assert top <= z + SAME_END
+        if part.kind == "housing screw" { high = high.max(top); screws += 1 }
+        if part.kind == "nut" {
+            nuts += 1
+            assert part.solid.insertion(DOWN, [front], .None, 1e-6)?.seats
+            assert !part.solid.insertion(DOWN, [plate], .None, 1e-6)?.seats
+        }
+    }
+    assert nuts == s.params.housing_screws && screws == nuts && rotating == 10 && (high - 57.20).abs() < SAME_END
+    let seat = plate.clearance(front)?
+    assert seat.state == .Touching && seat.contact_area > 0.0
+    assert plate.insertion(DOWN, [front, flange], .None, 1e-6)?.seats
+    assert (plate.clearance(flange)?.gap - 0.70).abs() <= 0.01
+}
+
+priv fn mount_depth(pin: Wall, pocket: Wall, barrel: Wall, hole: Wall) -> BoltWindow needs { std.test.Asserts } fails { bw.solid.Error } {
+    assert pin.aligned(barrel) && pin.radius == barrel.radius && (hole.radius - pin.radius - 0.4).abs() < SAME_END
+    assert (pocket.radius - 2.80).abs() < SAME_END && (barrel.span.low - pocket.span.low).abs() < SAME_END
+    assert (hole.span.length() - MOUNT_STACK).abs() < SAME_END && (pin.span.low - hole.span.low).abs() < SAME_END
+    assert (pin.span.shared(barrel.span) - 8.1).abs() < SAME_END && (pocket.span.high - pin.span.high - 1.0).abs() < SAME_END
+    let t = hole.span.length()
+    let w = bolt_window(Span { low: t, high: t }, barrel.span.high - pocket.span.low, pocket.span.length()) ?? fail refusal("no room for a bolt")
+    assert (w.cover - 13.1).abs() < SAME_END && (w.stop - 15.0).abs() < SAME_END
+    assert w.admits(Span { low: pin.span.length(), high: pin.span.length() })
+    w
+}
+
+priv fn mount_station(n: u64, insert: bw.solid.Solid, plate: bw.solid.Solid, front: bw.solid.Solid, flange: bw.solid.Solid)
+    needs { std.tasks.Tasks, std.test.Asserts, std.sys.Stdio } fails { bw.solid.Error } {
+    let m = bw.parts.Metric.M4
+    let pocket = trial_cylinder(front, "fixing thread $n wall", DOWN)?
+    let barrel = trial_cylinder(insert, "insert bore", DOWN)?
+    let hole = trial_cylinder(plate, "bolt $n wall", DOWN)?
+    assert pocket.aligned(barrel) && pocket.aligned(hole) && (hole.span.high - pocket.span.low).abs() < SAME_END
+    let seat = pocket.centre.add(DOWN.scale(hole.span.low))
+    let screw = m.cap_screw(length: MOUNT_BOLT, at: seat, name: "screw")?
+    let pin = trial_cylinder(screw, "screw shank", DOWN)?
+    let w = mount_depth(pin, pocket, barrel, hole)?
+    assert screw.insertion(DOWN, [plate, flange, front, insert], .None, 1e-6)?.seats
+    assert screw.clearance(plate)?.contact_area > 0.0
+    let h = mount_head()?
+    let pitch = pin.centre.length()
+    assert (h.diameter_min / 2.0 - hole.radius - 0.99).abs() < SAME_END
+    assert (pitch - h.diameter_max / 2.0 - MOUNT_BORE - 0.34).abs() < SAME_END
+    assert (MOUNT_EDGE - h.diameter_max / 2.0 - pitch - 1.44).abs() < SAME_END
+    let head = bw.solid.Solid.cylinder(radius: h.diameter_max / 2.0, height: h.height_max, at: seat, facets: .Over)?
+    assert head.insertion(DOWN, [plate, flange], .None, 1e-6)?.seats
+    let top = end_plane(screw, "screw head top", DOWN) ?? fail refusal("missing screw top")
+    let at = pin.centre.add(DOWN.scale(top - 1.0))
+    let key = bw.solid.Solid.hex(across_flats: m.sizes().cap.key, height: h.socket_depth_min + 1.0, at: at, axis: DOWN)?
+    assert key.insertion(DOWN, [screw], .None, 1e-6)?.seats && key.clearance(screw, 1e-6)?.contact_area > 0.0
+    assert !key.rotated(degrees: 30.0, about: at)?.insertion(DOWN, [screw], .None, 1e-6)?.seats
+    let tool = driver(screw, DOWN, m.sizes().cap.key)?
+    assert tool.insertion(DOWN, [plate, flange, screw], .None, 1e-6)?.seats
+    let rim = trial_cylinder(flange, "flange rim", DOWN)?
+    let (head_gap, tool_gap) = (head.clearance(flange)?.gap, tool.clearance(flange)?.gap)
+    let swept = mount_inner(head) - rim.radius
+    assert swept > 1.03 && head_gap >= swept - SAME_END && (head_gap - 1.04).abs() < 0.01
+    assert (tool_gap - 2.87).abs() < 0.01 && tool.clearance(plate)?.gap > h.height_max
+    // A blade or handle coaxial with one screw clears all installed neighbours even at maximum head diameter.
+    let adjacent = 2.0 * pitch * (PI / FIX_SCREWS.to_f64()).sin()
+    assert (adjacent - HANDLE - h.diameter_max / 2.0 - 26.34).abs() < SAME_END
+    std.sys.Stdio.eprintln("#$n length [${bw.report.fixed(w.cover, 2)}, ${bw.report.fixed(w.stop, 2)}) head ${bw.report.fixed(head_gap, 4)} swept ${bw.report.fixed(swept, 4)} driver ${bw.report.fixed(tool_gap, 4)}")
+}
+
+priv fn mount_drive(p: Params, plane: f64) needs { std.tasks.Tasks, std.test.Asserts, std.sys.Stdio } fails { bw.solid.Error } {
+    let l = p.layout()?
+    assert l.process.printed() && FIX_SCREWS == 6 && (l.z.front_end - plane).abs() < SAME_END
+    let b = Bench { all: [] }
+    p.put_output(l, mut b)?
+    p.put_screws(l, mut b)?
+    let s = Actuator { params: p.clone(), layout: l.clone(), pieces: b.all }
+    let flange = s.pieces[s.find("output flange")?].solid
+    let front = p.front_housing(l)?
+    let plate = mounting_plate(l)?
+    assert plate.inspect().sound
+    mount_sweep(s, plate, front, flange)?
+    for n in 1..7 { mount_station(n, s.pieces[s.find("insert M4 $n")?].solid, plate, front, flange)? }
+    mount_errors(l, front, flange, 0.1)?
+}
+
+test "actuator mount stack on the printed 6807 four screw housing" {
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks } {
+        mount_drive(Params { output_bearing: "6807", housing_screws: 4, second_width: 8.0 }, 59.1)?
+    }
+}
+
+test "actuator mount stack on the printed 6808 six screw housing at six and eleven" {
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks } {
+        mount_drive(Params { first_width: 6.0, second_width: 11.0 }, 61.1)?
+    }
+}
+
+test "actuator mount stack on the default printed housing" {
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks } { mount_drive(Params {}, 63.1)? }
+}
