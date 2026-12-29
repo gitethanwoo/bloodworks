@@ -31,7 +31,7 @@ The STEP call needs a tasks context. The resulting bore has radius 3.75 mm norma
 - Inverting the map sends the ellipse to a unit circle and the original four corners to a parallelogram. The triangulator uses this entire outline. Its affine chart must reproduce each source corner within 10⁻⁸ mm. `opening()` retains the supplied spline, `untrim()` retains the source net, and `contains` and `at` use the original knot domain and the same radial allowance of 10⁻¹².
 - For extrusion, map both columns into physical space and cross each with the translation vector. The [cylinder check](../pkg/solid/trim/ellipse_wall.blood) clears both knot denominators and compares the squared lengths and dot product with floating-point expansions. Equal lengths and orthogonality prove the projected section circular. The actual shared rim vertices must also agree with that cylinder within 10⁻⁸ mm.
 
-This extension covers one opening on one unweighted affine bilinear cell. It leaves the separate curved-cap `trim_bore` convention unchanged. Other conics, arbitrary rational fits and noncircular extrusion walls remain outside this construction. Extreme scales and ill-conditioned charts can be refused.
+This extension covers one opening on one unweighted affine bilinear cell. For a curved Bézier cap with a circular projection of the opening, use [`trim_bore` with rotated quadrants](skew-bore.md). Other conics, arbitrary rational fits and noncircular extrusion walls remain outside this construction. Extreme scales and ill-conditioned charts can be refused.
 
 ## Reproduce the checks
 

@@ -4,7 +4,14 @@ namespace bw.solid
 /// One rational opening in a graph cap. The other cap is its translate
 /// by the original bore vector, so every axial slice has the same length.
 pub struct BoreTrim {
-    priv face: EllipseTrim
+    priv source: Nurbs
+    priv hole: Spline
+    priv centre: V3
+    priv radii: V3
+    priv frame: Option<EllipseFrame>
+    // Aligned holes use a normalized chart. For skew holes the chart
+    // holds only the outer rectangle and the spline supplies the rim.
+    priv chart: Trimmed
     priv by: V3
     priv origin: V3
     priv radius: f64
@@ -31,39 +38,47 @@ pub fn Nurbs.trim_bore(s: Nurbs, hole: Spline, by: V3) -> BoreTrim fails { Error
         fail shapes_bad("bore trim: supply one unweighted Bezier cell of degree at most three in each direction")
     }
     for p in s.net { shapes_need([shapes_point_fault("bore trim", "translated control", p.add(by))])? }
-    let t = ellipse_chart(s, hole, true)?
-    let (u, v, radius) = bore_projection(s, by, t.radii)?
-    let clear = (hole.points[4].x - s.u.low()).min(s.u.high() - hole.points[0].x) / t.radii.x
-    let apart = (hole.points[2].y - s.v.low()).min(s.v.high() - hole.points[6].y) / t.radii.y
-    if !(clear.min(apart) * radius > SHAPES_TINY) {
-        fail shapes_bad("bore trim: leave material around the entire bore")
+    let (centre, radii, frame, chart) = bore_outline(s, hole)?
+    let (u, v, radius) = bore_projection(s, by, radii, frame)?
+    if frame is .Some(f) {
+        bore_clear(s.u, centre.x, f.a.x, f.b.x, radius)?
+        bore_clear(s.v, centre.y, f.a.y, f.b.y, radius)?
+    } else {
+        let clear = (hole.points[4].x - s.u.low()).min(s.u.high() - hole.points[0].x) / radii.x
+        let apart = (hole.points[2].y - s.v.low()).min(s.v.high() - hole.points[6].y) / radii.y
+        if !(clear.min(apart) * radius > SHAPES_TINY) {
+            fail shapes_bad("bore trim: leave material around the entire bore")
+        }
     }
     let sense = if u.cross(v).dot(by) < 0.0 { -1.0f64 } else { 1.0 }
-    let origin = s.at(t.centre.x, t.centre.y)?.p
-    BoreTrim { face: t, by, origin, radius, u_normal: u.scale(sense), v_normal: v.scale(sense) }
+    let origin = s.at(centre.x, centre.y)?.p
+    BoreTrim { source: s.clone(), hole: hole.clone(), centre, radii, frame, chart, by, origin, radius,
+        u_normal: u.scale(sense), v_normal: v.scale(sense) }
 }
 
 /// Radius of the cylinder in mm, measured normal to its axis.
 pub fn BoreTrim.radius(t: BoreTrim) -> f64 { t.radius }
 
 /// Recover the supplied weighted spline in the original knot domain.
-pub fn BoreTrim.opening(t: BoreTrim) -> Spline { t.face.opening() }
+pub fn BoreTrim.opening(t: BoreTrim) -> Spline { t.hole.clone() }
 
 /// Recover the original cap, including the region removed by the bore.
-pub fn BoreTrim.untrim(t: BoreTrim) -> Nurbs { t.face.untrim() }
+pub fn BoreTrim.untrim(t: BoreTrim) -> Nurbs { t.source.clone() }
 
 /// Membership on the first cap. Both rims belong to the retained face.
-pub fn BoreTrim.contains(t: BoreTrim, u: f64, v: f64) -> bool { t.face.contains(u, v) }
+pub fn BoreTrim.contains(t: BoreTrim, u: f64, v: f64) -> bool { ellipse_contains(t.source, t.centre, t.radii, t.frame, u, v) }
 
 /// Position and derivatives on the first cap, absent inside the opening.
-pub fn BoreTrim.at(t: BoreTrim, u: f64, v: f64) -> Option<PatchSpot> fails { Error } { t.face.at(u, v)? }
+pub fn BoreTrim.at(t: BoreTrim, u: f64, v: f64) -> Option<PatchSpot> fails { Error } {
+    if t.contains(u, v) { .Some(t.source.at(u, v)?) } else { .None }
+}
 
 // The usual sampler proposes chords. Bound the whole lifted arc against
 // each proposal with the positive-weight controls of its composition with
 // the cap. The extrusion uses exactly the same stations on both rims.
 priv fn BoreTrim.resolution(t: BoreTrim, tolerance: f64) -> f64 fails { Error } {
     shapes_need([shapes_tolerance_fault("bore trim", tolerance)])?
-    let chart = t.face.chart
+    let chart = t.chart
     let p = chart.surface.patch()?
     let e = chart.loops[1][0]
     let marks = e.stations()
@@ -86,12 +101,15 @@ priv fn BoreTrim.resolution(t: BoreTrim, tolerance: f64) -> f64 fails { Error } 
 }
 
 /// Triangulate the original open face with the bore removed.
-pub fn BoreTrim.mesh(t: BoreTrim, tolerance: f64 = 0.02) -> Mesh fails { Error } { t.face.mesh(t.resolution(tolerance)?)? }
+pub fn BoreTrim.mesh(t: BoreTrim, tolerance: f64 = 0.02) -> Mesh fails { Error } {
+    if t.frame.is_some() { return t.skew_cap_mesh(tolerance, "trim")?.1 }
+    t.chart.mesh(t.resolution(tolerance)?)?
+}
 
 // Every lifted outside edge lies in the plane through its projected
 // line parallel to the bore. Check all actual wall vertices as well.
 priv fn BoreTrim.walls(t: BoreTrim, mut out: Solid, name: str) fails { Error } {
-    let s = t.face.source
+    let s = t.source
     let (u, v) = (t.u_normal, t.v_normal)
     let starts = [0u64, s.u.degree * s.v.count(), s.net.len() - 1, s.v.degree]
     let normals = [u, v, u.scale(-1.0), v.scale(-1.0)]
@@ -117,11 +135,14 @@ priv fn BoreTrim.walls(t: BoreTrim, mut out: Solid, name: str) fails { Error } {
 /// Enclose both translated cap regions with four planes and a cylindrical
 /// wall. Both rims use the same vertices on their cap and on the bore.
 pub fn BoreTrim.solid(t: BoreTrim, tolerance: f64 = 0.02, name: str = "trim") -> Solid fails { Error } {
-    let out = t.face.chart.extrude(t.by, t.resolution(tolerance)?, name)?
+    let out = if t.frame.is_some() {
+        let (p, cap, rings, sides, flip) = t.skew_cap_mesh(tolerance, name)?
+        trim_shell(move p, cap, rings, sides, t.by, name, flip, false)?
+    } else { t.chart.extrude(t.by, t.resolution(tolerance)?, name)? }
     if out.faces.len() != 7 { fail shapes_bad("bore trim: expected two caps, four outside walls and one bore") }
     if out.faces[0].patch is .Some(chart) {
         // Retain the caller's knot coordinates on the two true surfaces.
-        let p = t.face.source.patch()?
+        let p = t.source.patch()?
         if p.net.len() != chart.net.len() { fail shapes_bad("bore trim: inconsistent cap charts") }
         for i in 0..p.net.len() {
             if !(p.net[i].sub(chart.net[i]).length() < 1e-8) { fail shapes_bad("bore trim: rescale the knot intervals") }
