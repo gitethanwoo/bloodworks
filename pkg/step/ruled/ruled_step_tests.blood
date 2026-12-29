@@ -1,0 +1,135 @@
+namespace bw.step
+
+// 0 <= x <= 12, 0 <= y <= 2+2u+u², 0 <= z <= 6-4u+u³, u=x/12.
+// The two cut surfaces have different knots from each other and their
+// common edge. Their bottom and back rims are constant-height controls.
+priv fn ruled_pair() -> Brep {
+    let cut = ruled_section([0.0, 0.18, 0.53, 1.0])
+    let corners: Vec<bw.solid.V3> = []
+    let edges: Vec<Edge> = []
+    for j in 0..4 {
+        let net: Vec<bw.solid.V3> = [v(q.x, if j < 2 { q.y } else { 0.0 }, if j % 2 == 0 { q.z } else { 0.0 }) for q in cut.net]
+        corners.push(net[0])
+        corners.push(net[net.len() - 1])
+        let curve: Curve = if j == 3 { .Line } else { .Spline { at: cut.at.clone(), net } }
+        edges.push(Edge { from: j * 2, to: j * 2 + 1, curve })
+    }
+    for (from, to) in [(0u64, 2u64), (1, 3), (0, 4), (1, 5), (2, 6), (3, 7), (4, 6), (5, 7)] {
+        edges.push(Edge { from, to, curve: .Line })
+    }
+    let side = ruled_support([0.0, 0.33, 0.6, 1.0], true)
+    let roof = ruled_support([0.0, 0.5, 1.0], false)
+    let surfaces: Vec<bw.solid.Surface> = [
+        bw.solid.Surface { name: "side", kind: .Free, patch: .Some(side) }
+        bw.solid.Surface { name: "roof", kind: .Free, patch: .Some(roof) }
+        bw.solid.Surface { name: "bottom", kind: .Plane { normal: v(0.0, 0.0, -1.0), offset: 0.0 } }
+        bw.solid.Surface { name: "back", kind: .Plane { normal: v(0.0, -1.0, 0.0), offset: 0.0 } }
+        bw.solid.Surface { name: "left", kind: .Plane { normal: v(-1.0, 0.0, 0.0), offset: 0.0 } }
+        bw.solid.Surface { name: "right", kind: .Plane { normal: v(1.0, 0.0, 0.0), offset: 12.0 } }
+    ]
+    let walks: Vec<Vec<i64>> = [[1, 6, -2, -5], [-1, 7, 3, -8], [2, 10, -4, -9], [-3, 11, 4, -12], [5, 9, -11, -7], [-6, 8, 12, -10]]
+    let faces: Vec<Face> = []
+    for k in 0..6 {
+        let ring: Vec<Use> = [Use { edge: (if n < 0 { -n } else { n }).to_u64() - 1, forward: n > 0 } for n in walks[k]]
+        faces.push(Face { surface: surfaces[k].clone(), flipped: k == 0, loops: [ring], facets: [] })
+    }
+    Brep { corners, edges, faces, lumps: [Lump { outer: [0, 1, 2, 3, 4, 5], hollows: [] }], moved: 0.0 }
+}
+
+test "ruled UV on a traced taper reuses one face and leaves a level extrusion byte-identical" {
+    provide { std.tasks.PoolTasks } {
+        let rim = bw.solid.Sketch.start(0.0, 0.0).curve([(8.0, -2.0), (14.0, -1.0), (19.0, 0.0)])
+            .line(19.0, 10.0).line(0.0, 10.0).line(0.0, 0.0)
+        let flat = trace(rim.extrude(height: 10.0)?)?
+        assert flat.step("level") == flat.step_with_pcurves("level")
+        let taper = bw.solid.Sketch.Taper { from: (0.0, 0.0), to: (19.0, 0.0), end: 6.0 }
+        let raised = rim.extrude(height: 10.0, centred: true, taper: taper)?
+        let b = trace(raised.rotated(degrees: 37.0, axis: v(1.0, 2.0, 0.5))?)?
+        let ordinary = b.step("taper")
+        let file = b.step_with_pcurves("taper")
+        assert !ordinary.contains("=SURFACE_CURVE(")
+        assert file.split("=SURFACE_CURVE(").len() == 3 && file.split("=PCURVE(").len() == 3
+        assert file.split("=B_SPLINE_SURFACE_WITH_KNOTS(").len() == 2
+        let back = trace(read(file)?.parts[0].solid)?
+        assert back.faces.len() == b.faces.len() && back.edges.len() == b.edges.len()
+        assert back.step_with_pcurves("taper").split("=PCURVE(").len() == 3
+    }
+}
+
+// Decode the actual 2D text with de Boor's algorithm, separately from
+// the writer's Bernstein comparison. 2D points are not points in space.
+priv fn Listing.uv_spline(l: Listing, pc: u64) -> Spline fails { ReadError } {
+    let def = l.ref_(pc, 2)?
+    let id = l.refs(def, l.list(def, 1)?)?[0]
+    let poles = l.refs(id, l.list(id, 2)?)?
+    let along = l.knots(id, 3, poles.len(), .Some((0, 6, 7)))?
+    let net: Vec<Heavy> = []
+    for pole in poles {
+        let xy = l.numbers(pole, l.list(pole, 1)?)?
+        if xy.len() != 2 { fail l.fault(pole, "expected two coordinates") }
+        net.push(Heavy { p: v(xy[0], xy[1], 0.0), w: 1.0 })
+    }
+    Spline { along, net }
+}
+
+test "ruled UV two supports share one spatial curve, two parameter curves and the original solid" {
+    let body = ruled_pair()
+    let plain = body.step("double")
+    let text = body.step_with_pcurves("double")
+    assert !plain.contains("PCURVE(")
+    assert text.split("=SURFACE_CURVE(").len() == 2 && text.split("=PCURVE(").len() == 3
+    assert text.split("=B_SPLINE_SURFACE_WITH_KNOTS(").len() == 3
+    check_references(text)
+    let l = listing(text)?
+    let faces: Vec<u64> = [e.id for e in l.entries if l.is(e.id, "ADVANCED_FACE")]
+    let wrapper = [e.id for e in l.entries if l.is(e.id, "SURFACE_CURVE")][0]
+    let paths = l.refs(wrapper, l.list(wrapper, 2)?)?
+    let (c, ahead) = l.track(wrapper, MM)?
+    assert paths.len() == 2 && ahead
+    for i in 0..2 {
+        assert l.ref_(paths[i], 1)? == l.ref_(faces[i], 2)?
+        let uv = l.uv_spline(paths[i])?
+        let .Some(s) = body.faces[i].surface.patch else { fail l.fault(wrapper, "no surface") }
+        for j in 0..101 {
+            let t = j.to_f64() / 100.0
+            let q = uv.at(t)
+            assert c.at(t).sub(ruled_point(t)).length() < 1e-11
+            assert s.at(q.x, q.y).p.sub(c.at(t)).length() < 1e-11
+        }
+    }
+    provide { std.tasks.PoolTasks } {
+        let ordinary = read(plain, 0.002)?
+        let imported = read(text, 0.002)?
+        assert imported.notes.is_empty() && imported.parts.len() == 1
+        let solid = imported.parts[0].solid
+        let volume = solid.mesh().volume()
+        // 12 times the integral of (2+2u+u²)(6−4u+u³).
+        assert (volume - 160.8).abs() < 0.15 && volume == ordinary.parts[0].solid.mesh().volume()
+        let back = trace(solid)?
+        assert back.faces.len() == 6 && back.edges.len() == 12 && back.corners.len() == 8
+    }
+}
+
+test "ruled UV skips invalid incidence and does not overwrite existing chart references" {
+    let body = ruled_pair()
+    let shared = body.faces[0].loops[0][0].edge
+    for change in 0..6 {
+        let b = body.clone()
+        let corners = b.corners.clone()
+        let surfaces: Map<u64, u64> = Map.new()
+        let curves: Map<u64, u64> = Map.new()
+        match change {
+            0 => { b.faces[1].loops[0][0].forward = true }
+            1 => { b.faces[2].loops[0].push(Use { edge: shared, forward: false }) }
+            2 => { corners[0].x += 1e-12 }
+            3 => { b.edges[shared].from = b.edges[shared].to }
+            4 => { curves.insert(shared, 84) }
+            _ => { surfaces.insert(1, 85) }
+        }
+        let s = Sheet { count: 0, text: "" }
+        s.ruled_charts(b, corners, mut surfaces, mut curves)
+        assert s.count == 0 && s.text.is_empty()
+        if change == 4 { assert (curves.lookup(shared) ?? 0) == 84 }
+        if change == 5 { assert (surfaces.lookup(1) ?? 0) == 85 }
+    }
+}

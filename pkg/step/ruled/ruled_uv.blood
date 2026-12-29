@@ -1,0 +1,110 @@
+// A cubic cut on S(u,v) = A(u) + v D. Carry the original 3D curve's
+// parameter into UV. No nearest-point fits or samples decide membership.
+namespace bw.step
+
+priv const RULED_ERROR: f64 = 1e-10
+
+// The STEP writer omits the joints at double knots. Check the missing
+// controls before comparing polynomials. Bound the speed for rounding of
+// the knots and of the linear parameter in the text (docs/spline-support.md).
+priv fn PatchEdge.ruled_row(r: PatchEdge) -> bool {
+    let n = r.at.len()
+    if n < 2 || n > 257 || r.net.len() != 3 * (n - 1) + 1 { return false }
+    for p in r.net { if !(p.length() <= 4096.0) { return false } }
+    for i in 0..n - 1 {
+        let h = r.at[i + 1] - r.at[i]
+        if !(h >= 1e-6 && h <= 1.0) { return false }
+        let k = 3 * i
+        for j in k..k + 3 {
+            if !(3.0 * r.net[j + 1].sub(r.net[j]).length() <= 4096.0 * h) { return false }
+        }
+        if i == 0 { continue }
+        let f = (r.at[i] - r.at[i - 1]) / (r.at[i + 1] - r.at[i - 1])
+        let joint = r.net[k - 1].scale(1.0 - f).add(r.net[k + 1].scale(f))
+        if !(joint.sub(r.net[k]).length() < RULED_ERROR) { return false }
+    }
+    true
+}
+
+// Rule out a collapsed ruling or a turn back through zero speed. Project
+// the three quadratic derivative controls perpendicular to D, subdivide at
+// half, and require a strictly positive component throughout each half.
+priv fn PatchEdge.regular_profile(r: PatchEdge, d: bw.solid.V3) -> bool {
+    for i in 0..r.at.len() - 1 {
+        let h = r.at[i + 1] - r.at[i]
+        let tangents: Vec<bw.solid.V3> = [r.net[k + 1].sub(r.net[k]).cross(d) for k in 3 * i..3 * i + 3]
+        let a = tangents[0].add(tangents[1]).scale(0.5)
+        let b = tangents[1].add(tangents[2]).scale(0.5)
+        let mid = a.add(b).scale(0.5)
+        for (end, near) in [(tangents[0], a), (tangents[2], b)] {
+            let chord = end.add(near).add(mid)
+            let need = 0.1 * h * chord.length()
+            for t in [end, near, mid] { if !(3.0 * t.dot(chord) > need) { return false } }
+        }
+    }
+    true
+}
+
+// Exact Bezier restriction of one span from endpoint values and derivatives.
+priv fn PatchEdge.ruled_piece(r: PatchEdge, k: u64, lo: f64, hi: f64) -> Vec<bw.solid.V3> {
+    let width = r.at[k + 1] - r.at[k]
+    let (a, da) = r.at(k, (lo - r.at[k]) / width)
+    let (b, db) = r.at(k, (hi - r.at[k]) / width)
+    let step = (hi - lo) / (3.0 * width)
+    [a, a.add(da.scale(step)), b.sub(db.scale(step)), b]
+}
+
+// The edge can be clipped, refined or both. Walk the union of the two
+// partitions once. The four differences bound the entire span by convexity.
+priv fn PatchEdge.covers_cut(base: PatchEdge, cut: PatchEdge) -> bool {
+    let (i, j) = (0u64, 0u64)
+    let lo = cut.at[0]
+    while i + 1 < base.at.len() && base.at[i + 1] <= lo { i += 1 }
+    while i + 1 < base.at.len() && j + 1 < cut.at.len() {
+        let hi = base.at[i + 1].min(cut.at[j + 1])
+        let a = base.ruled_piece(i, lo, hi)
+        let b = cut.ruled_piece(j, lo, hi)
+        for n in 0..4 { if !(a[n].sub(b[n]).length() < RULED_ERROR) { return false } }
+        if hi == base.at[i + 1] { i += 1 }
+        if hi == cut.at[j + 1] { j += 1 }
+        lo = hi
+    }
+    j + 1 == cut.at.len()
+}
+
+// Output in the same compact order and with the same knots as Sheet.cubic.
+fn ruled_uv(p: bw.solid.Patch, r: PatchEdge) -> Option<Vec<(f64, f64)>> {
+    if p.us.len() < 2 || p.us.len() > 257 || p.us[0] != 0.0 || p.us[p.us.len() - 1] != 1.0 ||
+        p.vs.len() != 2 || p.vs[0] != 0.0 || p.vs[1] != 1.0 ||
+        p.net.len() != 4 * (3 * (p.us.len() - 1) + 1) || is_closed(p) != (false, false) || !r.ruled_row() { return .None }
+    let (lo, hi) = (r.at[0], r.at[r.at.len() - 1])
+    if !(lo >= 0.0 && hi <= 1.0 || lo >= -1.0 && hi <= 0.0) { return .None }
+    let d = p.net[3].sub(p.net[0])
+    if !(d.length() >= 0.1 && d.length() <= 4096.0) { return .None }
+    let base = PatchEdge { at: p.us.clone(), net: [p.net[i * 4] for i in 0..p.net.len() / 4] }
+    if !base.ruled_row() || !base.regular_profile(d.unit()) { return .None }
+    for i in 0..base.net.len() {
+        for j in 1..4 {
+            let offset = p.net[4 * i + j].sub(base.net[i])
+            if !(offset.sub(d.scale(j.to_f64() / 3.0)).length() < RULED_ERROR) { return .None }
+        }
+    }
+    let uv: Vec<(f64, f64)> = []
+    let cut = PatchEdge { at: r.at.clone(), net: [] }
+    let (least, most) = (1.0f64, 0.0f64)
+    for i in 0..r.net.len() {
+        let v = r.net[i].sub(base.net[0]).dot(d) / d.dot(d)
+        if !(v > 1e-8 && v < 1.0 - 1e-8) { return .None }
+        cut.net.push(r.net[i].sub(d.scale(v)))
+        if i % 3 == 0 && i > 0 && i + 1 < r.net.len() { continue }
+        least = least.min(v)
+        most = most.max(v)
+        // Greville abscissae for a cubic with double interior knots.
+        let k = i / 3
+        let t = if i % 3 == 0 { r.at[k] } else { r.at[k] + (r.at[k + 1] - r.at[k]) * ((i % 3).to_f64() / 3.0) }
+        uv.push((if lo < 0.0 { -t } else { t }, v))
+    }
+    if most - least < 1e-8 || !cut.ruled_row() { return .None }
+    if lo < 0.0 { cut = cut.reversed() }
+    if base.covers_cut(cut) { .Some(uv) } else { .None }
+}

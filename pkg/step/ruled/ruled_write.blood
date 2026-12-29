@@ -1,0 +1,86 @@
+// A single primary 3D spline can carry the parameter curves of both
+// incident faces. Declare each surface once and reuse it in ADVANCED_FACE.
+namespace bw.step
+
+priv fn Sheet.ruled_path(mut s: Sheet, at: Vec<f64>, uv: Vec<(f64, f64)>, surface: u64, space: u64) -> u64 {
+    let points: Vec<u64> = []
+    for (u, v) in uv { points.push(s.add("CARTESIAN_POINT('',(${real(u)},${real(v)}))")) }
+    let (times, knots) = knotted(at)
+    let spline = s.add("B_SPLINE_CURVE_WITH_KNOTS('',3,(${numbers(points)}),.UNSPECIFIED.,.F.,.F.,($times),($knots),.UNSPECIFIED.)")
+    let def = s.add("DEFINITIONAL_REPRESENTATION('',(#$spline),#$space)")
+    s.add("PCURVE('',#$surface,#$def)")
+}
+
+priv fn Face.ruled_skin(f: Face) -> bool {
+    if !(f.surface.kind is .Free) || f.loops.len() != 1 || f.loops[0].len() < 3 { return false }
+    let .Some(p) = f.surface.patch else { return false }
+    p.vs.len() == 2 && p.us.len() >= 2 && p.us.len() <= 257 && p.net.len() == 4 * (3 * (p.us.len() - 1) + 1)
+}
+
+// Avoid touching a closed rim, a relocated endpoint or an edge used by
+// any special seam. Keep other charts already in the maps untouched.
+priv fn Brep.ruled_ends(b: Brep, e: Edge, corners: Vec<bw.solid.V3>, net: Vec<bw.solid.V3>) -> bool {
+    if e.from == e.to { return false }
+    for (k, p) in [(e.from, net[0]), (e.to, net[net.len() - 1])] {
+        if k >= b.corners.len() || k >= corners.len() || !(b.corners[k].sub(corners[k]).length() == 0.0 &&
+            p.sub(corners[k]).length() < SAME / 8.0) { return false }
+    }
+    corners[e.from].sub(corners[e.to]).length() > SAME
+}
+
+// Called only on ordinary unrepartitioned parts. Cap both the incidence
+// table and the sum of knot counts examined, including failed candidates.
+fn Sheet.ruled_charts(mut s: Sheet, b: Brep, corners: Vec<bw.solid.V3>, mut surfaces: Map<u64, u64>, mut curves: Map<u64, u64>) {
+    if b.edges.len() > 65536 || b.faces.len() > 65536 { return }
+    let any = for f in b.faces { if f.ruled_skin() { break true } } else { false }
+    if !any { return }
+    let reserved: Vec<bool> = [surfaces.lookup(k) is .Some(_) for k in 0..b.faces.len()]
+    let beside: Vec<Vec<(u64, bool)>> = [[] for _ in b.edges]
+    for k in 0..b.faces.len() {
+        for l in b.faces[k].loops {
+            for u in l {
+                if u.edge >= beside.len() || beside[u.edge].len() >= 2 { return }
+                beside[u.edge].push((k, u.forward))
+            }
+        }
+    }
+    let (work, space) = (0u64, 0u64)
+    for i in 0..b.edges.len() {
+        let sides = beside[i]
+        if sides.len() != 2 || sides[0].1 == sides[1].1 || sides[0].0 == sides[1].0 || curves.lookup(i) is .Some(_) { continue }
+        if reserved[sides[0].0] || reserved[sides[1].0] { continue }
+        let .Spline { at, net } = b.edges[i].curve else { continue }
+        if at.len() < 2 || at.len() > 257 || net.len() != 3 * (at.len() - 1) + 1 || !b.ruled_ends(b.edges[i], corners, net) { continue }
+        let faces: Vec<u64> = []
+        for (k, _) in sides {
+            let f = b.faces[k]
+            if f.surface.kind is .Plane { .. } { continue }
+            if !(f.surface.kind is .Free) || f.loops.len() != 1 || f.loops[0].len() < 3 {
+                faces = []
+                break
+            }
+            if f.ruled_skin() && f.surface.patch is .Some(p) {
+                work += p.us.len() + at.len()
+                if work > 16384 { return }
+                faces.push(k)
+            }
+        }
+        if faces.is_empty() { continue }
+        let r = PatchEdge { at: at.clone(), net: net.clone() }
+        let paths: Vec<u64> = []
+        for k in faces {
+            let .Some(p) = b.faces[k].surface.patch else { continue }
+            let .Some(uv) = ruled_uv(p, r) else { continue }
+            if space == 0 { space = s.add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))") }
+            let surface = surfaces.lookup(k) ?? 0
+            if surface == 0 {
+                surface = s.patch(p)
+                surfaces.insert(k, surface)
+            }
+            paths.push(s.ruled_path(r.at, uv, surface, space))
+        }
+        if paths.is_empty() { continue }
+        let curve = s.cubic(r.at, r.net)
+        curves.insert(i, s.add("SURFACE_CURVE('',#$curve,(${numbers(paths)}),.CURVE_3D.)"))
+    }
+}
