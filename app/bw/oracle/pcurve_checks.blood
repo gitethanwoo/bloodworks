@@ -1,0 +1,195 @@
+/// Compare imported pcurves at equal parameters. A successful nearest-edge search cannot waive a discrepancy.
+namespace bw
+
+@derive(std.Json)
+struct PcurveCounts {
+    components: u64 = 0, bodies: u64 = 0, shells: u64 = 0, faces: u64 = 0
+    wires: u64 = 0, inner_wires: u64 = 0, edges: u64 = 0, uses: u64 = 0
+    inner_uses: u64 = 0, seam_uses: u64 = 0, tested: u64 = 0, degenerated: u64 = 0, unusable: u64 = 0
+    grid_probes: u64 = 0, additional_probes: u64 = 0, above: u64 = 0, above_edges: u64 = 0
+    above_inner: u64 = 0, above_seam: u64 = 0, off_curve: u64 = 0, near_curve: u64 = 0
+    spatial_unresolved: u64 = 0, spatial_unavailable: u64 = 0
+}
+
+@derive(std.Json)
+struct PcurvePeak {
+    component: u64, face: u64, wire: u64, use: u64, edge: u64, outer: bool, seam: bool, orientation: str
+    parameter: f64, tolerance_mm: f64, distance_mm: f64, ratio: f64
+    @std.Json(omit_empty) spatial: str = ""
+    @std.Json(omit_empty) spatial_mm: Option<Vec<f64>> = .None
+}
+
+@derive(std.Json)
+struct PcurveGap { component: u64, face: u64, wire: u64, use: u64, edge: u64, reason: str }
+
+@derive(std.Json)
+struct PcurveReport {
+    schema: str = "bw.step.pcurves.result.v1"
+    source: str = "replay"
+    step_sha256: str
+    verdict: str = "INCOMPLETE"
+    passed: bool = false
+    coverage: str = "UNCHECKED"
+    reader_match: str = "UNCHECKED"
+    @std.Json(omit_empty) problem: str = ""
+    @std.Json(omit_empty) record_sha256: str = ""
+    @std.Json(omit_empty) recorded_step_sha256: str = ""
+    @std.Json(omit_empty) kernel: str = ""
+    @std.Json(omit_empty) version: str = ""
+    diagnostics: Option<u64> = .None
+    counts: PcurveCounts = PcurveCounts {}
+    max_distance_mm: Option<f64> = .None
+    worst: Option<PcurvePeak> = .None
+    excursions: Vec<PcurvePeak> = []
+    unavailable: Vec<PcurveGap> = []
+}
+
+fn pcurve_spatial(s: PcurveSample) -> str fails { CommandError } {
+    let .Some(bounds) = s.spatial_mm else { return "UNAVAILABLE" }
+    if bounds.len() != 2 || !bounds[0].is_finite() || !bounds[1].is_finite() ||
+            !(bounds[0] >= 0.0 && bounds[0] <= bounds[1] && bounds[0] <= s.distance_mm) {
+        fail bad_pcurves("invalid nearest-edge distance interval")
+    }
+    if bounds[0] > s.tolerance_mm { "OFF_CURVE" }
+    else if bounds[1] <= s.tolerance_mm { "NEAR_CURVE" }
+    else { "UNRESOLVED" }
+}
+
+fn pcurve_gap(reason: str) -> bool {
+    match reason {
+        "degenerated" | "no_same_parameter" | "no_same_range" | "bad_tolerance" | "no_3d_curve" |
+        "invalid_interval" | "parameter_mismatch" | "no_lift" | "inconsistent_lift" |
+        "nonfinite_span" | "exception" | "missing" => true
+        _ => false
+    }
+}
+
+priv fn PcurveReport.measure(mut r: PcurveReport, part: u64, u: PcurveUse) -> bool fails { CommandError } {
+    if u.reason is .Some(reason) {
+        if u.sample.is_some() || !pcurve_gap(reason) { fail bad_pcurves("unknown or contradictory unavailable edge use") }
+        if reason == "degenerated" { r.counts.degenerated += 1 } else { r.counts.unusable += 1 }
+        r.unavailable.push(PcurveGap { component: part, face: u.face, wire: u.wire, use: u.use, edge: u.edge, reason: reason.clone() })
+        return false
+    }
+    let .Some(s) = u.sample else { fail bad_pcurves("edge use lacks a sample or a reason") }
+    if !(s.tolerance_mm.is_finite() && s.tolerance_mm > 0.0 && s.distance_mm.is_finite() && s.distance_mm >= 0.0 &&
+            s.parameter.is_finite() && (s.distance_mm / s.tolerance_mm).is_finite()) {
+        fail bad_pcurves("invalid pcurve distance, tolerance or parameter")
+    }
+    if (s.grid_intervals != 1024 && s.grid_intervals != 4096) || s.extra_evaluations < 11 || s.extra_evaluations > 1000000 {
+        fail bad_pcurves("incomplete or unsupported pcurve sampling grid")
+    }
+    r.counts.tested += 1
+    r.counts.grid_probes += s.grid_intervals + 1
+    r.counts.additional_probes += s.extra_evaluations
+    let peak = PcurvePeak {
+        component: part, face: u.face, wire: u.wire, use: u.use, edge: u.edge, outer: u.outer, seam: u.seam, orientation: u.orientation.clone()
+        parameter: s.parameter, distance_mm: s.distance_mm, tolerance_mm: s.tolerance_mm, ratio: s.distance_mm / s.tolerance_mm
+    }
+    let above = s.distance_mm > s.tolerance_mm
+    if above {
+        r.counts.above += 1
+        if !u.outer { r.counts.above_inner += 1 }
+        if u.seam { r.counts.above_seam += 1 }
+        peak.spatial = pcurve_spatial(s)?
+        peak.spatial_mm = s.spatial_mm.clone()
+        match peak.spatial {
+            "OFF_CURVE" => r.counts.off_curve += 1
+            "NEAR_CURVE" => r.counts.near_curve += 1
+            "UNRESOLVED" => r.counts.spatial_unresolved += 1
+            _ => r.counts.spatial_unavailable += 1
+        }
+        r.excursions.push(peak.clone())
+    } else if s.spatial_mm.is_some() { fail bad_pcurves("spatial bounds need an equal-parameter excursion") }
+    r.max_distance_mm = .Some((r.max_distance_mm ?? 0.0).max(s.distance_mm))
+    if r.worst is .None || (r.worst is .Some(w) && peak.ratio > w.ratio) { r.worst = .Some(peak) }
+    above
+}
+
+/// Each regular edge has two opposite uses, including both lifts of each seam.
+/// A reader-added pole is a single unavailable use and cannot replace an ordinary edge.
+priv fn pair_uses(a: PcurveUse, b: PcurveUse) fails { CommandError } {
+    if a.orientation == b.orientation || a.seam != b.seam || (a.face == b.face) != a.seam ||
+            a.reason == .Some("degenerated") || b.reason == .Some("degenerated") {
+        fail bad_pcurves("inconsistent edge orientations, seams or poles")
+    }
+    if a.sample is .Some(x) && b.sample is .Some(y) && x.tolerance_mm != y.tolerance_mm {
+        fail bad_pcurves("two uses of one edge have different tolerances")
+    }
+}
+
+/// The address is local to the recorded occurrence. Require a contiguous traversal from one.
+priv fn PcurveReport.part(mut r: PcurveReport, p: PcurvePart) fails { CommandError } {
+    let total = p.uses.len()
+    if p.component != r.counts.components + 1 || total == 0 || total > PCURVE_USES - r.counts.uses ||
+            p.edges == 0 || p.edges > total || p.bodies == 0 || p.bodies > p.shells || p.shells > p.faces ||
+            p.faces > p.wires || p.wires > total {
+        fail bad_pcurves("invalid component order or topology counts")
+    }
+    let first = Vec.filled<Option<u64>>(p.edges, .None)
+    let paired = Vec.filled(p.edges, false)
+    let exceeded = Vec.filled(p.edges, false)
+    let (face, wire, use, wires) = (0u64, 0u64, 0u64, 0u64)
+    let (outer, seen_outer) = (false, false)
+    for i in 0..total {
+        let u = p.uses[i]
+        if u.face == face + 1 {
+            if face != 0 && !seen_outer { fail bad_pcurves("missing outer wire") }
+            face += 1
+            wire = 0
+            seen_outer = false
+        }
+        if u.wire == wire + 1 {
+            wire += 1
+            wires += 1
+            use = 0
+            outer = u.outer
+            if outer && seen_outer { fail bad_pcurves("multiple outer wires") }
+            if outer { seen_outer = true } else { r.counts.inner_wires += 1 }
+        }
+        use += 1
+        if face == 0 || wire == 0 || u.face != face || u.wire != wire || u.use != use || u.outer != outer ||
+                u.edge == 0 || u.edge > p.edges || (u.orientation != "FORWARD" && u.orientation != "REVERSED") {
+            fail bad_pcurves("missing, repeated or invalid address in component ${p.component} at row ${i + 1}")
+        }
+        let edge = u.edge - 1
+        if paired[edge] { fail bad_pcurves("more than two uses of one edge") }
+        if first[edge] is .Some(j) {
+            pair_uses(p.uses[j], u)?
+            paired[edge] = true
+        } else { first[edge] = .Some(i) }
+        if u.seam { r.counts.seam_uses += 1 }
+        if !outer { r.counts.inner_uses += 1 }
+        if r.measure(p.component, u)? && !exceeded[edge] {
+            exceeded[edge] = true
+            r.counts.above_edges += 1
+        }
+    }
+    if !seen_outer || face != p.faces || wires != p.wires { fail bad_pcurves("incomplete face or wire traversal") }
+    for k in 0..p.edges {
+        let .Some(i) = first[k] else { fail bad_pcurves("missing edge") }
+        if !paired[k] && (p.uses[i].reason != .Some("degenerated") || p.uses[i].seam) { fail bad_pcurves("missing second edge use") }
+    }
+    r.counts.components += 1
+    r.counts.bodies += p.bodies
+    r.counts.shells += p.shells
+    r.counts.faces += face
+    r.counts.wires += wires
+    r.counts.edges += p.edges
+    r.counts.uses += total
+}
+
+fn pcurve_summary(record: PcurveRecord) -> PcurveReport fails { CommandError } {
+    if record.schema != PCURVE_SCHEMA || !pcurve_label(record.kernel) || !pcurve_label(record.version) ||
+            record.step_sha256.len() != 64 || !std.enc.is_lower_hex(record.step_sha256) {
+        fail bad_pcurves("invalid pcurve schema, reader, version or STEP digest")
+    }
+    if record.components.is_empty() || record.components.len() > PCURVE_COMPONENTS { fail bad_pcurves("invalid pcurve component count") }
+    let r = PcurveReport {
+        step_sha256: record.step_sha256.clone(), recorded_step_sha256: record.step_sha256.clone()
+        kernel: record.kernel.clone(), version: record.version.clone(), diagnostics: .Some(record.diagnostics)
+    }
+    for part in record.components { r.part(part)? }
+    r.coverage = if r.unavailable.is_empty() && record.diagnostics == 0 { "COMPLETE" } else { "PARTIAL" }
+    r
+}

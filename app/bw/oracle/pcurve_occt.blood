@@ -1,0 +1,194 @@
+/// Offline adapter for check-face-curves.py's OCCT 7.9.3.1 per-use observations.
+/// Keep only validated numbers, ordinals and controlled tags. Never copy a path, title or exception.
+namespace bw
+
+@derive(std.Json)
+priv struct OcctProbe {
+    interval: Vec<f64>, trim_interval: Vec<f64>, middle_uv: Vec<f64>, cross_mm: f64
+    grid_intervals: u64, grids_mm: Vec<f64>, grid_peak_t: f64, span_intervals: u64, extra_evaluations: u64
+    parameter: f64, point_mm: Vec<f64>, on_surface_mm: Vec<f64>, uv: Vec<f64>, error_mm: f64, ratio: f64
+}
+
+priv fn OcctProbe.includes(s: OcctProbe, t: f64) -> bool {
+    t.is_finite() && t >= s.interval[0] && t <= s.interval[1]
+}
+
+priv fn OcctProbe.sample(s: OcctProbe, tol: f64, exceeded: bool) -> PcurveSample fails { CommandError } {
+    if s.interval.len() != 2 || s.interval != s.trim_interval || !s.interval.all({ n => n.is_finite() }) ||
+            !(s.interval[0] < s.interval[1]) || !s.includes(s.parameter) || !s.includes(s.grid_peak_t) ||
+            s.middle_uv.len() != 2 || s.uv.len() != 2 || !s.middle_uv.all({ n => n.is_finite() }) || !s.uv.all({ n => n.is_finite() }) ||
+            !(s.cross_mm >= 0.0 && s.cross_mm <= 1e-9) {
+        fail bad_pcurves("invalid common interval, parameter or lift check")
+    }
+    if !(tol > 0.0 && tol.is_finite() && s.error_mm >= 0.0 && s.error_mm.is_finite()) ||
+            exceeded != (s.error_mm > tol) || s.point_mm.len() != 3 || s.on_surface_mm.len() != 3 {
+        fail bad_pcurves("contradictory OCCT peak or edge tolerance")
+    }
+    let square = 0.0f64
+    for i in 0..3 {
+        let d = s.point_mm[i] - s.on_surface_mm[i]
+        square += d * d
+    }
+    // This is a consistency check on redundant raw fields. The excursion test always uses the edge's exact tolerance.
+    let witness = square.sqrt()
+    if exceeded != (witness > tol) || !((witness - s.error_mm).abs() <= 1e-12 * s.error_mm &&
+            (s.ratio - s.error_mm / tol).abs() <= 1e-12 * s.ratio) {
+        fail bad_pcurves("OCCT witness points or ratio disagree with the recorded peak")
+    }
+    if (s.grid_intervals != 1024 && s.grid_intervals != 4096) ||
+            s.grids_mm.len() != (if s.grid_intervals == 4096 { 5 } else { 4 }) ||
+            s.span_intervals == 0 || s.span_intervals > 1000000 || s.extra_evaluations > 4 * s.span_intervals + 7 {
+        fail bad_pcurves("inconsistent OCCT probe counts")
+    }
+    let prior = 0.0f64
+    for d in s.grids_mm {
+        if !(d >= prior && d <= s.error_mm) { fail bad_pcurves("OCCT grid exceeds its reported peak") }
+        prior = d
+    }
+    PcurveSample {
+        tolerance_mm: tol, distance_mm: s.error_mm, parameter: s.parameter
+        grid_intervals: s.grid_intervals, extra_evaluations: s.extra_evaluations
+    }
+}
+
+priv fn occt_use(row: std.json.Cursor, mut lifts: Map<u64, Vec<f64>>) -> PcurveUse fails { CommandError, std.json.Bad } {
+    pcurve_keys(row, [
+        "face", "wire", "use", "edge", "outer", "face_orientation", "orientation", "surface", "seam", "degenerated"
+        "same_parameter", "same_range", "tolerance_mm", "rational_surface_axes", "curve", "trim", "interval", "trim_interval"
+        "rational3d", "rational2d", "middle_uv", "cross_mm", "grid_intervals", "grids_mm", "grid_peak_t", "span_intervals"
+        "extra_evaluations", "parameter", "uv", "point_mm", "on_surface_mm", "error_mm", "ratio", "status", "exception"
+        "spatial_check", "spatial_note"
+    ])?
+    let u = row.decode<PcurveUse>()?
+    let status = row.field("status")?.as_str()?
+    let same = row.field("same_parameter")?.as_bool()?
+    let range = row.field("same_range")?.as_bool()?
+    if status != "EXCEEDED" && row.get_field("spatial_note")?.is_some() { fail bad_pcurves("unexpected spatial diagnostic") }
+    if row.field("degenerated")?.as_bool()? != (status == "degenerated") { fail bad_pcurves("contradictory pole status") }
+    if pcurve_gap(status) {
+        if row.get_field("error_mm")?.is_some() || row.get_field("spatial_check")?.is_some() {
+            fail bad_pcurves("unavailable use also supplied a measurement")
+        }
+        u.reason = .Some(status)
+        return u
+    }
+    if !(same && range) || (status != "SAMPLED" && status != "EXCEEDED") || row.get_field("exception")?.is_some() {
+        fail bad_pcurves("OCCT sample lacks a common parameter and range or a valid status")
+    }
+    let probe = row.decode<OcctProbe>()?
+    let sample = probe.sample(row.field("tolerance_mm")?.as_f64()?, status == "EXCEEDED")?
+    if u.seam {
+        if lifts.lookup(u.edge) == .Some(probe.middle_uv.clone()) { fail bad_pcurves("repeated seam lift") }
+        lifts.insert(u.edge, probe.middle_uv.clone())
+    }
+    if row.get_field("spatial_check")? is .Some(spatial) {
+        pcurve_keys(spatial, ["geometric", "lower_mm", "upper_mm", "worst_t", "t_near", "direct_at_worst_mm",
+            "x_mm", "y_mm", "z_mm", "calls", "refinements"])?
+        let lower = spatial.field("lower_mm")?.as_f64()?
+        let upper = spatial.field("upper_mm")?.as_f64()?
+        sample.spatial_mm = .Some([lower, upper])
+        let direct = spatial.field("direct_at_worst_mm")?.as_f64()?
+        let calls = spatial.field("calls")?.as_u64()?
+        let refinements = spatial.field("refinements")?.as_u64()?
+        if refinements == 0 || calls < refinements || calls > probe.grid_intervals + 1 + probe.extra_evaluations ||
+                lower > direct || upper - lower >= 6e-10 || row.get_field("spatial_note")?.is_some() ||
+                !probe.includes(spatial.field("worst_t")?.as_f64()?) ||
+                !probe.includes(spatial.field("t_near")?.as_f64()?) || !(direct > sample.tolerance_mm && direct <= sample.distance_mm) ||
+                spatial.field("geometric")?.as_str()? != pcurve_spatial(sample)? {
+            fail bad_pcurves("contradictory OCCT spatial witness")
+        }
+    }
+    u.sample = .Some(sample)
+    u
+}
+
+priv fn occt_observations(bytes: [u8]) -> PcurveRecord fails { CommandError, std.json.Bad } {
+    let doc = pcurve_doc(bytes)?
+    pcurve_keys(doc, ["key", "step_file", "step_sha256", "version", "diagnostics", "components"])?
+    let record = PcurveRecord {
+        schema: PCURVE_SCHEMA, kernel: "OCCT", version: doc.field("version")?.as_str()?
+        step_sha256: doc.field("step_sha256")?.as_str()?, diagnostics: 0, components: []
+    }
+    if record.version != "7.9.3.1" { fail bad_pcurves("unsupported OCCT collection build") }
+    let messages = doc.field("diagnostics")?
+    while messages.next_elem()?.is_some() { record.diagnostics += 1 }
+    let parts = doc.field("components")?
+    let total = 0u64
+    while parts.next_elem()? is .Some(c) {
+        if record.components.len() >= PCURVE_COMPONENTS { fail bad_pcurves("too many imported components") }
+        pcurve_keys(c, ["component", "title", "placement", "bodies", "shells", "faces", "edges", "wires",
+            "inner_wires", "missing_outer", "uses", "topology_diagnostics"])?
+        let part = PcurvePart {
+            component: c.field("component")?.as_u64()?, bodies: c.field("bodies")?.as_u64()?, shells: c.field("shells")?.as_u64()?
+            faces: c.field("faces")?.as_u64()?, edges: c.field("edges")?.as_u64()?, wires: c.field("wires")?.as_u64()?, uses: []
+        }
+        if c.field("missing_outer")?.as_u64()? != 0 || part.wires < part.faces || part.wires - part.faces != c.field("inner_wires")?.as_u64()? {
+            fail bad_pcurves("ambiguous OCCT wire inventory")
+        }
+        let rows = c.field("uses")?
+        let lifts: Map<u64, Vec<f64>> = Map.new()
+        let poles: Set<u64> = Set.new()
+        while rows.next_elem()? is .Some(row) {
+            total += 1
+            if total > PCURVE_USES { fail bad_pcurves("too many imported edge uses") }
+            let u = occt_use(row, mut lifts)?
+            if u.reason == .Some("degenerated") { let _ = poles.insert(u.edge) }
+            part.uses.push(u)
+        }
+        // The helper deliberately records a singleton at a collapsed pole.
+        let notes = c.field("topology_diagnostics")?
+        while notes.next_elem()? is .Some(note) {
+            if note.index(0)?.as_str()? != "occurrence" || note.index(1)?.as_str()? != "multiplicity" ||
+                    !poles.contains(note.index(2)?.as_u64()?) || note.index(3)?.as_u64()? != 1 ||
+                    (try note.index(4)).is_ok() {
+                fail bad_pcurves("unresolved OCCT topology diagnostic")
+            }
+        }
+        record.components.push(part)
+    }
+    let _ = pcurve_summary(record)?
+    record
+}
+
+fn occt_convert(data: [u8]) -> PcurveRecord fails { CommandError } {
+    let decoded = try {
+        if data.len() >= 2 && data[0] == 31 && data[1] == 139 {
+            if data.len() > 8 * PCURVE_MIB { fail bad_pcurves("compressed OCCT input exceeds 8 MiB") }
+            let raw = std.compress.gzip.decompress(data, 24 * PCURVE_MIB) catch {
+                _ => fail bad_pcurves("bad gzip or more than 24 MiB of OCCT input")
+            }
+            occt_observations(raw)?
+        } else { occt_observations(data)? }
+    } catch {
+        std.json.Bad { at, .. } => fail bad_pcurves("invalid OCCT evidence at byte $at")
+        e => fail e
+    }
+    decoded
+}
+
+fn pcurve_convert(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 1 || args[0].starts_with("--") {
+        std.sys.Stdio.eprintln("usage: pcurve-record RAW.json[.gz]\nSee docs/step-pcurves.md.")
+        return if args.len() == 1 && args[0] == "--help" { 0 } else { CALLED_WRONG }
+    }
+    let record: PcurveRecord = try {
+        let data = pcurve_bytes(args[0], 24 * PCURVE_MIB)?
+        occt_convert(data)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cannot read regular OCCT record up to 24 MiB")
+            return BAD_FILE
+        }
+        CommandError { message, .. } => {
+            std.sys.Stdio.eprintln(message)
+            return BAD_FILE
+        }
+    }
+    let text = std.json.encode(record)
+    if text.len() >= 16 * PCURVE_MIB {
+        std.sys.Stdio.eprintln("portable pcurve record exceeds 16 MiB")
+        return BAD_FILE
+    }
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return BAD_FILE }
+    0
+}
