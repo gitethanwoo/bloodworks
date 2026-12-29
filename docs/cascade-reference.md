@@ -1,6 +1,6 @@
 # A body-fitted viscous comparison for the 189 mm cascade
 
-**Experimental.** The [fitted solver](../pkg/flow/reference/fitted.blood) and the [Cartesian cascade](cascade.md) give materially different pressure, wake and drag predictions. The fitted results still depend on resolution and averaging window. Neither calculation establishes a physical drag coefficient or justifies a change to the 3D rotor.
+**Experimental.** At the same 256-point stations, the [fitted solver](../pkg/flow/reference/fitted.blood) at H128 and the [Cartesian cascade](cascade.md) give similar lift, 1.128 and 1.126. Their drag coefficients are 0.0524 and 0.0337. Pressure and wake profiles also differ. The fitted drag still depends strongly on resolution and sampling window. Neither calculation establishes a physical drag coefficient or justifies a change to the 3D rotor.
 
 ## Reproduce the comparison
 
@@ -10,18 +10,34 @@ blood test --release -k 'fitted '
 ./target/bw fitted --params
 ./target/bw fitted --set panels=16 --set pitches=2 --json > target/short.json
 
-for n in 16 32 48 64
+for n in 16 32 48 64 96 128
 do
     ./target/bw fitted --set panels="$n" --json > "target/fit-$n.json"
 done
 ./target/bw fitted --set panels=64 --set cfl=0.25 --json > target/fit-64-half.json
+./target/bw fitted --set panels=128 --set cfl=0.25 --json > target/fit-128-half.json
 ./target/bw cascade --set grid=256 --set pitches=16 --field --json > target/cart-256.json
 ./target/bw fitted --compare target/fit-64.json target/cart-256.json --json
+./target/bw fitted --compare target/fit-128.json target/cart-256.json --json
 ./target/bw fitted --compare target/fit-48.json target/fit-64.json --json
 ./target/bw fitted --compare target/fit-64.json target/fit-64-half.json --json
+./target/bw fitted --compare target/fit-128.json target/fit-128-half.json --json
 ```
 
-The short case exercises the output format. Use release builds for measurements. The command exits 0 on completion, 2 for invalid inputs, 3 for a failed calculation and 4 for unreadable or incompatible reports. Exit 0 makes no convergence claim.
+These commands repeat the comparison at the finer Cartesian stations and test a longer fitted record.
+
+```sh
+./target/bw fitted --set panels=64 --set probes=512 --json > target/fit-64-p512.json
+./target/bw cascade --set grid=512 --set pitches=16 --field --json > target/cart-512.json
+./target/bw fitted --compare target/fit-64-p512.json target/cart-512.json --json
+./target/bw fitted --set panels=64 --set pitches=32 --json > target/fit-64-long.json
+./target/bw fitted --set panels=64 --set pitches=32 --set cfl=0.25 --json > target/fit-64-long-half.json
+./target/bw fitted --compare target/fit-64-long.json target/fit-64-long-half.json --json
+```
+
+The short case exercises the output format. Use release builds for measurements. The fitted runs and comparisons above exit 0 on completion, 2 for invalid inputs, 3 for a failed calculation and 4 for unreadable or incompatible reports. Exit 0 makes no convergence claim.
+
+For scale, one single-threaded 16-passage H64 run took about 5 minutes on an Apple M5 Ultra with Blood 0.0.25. H96 took 19 minutes and H128 took 62 minutes. The H128 half-step control took 124 minutes. Plan for several hours to repeat all fitted cases sequentially.
 
 - `panels` sets H, the number of wall edges on **each** skin. Use multiples of 16 from 16 through 128. The blunt base gets H/8 additional edges. Setting `probes` changes only the number and positions of the samples. Match it to the Cartesian `grid`, including when changing H.
 - The default is H = 32, 256 probes, 16 passages, initial-stage CFL 0.5, `transport=trace` and `upwind=1`. Change one input per `--set`. For the alternative momentum flux try `--set transport=dual --set upwind=0.05`. Use `--help` for all ranges.
@@ -125,34 +141,45 @@ The following runs use the design-speed inlet and 256 probes per station. The fi
 | H48 | 0.95469 | 0.13710 | 0.86827 / 1.04306 | 0.14625 / 0.12735 | −12.953 / 23.545 |
 | H64 | 1.02448 | 0.12930 | 0.95874 / 1.09215 | 0.12407 / 0.13434 | −13.355 / 25.181 |
 | H64 half | 1.02116 | 0.11670 | 0.99571 / 1.04711 | 0.10672 / 0.12680 | −13.054 / 25.413 |
+| H96 | 1.14454 | 0.08733 | 1.15214 / 1.13693 | 0.08385 / 0.09082 | −13.431 / 28.635 |
+| H128 | 1.12803 | 0.05241 | 1.12354 / 1.13252 | 0.05228 / 0.05253 | −12.518 / 29.213 |
+| H128 half | 1.12425 | 0.05621 | 1.13231 / 1.11621 | 0.05715 / 0.05527 | −12.572 / 29.036 |
 | Cartesian 256 | 1.12636 | 0.03371 | 1.12595 / 1.12677 | 0.03352 / 0.03390 | −12.076 / 29.678 |
 
 ### Pressure and momentum
 
 The pressure probes are 1.030835 mm outward from each original CAD vertex. The table shows selected Cp values in contour order. Index 32 is the nominal nose.
 
-| Index | Fitted H64 | Cartesian 256 |
-| ---: | ---: | ---: |
-| 0 | −0.0239 | −0.1597 |
-| 8 | −0.1624 | 0.2037 |
-| 16 | −0.5890 | −0.2946 |
-| 24 | −0.4472 | −0.9935 |
-| 28 | −0.0904 | −0.8652 |
-| 32 | 0.5570 | 0.2557 |
-| 36 | 0.7626 | 0.8733 |
-| 40 | 0.3726 | 0.4850 |
-| 48 | 0.3892 | 0.4802 |
-| 56 | 0.3275 | 0.4019 |
-| 64 | 0.1655 | 0.1726 |
+| Index | Fitted H64 | Fitted H128 | Cartesian 256 |
+| ---: | ---: | ---: | ---: |
+| 0 | −0.0239 | 0.2247 | −0.1597 |
+| 8 | −0.1624 | 0.1009 | 0.2037 |
+| 16 | −0.5890 | −0.4863 | −0.2946 |
+| 18 | −0.5051 | −0.8898 | −0.3993 |
+| 24 | −0.4472 | −0.7705 | −0.9935 |
+| 28 | −0.0904 | −0.5732 | −0.8652 |
+| 32 | 0.5570 | 0.4044 | 0.2557 |
+| 36 | 0.7626 | 0.8674 | 0.8733 |
+| 40 | 0.3726 | 0.4966 | 0.4850 |
+| 48 | 0.3892 | 0.4727 | 0.4802 |
+| 56 | 0.3275 | 0.4085 | 0.4019 |
+| 64 | 0.1655 | 0.2987 | 0.1726 |
 
-The RMS difference across all 65 probes is 0.29737. The largest absolute difference is 0.77480 at index 28. The fitted pressure and viscous contributions to force are (−13.260, 25.215) and (−0.095, −0.033) N/m. The fixed-edge reaction is (−13.351, 24.983) N/m.
+Across all 65 probes, the RMS difference from Cartesian 256 falls from 0.29737 at H64 to 0.17569 at H128. The peak difference shifts from 0.77480 at index 28 to 0.49053 at index 18. The similar H128 and Cartesian lift coefficients hide differences in pressure distribution and wake shape.
+
+| Mesh | Pressure (N/m) | Viscous (N/m) | Periodic reaction (N/m) | Axial gradient contribution (N/m) |
+| --- | ---: | ---: | ---: | ---: |
+| H64 | −13.260 / 25.215 | −0.095 / −0.033 | −13.351 / 24.983 | 0.218 |
+| H128 | −12.394 / 29.254 | −0.124 / −0.041 | −12.508 / 28.979 | 0.252 |
 
 The reaction uses periodic pressure. The wall integral restores the mean pressure gradient. At H64 this adds 727.927 Pa/m times the blade area of 299.071 mm², or 0.218 N/m, to axial force. With the same pressure convention the remaining traction minus reaction is (−0.004, −0.019) N/m.
 
-| Station | H64 deficit (N/m) | Cartesian 256 deficit (N/m) | RMS speed differences (m/s) | RMS pressure difference (Pa) |
+| Station | Fitted deficit (N/m) | Cartesian 256 deficit (N/m) | RMS speed differences (m/s) | RMS pressure difference (Pa) |
 | --- | ---: | ---: | ---: | ---: |
-| Upstream | 0.093, −0.092 | 0.083, −0.109 | 0.402, 0.411 | 15.47 |
-| Wake | 13.240, −3.575 | 12.165, −1.147 | 3.021, 1.255 | 56.05 |
+| H64 upstream | 0.093, −0.092 | 0.083, −0.109 | 0.402, 0.411 | 15.47 |
+| H64 wake | 13.240, −3.575 | 12.165, −1.147 | 3.021, 1.255 | 56.05 |
+| H128 upstream | 0.087, −0.096 | 0.083, −0.109 | 0.097, 0.095 | 3.51 |
+| H128 wake | 12.648, −1.066 | 12.165, −1.147 | 2.969, 1.255 | 20.55 |
 
 Each pair is ordered pitch, axial. The Cartesian calculation has a much smaller drag even though the two upstream profiles are quite close. Its zero explicit tangential traction differs from the fitted no-slip edge condition. Separation, dissipation, wall resolution and the short sampling window all remain possible contributors. This comparison cannot isolate their individual effects.
 
@@ -175,9 +202,27 @@ The reported ΔQ fraction uses the inlet discharge as denominator. Sampling the 
 | H48 | 0.193% | −13.174 / 3.859 | 19.821 | 0.221 / −0.135 |
 | H64 | 0.333% | −13.000 / 3.531 | 21.737 | −0.355 / −0.087 |
 | H64 half | 0.170% | −13.626 / 2.215 | 23.240 | 0.572 / −0.043 |
+| H96 | 0.190% | −13.315 / 1.970 | 26.714 | −0.116 / −0.049 |
+| H128 | 0.043% | −12.542 / 0.976 | 28.266 | 0.024 / −0.029 |
+| H128 half | 0.059% | −12.583 / 1.119 | 27.945 | 0.010 / −0.027 |
 | Cartesian 256 | 0.000% | −12.083 / 1.038 | 28.638 | 0.007 / 0.003 |
 
 The Cartesian station pressure term exceeds the H64 result by 6.900 N/m. A 2.493 N/m smaller axial convective contribution offsets part of that difference. The net axial wall-force difference is 4.497 N/m.
+
+### Matched 512-point traverses
+
+The 512-point comparison keeps the same time window and moves each Cp probe to 0.515418 mm from the CAD vertex. At H64, increasing the sample count shifts the upstream pressure gauge by 0.055675 Pa. Wall loads change by less than 2 × 10⁻¹⁴ N/m. The Cartesian mesh and probe positions both change, so comparing the two sets of RMS differences cannot isolate mesh effects.
+
+| Quantity | Fitted H64 | Cartesian 512 |
+| --- | ---: | ---: |
+| CL / CD | 1.02448 / 0.12930 | 1.24425 / 0.01648 |
+| Pitch / axial force (N/m) | −13.355 / 25.181 | −12.692 / 32.490 |
+| Cp at index 29 | 0.02927 | −1.13023 |
+| Upstream deficits (N/m) | 0.093 / −0.091 | 0.086 / −0.124 |
+| Wake deficits (N/m) | 13.243 / −3.573 | 12.766 / −0.414 |
+| Axial pressure rise term (N/m) | 21.741 | 32.199 |
+
+The Cp RMS difference is 0.37974 and the peak is 1.15951 at index 29. The RMS velocity differences are 0.437 / 0.446 m/s upstream and 2.096 / 0.932 m/s in the wake. RMS pressure differences are 16.84 and 80.17 Pa respectively.
 
 ### An independent integration between the stations
 
@@ -193,6 +238,18 @@ remainder = wall force − storage − momentum − (0, pressure) + viscous
 
 This measures how well the continuum control-volume relation holds for the discrete fields. Even with machine-precision discharge, a nonconforming velocity trace can leave a momentum remainder. The trace transport uses this mass advector. For dual transport it provides a separate reconstruction of the flow. The sampled `first_flux` and `second_flux` remain available for a like-for-like comparison with Cartesian reports.
 
+At H64 with 512 probes the sampled discharge difference is 0.339%. The integrated discharge at both stations is 1.247771836 m²/s with a peak relative error of 2.0 × 10⁻¹⁵. The two methods evaluate different velocity reconstructions. The control volume also includes momentum storage and viscous stress.
+
+| H64 term (N/m) | Pitch | Axial |
+| --- | ---: | ---: |
+| Convective | −13.10091 | 3.44499 |
+| Pressure | 0 | 21.74116 |
+| Viscous | −0.000013 | −0.000004 |
+| Storage | −0.25370 | −0.01174 |
+| Remainder | −0.000085 | 0.006794 |
+
+The pressure rise includes 9.34668 N/m from the mean gradient on the planes. The wall force includes 0.21770 N/m from that gradient on the blade. Adding a separate uniform drive term here would count it twice.
+
 ### Mesh, window and time-step sensitivity
 
 The longest edge is measured over the full mesh. Heights are the minimum and maximum altitudes of triangles adjacent to the wall. The second step count gives the number of accepted samples in the averaging window. The last column lists the RMS vector speed on the linear wall trace and its RMS normal component at the quarter points.
@@ -204,6 +261,9 @@ The longest edge is measured over the full mesh. Heights are the minimum and max
 | H48 | 9822 | 9.294 | 0.054–0.094 | 98614 / 49257 | 0.5048 | 2.536 / 1.171 |
 | H64 | 17352 | 7.050 | 0.039–0.069 | 129638 / 67826 | 0.5040 | 2.345 / 1.051 |
 | H64 half | 17352 | 7.050 | 0.039–0.069 | 258654 / 135987 | 0.2510 | 2.415 / 1.105 |
+| H96 | 38796 | 4.784 | 0.025–0.045 | 201645 / 98467 | 0.5030 | 2.182 / 0.995 |
+| H128 | 68752 | 3.619 | 0.019–0.033 | 318053 / 153996 | 0.5019 | 2.034 / 0.962 |
+| H128 half | 68752 | 3.619 | 0.019–0.033 | 635427 / 310934 | 0.2505 | 2.009 / 0.936 |
 
 Use `--compare` on consecutive results to check the same probes and sampling windows at each refinement. Absolute coefficient changes use the finer baseline as denominator. The wake entries are RMS differences over the full pitch.
 
@@ -213,10 +273,16 @@ Use `--compare` on consecutive results to check the same probes and sampling win
 | H32 to H48 | 15.37% | 7.64% | 0.0939 | 0.2862 | 0.951 / 0.283 | 24.46 |
 | H48 to H64 | 6.81% | 6.03% | 0.0514 | 0.1194 | 0.930 / 0.602 | 16.22 |
 | H64 half to H64 | 0.32% | 9.75% | 0.0481 | 0.1800 | 0.293 / 0.227 | 13.28 |
+| H64 to H96 | 10.49% | 48.06% | 0.1574 | 0.3444 | 0.294 / 0.198 | 38.24 |
+| H96 to H128 | 1.46% | 66.65% | 0.1182 | 0.3689 | 0.705 / 0.248 | 12.69 |
+| H64 to H128 | 9.18% | 146.73% | 0.2445 | 0.4828 | 0.878 / 0.353 | 49.91 |
+| H128 half to H128 | 0.34% | 7.27% | 0.0395 | 0.2190 | 0.295 / 0.128 | 2.75 |
 
-The [numerical screening limits](cascade.md#when-to-trust-the-numerics) provide useful context. The H64 early and late means differ by 12.22% and 7.64% relative to the late means. Both drift and the H48 to H64 change exceed the 2% lift and 5% drag limits. All wall midpoints are fixed, yet quarter-point normal speeds exceed 2% of inlet speed (0.618 m/s) on every mesh.
+The [numerical screening limits](cascade.md#when-to-trust-the-numerics) provide useful context. From H96 to H128, lift changes by less than the 2% limit. Drag changes by 0.03493, or 66.65% of the fine value, far above the 5% limit. The full doubling from H64 to H128 exceeds both limits. Every mesh has fixed wall midpoints, yet the quarter-point normal RMS exceeds 2% of inlet speed (0.618 m/s) on every mesh.
 
-The half-step control changes only the initial-stage CFL to 0.25. The CD change exceeds the 1% time-step limit. Its own early and late CL and CD differ by 4.91% and 15.83%. The short record cannot separate the effects of the time discretization and sampling a changing wake.
+Drift uses the late mean as denominator. The early and late CL and CD differ by 12.22% and 7.64% at H64, 1.34% and 7.67% at H96 and 0.79% and 0.48% at H128. The short record cannot separate time-discretization effects from sampling a changing wake.
+
+The half-step control changes only the initial-stage CFL to 0.25. The H64 and H128 CD changes both exceed the 1% time-step limit. The half-step runs' own early and late CL and CD differ by 4.91% and 15.83% at H64 and by 1.44% and 3.40% at H128. The H128 drag still fails the time-step check even though both H128 records pass the drift check.
 
 ### Energy and momentum checks
 
@@ -229,5 +295,21 @@ All work and storage entries are in W/m. The last two columns give absolute resi
 | H48 | −223.80 | 301.27 | 77.65 | 5.65 | −5.84 | 4.54e−12 | 6.16e−13 |
 | H64 | −239.30 | 319.75 | 63.16 | 6.10 | 11.19 | 3.08e−12 | 3.71e−12 |
 | H64 half | −241.32 | 326.10 | 63.27 | 6.11 | 15.41 | 1.27e−13 | 1.61e−12 |
+| H96 | −271.69 | 326.78 | 44.05 | 6.50 | 4.54 | 1.55e−12 | 5.36e−12 |
+| H128 | −277.02 | 309.86 | 25.63 | 6.86 | 0.35 | 8.95e−12 | 4.40e−12 |
+| H128 half | −275.32 | 311.97 | 27.90 | 6.84 | 1.91 | 2.74e−12 | 4.53e−11 |
 
-The budgets close to roundoff. At H64 the upwind term still removes 10.35 times as much energy as molecular diffusion. The remaining sensitivity of CD, the velocity trace and the wake makes these data unsuitable as a physical validation target.
+The budgets close to roundoff. The ratio of upwind loss to molecular diffusion falls from 10.35 at H64 to 3.73 at H128. The remaining sensitivity of CD, the velocity trace and the wake makes these data unsuitable as a physical validation target.
+
+## Longer H64 records
+
+These independent runs start from the projected uniform inlet, discard 16 passages and average the next 16, from 0.071781068 to 0.143562135 s. The step boundaries at quarter intervals change with the duration. The longer runs are separate integrations, so the earlier and later records cannot be spliced into one trajectory. The 256 sample positions are unchanged.
+
+| Initial CFL | Steps / samples | CL / CD | Early / late CL | Early / late CD | Wake deficits (N/m) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.50 | 301422 / 171897 | 0.88177 / 0.14669 | 0.83847 / 0.92553 | 0.15194 / 0.14129 | 12.548 / −5.002 |
+| 0.25 | 591816 / 318516 | 0.94963 / 0.13889 | 1.01005 / 0.88996 | 0.12903 / 0.14848 | 13.109 / −4.310 |
+
+At CFL 0.5 the longer run gives 13.93% less lift and 13.44% more drag relative to the 16-passage baseline. Drift within the longer record is 9.41% in CL and 7.54% in CD. At CFL 0.25 the drift rises to 13.49% and 13.11%.
+
+Halving the CFL for the 32-passage case changes CL by 7.70% and CD by 5.32%. The two longer records differ by 0.06464 RMS in Cp and 0.528 / 0.141 m/s RMS in wake velocity. Both conserve integrated discharge within 2.3 × 10⁻¹⁵. The largest component of the control-volume remainder is 0.0108 N/m. Extending this run alone did not stabilize the loads.
