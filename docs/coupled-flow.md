@@ -2,6 +2,8 @@
 
 **Keep the three-dimensional wall change on hold.** All the completed N128 comparisons still miss at least one spatial limit. Low filter power by itself is a poor guide to accuracy. At N64 the shared circulation filter with wall shear meets the two placement limits. Doubling resolution from N32 still changes its lift by 13.40% and drag by 57.71%.
 
+Check the [work lost by region](cut-power.md) before interpreting the filter column. The separate viscous penalty also removes energy. Its contribution is excluded from the filter-only percentages below.
+
 ## Change one term at a time
 
 Use the [same blade and open faces](cascade-open.md) with the same grouping, pressure recovery, projection, reset, speed limits and time window. Only the two operators below vary. They are options of a private [test harness](../pkg/flow/cut/momentum_tests.blood). Public solvers retain their original behaviour.

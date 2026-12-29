@@ -4,6 +4,7 @@ Start the viewer at the repository root with `blood run view.main --release -- s
 
 | Design | Editable keys |
 | --- | --- |
+| [`shim.show`](authoring-parameters.md) | `length`, `width`, `thickness` and `pitch` in mm. The hole spacing and remaining wall must fit together. |
 | `sconce.show` | `plate_width`, `plate_grown`, `glass_wall`, `glass_lip`, `lamp_radius`, `lamp_length` |
 | `fan.show` | `blades`, `tip_radius`, `blade_turn`, `lid` |
 | [`enclosure.show`](enclosure-view.md) | `height`, `wall` for the printed design |
