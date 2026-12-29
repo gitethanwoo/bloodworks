@@ -1,0 +1,403 @@
+/// Observer for the long station comparison. A scratch copy of run_cascade
+/// provides the accepted inputs and endpoints. See docs/cascade-interior.md.
+namespace bw.flow
+
+priv struct WindowLog {
+    start: RowField = RowField { v: [], w: [] }
+    middle: RowField = RowField { v: [], w: [] }
+    end: RowField = RowField { v: [], w: [] }
+    convection: bw.math.Vec2 = bw.math.Vec2.zero()
+    viscous: bw.math.Vec2 = bw.math.Vec2.zero()
+    samples: RowSamples = RowSamples {}
+    offset: u64 = 0
+    pressure: Vec<RowPressure> = []
+}
+
+priv fn window_begin(s: CascadeStudy, g: RowGrid, q: RowField, r: RowSamples, m: u64,
+                     mut pressure: Vec<RowPressure>) -> WindowLog fails { Error } {
+    if s.phase != 0.0 || s.wall != .Contour || s.cf != 0.0 ||
+       s.limited || s.dissipative || !s.field { fail .InvalidLimit }
+    let log = WindowLog { start: q.clone(), offset: pressure.len() }
+    log.samples = window_probes(g,r,m,mut pressure)?
+    log
+}
+
+priv fn window_finish(q: RowField, pressure: Vec<RowPressure>, mut log: WindowLog) {
+    log.end = q.clone()
+    log.pressure = pressure.slice(log.offset,pressure.len())
+}
+
+// Append complete pressure rows for the discrete balance, then the same
+// two m-point traverses on every mesh. Do not move or add skin probes.
+priv fn window_probes(g: RowGrid, r: RowSamples, m: u64,
+                      mut pressure: Vec<RowPressure>) -> RowSamples fails { Error } {
+    if m < 16 || m > 2*g.n { fail .InvalidLimit }
+    let pitch = g.h*g.n.to_f64()
+    let out = RowSamples {
+        upstream: r.upstream, wake: r.wake, start: r.start
+        count: m, spacing: pitch/m.to_f64()
+    }
+    for cut in [r.upstream,r.wake] {
+        let b = (cut-g.start)/g.h
+        for j in 0..g.n {
+            pressure.push(RowPressure { probe: row_probe(g,j.to_f64(),b-0.5)? })
+        }
+    }
+    let ratio = g.n.to_f64()/m.to_f64()
+    for cut in [r.upstream,r.wake] {
+        let b = (cut-g.start)/g.h
+        for j in 0..m {
+            let a = (j.to_f64()+0.5)*ratio
+            pressure.push(RowPressure { probe: row_probe(g,a-0.5,b-0.5)? })
+            out.velocity.push(RowVelocity {
+                x: a*g.h-g.offset
+                pitch: row_probe(g,a-1.0,b-0.5)?, axial: row_probe(g,a-0.5,b-1.0)?
+            })
+        }
+    }
+    out
+}
+
+priv fn window_stage(g: RowGrid, q: RowField, dt: f64, mut log: WindowLog) {
+    station_stage(g,q,log.samples.upstream,log.samples.wake,dt,mut log.convection,mut log.viscous)
+}
+
+@derive(std.Json)
+priv struct WindowFlux {
+    momentum: Vec<f64>
+    stress: Vec<f64>
+    storage: Vec<f64>
+    periodic: f64
+    force: Vec<f64>
+    profile_momentum: Vec<f64>
+    profile_periodic: f64
+    discharge_difference: f64
+    window: f64
+    steps: u64
+}
+
+priv fn window_flux(s: CascadeStudy, g: RowGrid, log: WindowLog) -> WindowFlux fails { Error } {
+    let a = log.samples
+    let m = a.count
+    let rho = s.fluid.density_kg_m3
+    let pitch = g.h*g.n.to_f64()
+    if !(a.elapsed > 0.0 && a.wake > a.upstream && a.wake-a.upstream < 2.0*pitch) ||
+       log.start.v.len() != g.size || log.start.w.len() != g.size ||
+       log.end.v.len() != g.size || log.end.w.len() != g.size ||
+       m < 16 || log.pressure.len() != 2*g.n+2*m || a.velocity.len() != 2*m { fail .InvalidGrid }
+    let scale = rho/a.elapsed
+    let momentum = log.convection.scale(scale)
+    let stress = log.viscous.scale(s.fluid.viscosity_pa_s/a.elapsed)
+    let storage = station_change(g,log.start,log.end,a.upstream,a.wake).scale(scale)
+    let periodic = station_pressure(g,log.pressure)*scale
+    let fraction = (a.wake-a.upstream)/(2.0*pitch)
+    let force = bw.math.Vec2.new(storage.x+momentum.x-stress.x,(momentum.y+periodic)/(1.0-fraction))
+    let p: f64 = 0.0
+    let q: f64 = 0.0
+    let dx: f64 = 0.0
+    let dz: f64 = 0.0
+    for j in 0..m {
+        let u = a.velocity[j]
+        let v = a.velocity[j+m]
+        q += v.w-u.w
+        dx += v.dv-u.dv
+        dz += v.dw-u.dw
+        p += log.pressure[2*g.n+m+j].total-log.pressure[2*g.n+j].total
+    }
+    let cx = scale*a.spacing*(s.tangential_m_s*q-dx)
+    let cz = scale*a.spacing*(s.axial_m_s*q-dz)
+    WindowFlux {
+        momentum: [momentum.x,momentum.y], stress: [stress.x,stress.y]
+        storage: [storage.x,storage.y], periodic, force: [force.x,force.y]
+        profile_momentum: [cx,cz], profile_periodic: p*scale*g.h*a.spacing
+        discharge_difference: q*a.spacing/a.elapsed, window: a.elapsed, steps: a.steps
+    }
+}
+
+// Integral of a centered cardinal spline from minus infinity to t. Use the
+// symmetry of its tails to keep the polynomial on a short interval.
+priv fn window_cdf(t: f64, cubic: bool) -> f64 {
+    let a = ((if cubic { 2.0 } else { 1.5 })-t.abs()).max(0.0)
+    let b = (a-1.0).max(0.0)
+    let x = if cubic { (a*a*a*a-4.0*b*b*b*b)/24.0 } else { (a*a*a-3.0*b*b*b)/6.0 }
+    if t > 0.0 { 1.0-x } else { x }
+}
+
+// Integrate one velocity component in x. Prefixes sum the coefficients of
+// all completed basis functions. At most five are local to the upper limit.
+// The x-independent constant of integration cancels on the closed curve.
+priv fn window_primitive(g: RowGrid, prefix: [f64], x: f64, z: f64, along: bool) -> f64 {
+    let u = x-(if along { 1.0 } else { 0.5 })
+    let v = z-(if along { 0.5 } else { 1.0 })
+    let first = u.floor().to_u64()-2
+    let low = v.floor().to_u64()-2
+    let integral: f64 = 0.0
+    for k in low..low+5 {
+        let i = k*g.n
+        let sum = prefix[i+first-1]
+        for j in first..first+5 {
+            sum += (prefix[i+j]-prefix[i+j-1])*window_cdf(u-j.to_f64(),along)
+        }
+        integral += row_basis(v-k.to_f64(),!along)*sum
+    }
+    integral
+}
+
+// Clip the two families of staggered momentum volumes separately. Represent
+// the Hermite curve by chords only for this check. Converge the chord count
+// against the area from the boundary integral and against the storage itself.
+priv fn window_mask(g: RowGrid, x: [f64], z: [f64], parts: u64,
+                    log: WindowLog) -> (RowField,bw.math.Vec2) fails { Error } {
+    if parts == 0 || x.len() != z.len() || x.len() < 3 { fail .InvalidGrid }
+    let distance: Vec<f64> = [0.0]
+    for i in 1..x.len() {
+        let edge = bw.math.Vec2.new(x[i]-x[i-1],z[i]-z[i-1])
+        if !(edge.norm() > 0.0) { fail .InvalidGrid }
+        distance.push(distance[i-1]+edge.norm())
+    }
+    let mask = row_field(g)
+    let prefix = row_field(g)
+    for i in 0..g.size {
+        prefix.v[i] = log.end.v[i]-log.start.v[i]
+        prefix.w[i] = log.end.w[i]-log.start.w[i]
+        if i%g.n != 0 {
+            prefix.v[i] += prefix.v[i-1]
+            prefix.w[i] += prefix.w[i-1]
+        }
+    }
+    let direct = bw.math.Vec2.zero()
+    let a = (x[0]+g.offset)/g.h
+    let b = (z[0]-g.start)/g.h
+    for i in 1..=x.len() {
+        let base = i == x.len()
+        for j in 1..=parts {
+            let t = j.to_f64()/parts.to_f64()
+            let d = if base { 0.0 }
+                else { distance[i-1]+(distance[i]-distance[i-1])*t }
+            let px = if base { x[i-1]+t*(x[0]-x[i-1]) } else { skin_point(distance,x,d).0 }
+            let pz = if base { z[i-1]+t*(z[0]-z[i-1]) } else { skin_point(distance,z,d).0 }
+            let u = (px+g.offset)/g.h
+            let v = (pz-g.start)/g.h
+            if !(a.min(u) >= 4.0 && a.max(u) <= g.n.to_f64()-3.0 &&
+                 b.min(v) >= 4.0 && b.max(v) <= g.nz.to_f64()-3.0) { fail .InvalidGrid }
+            cut_edge(mut mask.v,g.n,a-0.5,b,u-0.5,v,1.0)
+            cut_edge(mut mask.w,g.n,a,b-0.5,u,v-0.5,1.0)
+            // On a clockwise contour the volume integral is minus the
+            // integral of the x-primitive against dz. This independent
+            // spline check makes no assumption about divergence.
+            for r in [0.5-0.5/3.0f64.sqrt(),0.5+0.5/3.0f64.sqrt()] {
+                let cx = a+r*(u-a)
+                let cz = b+r*(v-b)
+                direct.x -= 0.5*(v-b)*window_primitive(g,prefix.v,cx,cz,true)
+                direct.y -= 0.5*(v-b)*window_primitive(g,prefix.w,cx,cz,false)
+            }
+            a = u
+            b = v
+        }
+    }
+    for i in 0..g.size {
+        mask.v[i] = mask.v[i].abs()
+        mask.w[i] = mask.w[i].abs()
+        if !(mask.v[i] <= 1.0+1e-10 && mask.w[i] <= 1.0+1e-10) { fail .InvalidGrid }
+    }
+    (mask,direct.scale(g.h*g.h))
+}
+
+priv fn window_integral(g: RowGrid, mask: RowField, q: RowField) -> bw.math.Vec2 {
+    let integral = bw.math.Vec2.zero()
+    for i in 0..g.size {
+        integral.x += mask.v[i]*q.v[i]
+        integral.y += mask.w[i]*q.w[i]
+    }
+    integral.scale(g.h*g.h)
+}
+
+@derive(std.Json)
+priv struct WindowHistory {
+    velocities_m_s: Vec<Vec<f64>>
+    early_n_m: Vec<f64>
+    late_n_m: Vec<f64>
+    mean_n_m: Vec<f64>
+}
+
+priv fn window_pair(p: bw.math.Vec2) -> Vec<f64> { [p.x,p.y] }
+
+priv fn window_history(a: bw.math.Vec2, b: bw.math.Vec2, c: bw.math.Vec2,
+                        area: f64, scale: f64) -> WindowHistory {
+    WindowHistory {
+        velocities_m_s: [window_pair(a.scale(1.0/area)),window_pair(b.scale(1.0/area)),window_pair(c.scale(1.0/area))]
+        early_n_m: window_pair(b.sub(a).scale(2.0*scale))
+        late_n_m: window_pair(c.sub(b).scale(2.0*scale))
+        mean_n_m: window_pair(c.sub(a).scale(scale))
+    }
+}
+
+@derive(std.Json)
+priv struct WindowInterior {
+    area_m2: f64
+    clipped_area_m2: f64
+    peak_flux_m2_s: f64
+    independent_spline_n_m: Vec<f64>
+    spline: WindowHistory
+    clipped: WindowHistory
+}
+
+// Integrate the three endpoints before differencing. The early and late
+// intervals have equal duration, so cancellation is visible in the mean.
+priv fn window_interior(g: RowGrid, s: CascadeStudy, log: WindowLog,
+                         parts: u64) -> WindowInterior fails { Error } {
+    let x = [-0.001*a for a in s.section.arc_mm]
+    let z = [0.001*a for a in s.section.axial_mm]
+    if !(log.samples.elapsed > 0.0) || parts == 0 || parts > 4096 { fail .InvalidLimit }
+    if log.start.v.len() != g.size || log.start.w.len() != g.size ||
+       log.middle.v.len() != g.size || log.middle.w.len() != g.size ||
+       log.end.v.len() != g.size || log.end.w.len() != g.size { fail .InvalidGrid }
+    let scale = s.fluid.density_kg_m3/log.samples.elapsed
+    let (mask,direct) = window_mask(g,x,z,parts,log)?
+    let a = interior_moment(g,x,z,log.start,parts)
+    let b = interior_moment(g,x,z,log.middle,parts)
+    let c = interior_moment(g,x,z,log.end,parts)
+    let first = window_integral(g,mask,log.start)
+    let middle = window_integral(g,mask,log.middle)
+    let last = window_integral(g,mask,log.end)
+    let area = bw.math.Vec2.zero()
+    for i in 0..g.size {
+        area.x += mask.v[i]*g.h*g.h
+        area.y += mask.w[i]*g.h*g.h
+    }
+    if !(a.area > 0.0 && area.x > 0.0 && (area.x-area.y).abs() < 1e-9*a.area) { fail .InvalidGrid }
+    WindowInterior {
+        area_m2: a.area, clipped_area_m2: area.x
+        peak_flux_m2_s: a.flux.abs().max(b.flux.abs()).max(c.flux.abs())
+        independent_spline_n_m: window_pair(direct.scale(scale))
+        spline: window_history(a.velocity,b.velocity,c.velocity,a.area,scale)
+        clipped: window_history(first,middle,last,area.x,scale)
+    }
+}
+
+test "cascade window integrates full pressure separately from a sparse or dense station" {
+    let g = row_grid(24,1.0,0.0,0.0)
+    let s = station_case(24,0.0)
+    let rho = s.fluid.density_kg_m3
+    let r = RowSamples { upstream: g.start+8.0*g.h, wake: g.start+20.0*g.h }
+    let dt = 0.125
+    let q = row_field(g)
+    let phi = Vec.filled(g.size,0.0f64)
+    for i in 0..g.size {
+        let k = (i/g.n).to_f64()+0.5
+        q.v[i] = 1.0+k
+        q.w[i] = 4.0
+        // A repeating triplet has exact mean zero. The 3:2 traverse
+        // samples it as +1/4. The mean survives both projections.
+        let pattern = if i%3 == 1 { -2.0 } else { 1.0 }
+        phi[i] = 0.5*(2.0+pattern)*k*dt/(rho*g.h)
+    }
+    for m in [16u64,24,48] {
+        let pressure: Vec<RowPressure> = [RowPressure { probe: row_probe(g,2.0,11.0)? }]
+        let log = window_begin(s,g,q,r,m,mut pressure)?
+        first_pressure(mut pressure,phi)
+        collect_pressure(mut pressure,phi,1.0)
+        window_stage(g,q,dt,mut log)
+        window_stage(g,q,dt,mut log)
+        collect_velocity(s,mut log.samples,q,dt)
+        window_finish(q,pressure,mut log)
+        assert pressure[0].total == 2.0*phi[11*g.n+2]
+        let check = window_flux(s,g,log)?
+        let sample = if m == 16 { 27.0 } else { 24.0 }
+        assert (check.periodic-24.0).abs() < 1e-11
+        assert (check.profile_periodic-sample).abs() < 1e-11
+        assert (check.profile_momentum[0]-rho*48.0).abs() < 1e-11
+        assert (check.momentum[0]-rho*48.0).abs() < 1e-11
+        assert check.momentum[1].abs() < 1e-12 && check.profile_momentum[1].abs() < 1e-12
+        assert check.discharge_difference.abs() < 1e-12
+    }
+    let p: Vec<RowPressure> = []
+    assert (try window_probes(g,r,49,mut p)) is .Err(.InvalidLimit)
+    s.phase = 0.5
+    assert (try window_begin(s,g,q,r,16,mut p)) is .Err(.InvalidLimit)
+    assert p.is_empty()
+}
+
+priv fn window_uniform(g: RowGrid, u: f64, w: f64) -> RowField {
+    RowField { v: Vec.filled(g.size,u), w: Vec.filled(g.size,w) }
+}
+
+test "cascade window retains signs and cancellation for uniform velocity at each endpoint" {
+    let s = station_case(24,0.0)
+    let g = row_grid(s.cells,s.pitch_mm*0.001,0.0,0.035)
+    let log = WindowLog {
+        start: window_uniform(g,-1.0,3.0), middle: window_uniform(g,7.0,-2.0)
+        end: window_uniform(g,-1.0,4.0), samples: RowSamples { elapsed: 2.0 }
+    }
+    let a = window_interior(g,s,log,16)?
+    let b = window_interior(g,s,log,32)?
+    assert (b.clipped_area_m2-b.area_m2).abs() <= 0.3*(a.clipped_area_m2-a.area_m2).abs()
+    assert (b.clipped_area_m2-b.area_m2).abs() < 1e-8
+    assert b.peak_flux_m2_s < 1e-12
+    assert b.independent_spline_n_m[0].abs() < 1e-12
+    assert (b.independent_spline_n_m[1]-0.5*s.fluid.density_kg_m3*b.clipped_area_m2).abs() < 1e-12
+    for (record,area) in [(b.spline,b.area_m2),(b.clipped,b.clipped_area_m2)] {
+        let mass = s.fluid.density_kg_m3*area
+        assert (record.velocities_m_s[1][0]-7.0).abs() < 1e-10
+        assert (record.early_n_m[0]-8.0*mass).abs() < 1e-12
+        assert (record.late_n_m[0]+8.0*mass).abs() < 1e-12
+        assert record.mean_n_m[0].abs() < 1e-12
+        assert (record.early_n_m[1]+5.0*mass).abs() < 1e-12
+        assert (record.late_n_m[1]-6.0*mass).abs() < 1e-12
+        assert (record.mean_n_m[1]-0.5*mass).abs() < 1e-12
+    }
+}
+
+test "cascade window clips each staggered component at its own face centers" {
+    let g = row_grid(16,16.0,8.0,12.0)
+    // One chord per edge gives a clockwise square on the unit grid.
+    let x = [7.25f64,7.25,9.25,9.25]
+    let z = [9.75f64,11.75,11.75,9.75]
+    let q = row_field(g)
+    for i in 0..g.size {
+        q.v[i] = (i%g.n+1).to_f64()
+        q.w[i] = (i/g.n+1).to_f64()
+    }
+    // q = (x,z) has divergence 2. The independent primitive must
+    // give the area times centroid even for this compressible field.
+    let log = WindowLog { start: row_field(g), end: q }
+    let (mask,direct) = window_mask(g,x,z,1,log)?
+    let low = [0.25f64,1.0,0.75]
+    let high = [0.75f64,1.0,0.25]
+    for i in 0..3u64 {
+        for j in 0..3u64 {
+            assert mask.v[6+i+(9+j)*g.n] == low[i]*low[j]
+            assert mask.w[7+i+(9+j)*g.n] == high[i]*high[j]
+        }
+    }
+    let exact = bw.math.Vec2.new(33.0,43.0)
+    assert window_integral(g,mask,log.end).sub(exact).norm() < 1e-12
+    assert direct.sub(exact).norm() < 1e-12
+}
+
+test "cascade window spline primitive agrees with cellwise Gauss integration across knots" {
+    let g = row_grid(24,1.0,0.0,0.0)
+    let q = [((i*11+i*i*5)%71).to_f64()/17.0-2.0 for i in 0..g.size]
+    let prefix = q.clone()
+    for i in 0..g.size {
+        if i%g.n != 0 { prefix[i] += prefix[i-1] }
+    }
+    for along in [false,true] {
+        for (z,x0,x1) in [(8.0f64,5.0f64,19.0f64),(10.27,4.22,16.73)] {
+            let actual = window_primitive(g,prefix,x1,z,along)-window_primitive(g,prefix,x0,z,along)
+            let expected: f64 = 0.0
+            let a = x0
+            while a < x1 {
+                let b = (a.floor()+1.0).min(x1)
+                for t in [0.5-0.5/3.0f64.sqrt(),0.5+0.5/3.0f64.sqrt()] {
+                    let x = a+t*(b-a)
+                    let u = x-(if along { 1.0 } else { 0.5 })
+                    let v = z-(if along { 0.5 } else { 1.0 })
+                    expected += 0.5*(b-a)*row_gather(row_weights(g,u,v,along),q)
+                }
+                a = b
+            }
+            assert (actual-expected).abs() < 1e-12
+        }
+    }
+}
