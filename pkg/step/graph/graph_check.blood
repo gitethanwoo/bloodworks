@@ -1,0 +1,125 @@
+// Keep this a separate, checked export. It changes the master curves
+// of the two closed rims while retaining every surface and loop.
+namespace bw.step
+
+struct GraphEnd { cap: u64, edge: u64, rim: GraphRim }
+struct GraphBore { wall: u64, ends: Vec<GraphEnd> }
+
+/// Export an explicit bore_plate with rational space curves composed from
+/// both graph caps and bounded cylindrical parameter curves. Refuses an
+/// unsupported plate instead of silently retaining fitted cubics.
+pub fn Brep.graph_bore_step(b: Brep, name: str) -> str fails { bw.solid.Error } {
+    let .Some(graph) = b.graph_bore() else {
+        fail stuck("graph bore STEP: expected a separated graph plate with two proven rims and one explicit generator")
+    }
+    let s = Sheet { text: opening(name), count: 0 }
+    let c = s.common()
+    let _ = s.write_part(c, b, name, .None, false, .Some(graph))?
+    s.text.push("ENDSEC;\nEND-ISO-10303-21;\n")
+    s.text
+}
+
+// One through hole on a single shell, four planar outer walls, the
+// cylinder and two caps. Validate indices and directed incidence before
+// following any links, including the two uses of the generator.
+priv fn Brep.graph_wall(b: Brep) -> Option<u64> {
+    if b.faces.len() != 7 || b.edges.len() != 15 || b.corners.len() != 10 || b.lumps.len() != 1 { return .None }
+    let shell = b.lumps[0]
+    if !shell.hollows.is_empty() || shell.outer.len() != 7 { return .None }
+    let closed: Set<u64> = Set.new()
+    let used: Set<(u64,bool)> = Set.new()
+    let degree = Vec.filled<u64>(10,0)
+    for p in b.corners { if !p.length().is_finite() { return .None } }
+    for e in b.edges {
+        if e.from >= 10 || e.to >= 10 { return .None }
+        degree[e.from] += 1
+        degree[e.to] += 1
+        if e.curve is .Spline { at,net } {
+            if at.len() < 2 || at.len() > PIECES/10 || net.len() != 3*at.len()-2 { return .None }
+            for i in 0..at.len() {
+                if !at[i].is_finite() || (i > 0 && !(at[i] > at[i-1])) { return .None }
+            }
+            if net.any({ p => !p.length().is_finite() }) { return .None }
+            if !(net[0].sub(b.corners[e.from]).length() < SAME && net[net.len()-1].sub(b.corners[e.to]).length() < SAME) { return .None }
+        } else if !(e.curve is .Line) || e.from == e.to { return .None }
+    }
+    if degree.any({ n => n != 3 }) { return .None }
+    let wall: Option<u64> = .None
+    let caps = 0u64
+    for k in shell.outer {
+        if k >= 7 || !closed.insert(k) { return .None }
+        let f = b.faces[k]
+        if f.surface.kind is .Free {
+            let .Some(s) = f.surface.patch else { return .None }
+            if s.us.len() != 2 || s.vs.len() != 2 || s.net.len() != 16 { return .None }
+            if f.loops.len() != 2 || f.loops[0].len()+f.loops[1].len() != 5 { return .None }
+            caps += 1
+        } else {
+            if f.loops.len() != 1 || f.loops[0].len() != 4 { return .None }
+            if f.surface.kind is .Cylinder { .. } {
+                if !f.flipped || wall.is_some() { return .None }
+                wall = .Some(k)
+            } else if !(f.surface.kind is .Plane { .. }) { return .None }
+        }
+        for ring in f.loops {
+            if ring.len() != 1 && ring.len() != 4 { return .None }
+            for j in 0..ring.len() {
+                let u = ring[j]
+                let next = ring[(j+1) % ring.len()]
+                if u.edge >= 15 || next.edge >= 15 || !used.insert((u.edge,u.forward)) { return .None }
+                let e = b.edges[u.edge]
+                if (if u.forward { e.to } else { e.from }) != b.start(next) { return .None }
+            }
+        }
+    }
+    if caps != 2 || used.len() != 30 { return .None }
+    wall
+}
+
+priv fn Brep.graph_bore(b: Brep) -> Option<GraphBore> {
+    let k = b.graph_wall()?
+    let f = b.faces[k]
+    let .Cylinder { origin,axis,radius } = f.surface.kind else { return .None }
+    if !(radius > FIT && (axis.length()-1.0).abs() < 1e-12) { return .None }
+    let bore = Bore { origin,axis: axis.unit(),radius }
+    let ring = f.loops[0]
+    let (a,cut,z,back) = (ring[0],ring[1],ring[2],ring[3])
+    if cut.edge != back.edge || !cut.forward || back.forward || !(b.edges[cut.edge].curve is .Line) { return .None }
+    let (p,q) = (b.corners[b.start(a)], b.corners[b.start(z)])
+    if !bore.generator(p,q) { return .None }
+    let delta = q.sub(p)
+    let up = if delta.dot(axis) > 0.0 { bore.axis } else { bore.axis.scale(-1.0) }
+    let beside = b.faces_beside()
+    let caps: Vec<u64> = []
+    for u in [a,z] {
+        let pair = beside[u.edge]
+        let cap = if pair[0] == k { pair[1] } else { pair[0] }
+        if !(b.faces[cap].surface.kind is .Free) || !b.closed_crossing(b.edges[u.edge]) ||
+            !bore.patch_end(b,b.faces[cap],u) { return .None }
+        caps.push(cap)
+    }
+    let first = b.faces[caps[0]]
+    let last = b.faces[caps[1]]
+    if first.flipped == last.flipped { return .None }
+    let left = first.surface.patch?
+    let right = last.surface.patch?
+    let oriented = left.net[12].sub(left.net[0]).cross(left.net[3].sub(left.net[0])).dot(up)
+    if first.flipped != (oriented > 0.0) { return .None }
+    for i in 0..16 {
+        if !(left.net[i].add(delta).sub(right.net[i]).length() < SAME / 32.0) { return .None }
+    }
+    // The original closed splines must already traverse each rim once
+    // in the correct direction and have disjoint axial ranges.
+    let high = bore.spline_limit(b,a,up,f.flipped)?
+    let low = bore.spline_limit(b,z,up.scale(-1.0),f.flipped)?
+    if !(high+low < -FIT) { return .None }
+    let zero = sideways(axis)
+    let angle = p.sub(origin).dot(bore.axis.cross(zero)).atan2(p.sub(origin).dot(zero))
+    let ends: Vec<GraphEnd> = []
+    for (j,u,d,start) in [(0u64,a,up,p), (1u64,z,up.scale(-1.0),q)] {
+        let sense = if (u.forward != f.flipped) == (d.dot(axis) > 0.0) { 1.0f64 } else { -1.0 }
+        let rim = bore.graph_rim(b.faces[caps[j]].surface.patch?,zero,angle,sense,start)?
+        ends.push(GraphEnd { cap: caps[j], edge: u.edge, rim })
+    }
+    .Some(GraphBore { wall: k, ends })
+}

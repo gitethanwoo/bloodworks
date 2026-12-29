@@ -1,0 +1,169 @@
+// Compose a bicubic cap with the homogeneous preimage of a circle.
+// A Heavy stores a weighted point and its positive weight.
+namespace bw.step
+
+const GRAPH_SPANS: u64 = 16
+
+struct GraphRim {
+    master: Vec<Heavy> = []
+    cap: Vec<Heavy> = []
+    wall: Vec<Heavy> = []
+}
+
+priv const FACTORIALS: [f64; 13] = [
+    1.0, 1.0, 2.0, 6.0, 24.0, 120.0, 720.0, 5040.0, 40320.0, 362880.0, 3628800.0, 39916800.0, 479001600.0
+]
+
+priv fn graph_choose(n: u64, k: u64) -> f64 {
+    FACTORIALS[n] / (FACTORIALS[k] * FACTORIALS[n-k])
+}
+
+// B_i^n B_j^m is this factor times B_(i+j)^(n+m).
+priv fn graph_product(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    let (n, m) = (a.len()-1, b.len()-1)
+    let coeffs = Vec.filled<f64>(n+m+1, 0.0)
+    for i in 0..=n { for j in 0..=m {
+        coeffs[i+j] += a[i] * b[j] * graph_choose(n,i) * graph_choose(m,j) / graph_choose(n+m,i+j)
+    } }
+    coeffs
+}
+
+// Numerators of the four cubic Bernstein basis functions at u/w.
+priv fn graph_basis(u: Vec<f64>, w: Vec<f64>) -> Vec<Vec<f64>> {
+    let v = [w[i]-u[i] for i in 0..3]
+    let p: Vec<Vec<f64>> = []
+    for i in 0..4 {
+        let c: Vec<f64> = [graph_choose(3,i)]
+        for k in 0..3 { c = graph_product(c, if k < i { u } else { v }) }
+        p.push(c)
+    }
+    p
+}
+
+// Q is the odd Taylor polynomial of 2 (1+z²)^6 atan(z) through power
+// eleven. Convert to Bernstein degree twelve on z in [-t,t]. Equating
+// coefficients in (1+z²) Q' - 12 z Q = 2 (1+z²)^6 - (2+q11) z^12
+// gives the recurrence and bounds the angular error by integrating once.
+priv fn graph_angle(t: f64) -> (Vec<f64>, f64) {
+    let sum = Vec.filled<f64>(13, 0.0)
+    let z: Vec<f64> = [1.0]
+    let q = 0.0f64
+    let power = t.abs()
+    for n in 1..=11 {
+        z = graph_product(z, [-t,t])
+        if n % 2 == 0 { continue }
+        let term = graph_product(z, Vec.filled<f64>(13-n, 1.0))
+        q = (2.0 * graph_choose(6, n/2) + (14-n).to_f64() * q) / n.to_f64()
+        for i in 0..13 { sum[i] += q * term[i] }
+        power *= t*t
+    }
+    (sum, (2.0+q) * power / 13.0)
+}
+
+// The cap is one Bézier cell. Its projection normal to the cylinder
+// must be affine and invertible. The control residual bounds every point.
+// Include the knot domains in the reserve for storing decimal coordinates.
+priv fn graph_reserve(s: bw.solid.Patch, c: Bore, x: bw.solid.V3, y: bw.solid.V3) -> Option<f64> {
+    let domain = 1.0f64
+    for knots in [s.us.clone(), s.vs.clone()] {
+        let d = knots[1] - knots[0]
+        if !(d > 0.0 && d.is_finite()) { return .None }
+        domain = domain.max((1.0 + knots[0].abs() + knots[1].abs()) / d)
+    }
+    let reach = c.radius + c.origin.length()
+    for i in 0..4 { for j in 0..4 {
+        let p = s.net[4*i+j]
+        let linear = s.net[0].add(x.scale(i.to_f64()/3.0)).add(y.scale(j.to_f64()/3.0))
+        if !(p.sub(linear).cross(c.axis).length() < SAME / 32.0) { return .None }
+        reach = reach.max(p.length())
+    } }
+    .Some(1e-12 * (1.0 + reach) * domain)
+}
+
+fn Bore.graph_rim(c: Bore, s: bw.solid.Patch, zero: bw.solid.V3, angle: f64,
+    sense: f64, marker: bw.solid.V3) -> Option<GraphRim>
+{
+    if s.us.len() != 2 || s.vs.len() != 2 || s.net.len() != 16 { return .None }
+    let out = GraphRim {}
+    let x = s.net[12].sub(s.net[0])
+    let y = s.net[3].sub(s.net[0])
+    let determinant = x.cross(y).dot(c.axis)
+    if !(determinant.abs() > FIT*FIT) { return .None }
+    let reserve = graph_reserve(s,c,x,y)?
+    let offset = c.origin.sub(s.net[0])
+    let cross = c.axis.cross(zero)
+    let h = std.f64.TAU / GRAPH_SPANS.to_f64()
+    let (sn,cs) = (h/4.0).sin_cos()
+    let t = sense * sn/cs
+    let w: Vec<f64> = [1.0+t*t, 1.0-t*t, 1.0+t*t]
+    let (sum, error) = graph_angle(t)
+    // Replacing the two angular endpoint controls by the exact angles
+    // costs at most a second copy of the remainder by convexity. Share
+    // the remaining budget among projection, joint and marker checks.
+    let budget = (SAME / 8.0 - reserve - 2.0 * error * c.radius) / 4.0
+    if !(budget > 0.0) { return .None }
+    let w5: Vec<f64> = [1.0]
+    for _ in 0..5 { w5 = graph_product(w5,w) }
+    let w6 = graph_product(w5,w)
+    let start = if sense > 0.0 { angle } else { angle+std.f64.TAU }
+    for span in 0..GRAPH_SPANS {
+        let mid = start + sense * (span.to_f64()+0.5) * h
+        let (sine,cosine) = mid.sin_cos()
+        let radial = zero.scale(cosine).add(cross.scale(sine)).scale(c.radius)
+        let tangent = cross.scale(cosine).sub(zero.scale(sine)).scale(c.radius)
+        let u: Vec<f64> = []
+        let v: Vec<f64> = []
+        let reference = Vec.filled<bw.solid.V3>(13,bw.solid.ORIGIN)
+        // W = 1+z². The arc's two coordinates relative to its
+        // middle direction are (1-z²)/W and 2z/W.
+        for i in 0..3 {
+            let cos_num = if i == 1 { w[0] } else { w[1] }
+            let p = offset.scale(w[i]).add(radial.scale(cos_num)).add(tangent.scale(2.0*t*(i.to_f64()-1.0)))
+            let a = p.cross(y).dot(c.axis)/determinant
+            let b = x.cross(p).dot(c.axis)/determinant
+            if !(a > 0.0 && a < w[i] && b > 0.0 && b < w[i]) { return .None }
+            u.push(a)
+            v.push(b)
+            for j in 0..11 {
+                let d = w5[j] * graph_choose(2,i) * graph_choose(10,j) / graph_choose(12,i+j)
+                reference[i+j] = reference[i+j].add(p.scale(d))
+            }
+            if span > 0 && i == 0 { continue }
+            let xy = bw.solid.v3(w[i]*s.us[0]+a*(s.us[1]-s.us[0]), w[i]*s.vs[0]+b*(s.vs[1]-s.vs[0]), 0.0)
+            out.cap.push(Heavy { p: xy, w: w[i] })
+        }
+        let bu = graph_basis(u,w)
+        let bv = graph_basis(v,w)
+        let xyz = Vec.filled<bw.solid.V3>(13,bw.solid.ORIGIN)
+        for i in 0..4 { for j in 0..4 {
+            let basis = graph_product(bu[i],bv[j])
+            for k in 0..13 { xyz[k] = xyz[k].add(s.net[4*i+j].scale(basis[k])) }
+        } }
+        for k in 0..13 {
+            let weight = w6[k]
+            let p = xyz[k].scale(1.0/weight)
+            // Both rational curves now use the same positive W^6.
+            // Compare projected controls, not samples of the spline.
+            let delta = p.sub(s.net[0]).sub(reference[k].scale(1.0/weight))
+            if !(weight > 0.0 && delta.cross(c.axis).length() < budget) { return .None }
+            let last = span + 1 == GRAPH_SPANS && k == 12
+            if k == 0 || last {
+                let prior = if span == 0 || last { marker } else {
+                    let q = out.master[out.master.len()-1]
+                    q.p.scale(1.0/q.w)
+                }
+                if !(p.sub(prior).length() < budget) { return .None }
+                if k == 0 && span > 0 { continue }
+            }
+            let a = if k == 0 { start } else if k == 12 { start+sense*(span+1).to_f64()*h } else { mid+sum[k]/weight }
+            let uv = bw.solid.v3(a*weight, xyz[k].sub(c.origin.scale(weight)).dot(c.axis), 0.0)
+            out.master.push(Heavy { p: xyz[k], w: weight })
+            out.wall.push(Heavy { p: uv, w: weight })
+        }
+    }
+    let end = out.master.len()-1
+    out.master[end] = out.master[0]
+    out.cap[out.cap.len()-1] = out.cap[0]
+    out.wall[end].p.y = out.wall[0].p.y
+    .Some(out)
+}
