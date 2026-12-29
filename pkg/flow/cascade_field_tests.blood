@@ -1,0 +1,134 @@
+namespace bw.flow
+
+// A clockwise rectangle with a flat nose and two separate trailing corners.
+priv fn probe_case() -> CascadeStudy {
+    CascadeStudy {
+        section: BladeSection {
+            radius_mm: 100.0, arc_mm: [-125.0,-125.0,0.0,125.0,125.0], axial_mm: [250.0,0.0,0.0,0.0,250.0]
+        }
+        pitch_mm: 1000.0, axial_m_s: 3.0, tangential_m_s: 5.0
+        fluid: Fluid { density_kg_m3: 2.0, viscosity_pa_s: 0.001 }
+        cells: 16, pitches: 2, field: true
+    }
+}
+
+// Two unequal time steps, with two distinct pressure projections at each
+// of the two stages. Their summed mean gradient is 8 Pa/m, the drive adds 2.
+test "cascade field uses stage pressure impulses and physical time for fluctuating momentum" {
+    let s = probe_case()
+    let x = [-0.001*a for a in s.section.arc_mm]
+    let z = [0.001*a for a in s.section.axial_mm]
+    let g = row_grid(16,1.0,0.0,0.0)
+    let pressure: Vec<RowPressure> = []
+    let r = row_samples(s,g,x,z,0.25,4.0,mut pressure)?
+    let q = row_field(g)
+    for step in 0..2u64 {
+        let dt = if step == 0 { 0.25 } else { 0.75 }
+        for a in [2.0f64,6.0] {
+            let b = if step == 0 { 1.0 } else { 5.0 }
+            let first: Vec<f64> = []
+            let second: Vec<f64> = []
+            for i in 0..g.size {
+                let pos = g.start+((i/g.n).to_f64()+0.5)*g.h
+                first.push(dt*(7.0+a*pos)/(2.0*g.h))
+                second.push(dt*(-5.0+b*pos)/(2.0*g.h))
+            }
+            first_pressure(mut pressure,first)
+            collect_pressure(mut pressure,second,0.5)
+        }
+        for i in 0..g.size {
+            q.v[i] = if step == 0 { 1.0 } else { 4.0 }
+            q.w[i] = if step == 0 { 1.0 } else { 5.0 }
+        }
+        collect_velocity(s,mut r,q,dt)
+    }
+    let f = cascade_field(s,g,move r,pressure,5.0,-3.0*g.size.to_f64())?
+    assert f.samples == 2 && f.start_s == 4.0 && f.end_s == 5.0
+    assert f.gradient_pa_m == 2.0 && f.dynamic_pa == 34.0
+    assert f.upstream.z_mm == -250.0 && f.wake.z_mm == 500.0
+    assert f.offset_mm == 125.0 && f.pressure.len() == 5
+    assert f.pressure[0].probe_x_mm == 250.0 && f.pressure[4].probe_x_mm == -250.0
+    assert f.pressure[2].probe_z_mm == -125.0
+    for p in f.pressure {
+        let exact = 10.0*(p.probe_z_mm*0.001+0.25)
+        assert (p.pressure_pa-exact).abs() < 1e-12 && (p.cp-exact/34.0).abs() < 1e-13
+    }
+    for p in f.upstream.profile { assert p.pressure_pa.abs() < 1e-12 }
+    for p in f.wake.profile {
+        assert p.pitch_m_s == 3.25 && p.axial_m_s == 4.0
+        assert p.pitch_deficit_pa == 9.5 && p.axial_deficit_pa == -14.0
+        assert (p.pressure_pa-7.5).abs() < 1e-12
+    }
+    assert f.wake.pitch_deficit_n_m == 9.5 && f.wake.axial_deficit_n_m == -14.0
+}
+
+// The first projection removes this exact cell gradient. A second solve on
+// the already projected zero velocity alone would lose the entire pressure.
+test "cascade field retains first projection of a pure gradient on volume and contour walls" {
+    let s = probe_case()
+    let x = [-0.001*a for a in s.section.arc_mm]
+    let z = [0.001*a for a in s.section.axial_mm]
+    let g = row_grid(16,1.0,0.0,0.0)
+    for mode in [CascadeWall.Volume,CascadeWall.Contour] {
+        let wall = row_wall(g,x,z,mode,1.25)?
+        let q = row_field(g)
+        let phi = Vec.filled(g.size,0.0f64)
+        let k = 5*g.n+4
+        // Far upstream, so the volume mask does not touch this pulse.
+        let potential = Vec.filled(g.size,0.0f64)
+        potential[k] = 1.0
+        for i in 0..g.size {
+            q.v[i] = potential[g.around[i].tp]-potential[i]
+            q.w[i] = potential[g.around[i].zp]-potential[i]
+        }
+        wall.pressure.push(RowPressure { probe: row_probe(g,4.0,5.0)? })
+        wall.pressure.push(RowPressure { probe: row_probe(g,5.0,5.0)? })
+        let _ = constrain_row(g,q.clone(),mut wall,mut q,mut phi,0.0,0.0,0.001)
+        collect_pressure(mut wall.pressure,phi,1.0)
+        assert (wall.pressure[0].total-wall.pressure[1].total-1.0).abs() < 1e-12
+        assert phi[k].abs() < 1e-12
+    }
+}
+
+test "cascade field interpolates both staggered components at fixed locations through phase changes" {
+    let s = probe_case()
+    let x = [-0.001*a for a in s.section.arc_mm]
+    let z = [0.001*a for a in s.section.axial_mm]
+    for phase in [0.0f64,0.25,0.5] {
+        s.phase = phase
+        let g = row_grid(16,1.0,0.0,0.0)
+        g.offset += phase*g.h
+        let pressure: Vec<RowPressure> = []
+        let r = row_samples(s,g,x,z,0.25,0.0,mut pressure)?
+        let q = row_field(g)
+        for i in 0..g.size {
+            let a = (i%g.n).to_f64()*g.h-g.offset
+            let b = (i/g.n).to_f64()*g.h+g.start
+            q.v[i] = (a+g.h)*(b+0.5*g.h)+2.0
+            q.w[i] = 3.0*(a+0.5*g.h)-4.0*(b+g.h)
+        }
+        collect_velocity(s,mut r,q,1.0)
+        let f = cascade_field(s,g,move r,pressure,1.0,0.0)?
+        for j in 1..g.n-1 {
+            let a = (j.to_f64()+0.5)/16.0-0.5
+            let p = f.wake.profile[j]
+            assert (p.x_mm-1000.0*a).abs() < 1e-12
+            assert (p.pitch_m_s-2.0-0.5*a).abs() < 1e-12
+            assert (p.axial_m_s-3.0*a+2.0).abs() < 1e-12
+        }
+        let left = row_probe(g,-0.25,0.0)?
+        assert left.a == 15 && left.b == 0 && left.tx == 0.75
+    }
+}
+
+test "cascade field refuses a wake in the fringe or an undefined profile normal" {
+    let s = probe_case()
+    let x = [-0.001*a for a in s.section.arc_mm]
+    let z = [0.001*a for a in s.section.axial_mm]
+    let g = row_grid(16,1.0,0.0,0.0)
+    let pressure: Vec<RowPressure> = []
+    assert (try row_samples(s,g,x,z,0.5,0.0,mut pressure)) is .Err(.InvalidGrid)
+    pressure.clear()
+    x[1] = x[3]
+    assert (try row_samples(s,g,x,z,0.25,0.0,mut pressure)) is .Err(.InvalidMask)
+}
