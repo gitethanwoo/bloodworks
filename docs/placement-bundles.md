@@ -29,6 +29,14 @@ blood run view.review.main --release -- \
 
 The returned checksum should match the supplied one. Open [the offline review](offline-review.md) to inspect or separate parts. No running viewer or catalog is needed. The two assembly commands compile the local design, compare all dimensions and require identical packed geometry. Replay also compares the complete STEP export when requested at capture. The source checksum covers `workspace.blood`, `package.lock` and non-test Blood files under `pkg`, `app/pages` and the design's application directory. Even a source-only change there requires the original revision or a new capture.
 
+## Read the clash advisory
+
+`save` and `replay` print a mesh review on stderr after a successful handoff. Stdout still contains only the checksum. Each addition is compared with every earlier part, including other additions. A **possible clash** identifies the pair by part number (starting at 1) and estimates shared volume. Inspect those parts, correct the placement and recapture. **Indeterminate** means the mesh or work limit prevented a reliable answer. The checksum and exit status describe reproduction only. Zero warnings cannot establish clearance.
+
+The screen uses the packed triangles at their final positions, including any turns. It checks containment and coincident copies. Flush seats and contact within the solid kernel's 0.001 mm skin do not count as clashes. Curved surfaces are faceted. In the two-washer trial the sconce arm and fan stand each contained both M4 washers. The mesh estimate was 39.190 mm³ per washer. Independent STEP measurements gave 39.276 mm³. The enclosure and turntable produced no washer warnings in either check.
+
+Bounding boxes exclude separated pairs first. The screen accepts up to 512 parts and checks up to 32 candidate pairs. Candidates need sound meshes with coordinate magnitudes below 4096 mm and at most 32,768 triangles per pair. The total budgets are 98,304 triangles and 32 million triangle pairs. All indeterminate pairs are counted and up to four are listed. Run `blood test --release -k "placement clash"` for the regression cases.
+
 ## Limits and recovery
 
 - Use the direct designs `enclosure.show`, `fan.show`, `sconce.show` and `turntable.show` with optional `--step`. For `actuator.show` and `planetary.show`, omit `--step`. Saved-search previews need additional source records and are outside this format.
