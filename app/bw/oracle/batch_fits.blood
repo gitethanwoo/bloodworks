@@ -1,0 +1,94 @@
+/// Count pair identities without copying free-text reasons or names into a portable report.
+namespace bw
+
+const FIT_SUFFIX: str = ".fits.json"
+
+@derive(std.Json)
+struct FileFits {
+    sidecar: str
+    status: str = "ABSENT"
+    @std.Json(omit_empty) sha256: str = ""
+    matched: u64 = 0
+    unexpected: u64 = 0
+    missing: u64 = 0
+    unconfirmed: u64 = 0
+    unclassified: u64 = 0
+}
+
+@derive(std.Json)
+struct FitTotals {
+    files: u64 = 0
+    absent: u64 = 0
+    stale: u64 = 0
+    invalid: u64 = 0
+    ambiguous: u64 = 0
+    blocked: u64 = 0
+    incomplete: u64 = 0
+    matched: u64 = 0
+    unexpected: u64 = 0
+    missing: u64 = 0
+    unconfirmed: u64 = 0
+    unclassified: u64 = 0
+    depth_verified: bool = false
+}
+
+fn FitTotals.count(mut t: FitTotals, row: FileFits) {
+    if row.status == "ABSENT" { t.absent += 1 } else { t.files += 1 }
+    if row.status == "STALE" { t.stale += 1 }
+    if row.status == "INVALID" { t.invalid += 1 }
+    if row.status == "AMBIGUOUS" { t.ambiguous += 1 }
+    if row.status == "BLOCKED" { t.blocked += 1 }
+    if row.status == "INCOMPLETE" { t.incomplete += 1 }
+    t.matched += row.matched
+    t.unexpected += row.unexpected
+    t.missing += row.missing
+    t.unconfirmed += row.unconfirmed
+    t.unclassified += row.unclassified
+}
+
+/// Even another row's measurement must never double as a declaration.
+fn distinct_sidecars(request: StepRequest, suffix: str) fails { CommandError } {
+    let files: Set<str> = Set.new()
+    for f in request.files {
+        for ending in [suffix.clone(), FIT_SUFFIX] {
+            if !files.insert(std.text.lower(sidecar_id(f.id, ending))) {
+                fail called_wrong("measurement and fit paths collide", "choose a different measurement suffix")
+            }
+        }
+    }
+}
+
+priv fn invalid_sidecar(row: FileFits) -> (FileFits, Option<FitReport>) {
+    let failed = row.clone()
+    failed.status = "INVALID"
+    (failed, .Some(FitReport { status: "INVALID", detail: "cannot read fit declarations" }))
+}
+
+/// Absent files declare nothing. An unreadable or stale file must not be treated as empty.
+fn batch_fits(root: str, item: RequestedStep, inputs: Option<StepOracleReport>, observed: u64) -> (FileFits, Option<FitReport>) needs { std.sys.Fs } {
+    let row = FileFits { sidecar: sidecar_id(item.id, FIT_SUFFIX), unclassified: observed }
+    let bytes = batch_file(root, row.sidecar) catch { std.sys.IoError { kind, .. } => {
+        if !(kind is .NotFound) { return invalid_sidecar(row) }
+        if inputs is .Some(replay) && observed > 0 {
+            let empty = FitFile { schema: "bw.step.fits.v1", step_sha256: item.step_sha256.clone(), pairs: [] }
+            row.unexpected = compare_declarations(empty, replay).unexpected.len()
+            row.unclassified -= row.unexpected
+        }
+        return (row, .None)
+    } }
+    row.sha256 = oracle_digest(bytes)
+    let file = fit_declarations(bytes) catch { CommandError { .. } => return invalid_sidecar(row) }
+    let .Some(replay) = inputs else {
+        // Even if the STEP or the import cannot be read, a wrong request digest is definitive.
+        row.status = if file.step_sha256 != item.step_sha256 { "STALE" } else { "BLOCKED" }
+        return (row, .None)
+    }
+    let result = compare_declarations(file, replay)
+    row.status = result.status.clone()
+    row.matched = result.matched.len()
+    row.unexpected = result.unexpected.len()
+    row.missing = result.missing.len()
+    row.unconfirmed = result.unconfirmed.len()
+    row.unclassified -= row.matched + row.unexpected
+    (row, .Some(result))
+}

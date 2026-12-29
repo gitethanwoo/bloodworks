@@ -1,0 +1,129 @@
+/// The review copy can include design reasons. Portable coverage must not.
+namespace bw
+
+test "STEP oracle batch fits compare each copy independently and preserve the plain replay" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (step, m, f) = three_boxes()?
+        std.sys.Fs.make_dir_all("private/sub")?
+        std.sys.write_text("private/sub/a.STP", step)?
+        std.sys.write_text("private/b.step", step)?
+        for path in ["private/sub/a.occt.json", "private/b.occt.json"] { std.sys.write_text(path, std.json.encode(m))? }
+        let request = batch_call(["request", "--root", "private", "sub/a.STP", "b.step"], 0)?
+        std.sys.write_text("request.json", request)?
+        let args: Vec<str> = ["check", "request.json", "--root", "private", "--suffix=.occt.json"]
+        let before = batch_call(args, 1)?
+        f.pairs[0].reason = "/private/drawing"
+        let raw = std.json.encode(f)
+        std.sys.write_text("private/sub/a.fits.json", raw)?
+        assert before == batch_call(args, 1)? && !before.contains("\"fits\":")
+        args.push("--with-fits")
+        let output = batch_call(args, 1)?
+        assert !output.contains("private") && !output.contains("press fit")
+        let report = std.json.decode<BatchCoverage>(output)?
+        assert !report.passed && report.totals.replayed == 2 && report.totals.failed == 2 && report.totals.distinct_exports == 1
+        assert report.fits is .Some(t) && t.files == 1 && t.absent == 1 && t.matched == 2 && t.unexpected == 2 &&
+            t.missing == 0 && t.unconfirmed == 0 && t.unclassified == 0 && !t.depth_verified
+        assert report.files[0].fits is .Some(row) && row.status == "SAME_PAIRS" && row.sidecar == "sub/a.fits.json" &&
+            row.sha256 == oracle_digest(std.bytes.of_str(raw)) && row.matched == 2 && row.unexpected == 0
+        assert report.files[1].fits is .Some(row) && row.status == "ABSENT" && row.sha256.is_empty() && row.unexpected == 2
+        for row in report.files { assert row.failed.lookup("interference") == .Some(2) }
+    }
+}
+
+test "STEP oracle batch fits distinguish missing pairs from incomplete searches and stale or ambiguous records" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (step, m, f) = three_boxes()?
+        let args: Vec<str> = ["request"]
+        for stem in ["different", "partial", "old", "duplicate", "bad"] {
+            args.push("$stem.step")
+            std.sys.write_text("$stem.step", step)?
+            std.sys.write_text("$stem.fits.json", std.json.encode(f))?
+            std.sys.write_text("$stem.measurements.json", std.json.encode(m))?
+        }
+        std.sys.write_text("request.json", batch_call(args, 0)?)?
+        let changed = f.clone()
+        changed.pairs[1].first = "A"
+        std.sys.write_text("different.fits.json", std.json.encode(changed))?
+        let sample = m.clone()
+        let pair = MeasuredOverlap { first: "A", second: "B", volume_mm3: 9.0 }
+        sample.interference = .Some(MeasuredInterference { complete: false, pairs: [pair.clone()] })
+        std.sys.write_text("partial.measurements.json", std.json.encode(sample))?
+        sample.interference = .Some(MeasuredInterference { complete: true, pairs: [pair.clone(), pair] })
+        std.sys.write_text("duplicate.measurements.json", std.json.encode(sample))?
+        f.step_sha256 = oracle_digest(std.bytes.of_str("previous"))
+        std.sys.write_text("old.fits.json", std.json.encode(f))?
+        std.sys.write_text("bad.fits.json", "{}")?
+        let report = std.json.decode<BatchCoverage>(batch_call(["check", "request.json", "--with-fits"], 1)?)?
+        assert report.totals.failed == 5 && report.totals.replayed == 5
+        assert report.fits is .Some(t) && t.files == 5 && t.absent == 0 && t.matched == 2 && t.unexpected == 1 &&
+            t.missing == 1 && t.unconfirmed == 3 && t.unclassified == 6 && t.stale == 1 && t.invalid == 1 && t.ambiguous == 1 && t.incomplete == 1
+        assert report.files[0].fits is .Some(row) && row.status == "DIFFERENT" && row.missing == 1 && row.unexpected == 1
+        assert report.files[1].fits is .Some(row) && row.status == "INCOMPLETE" && row.unconfirmed == 1 && row.missing == 0
+        assert report.files[2].fits is .Some(row) && row.status == "STALE" && row.matched == 0
+        assert report.files[3].fits is .Some(row) && row.status == "AMBIGUOUS" && row.unclassified == 2 && row.unconfirmed == 2
+        assert report.files[4].fits is .Some(row) && row.status == "INVALID" && row.unclassified == 2
+        for row in report.files { assert row.failed.contains("interference") }
+    }
+}
+
+test "STEP oracle batch fits add failures for missing required pairs and do not infer missing from partial data" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let step = boxes()?
+        let m = observed(step)
+        let f = FitFile { schema: "bw.step.fits.v1", step_sha256: m.step_sha256.clone(), pairs: [] }
+        std.sys.write_text("a.step", step)?
+        std.sys.write_text("request.json", batch_call(["request", "a.step"], 0)?)?
+        let args: Vec<str> = ["check", "request.json", "--with-fits"]
+        std.sys.write_text("a.measurements.json", std.json.encode(m))?
+        let _ = batch_call(args, 0)?
+        std.sys.write_text("a.fits.json", std.json.encode(f))?
+        let good = std.json.decode<BatchCoverage>(batch_call(args, 0)?)?
+        assert good.passed && good.fits is .Some(t) && t.files == 1 && t.absent == 0
+        f.pairs.push(DeclaredFit { first: "A", second: "B", reason: "required press fit" })
+        std.sys.write_text("a.fits.json", std.json.encode(f))?
+        let bad = std.json.decode<BatchCoverage>(batch_call(args, 1)?)?
+        assert bad.files[0].failed.lookup("fits") == .Some(1) && bad.fits is .Some(t) && t.missing == 1 && t.unconfirmed == 0
+        m.interference = .None
+        std.sys.write_text("a.measurements.json", std.json.encode(m))?
+        let partial = std.json.decode<BatchCoverage>(batch_call(args, 3)?)?
+        assert partial.fits is .Some(t) && t.missing == 0 && t.unconfirmed == 1 && t.incomplete == 1
+        std.sys.write_text("a.fits.json", "{}")?
+        let invalid = std.json.decode<BatchCoverage>(batch_call(args, 4)?)?
+        assert invalid.files[0].problem == "fits" && invalid.totals.replayed == 1 && invalid.totals.unreadable == 1 && invalid.fits is .Some(t) && t.invalid == 1
+        f.step_sha256 = oracle_digest(std.bytes.of_str("old"))
+        std.sys.write_text("a.fits.json", std.json.encode(f))?
+        let stale = std.json.decode<BatchCoverage>(batch_call(args, 1)?)?
+        assert stale.totals.failed == 1 && stale.fits is .Some(t) && t.stale == 1 && t.unconfirmed == 0
+    }
+}
+
+test "STEP oracle batch fits block attribution without a replay and refuse links or colliding sidecars" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (step, m, f) = three_boxes()?
+        std.sys.Fs.make_dir_all("bundle")?
+        std.sys.write_text("bundle/a.step", step)?
+        std.sys.write_text("bundle/a.fits.step", step)?
+        let request = batch_call(["request", "--root", "bundle", "a.step", "a.fits.step"], 0)?
+        std.sys.write_text("bundle/r.json", request)?
+        let run: Vec<str> = ["check", "bundle/r.json", "--with-fits"]
+        std.sys.write_text("bundle/a.fits.json", std.json.encode(f))?
+        let blocked = std.json.decode<BatchCoverage>(batch_call(run, 3)?)?
+        assert blocked.totals.missing == 2 && blocked.fits is .Some(t) && t.blocked == 1 && t.matched == 0 && t.missing == 0
+        f.step_sha256 = oracle_digest(std.bytes.of_str("old"))
+        std.sys.write_text("bundle/a.fits.json", std.json.encode(f))?
+        let stale = std.json.decode<BatchCoverage>(batch_call(run, 1)?)?
+        assert stale.totals.missing == 2 && stale.fits is .Some(t) && t.stale == 1 && t.blocked == 0
+        std.sys.write_text("bundle/a.measurements.json", std.json.encode(m))?
+        std.sys.write_text("bundle/a.fits.json", "{}")?
+        std.sys.write_text("other.json", std.json.encode(f))?
+        std.sys.Fs.symlink("../other.json", "bundle/a.fits.fits.json")?
+        let links = std.json.decode<BatchCoverage>(batch_call(run, 1)?)?
+        assert links.fits is .Some(t) && t.invalid == 2 && t.stale == 0 && t.unclassified == 2
+        assert links.files[1].fits is .Some(row) && row.status == "INVALID" && row.sha256.is_empty()
+        for args in [
+            "request --with-fits a.step", "check bundle/r.json --with-fits --with-fits",
+            "check bundle/r.json --with-fits --suffix=.FITS.json", "check bundle/r.json --with-fits --suffix=.json"
+        ] { let _ = batch_call(args.split(" "), 2)? }
+        assert replay_call(["--step", "bundle/a.step", "--with-fits"])?.0 == 2
+    }
+}
