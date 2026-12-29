@@ -142,6 +142,7 @@ app/<next> (robotic actuator & hardware benchmarks)
 - [ ] **Unified Agent CLI (`app/bw`):** also `inspect`, `compare` and `draw`, for any STEP file. Open: `verify` with a load case.
   - [ ] (`bw bracket`, the enclosure and the actuator have it; the gear stage only takes `KEY=VALUE`, the sconce nothing) `--params --json` & `--set KEY=VALUE` live sweeps without recompiling.
   - [x] Parts library (`app/library`): standard parts and your own in SQLite, dragged onto holes, shafts and faces in the viewer, following the design.
+  - [x] Print sheets and part pages (`pkg/sheet`, `app/pages`): A3 sheets with sizes, holes and sections taken from the true faces, the exploded view with its parts list, and one hostable page per part. Open: tolerances, surface finish, thread callouts and sizes for free curves.
   - [x] `bw catalog "<query>" --json` self-discoverable API/material/fastener/DFM search.
   - [x] `bw pick FILE X,Y,Z` spatial probe returning semantic face tag, local wall thickness, clearance, and Von Mises stress at any point.
   - [x] `bw verify FILE` returning `CLEAN` or structured, machine-actionable defect diagnostics (exact violating feature, delta to fix, affected parameter).

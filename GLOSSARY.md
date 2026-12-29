@@ -45,6 +45,8 @@
 - `Walls` — Every place where a solid is thinner than a limit
 - `Sketch` — Outline of lines and arcs to extrude, revolve or sweep
 - `Piece` — A part with its colour, for the live viewer; `bw.show`
+- `Facts` — What the parts list says of a part: number, description, size, material, stock, source and categories; `bw.show`
+- `Sheet` — The print sheet of a part or a whole design, with the faults that were found on it; `bw.sheet`
 - `Size` — A size that a design was made with, in plain words, for the viewer's list; `bw.show`
 - `Rail` — A smooth curve to draw along, or beside at an even distance
 - `Sketch.Ramp` — How a groove's floor rises to the surface: `Curved` or `Straight`
