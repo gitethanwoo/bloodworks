@@ -1,0 +1,133 @@
+/// Rhino topology. A trim is one use of a 3D edge by a directed UV loop.
+namespace bw.io
+
+priv struct RhinoVertex { point: bw.solid.V3, edges: Vec<u64> = [] }
+priv struct RhinoEdge { first: u64, last: u64, curve: bw.solid.Spline, trims: Vec<u64> }
+@derive(Copy)
+priv struct RhinoTrim {
+    a: (f64, f64), b: (f64, f64), edge: u64, back: bool, ring: u64, iso: u64
+}
+priv struct RhinoLoop { trims: Vec<u64>, outer: bool, face: u64 }
+priv struct RhinoShell {
+    vertices: Vec<RhinoVertex> = []
+    edges: Vec<RhinoEdge> = []
+    trims: Vec<RhinoTrim> = []
+    loops: Vec<RhinoLoop> = []
+    boundaries: Vec<Vec<u64>> = []
+}
+
+priv fn vertex_at(mut shell: RhinoShell, point: bw.solid.V3) -> u64 fails { bw.solid.Error } {
+    let near: Option<u64> = .None
+    for i in 0..shell.vertices.len() {
+        if point.sub(shell.vertices[i].point).length() <= BREP_GAP {
+            if near is .Some(_) { fail damaged("ambiguous B-rep vertex at ${point.text()}") }
+            near = .Some(i)
+        }
+    }
+    if near is .Some(i) { return i }
+    shell.vertices.push(RhinoVertex { point })
+    shell.vertices.len()-1
+}
+
+priv fn link_edge(mut shell: RhinoShell, mut by_pair: Map<u64,u64>, faces: Vec<RhinoFace>, f: u64,
+    first: u64, last: u64, move curve: bw.solid.Spline) -> (u64,bool) fails { bw.solid.Error } {
+    if first == last { fail damaged("collapsed edge or periodic seam on face $f") }
+    if curve.points[0].sub(shell.vertices[first].point).length() > BREP_GAP ||
+        curve.points[curve.points.len()-1].sub(shell.vertices[last].point).length() > BREP_GAP {
+        fail damaged("3D curve misses its corners on face $f")
+    }
+    let key = (std.num.min(first,last) << 32) | std.num.max(first,last)
+    let t = shell.trims.len()
+    if by_pair.lookup(key) is .Some(i) {
+        let e = shell.edges[i]
+        let other = shell.loops[shell.trims[e.trims[0]].ring].face
+        let back = e.first != first
+        if e.trims.len() > 1 || other == f { fail damaged("seam or nonmanifold edge on face $f") }
+        if faces[other].reversed == (back != faces[f].reversed) { fail damaged("inconsistent orientation of faces $f and $other") }
+        if !same_edge(e.curve,curve,back)? { fail damaged("3D edge mismatch between faces $f and $other") }
+        shell.edges[i].trims.push(t)
+        return (i,back)
+    }
+    let i = shell.edges.len()
+    shell.edges.push(RhinoEdge { first, last, curve, trims: [t] })
+    shell.vertices[first].edges.push(i)
+    shell.vertices[last].edges.push(i)
+    by_pair.insert(key,i)
+    (i,false)
+}
+
+/// A closed shell has exactly two trims per edge, one connected set of faces,
+/// and a single cyclic fan around each vertex. Two shells touching at a point fail.
+priv fn closed_shell(shell: RhinoShell) fails { bw.solid.Error } {
+    let neighbours = Vec.filled<Vec<u64>>(shell.boundaries.len(),[])
+    for e in shell.edges {
+        if e.trims.len() != 2 { fail damaged("unpaired edge at ${shell.vertices[e.first].point.text()}") }
+        let a = shell.loops[shell.trims[e.trims[0]].ring].face
+        let b = shell.loops[shell.trims[e.trims[1]].ring].face
+        neighbours[a].push(b)
+        neighbours[b].push(a)
+    }
+    let seen = Vec.filled<bool>(neighbours.len(),false)
+    let todo: Vec<u64> = [0]
+    while todo.try_pop() is .Some(f) {
+        if seen[f] { continue }
+        seen[f] = true
+        for j in neighbours[f] { todo.push(j) }
+    }
+    if seen.contains(false) { fail damaged("expected one connected B-rep shell") }
+    for vertex in shell.vertices {
+        let visited: Set<u64> = Set.new()
+        let around: Vec<u64> = [vertex.edges[0]]
+        while around.try_pop() is .Some(e) {
+            if !visited.insert(e) { continue }
+            for t in shell.edges[e].trims {
+                let face = shell.loops[shell.trims[t].ring].face
+                for other in vertex.edges {
+                    for j in shell.edges[other].trims {
+                        if shell.loops[shell.trims[j].ring].face == face { around.push(other) }
+                    }
+                }
+            }
+        }
+        if visited.len() != vertex.edges.len() { fail damaged("disconnected faces at ${vertex.point.text()}") }
+    }
+}
+
+priv fn rhino_shell(faces: Vec<RhinoFace>) -> RhinoShell fails { bw.solid.Error } {
+    if faces.is_empty() || faces.len() > 256 { fail damaged("expected a trimmed face or one shell of up to 256 faces") }
+    let shell = RhinoShell {}
+    let by_pair: Map<u64,u64> = Map.new()
+    let work: u64 = 0
+    for i in 0..faces.len() {
+        let face = faces[i]
+        let _ = face.trimmed()?
+        let indices: Vec<u64> = []
+        let corners: Set<u64> = Set.new()
+        for ring in face.loops {
+            work += ring.len()*face.surface.net.len()
+            if shell.trims.len()+ring.len() > BREP_LIMIT || work > 1000000 { fail damaged("split a complex B-rep") }
+            let vertices: Vec<u64> = []
+            for (u,v) in ring {
+                let p = face.surface.at(u,v)?
+                if !(p.du.cross(p.dv).length() > 0.0) { fail damaged("singular surface at ($u,$v) on face $i") }
+                let vertex = vertex_at(mut shell,p.p)?
+                if !corners.insert(vertex) { fail damaged("repeated B-rep corner on face $i") }
+                vertices.push(vertex)
+            }
+            let l = shell.loops.len()
+            shell.loops.push(RhinoLoop { trims: [], outer: indices.is_empty(), face: i })
+            indices.push(l)
+            for j in 0..ring.len() {
+                let k = (j+1)%ring.len()
+                let (a,b) = (ring[j],ring[k])
+                let c = lifted_edge(face.surface,a,b)?
+                let (edge,back) = link_edge(mut shell,mut by_pair,faces,i,vertices[j],vertices[k],move c)?
+                shell.loops[l].trims.push(shell.trims.len())
+                shell.trims.push(RhinoTrim { a,b,edge,back,ring: l,iso: iso_flag(face.surface,a,b) })
+            }
+        }
+        shell.boundaries.push(indices)
+    }
+    if faces.len() > 1 { closed_shell(shell)? }
+    shell
+}

@@ -1,0 +1,153 @@
+/// A B-rep class contains eight arrays followed by a bounding box and optional caches.
+/// Keep parameter curves unscaled even in an imperial drawing.
+namespace bw.io
+
+@derive(Copy)
+priv struct ParamLine { a: (f64,f64), b: (f64,f64), low: f64, high: f64 }
+priv struct RhinoGeometry {
+    uv: Vec<ParamLine> = []
+    curves: Vec<bw.solid.Spline> = []
+    surfaces: Vec<bw.solid.Nurbs> = []
+}
+
+priv fn array3(data: [u8], pos: u64, end: u64, wide: bool) -> Span fails { bw.solid.Error } {
+    let a = chunk(data,pos,end,wide)?
+    if a.tag != BREP_ARRAY || a.value < 4 { fail damaged("invalid B-rep array at byte $pos") }
+    a
+}
+
+priv fn array_count(data: [u8], a: Span) -> u64 fails { bw.solid.Error } {
+    if a.value < 9 || data[a.start] < 0x10 || data[a.start] > 0x12 { fail damaged("invalid B-rep array header") }
+    let count = word_at(data,a.start+1).to_u64()
+    if count == 0 || count > BREP_LIMIT { fail damaged("expected 1 to $BREP_LIMIT B-rep records per array") }
+    count
+}
+
+priv fn check_direct(data: [u8], a: Span, direct: std.bytes.Bytes) fails { bw.solid.Error } {
+    if std.hash.crc32(direct.view_of()) != word_at(data,a.end-4) { fail damaged("bad B-rep CRC at byte ${a.start}") }
+}
+
+/// Geometry class arrays mix direct integers with nested class chunks. Only those integers
+/// and the array header participate in the array CRC. Children carry their own checksums.
+priv fn geometry_records(data: [u8], a: Span, wide: bool) -> Vec<(str,Span)> fails { bw.solid.Error } {
+    let count = array_count(data,a)?
+    let direct = std.bytes.Bytes.new()
+    direct.push_bytes(data[a.start..a.start+5])
+    let pos = a.start+5
+    let out: Vec<(str,Span)> = []
+    for _ in 0..count {
+        if length_at(data,pos,a.end-4)? != 1 { fail damaged("missing B-rep geometry at byte $pos") }
+        direct.push_u32_le(1)
+        let body = chunk(data,pos+4,a.end-4,wide)?
+        let (id,block) = class_data(data,body,wide)?
+        out.push((raw_id(data,id),block))
+        pos = body.end
+    }
+    if pos != a.end-4 { fail damaged("unexpected trailing B-rep geometry") }
+    check_direct(data,a,direct)?
+    out
+}
+
+priv fn real_at(data: [u8], p: u64) -> f64 { std.f64.from_bits(long_at(data,p)) }
+
+priv fn param_line(data: [u8], id: str, c: Span) -> Option<ParamLine> fails { bw.solid.Error } {
+    if id == "ddd4d74e47e9d311bfe50010830122f0" {
+        // Version 2 may substitute a linear NURBS for a line.
+        let .Curve { curve } = spline_record(data,c,false,1.0,true)? else { return .None }
+        if curve.points.len() != 2 || (!curve.weights.is_empty() && curve.weights[0] != curve.weights[1]) { return .None }
+        let (a,b) = (curve.points[0],curve.points[1])
+        return .Some(ParamLine { a: (a.x,a.y), b: (b.x,b.y), low: curve.knots.low(), high: curve.knots.high() })
+    }
+    if id != "dbd4d74e47e9d311bfe50010830122f0" { return .None }
+    let end = payload(data,c)?
+    let p = c.start+1
+    if end != p+68 || data[c.start] != 0x10 || word_at(data,p+64) != 2 ||
+        real_at(data,p+16) != 0.0 || real_at(data,p+40) != 0.0 { fail damaged("invalid parameter line") }
+    let low = real_at(data,p+48)
+    let high = real_at(data,p+56)
+    if !(high > low && (high-low).is_finite()) { fail damaged("invalid parameter interval") }
+    .Some(ParamLine { a: (real_at(data,p),real_at(data,p+8)), b: (real_at(data,p+24),real_at(data,p+32)), low, high })
+}
+
+/// A plane's parameter domain need not equal its physical extents. Map each independently.
+priv fn plane_record(data: [u8], c: Span, scale: f64) -> bw.solid.Nurbs fails { bw.solid.Error } {
+    let end = payload(data,c)?
+    let p = c.start+1
+    if !(end == p+160 && data[c.start] == 0x10 || end == p+192 && data[c.start] == 0x11) { fail damaged("invalid plane record") }
+    let o = vector_at(data,p)
+    let (x,y,z) = (vector_at(data,p+24),vector_at(data,p+48),vector_at(data,p+72))
+    if !((x.length()-1.0).abs() <= 1e-12 && (y.length()-1.0).abs() <= 1e-12 &&
+        x.dot(y).abs() <= 1e-12 && x.cross(y).sub(z).length() <= 1e-12) { fail damaged("invalid plane axes") }
+    let u = linear_axis(real_at(data,p+128),real_at(data,p+136))
+    let v = linear_axis(real_at(data,p+144),real_at(data,p+152))
+    let (x0,x1) = (real_at(data,end-32),real_at(data,end-24))
+    let (y0,y1) = (real_at(data,end-16),real_at(data,end-8))
+    if !(x1 > x0 && y1 > y0) { fail damaged("reversed plane extents") }
+    let net: Vec<bw.solid.V3> = []
+    for i in [x0,x1] { for j in [y0,y1] { net.push(o.add(x.scale(i)).add(y.scale(j)).scale(scale)) } }
+    let surface = bw.solid.Nurbs { u,v,net }
+    surface.check()?
+    surface
+}
+
+priv fn read_geometry(data: [u8], arrays: Vec<Span>, wide: bool, scale: f64) -> Option<RhinoGeometry> fails { bw.solid.Error } {
+    let g = RhinoGeometry {}
+    for (id,c) in geometry_records(data,arrays[0],wide)? {
+        let .Some(line) = param_line(data,id,c)? else { return .None }
+        g.uv.push(line)
+    }
+    let controls: u64 = 0
+    for (id,c) in geometry_records(data,arrays[1],wide)? {
+        let item = match id {
+            "dbd4d74e47e9d311bfe50010830122f0" => simple_curve(data,c,false,scale)?
+            "ddd4d74e47e9d311bfe50010830122f0" => spline_record(data,c,false,scale)?
+            _ => return .None
+        }
+        let .Curve { curve } = item else { return .None }
+        controls += curve.points.len()
+        if controls > 1000000 { fail damaged("too many B-rep controls") }
+        g.curves.push(curve.clone())
+    }
+    for (id,c) in geometry_records(data,arrays[2],wide)? {
+        let surface = match id {
+            "dfd4d74e47e9d311bfe50010830122f0" => plane_record(data,c,scale)?
+            "ded4d74e47e9d311bfe50010830122f0" => {
+                let .Surface { surface } = spline_record(data,c,true,scale)? else { return .None }
+                surface.clone()
+            }
+            _ => return .None
+        }
+        controls += surface.net.len()
+        if controls > 1000000 { fail damaged("too many B-rep controls") }
+        g.surfaces.push(surface)
+    }
+    .Some(g)
+}
+
+priv fn read_brep(data: [u8], block: Span, version: u64, scale: f64) -> Option<Vec<RhinoFace>> fails { bw.solid.Error } {
+    if block.value < 5 { fail damaged("empty B-rep") }
+    let format = data[block.start]
+    if format < 0x30 || format > 0x33 { return .None }
+    let wide = version >= 50
+    let end = block.end-4
+    let pos = block.start+1
+    let arrays: Vec<Span> = []
+    for _ in 0..8 {
+        let a = array3(data,pos,end,wide)?
+        arrays.push(a)
+        pos = a.end
+    }
+    if pos+48 > end { fail damaged("truncated B-rep bounding box") }
+    let direct = std.bytes.Bytes.new()
+    direct.push_byte(format)
+    direct.push_bytes(data[pos..pos+48])
+    pos += 48
+    // Mesh caches and optional region topology are not used to reconstruct edges or loops.
+    if format >= 0x31 { for _ in 0..2 { pos = array3(data,pos,end,wide)?.end } }
+    if format >= 0x32 { direct.push_u32_le(length_at(data,pos,end)?.to_u32()); pos += 4 }
+    if format >= 0x33 { pos = array3(data,pos,end,wide)?.end }
+    if pos != end { fail damaged("unexpected trailing B-rep bytes") }
+    check_direct(data,block,direct)?
+    let .Some(g) = read_geometry(data,arrays,wide,scale)? else { return .None }
+    read_topology(data,arrays,g,version,scale)?
+}

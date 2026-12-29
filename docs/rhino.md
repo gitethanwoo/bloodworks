@@ -1,6 +1,6 @@
 # Rhino geometry exchange
 
-Use `bw rhino` when a design starts with standalone curves or surfaces from a Rhino 3DM file. Bloodworks reads the object table directly. The ordinary build and runtime use only Blood. Keep the source archive for its original layers, object names, history, rendering data and other document information.
+Use `bw rhino` when a design starts with curves, surfaces or trimmed B-reps from a Rhino 3DM file. Bloodworks reads the object table directly. The ordinary build and runtime use only Blood. Keep the source archive for its original layers, object names, history, rendering data and other document information.
 
 ```sh
 ./target/bw rhino hull.3dm
@@ -8,7 +8,7 @@ Use `bw rhino` when a design starts with standalone curves or surfaces from a Rh
 ./target/bw rhino hull.3dm --out hull-geometry.3dm
 ```
 
-Start with the summary. Request controls when you need the full knot vectors, Cartesian controls and optional weights. The surface layout has v varying fastest. Coordinates use the Bloodworks CAD frame in millimetres. Rhino (x,y,z) becomes (x,z,−y), followed by the unit scale. Export uses the inverse rotation and writes millimetres.
+Start with the summary. For a B-rep, `--json` lists faces with their orientation and loop sizes. Add `--controls` for the ordered UV loops, full knot vectors, Cartesian controls and optional weights. The surface layout has v varying fastest. Coordinates use the Bloodworks CAD frame in millimetres. Rhino (x,y,z) becomes (x,z,−y), followed by the unit scale. UV loops keep their original parameter values. Export uses the inverse rotation and writes millimetres.
 
 A complete read returns 0. Unsupported object classes appear in the list by UUID, give exit code 3 and prevent any output file. A malformed file, unsupported spline representation or unspecified scale gives 4. Check the units in Rhino and save in millimetres when the units are missing or custom. The output path must be new. An empty object table gives an empty result.
 
@@ -28,15 +28,61 @@ if !model.items.is_empty() && model.items[0] is .Surface { surface } {
 
 The example writes just the selected face. Choose a knot strictly inside a span if the midpoint already has full multiplicity. To exchange all the supported objects use `bw.io.encode_3dm(model.items)?`. This call rejects unsupported entries. Pass a [periodic surface](periodic.md) through `clamped()?` to export one full period.
 
+## Trimmed faces and closed shells
+
+Draw straight segments in the surface’s parameter domain. Walk the outer loop counterclockwise and each hole clockwise. Omit the closing vertex. This example makes a 10 × 8 mm plate with a 4 × 2 mm opening. It writes the open face and a separate solid 2 mm thick.
+
+```blood
+let k = bw.solid.Knots.uniform(1,2)?
+let surface = bw.solid.Nurbs { u: k.clone(), v: k, net: [
+    bw.solid.v3(0.0,0.0,3.0), bw.solid.v3(0.0,8.0,3.0)
+    bw.solid.v3(10.0,0.0,3.0), bw.solid.v3(10.0,8.0,3.0)
+] }
+let face = bw.io.RhinoFace { surface, loops: [
+    [(0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0)]
+    [(0.3,0.375),(0.3,0.625),(0.7,0.625),(0.7,0.375)]
+] }
+let sheet = bw.io.encode_3dm([.Brep { faces: [face.clone()] }])?
+let plate = bw.io.encode_3dm([face.extruded(bw.solid.V3.Z.scale(2.0))?])?
+std.sys.Fs.write_atomic("sheet.3dm",sheet)?
+std.sys.Fs.write_atomic("plate.3dm",plate)?
+```
+
+For a read-back `.Brep { faces }`, use `faces[i].trimmed()?` to recover the [kernel trim](trimming.md) and query membership, evaluate points or mesh the retained area. The trim follows the underlying surface normal. If `faces[i].reversed` is true, the outward face normal points the other way. Reversing a face leaves its UV winding unchanged.
+
+- `face.extruded(by)?` runs the kernel’s extrusion checks, then builds two rational caps and one ruled NURBS wall per trim. It keeps the original surfaces and shared 3D edge curves in the archive.
+- For an existing solid with planar faces and straight edges, use `bw.io.RhinoItem.from_solid(part)?` in a tasks context. This traces the real face loops and refuses curved surfaces. Pass the returned item to `bw.io.encode_3dm([item])?`.
+- For independently drawn faces, pass one connected, consistently oriented closed shell in `.Brep { faces }`. Adjacent trims must cover one another completely. Each shared edge requires two uses, opposite after face orientation, and each vertex needs a connected fan. Separate objects belong in separate items.
+
+The [openNURBS layout](https://github.com/mcneel/opennurbs/blob/8.x/opennurbs_brep_io.cpp) stores UV curves, 3D curves, underlying surfaces and their topology separately. Bloodworks reconstructs and checks both directions of the references. Isoparametric edges use exact subcurves. For a diagonal line the writer splits at crossed knots, then multiplies the two Bernstein bases on each span in homogeneous coordinates. The result has degree equal to the sum of the surface degrees. No tessellation sets the edge shape.
+
+McNeel also validates an [isoparametric flag](https://github.com/mcneel/opennurbs/blob/8.x/opennurbs_surface.cpp) for each trim. Near-horizontal and near-vertical lines use the [NURBS end spans](https://github.com/mcneel/opennurbs/blob/8.x/opennurbs_nurbssurface.cpp) and [parameter tolerance](https://github.com/mcneel/opennurbs/blob/8.x/opennurbs_math.cpp) for this flag only. The UV endpoints and lifted edge geometry stay unchanged.
+
 ## Scope
 
 - The reader understands the narrow and wide chunk layouts of versions 2 through 8. It checks record boundaries, file length and CRCs on the geometry leaves it decodes. It does not validate all ancillary data. The writer creates version 3 geometry archives.
 - Standalone 3D NURBS curves and surfaces use positive weights and degrees 1–11. The reader limits each axis to 100,000 controls and each object to a million. The normal kernel size limits apply. Nonclamped domains, including periodic geometry, become clamped through exact knot insertion. The control layout can change and the imported seam can be edited independently on either side.
 - Lines become degree-one splines. Arcs and circles become rational quadratic spans with the same locus and domain. The parameter within a span is nonlinear in angle.
-- Meshes, polycurves, block instances and B-reps, including trimmed faces, remain unsupported. No underlying face is silently substituted for a B-rep. Use [UV trimming](trimming.md) inside Bloodworks and STEP for finished solids. The 3DM writer accepts curves and untrimmed surfaces.
+- A supported B-rep contains one trimmed face or one closed shell of at most 256 faces and 4,096 trims. UV edges must be longer than 0.0001 parameter units. The 3D edge degree must be at most 11. Large control nets combined with many trims or knot crossings can require splitting the object. Matching vertices and edge controls must agree within 10⁻⁸ mm. The edge comparison requires matching normalized knot layouts after degree elevation and proportional weights.
+- The reader accepts NURBS and plane surfaces with straight UV trims, one surface per face and one full curve per trim or edge. Edge parameters are normalized during exchange. Curved UV trims, seams, singular trims, partial curve proxies, open multi-face shells and separate enclosed cavities are outside this path. Meshes, polycurves and block instances remain unsupported. The reader never substitutes the untrimmed surface for a B-rep.
+- For supplied shells these are geometry and connectivity checks. They do not rule out every interior fold or global self-intersection. Check the physical solid separately before fabrication.
 
 ## Independent verification
 
 `blood test --release -k 3DM` runs the in-tree tests. For an external check, the [McNeel openNURBS examples](https://github.com/mcneel/opennurbs/tree/eb92af3ba1806b0a34a99aba0d3bda83e3d46083/example_files) supplied the curves, surfaces and trimmed surface files for V2, V3, V5, V6 and V7. A separate [rhino3dm 8.35.0](https://pypi.org/project/rhino3dm/8.35.0/) process read the input and Bloodworks output. It checked object counts, valid geometry and millimetre units. For each input curve it compared 101 uniformly spaced parameter samples, using McNeel’s own NURBS conversion for arcs. For each surface it compared a 21 × 21 parameter grid. Inch coordinates were multiplied by 25.4.
 
-The same check included a V8 periodic cubic curve and a rational degree 11 × 3 surface with a periodic v axis written in V4 and V8. The largest Euclidean difference over 4,326 samples was below 6 × 10⁻¹⁴ mm. The V6 example surface file was empty in both readers. The two unitless V5 examples were rejected. Four other trimmed files reported an unsupported B-rep. These are sampled geometry checks with McNeel’s library. The Rhino desktop application and arbitrary production files remain untested.
+The same check included a V8 periodic cubic curve and a rational degree 11 × 3 surface with a periodic v axis written in V4 and V8. The largest Euclidean difference over 4,326 standalone samples was below 6 × 10⁻¹⁴ mm. The V6 example surface file was empty in both readers. The two unitless V5 examples were rejected.
+
+### B-rep checks
+
+The [Blood tests](../pkg/io/rhino_brep_tests.blood) cover trim membership, reversed faces, rational diagonals crossing knots, positive and negative extrusion, inch conversion and corrupt topology with repaired CRCs. The following checks ran separately in McNeel’s rhino3dm 8.35.0.
+
+| Input | Independent result |
+| --- | --- |
+| McNeel’s `my_trimmed_surface` in V2, V3, V6 and V7 and `my_brep` in V2, V3, V5 and V7 | All eight files returned valid geometry. Counts, loop types, orientation, domains, manifold and solid status agreed. On 21 × 21 grids per surface and 101 points per directed trim, the maximum distance over 23,256 comparisons was below 3 × 10⁻¹⁵ mm. The separate V5 trimmed file had no units and was refused. |
+| Perforated plate, open and closed, including McNeel V3 and V8 resaves | The open face had two loops and 72 mm² signed area. The closed manifold had 10 faces, 12 loops, 24 edges and 16 vertices. Integrating signed triangles from McNeel’s oriented trim vertices gave 240 mm² total area and 144 mm³ volume. Each hole had opposite winding to its outer loop. |
+| Reversed rational triangular face with a triangular hole | McNeel read two loops and six edges. The largest error against the analytic surface and lifted trims was below 5 × 10⁻¹⁵ mm over 1,047 samples, including after a V8 resave and another exchange. |
+| Same face extruded by +2 and −2 mm along Z | Both were valid manifold solids with 8 faces, 10 loops, 18 shared edges and 12 vertices. The largest error against the analytic caps and walls was below 6 × 10⁻¹⁵ mm across 7,056 samples. |
+| McNeel-created 3 × 6 × 11 inch box in every version V2 through V8 | All seven exports returned valid six-face solids in millimetres. The signed volume was 3,244,638.672 mm³. |
+
+To repeat the external comparison, take the [original example files](https://github.com/mcneel/opennurbs/tree/eb92af3ba1806b0a34a99aba0d3bda83e3d46083/example_files), run `bw rhino input.3dm --out returned.3dm`, then open both models independently. Follow each loop’s trims in order, sampling the referenced edge over its domain in reverse when the trim reverses it. This avoids depending on internal edge numbers. These are sampled checks in McNeel’s library. The Rhino desktop application and arbitrary production files remain untested.
