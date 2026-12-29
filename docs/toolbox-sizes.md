@@ -1,6 +1,6 @@
 # Select a standard hardware size
 
-`library sizes` reads the compiled toolbox without opening or migrating a SQLite library. It works with no saved catalog. It selects an existing recipe and leaves placements and user data alone.
+`library sizes` reads the compiled toolbox without opening or migrating a SQLite library. It works with no saved catalog. It selects an existing recipe and leaves placements and user data alone. To start from a [saved part and preview a replacement](saved-library.md), use `library params NAME`.
 
 ```sh
 blood build library.main --release -o ./target/library

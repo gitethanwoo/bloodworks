@@ -1,0 +1,102 @@
+/// Match a saved row to a current standard before offering a change. Metadata and geometry have different owners.
+namespace library
+
+@derive(std.Json)
+struct SavedPreview { choice: SizeChoice, saved_number: str, step_sha256: str }
+
+@derive(std.Json)
+struct SavedParams {
+    scope: str = "saved_library", kind: str, name: str, saved_number: str, size_label: str
+    origin: str, revision: Option<str>, supplier_verified: bool = false
+    unit: str = "mm", keys: Vec<str> = [], values: Vec<f64> = []
+    @std.Json(omit_empty)
+    family: Option<str> = .None
+    @std.Json(omit_empty)
+    list_args: Option<Vec<str>> = .None
+    @std.Json(omit_empty)
+    step_sha256: Option<str> = .None
+    @std.Json(omit_empty)
+    preview: Option<SavedPreview> = .None
+    @std.Json(omit_empty)
+    reason: Option<str> = .None
+}
+
+fn saved_item(name: str) -> Item needs { sql.Db } fails { Error, sql.Error } {
+    let rows = sql"SELECT id, name, folder, number, description, size, note, stock, source, categories, call, own, least, tap, wide, bore, low, high, evidence FROM parts WHERE name = $name".query_as<Item>()?
+    if rows.len() != 1 || rows[0].name != name { fail refused("No unique saved part with the exact name \"$name\"") }
+    rows[0].clone()
+}
+
+/// The saved origin narrows the search. Neither the displayed size nor the text of the saved call is parsed or executed.
+fn standard_for(i: Item) -> Wanted fails { Error, bw.solid.Error } {
+    if i.own == 1 { fail refused("${i.name} is an imported STEP and has no standard recipe") }
+    if !i.evidence.applies(i.name, i.size, i.own) || i.evidence.revision != .Some("Bloodworks toolbox $TOOLBOX") {
+        fail refused("${i.name} is retired or its saved size or revision is stale")
+    }
+    let matches: Vec<Wanted> = []
+    for w in toolbox() {
+        if w.origin() == i.evidence.origin && made(w)?.name == i.name { matches.push(w.clone()) }
+    }
+    if matches.len() != 1 { fail refused("No unique current standard recipe matches ${i.name}") }
+    matches[0].clone()
+}
+
+@derive(sql.Row)
+struct StoredBody { step: str, model: Vec<u8>, colour: str, finish: str, evidence: str }
+
+/// Only number, description, notes, stock, source and categories may differ from the compiled recipe.
+fn checked_step(i: Item, w: Wanted) -> str needs { sql.Db, std.tasks.Tasks } fails { Error, sql.Error, bw.solid.Error } {
+    let id = i.id
+    let r = made(w)?
+    let current = ready(r, w.evidence(r)?)?
+    let cached = sql"SELECT step, model, colour, finish, evidence FROM parts WHERE id = $id".query_one<StoredBody>()?
+    let fit = current.fit
+    if i.own != 0 || i.name != current.name || i.size != current.about.size || i.folder != current.folder || i.call != current.call
+        || (i.least, i.tap, i.wide) != (fit.least, fit.tap, fit.wide) || (i.bore, i.low, i.high) != (fit.bore, fit.low, fit.high)
+        || cached.evidence != std.json.encode(current.evidence) || cached.colour != current.colour || cached.finish != current.finish
+        || cached.step != current.step || cached.model != current.model {
+        fail refused("${i.name} differs from the current standard recipe or geometry")
+    }
+    current.step.clone()
+}
+
+fn step_digest(step: str) -> str { std.text.to_hex(std.crypto.sha256(std.bytes.of_str(step)).to_vec()) }
+
+fn saved_params(name: str, changes: Vec<str>, step: bool) -> str needs { sql.Db, std.tasks.Tasks } fails { Error, sql.Error, bw.solid.Error } {
+    if sql"SELECT coalesce(max(version), 0) FROM filled".scalar<i64>()? != TOOLBOX {
+        fail refused("This command needs an existing toolbox $TOOLBOX library. No upgrades were made")
+    }
+    let i = saved_item(name)?
+    let reply = SavedParams {
+        kind: "standard", name: i.name.clone(), saved_number: i.number.clone(), size_label: i.size.clone()
+        origin: i.evidence.origin.clone(), revision: i.evidence.revision.clone()
+    }
+    if i.own == 1 {
+        let reason = "An imported STEP has no editable recipe. Its size is a label. Use library get for the saved shape"
+        if step || !changes.is_empty() { fail refused(reason) }
+        reply.kind = "imported_step"
+        reply.reason = .Some(reason)
+        return "${std.json.encode(reply)}\n"
+    }
+    let source = standard_for(i)?
+    let d = source.dimensions()
+    let original = checked_step(i, source)?
+    reply.family = .Some(d.family.clone())
+    reply.keys = d.keys.clone()
+    reply.values = d.values.clone()
+    reply.list_args = .Some(["sizes", d.family.clone()])
+    reply.supplier_verified = (try i.supplier()).is_ok()
+    reply.step_sha256 = .Some(step_digest(original))
+    if changes.is_empty() {
+        if step { return original }
+    } else {
+        let args: Vec<str> = ["--from", i.name.clone()]
+        args.append_cloned(changes)
+        let choice = size_table(d.family, args)?.choices[0].clone()
+        let target = saved_item(choice.name)?
+        let replacement = checked_step(target, standard_for(target)?)?
+        if step { return replacement }
+        reply.preview = .Some(SavedPreview { choice, saved_number: target.number.clone(), step_sha256: step_digest(replacement) })
+    }
+    "${std.json.encode(reply)}\n"
+}
