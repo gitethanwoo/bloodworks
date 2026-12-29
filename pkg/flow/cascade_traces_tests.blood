@@ -1,0 +1,231 @@
+namespace bw.flow
+
+// Unit pitch, parallel sheets at z - slope*x = phase + k*N/2 in cell
+// coordinates. One copy of the grid per side, with separate masses.
+@derive(Copy)
+priv struct TraceCut { slope: f64, phase: f64, pitch: bool }
+
+@derive(Copy)
+priv struct TraceMode { uniform: f64, wave: f64 }
+
+@derive(Copy)
+priv struct TraceEdge { i: u64, j: u64, opening: f64, flow: f64 }
+
+@derive(Copy)
+priv struct TraceLink { i: u64, x: u64, z: u64, weight: f64 }
+
+priv struct TraceMesh { area: Vec<f64>, edges: Vec<TraceEdge>, links: Vec<TraceLink> }
+
+// The normal coordinate over a unit square is the sum of two uniform
+// intervals of lengths 1 and m measured from the minimum corner.
+priv fn trace_below(t: f64, m: f64) -> f64 {
+    if t <= 0.0 { return 0.0 }
+    if t >= m+1.0 { return 1.0 }
+    if m == 0.0 { return t }
+    if t <= 1.0 { return 0.5*t*t/m }
+    if t <= m { return (t-0.5)/m }
+    let h = m+1.0-t
+    1.0-0.5*h*h/m
+}
+
+// Select the periodic image of a band near the square. N >= 16 and
+// slopes 0, 1, 2 keep the whole square away from the wrapping cut.
+priv fn trace_band(d: f64, side: u64, n: f64) -> f64 {
+    let r = d-0.5*n*side.to_f64()
+    r-n*(r/n+0.25).floor()
+}
+
+// Portion of a segment with 0 < d + change*t < width. A face coincident
+// with a sheet is closed on both sides.
+priv fn trace_interval(d: f64, change: f64, width: f64) -> (f64,f64) {
+    if change == 0.0 { return (0.0,if d > 0.0 && d < width { 1.0 } else { 0.0 }) }
+    let a = -d/change
+    let b = (width-d)/change
+    (a.min(b).max(0.0),a.max(b).min(1.0))
+}
+
+priv fn trace_wave(c: TraceCut, h: f64, x: f64, z: f64) -> f64 {
+    let k = std.f64.TAU*h
+    (k*(x+c.slope*z)).sin()*(2.0*k*(z-c.slope*x-c.phase)).sin()
+}
+
+// Clip both outgoing dual faces, then integrate the prescribed carrier
+// exactly by a streamfunction difference on the open interval.
+priv fn trace_mesh(g: RowGrid, c: TraceCut, modes: [TraceMode]) -> TraceMesh {
+    assert g.n >= 16 && g.n%2 == 0 && g.h == 1.0/g.n.to_f64() && modes.len() == 2
+    assert c.phase >= 0.0 && c.phase < 1.0 && (c.slope == 0.0 || c.slope == 1.0 || c.slope == 2.0)
+    let mesh = TraceMesh { area: [], edges: [], links: [] }
+    let n = g.n.to_f64()
+    let m = c.slope
+    let r = (1.0+m*m).sqrt()
+    for side in 0..2u64 {
+        let first = side*g.size
+        let u = modes[side]
+        for i in 0..g.size {
+            let x = (i%g.n).to_f64()+(if c.pitch { 0.5 } else { 0.0 })
+            let z = (i/g.n).to_f64()+(if c.pitch { 0.0 } else { 0.5 })
+            let d = trace_band(z-m*x-c.phase,side,n)
+            let area = trace_below(0.5*n-d+m,m)-trace_below(m-d,m)
+            mesh.area.push(g.h*g.h*area)
+            if area == 0.0 { continue }
+            // A fragment whose site lies outside the band borrows only
+            // from sites inside it. Preserve the tangent coordinate.
+            let mid = d+0.5*(1.0-m)
+            if mid < 0.0 || mid > 0.5*n {
+                let low = mid < 0.0
+                let deep = mid < -1.0 || mid > 0.5*n+1.0
+                let t = if low { g.around[i].tm } else { g.around[i].tp }
+                let v = if low { g.around[i].zp } else { g.around[i].zm }
+                if deep { v = if low { g.around[v].zp } else { g.around[v].zm } }
+                let weight = 1.0/(1.0+(if deep { 2.0 } else { 1.0 })*m)
+                mesh.links.push(TraceLink { i: first+i, x: first+(if m == 0.0 { v } else { t }), z: first+v, weight })
+            }
+            let (a,b) = trace_interval(d-m,1.0,0.5*n)
+            if b > a {
+                let psi = trace_wave(c,g.h,x+1.0,z+b)-trace_wave(c,g.h,x+1.0,z+a)
+                let flow = (u.uniform*g.h*(b-a)+0.5*u.wave*psi/std.f64.TAU)/r
+                mesh.edges.push(TraceEdge { i: first+i, j: first+g.around[i].tp, opening: b-a, flow })
+            }
+            let (l,h) = trace_interval(d+1.0,-m,0.5*n)
+            if h > l {
+                let psi = trace_wave(c,g.h,x+l,z+1.0)-trace_wave(c,g.h,x+h,z+1.0)
+                let flow = (u.uniform*m*g.h*(h-l)+0.5*u.wave*psi/std.f64.TAU)/r
+                mesh.edges.push(TraceEdge { i: first+i, j: first+g.around[i].zp, opening: h-l, flow })
+            }
+        }
+    }
+    mesh
+}
+
+priv fn trace_lift(mesh: TraceMesh, mut q: Vec<f64>) {
+    for l in mesh.links { q[l.i] = (1.0-l.weight)*q[l.x]+l.weight*q[l.z] }
+}
+
+// The transpose acts on integrated quantities, before division by mass.
+priv fn trace_fold(mesh: TraceMesh, mut value: Vec<f64>) {
+    for l in mesh.links {
+        value[l.x] += (1.0-l.weight)*value[l.i]
+        value[l.z] += l.weight*value[l.i]
+        value[l.i] = 0.0
+    }
+}
+
+priv fn trace_masses(mesh: TraceMesh) -> Vec<f64> {
+    let mass = mesh.area.clone()
+    trace_fold(mesh,mut mass)
+    mass
+}
+
+priv struct TraceRate { adv: Vec<f64>, visc: Vec<f64>, bound: Vec<f64> }
+
+// The transported values are independent inputs. Each shared aperture
+// contributes one pair of opposite integrated momentum rates.
+priv fn trace_transport(mesh: TraceMesh, state: [f64], nu: f64, donor: bool = false) -> TraceRate {
+    let q = state.to_vec()
+    trace_lift(mesh,mut q)
+    let rate = TraceRate {
+        adv: Vec.filled(q.len(),0.0), visc: Vec.filled(q.len(),0.0), bound: Vec.filled(q.len(),0.0)
+    }
+    for e in mesh.edges {
+        let adv = if donor { e.flow*(if e.flow > 0.0 { q[e.i] } else { q[e.j] }) }
+            else { 0.5*e.flow*(q[e.i]+q[e.j]) }
+        let visc = nu*e.opening*(q[e.i]-q[e.j])
+        let b = (if donor { 1.0 } else { 0.5 })*e.flow.abs()+nu*e.opening
+        rate.adv[e.i] -= adv
+        rate.adv[e.j] += adv
+        rate.visc[e.i] -= visc
+        rate.visc[e.j] += visc
+        rate.bound[e.i] += b
+        rate.bound[e.j] += b
+    }
+    trace_fold(mesh,mut rate.adv)
+    trace_fold(mesh,mut rate.visc)
+    trace_fold(mesh,mut rate.bound)
+    rate
+}
+
+// Recombine the two limits across the actual MAC face for comparison
+// with the old one-value control. Face length and dual area differ.
+priv fn trace_face(g: RowGrid, c: TraceCut, i: u64, a: f64, b: f64) -> f64 {
+    let x = (i%g.n).to_f64()+(if c.pitch { 1.0 } else { 0.0 })
+    let z = (i/g.n).to_f64()+(if c.pitch { 0.0 } else { 1.0 })
+    let n = g.n.to_f64()
+    let d = trace_band(z-c.slope*x-c.phase,0,n)
+    let (l,r) = trace_interval(d,if c.pitch { 1.0 } else { -c.slope },0.5*n)
+    let length = (r-l).max(0.0)
+    let component = if c.pitch { 1.0f64 } else { c.slope }
+    component*(length*a+(1.0-length)*b)/(1.0+c.slope*c.slope).sqrt()
+}
+
+test "cascade traces preserve independent slip streams including fractional MAC faces" {
+    let g = row_grid(16,1.0,0.0,0.0)
+    for (a,b) in [(2.0f64,1.0f64),(-2.0,-1.0),(1.0,-1.0),(3.0,-1.0)] {
+        let modes = [TraceMode { uniform: a, wave: 0.0 },TraceMode { uniform: b, wave: 0.0 }]
+        for slope in [0.0f64,1.0,2.0] {
+            for phase in [0.0f64,0.25,0.5,0.75,0.515625] {
+                let old = shear_field(g,slope == 1.0,phase,a,b)
+                for pitch in [true,false] {
+                    let cut = TraceCut { slope, phase, pitch }
+                    let mesh = trace_mesh(g,cut,modes)
+                    let mass = trace_masses(mesh)
+                    let q = [if mass[i] == 0.0 { 17.0 } else { modes[i/g.size].uniform } for i in 0..mass.len()]
+                    let rate = trace_transport(mesh,q,0.0078125)
+                    let donor = trace_transport(mesh,q,0.0078125,true)
+                    for l in mesh.links {
+                        assert l.x/g.size == l.i/g.size && l.z/g.size == l.i/g.size
+                        assert mass[l.x] > 0.0 && mass[l.z] > 0.0
+                    }
+                    for i in 0..mass.len() {
+                        assert mass[i] == 0.0 || mass[i] >= 0.5*g.h*g.h
+                        assert rate.adv[i].abs() < 1e-14 && rate.visc[i].abs() < 1e-14
+                        assert donor.adv[i].abs() < 1e-14
+                    }
+                    trace_lift(mesh,mut q)
+                    for i in 0..g.size {
+                        let j = i+g.size
+                        assert mesh.area[i]+mesh.area[j] == g.h*g.h
+                        if slope <= 1.0 {
+                            let want = if pitch { old.v[i] } else { old.w[i] }
+                            assert (trace_face(g,cut,i,q[i],q[j])-want).abs() < 1e-13
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Counterexample to accepting the outside centre as an independent
+// unknown. On a smooth Neumann cosine even the sign of diffusion is wrong.
+test "cascade traces remove the exterior centre of a thin triangular cut" {
+    let e = 1.0f64/64.0
+    let nu = 1.0f64/128.0
+    let cut = TraceCut { slope: 1.0, phase: 0.5-e, pitch: true }
+    let zero = TraceMode { uniform: 0.0, wave: 0.0 }
+    let previous = 1.0f64
+    for n in [16u64,32,64,128] {
+        let g = row_grid(n,1.0,0.0,0.0)
+        let mesh = trace_mesh(g,cut,[zero,zero])
+        let q: Vec<f64> = []
+        for i in 0..2*g.size {
+            let d = (i/g.n).to_f64()-(i%g.n).to_f64()-1.0+e
+            q.push(if i < g.size { (std.f64.TAU*g.h*d).cos() } else { -2.0 })
+        }
+        let mass = trace_masses(mesh)
+        let fixed = trace_transport(mesh,q,nu)
+        assert mass[0] == 0.0 && mesh.area[0] == 0.5*e*e*g.h*g.h
+        for i in 0..mass.len() {
+            assert mass[i] >= fixed.bound[i]*g.h*g.h/(4.0*nu)
+        }
+        let j = g.around[0].zp
+        let exact = -2.0*nu*std.f64.TAU*std.f64.TAU*q[j]
+        let error = (fixed.visc[j]/mass[j]/exact-1.0).abs()
+        assert fixed.visc[j] < 0.0 && error < previous
+        previous = error
+        mesh.links.clear()
+        let raw = trace_transport(mesh,q,nu)
+        let rate = raw.visc[0]/mesh.area[0]
+        assert rate > 0.0 && (rate-4.0*nu*(q[j]-q[0])/(e*g.h*g.h)).abs() < 1e-10
+        assert mesh.area[0]/raw.bound[0] == e*g.h*g.h/(4.0*nu)
+    }
+}
