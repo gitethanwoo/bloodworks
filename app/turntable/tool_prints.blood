@@ -1,23 +1,30 @@
-/// Tooling lives outside the product assembly. The two STEP files use the same axis in separate operations.
+/// Each inspection packet uses its own parts, preserving the source solids and their STEP coordinates.
 namespace turntable
 
-const TOOL_DESIGN: str = "Turntable alignment tools"
-
-fn write_tools(out: str, submitted: Option<Vec<u8>> = .None) -> pages.InspectionReport needs { std.tasks.Tasks, std.sys.Fs } fails { bw.solid.Error, std.sys.IoError, std.json.Bad } {
-    let readings: Vec<pages.Reading> = if submitted is .Some(data) { tool_readings(data)? } else { [] }
-    let pieces = alignment_tools()?
-    let (plan, form) = pages.worksheet(TOOL_DESIGN, "", pieces, [sleeve_limits(), mandrel_limits()], readings)?
+fn Worksheet.write(w: Worksheet, out: str, submitted: Option<Vec<u8>> = .None) -> pages.InspectionReport needs { std.tasks.Tasks, std.sys.Fs } fails { bw.solid.Error, std.sys.IoError, std.json.Bad } {
+    let readings: Vec<pages.Reading> = if submitted is .Some(data) { w.readings(data)? } else { [] }
+    let pieces = w.pieces()?
+    let (design, folder_name) = (w.design(), w.folder())
+    let (plan, form) = pages.worksheet(design, "", pieces, w.limits(), readings)?
+    if w == .Metal {
+        let issues = metal_deviations(plan)
+        if issues.len() != plan.outside.len() { fail bw.solid.Error.BadInput { message: "Could not match all metal inspection findings to their readings." } }
+        plan.outside = issues
+    }
     let list = bw.sheet.kinds(pieces)
     let pages_out: Vec<bw.sheet.Paper> = []
-    let index = "<h1>$TOOL_DESIGN</h1><p>$TOOL_REV prototype · Use the tools separately. Remove both before operation.</p>"
-    index.push("<nav><a href=\"alignment-tools.pdf\">Both drawings (PDF)</a> · <a href=\"inspection.html\">Inspection worksheet</a> · <a href=\"inspection.json\">JSON</a> · ")
-    let dir = "$out/alignment-tools"
+    let intro = if w == .Tools { "Use the tools separately. Remove both before operation." } else { "Inspection of five machined parts at the zero-degree pose." }
+    let heading = if w == .Tools { "Both drawings" } else { "All five drawings" }
+    let revision = w.revision()
+    let index = "<h1>$design</h1><p>$revision prototype · $intro</p>"
+    index.push("<nav><a href=\"$folder_name.pdf\">$heading (PDF)</a> · <a href=\"inspection.html\">Inspection worksheet</a> · <a href=\"inspection.json\">JSON</a> · ")
+    let dir = "$out/$folder_name"
     if submitted is .Some(source) {
         // All input checks precede exclusive directory creation. Keep the exact submitted file.
         std.sys.Fs.create_dir(out)?
         std.sys.Fs.create_dir(dir)?
         std.sys.Fs.write_atomic("$dir/readings.json", source.clone())?
-        let (summary, _) = tool_summary(plan)
+        let (summary, _) = w.summary(plan)
         index.push("<a href=\"readings.json\">Submitted readings</a></nav>")
         index.push("<pre style=\"white-space:pre-wrap;overflow-wrap:anywhere\">${bw.sheet.safe(summary)}</pre>")
     } else {
@@ -27,12 +34,18 @@ fn write_tools(out: str, submitted: Option<Vec<u8>> = .None) -> pages.Inspection
     for i in 0..list.len() {
         let (k, rec) = (list[i].clone(), plan.parts[i].clone())
         let name = bw.sheet.safe(k.name)
-        let step = if k.name == SLEEVE { "setting-sleeve.step" } else if k.name == MANDREL { "setting-mandrel.step" } else {
+        let step = if w == .Metal { "${k.link}.step" } else if k.name == SLEEVE { "setting-sleeve.step" } else if k.name == MANDREL { "setting-mandrel.step" } else {
             fail bw.solid.Error.BadInput { message: "No tooling STEP file for $name" }
         }
-        let s = bw.sheet.Subject.of(pieces[k.which[0]].solid)?
+        let p = pieces[k.which[0]]
+        let s = bw.sheet.Subject.of(p.solid, p.threads)?
+        // Match the viewer's model envelope without turning it into a declared order size.
+        if k.facts.size == "" {
+            k.facts.size = "${s.extent()} overall"
+            plan.parts[i].facts.size = k.facts.size.clone()
+        }
         let sheet = s.sheet(bw.sheet.Titles {
-            design: TOOL_DESIGN, name: k.name.clone(), facts: k.facts.clone(), count: rec.quantity
+            design: design.clone(), name: k.name.clone(), facts: k.facts.clone(), count: rec.quantity
             page: i + 1, pages: list.len(), file: step.clone(), intent: .Some(rec.requirements.clone())
         })?
         if !sheet.faults.is_empty() {
@@ -47,34 +60,34 @@ fn write_tools(out: str, submitted: Option<Vec<u8>> = .None) -> pages.Inspection
         let to_form = "inspection.html#item-${i + 1}"
         index.push("<section><h2>${i + 1}. <a href=\"$to_sheet\">$name</a></h2>$info")
         index.push("<nav><a href=\"$folder/$pdf\">Drawing (PDF)</a> · <a href=\"../$step\">STEP</a> · <a href=\"$to_form\">Inspection</a></nav></section>")
-        let part = "<nav><a href=\"../../index.html\">$TOOL_DESIGN</a> · <a href=\"../../$to_form\">Inspection</a> · <a href=\"$pdf\">PDF</a> · <a href=\"${k.link}.svg\">SVG</a> · <a href=\"../../../$step\">STEP</a></nav>"
+        let part = "<nav><a href=\"../../index.html\">$design</a> · <a href=\"../../$to_form\">Inspection</a> · <a href=\"$pdf\">PDF</a> · <a href=\"${k.link}.svg\">SVG</a> · <a href=\"../../../$step\">STEP</a></nav>"
         part.push("<h1>$name</h1>$info<div id=\"sheet\">$svg</div>")
         std.sys.Fs.make_dir_all("$dir/$folder")?
         std.sys.Fs.write_atomic("$out/$step", std.bytes.of_str(s.brep.step(k.name)))?
         std.sys.Fs.write_atomic("$dir/$folder/$pdf", bw.sheet.pdf([sheet.paper.clone()], k.name))?
         std.sys.Fs.write_atomic("$dir/$folder/${k.link}.svg", std.bytes.of_str(svg))?
-        std.sys.Fs.write_atomic("$dir/$folder/index.html", tool_page(name, "../../", part))?
+        std.sys.Fs.write_atomic("$dir/$folder/index.html", worksheet_page(name, rec.requirements.revision, "../../", part))?
         pages_out.push(sheet.paper)
     }
-    std.sys.Fs.write_atomic("$dir/alignment-tools.pdf", bw.sheet.pdf(pages_out, TOOL_DESIGN))?
-    std.sys.Fs.write_atomic("$dir/inspection.html", std.bytes.of_str(form))?
+    std.sys.Fs.write_atomic("$dir/$folder_name.pdf", bw.sheet.pdf(pages_out, design))?
+    std.sys.Fs.write_atomic("$dir/inspection.html", std.bytes.of_str(if w == .Metal { plan.html(list) } else { form }))?
     std.sys.Fs.write_atomic("$dir/inspection.json", std.bytes.of_str(std.json.format_pretty(std.json.encode(plan))?))?
-    std.sys.Fs.write_atomic("$dir/page.css", std.bytes.of_str(tool_style()))?
-    std.sys.Fs.write_atomic("$dir/index.html", tool_page(TOOL_DESIGN, "", index))?
+    std.sys.Fs.write_atomic("$dir/page.css", std.bytes.of_str(worksheet_style()))?
+    std.sys.Fs.write_atomic("$dir/index.html", worksheet_page(design, revision, "", index))?
     plan
 }
 
-fn tool_page(title: str, up: str, body: str) -> Vec<u8> {
+fn worksheet_page(title: str, revision: str, up: str, body: str) -> Vec<u8> {
     std.bytes.of_str("""
     <!doctype html>
     <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>$title · $TOOL_REV</title><link rel="stylesheet" href="${up}page.css">
+    <title>$title · $revision</title><link rel="stylesheet" href="${up}page.css">
     <body><main>$body</main></body></html>
     """)
 }
 
 /// Keep the binary self-contained when run from outside this checkout.
-fn tool_style() -> str {
+fn worksheet_style() -> str {
     """
     body {margin:0; color:#162a3e; background:#f3f6f9; font:16px/1.45 system-ui,sans-serif}
     main {max-width:65rem; margin:auto; padding:2rem 4vw}
