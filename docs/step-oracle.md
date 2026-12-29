@@ -81,6 +81,36 @@ This **synthetic test** uses the default `bw bracket` export and analytic dimens
 
 The first five fields are required. A failed import should set `imported` to `false` and include the diagnostics. Unknown and duplicate fields are rejected. The result retains the reported kernel in `measurements.kernel`. Measurements from Open CASCADE apply only to that reader.
 
+## Explaining expected interference
+
+A press fit or a simplified thread can put two nominal solids in the same space. Describe the design intent independently before reviewing the measured overlaps. Use `--fits` with a single replay.
+
+```sh
+./target/bw oracle --step housing.step --replay housing.occt.json --fits housing.fits.json
+```
+
+In this example, replace the placeholder with the lowercase SHA-256 of the original STEP bytes. Use exact occurrence names from the export. Each pair needs a nonempty reason. The order of its names does not matter. Wildcards, repeated pairs in either order, self-pairs and unknown names are rejected.
+
+```json
+{
+  "schema": "bw.step.fits.v1",
+  "step_sha256": "<64 hexadecimal digits for housing.step>",
+  "pairs": [
+    {
+      "first": "housing",
+      "second": "bearing",
+      "reason": "The outer race has a press fit in the housing bore."
+    }
+  ]
+}
+```
+
+**Every observed overlap still fails the interference check and returns exit 1**, including a declared pair. The optional `fits` report only compares pair identities. Its `depth_verified` field is always false. Neither a declaration nor a measured overlap volume establishes the amount of interference at a surface.
+
+- `matched` includes the declared reason and measured volume. `unexpected` lists measured overlaps without a declaration. The status is `SAME_PAIRS` or `DIFFERENT` for a complete comparison.
+- A complete search that misses a declared positive overlap adds a failure and lists the pair and reason in `missing`. An incomplete search or missing component inventory leaves unseen declarations in `unconfirmed` with status `INCOMPLETE`.
+- `STALE` means the measurements or declarations refer to different STEP bytes. `AMBIGUOUS` signals inconsistent component names or invalid or duplicate observations. Neither result attributes an overlap to a declaration. `INVALID` means the declaration file could not be used. The original replay findings remain visible and take precedence over a declaration file error (exit 4).
+
 ## What passes
 
 - The file digest must match. The import must succeed, with explicit empty `errors` and `warnings` arrays and zero faulty faces. Errors or faulty faces fail. Warnings or Bloodworks reader notes leave the result incomplete pending review.
