@@ -1,0 +1,114 @@
+/// All observations here are synthetic. The command never copies nominal sizes into its blank form.
+namespace turntable
+
+fn synthetic_tool_rows() -> Vec<ToolRow> {
+    let rows = tool_template()
+    let edges = [21.008f64, 5.012, 14.55, 28.05, 3.95, 11.985, 5.95, 25.05]
+    for i in 0..rows.len() {
+        rows[i].specimen = if i < 5 { "Test sleeve A" } else { "Test mandrel A" }
+        rows[i].evidence = "Fixture <$i>"
+        rows[i].observed_mm = .Some(edges[i])
+    }
+    rows
+}
+
+test "tool readings template has exactly eight blank checks and never replaces an existing file" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert turntable_command(["--tool-template"]) == 2
+        assert turntable_command(["--inspect-tools", "form.json"]) == 2
+        assert turntable_command(["--tool-template", "form.json"]) == 0
+        let text = std.sys.Fs.read_text("form.json")?
+        let rows = std.json.decode<Vec<ToolRow>>(text)?
+        assert rows.len() == 8 && text.contains("\"observed_mm\": null")
+        for r in rows {
+            assert r.revision == "R3" && r.specimen == "" && r.evidence == "" && r.observed_mm.is_none()
+        }
+        assert turntable_command(["--inspect-tools", "form.json", "empty"]) == 2
+        assert !std.sys.Fs.exists("empty")?
+        std.sys.write_text("form.json", "preserve this record")?
+        assert turntable_command(["--tool-template", "form.json"]) == 2
+        assert std.sys.Fs.read_text("form.json")? == "preserve this record"
+    }
+}
+
+test "tool readings terminal records exact limits without approving tools or overwriting prior records" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rows = synthetic_tool_rows()
+        let original = std.json.format_pretty(std.json.encode(rows))?
+        std.sys.write_text("readings.json", original)?
+        assert turntable_command(["--inspect-tools", "readings.json", "run"]) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("8 readings, 0 unmeasured checks, 0 outside limits")
+        assert text.contains("Open design inputs") && text.contains("No approval recorded")
+        let dir = "run/alignment-tools"
+        let saved = std.sys.Fs.read_text("$dir/inspection.json")?
+        let plan = std.json.decode<pages.InspectionReport>(saved)?
+        assert plan.outside.is_empty() && plan.missing.len() == 2
+        for p in plan.parts {
+            assert p.status == "Readings recorded" && p.unmeasured.is_empty() && !p.missing.is_empty()
+            assert p.specimens.len() == 1 && p.specimens[0].unmeasured.is_empty()
+            assert p.observations.len() == p.requirements.dimensions.len()
+        }
+        let home = std.sys.Fs.read_text("$dir/index.html")?
+        assert home.contains("readings.json") && !home.contains("No measurements") && !home.contains("fabrication.md")
+        let html = std.sys.Fs.read_text("$dir/inspection.html")?
+        assert html.contains("Fixture &lt;0&gt;") && html.contains("No approval recorded")
+        assert std.sys.Fs.read_text("readings.json")? == original
+        rows[0].observed_mm = .Some(21.007)
+        std.sys.write_text("adverse.json", std.json.encode(rows))?
+        assert turntable_command(["--inspect-tools", "adverse.json", "run"]) == 2
+        assert turntable_command(["run", "--no-pictures"]) != 0
+        assert std.sys.Fs.read_text("$dir/readings.json")? == original
+        assert std.sys.Fs.read_text("$dir/inspection.json")? == saved
+        assert turntable_command(["--inspect-tools", "adverse.json", "new"]) == 1
+        let outside = std.json.decode<pages.InspectionReport>(std.sys.Fs.read_text("new/alignment-tools/inspection.json")?)?
+        assert outside.outside.len() == 1 && outside.outside[0].contains("21.007 mm outside 21.008 to 21.012 mm")
+        assert !outside.parts[0].observations[0].within_limits
+    }
+}
+
+test "tool readings keep partial evidence separate for each specimen and each tool" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rows = synthetic_tool_rows()
+        rows[0].specimen = "Another <sleeve>"
+        std.sys.write_text("partial.json", std.json.encode(rows))?
+        assert turntable_command(["--inspect-tools", "partial.json", "partial"]) == 1
+        let plan = std.json.decode<pages.InspectionReport>(std.sys.Fs.read_text("partial/alignment-tools/inspection.json")?)?
+        let p = plan.parts[0]
+        assert p.unmeasured.is_empty() && p.specimens.len() == 2
+        assert p.specimens[0].unmeasured.len() == 4 && p.specimens[1].unmeasured == ["Dimension D1"]
+        let form = std.sys.Fs.read_text("partial/alignment-tools/inspection.html")?
+        assert form.contains("Another &lt;sleeve&gt; · Not measured") && form.contains("Test sleeve A · Not measured · Dimension D1")
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("5 unmeasured checks") && text.contains("Test sleeve A · Nose OD")
+        let one = tool_template()
+        one[0] = rows[0].clone()
+        std.sys.write_text("one.json", std.json.encode(one))?
+        assert turntable_command(["--inspect-tools", "one.json", "one"]) == 1
+        let index = std.sys.Fs.read_text("one/alignment-tools/index.html")?
+        assert index.contains("7 unmeasured checks") && index.contains("no specimen · Mandrel OD, Through bore, Length")
+        assert index.contains("Another &lt;sleeve&gt;") && !index.contains("Another <sleeve>")
+    }
+}
+
+test "tool readings reject stale, incomplete, duplicate and unknown data before creating a report" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let row = std.json.encode(synthetic_tool_rows()[0])
+        let base = "[$row]"
+        let repeated = "[$row,$row]"
+        for data in [
+            "[]", "{}", "bad", repeated
+            base.replace("R3", "R2"), base.replace("Nose OD", "Other OD"), base.replace(SLEEVE, "Other")
+            base.replace("21.008", "null"), base.replace("21.008", "-1"), base.replace("21.008", "\"21.008\"")
+            base.replace("Fixture <0>", ""), base.replace("Test sleeve A", " "), base.replace("Test sleeve A", "Test sleeve A ")
+            base.replace("21.008", "21.007,\"observed_mm\":21.008")
+            base.replace("21.008", "21.007,\"observed_\\u006dm\":21.008")
+            base.replace("21.008", "21.008,\"approved\":true")
+            base.replace("\"specimen\":\"Test sleeve A\",", "")
+        ] {
+            std.sys.write_text("in.json", data)?
+            assert turntable_command(["--inspect-tools", "in.json", "out"]) == 2
+            assert !std.sys.Fs.exists("out")? && std.sys.Fs.read_text("in.json")? == data
+        }
+    }
+}

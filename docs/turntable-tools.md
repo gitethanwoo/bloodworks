@@ -18,4 +18,31 @@ Open `target/r3/alignment-tools/index.html` offline. The illustrated export incl
 | Setting sleeve | Nose Ø21.010 ±0.002 mm and through bore Ø5.010 ±0.002 mm | Check radial eccentricity up to 0.003 mm. Lap for free slide on the measured shaft. Withdraw before indexing and refit at each quarter turn. Remove before installing bearings. |
 | Bearing mandrel | Outside Ø11.980 ±0.005 mm | Select for 0.010–0.025 mm diametral clearance in **each** measured inner race. Verify free withdrawal before bonding. Remove after the outer rings cure. |
 
-The drawings and records carry the additional checks as shop notes. The housing bore defines the assembly axis. R3 leaves tool datum labels and formal GD&T controls unspecified. Part numbers, specific steel grades, numerical surface roughness and drawing date remain open. The [inspection workflow](print-intent.md) records no measurements or approval for this export.
+The drawings and records carry the additional checks as shop notes. The housing bore defines the assembly axis. R3 leaves tool datum labels and formal GD&T controls unspecified. Part numbers, specific steel grades, numerical surface roughness and drawing date remain open. The standard export records no measurements or approval.
+
+## Record readings from the terminal
+
+Build once and request a blank JSON form. Use new names in an existing parent directory.
+
+```sh
+blood build turntable.main --release -o target/turntable
+./target/turntable --tool-template target/readings.json
+```
+
+Edit `target/readings.json` in a text editor. For each measured row, fill `specimen` with the physical unit or lot identifier, `evidence` with the inspection record or instrument log reference and `observed_mm` with a number in millimetres. Use single-line identifiers and references without surrounding spaces. Keep the exact part, R3 revision and feature.
+
+Leave unmeasured rows blank with `observed_mm` set to `null`, or omit those rows. Copy rows for additional specimens. Supply at least one reading.
+
+```sh
+./target/turntable --inspect-tools target/readings.json target/run-01
+```
+
+Open `target/run-01/alignment-tools/inspection.html` or inspect `inspection.json` alongside it. The packet preserves the submitted `readings.json` and regenerates drawings from the R3 solids. The [inspection rules](print-intent.md) compare each reading with inclusive limits. Check `specimens[].unmeasured` on each part for gaps by specimen. A part’s top-level `unmeasured` lists features with no readings from anyone.
+
+| Inspection exit | Meaning |
+| --- | --- |
+| 0 | Every named specimen has all its dimensional readings within limits and both tools are represented. This does not approve the tooling. Manual checks and open design inputs still require review. |
+| 1 | The report lists missing dimensions or readings outside limits. |
+| 2 | The command failed. Check the diagnostic for invalid input, file errors or an existing destination. Stale revisions, duplicate readings and incomplete evidence are rejected before a report directory is created. |
+
+Use a new directory for every run. The command never merges observations from earlier reports. Keep their submitted files and inspection results together.
