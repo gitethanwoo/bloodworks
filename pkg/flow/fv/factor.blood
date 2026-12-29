@@ -49,13 +49,96 @@ priv fn fv_pressure_factor_d(g: FvMesh, df: [f64]) -> FittedFactor fails { Error
     factor
 }
 
+/// Factorize the SPD grounded Helmholtz matrix
+///   diag(A_i*(mass_rate + fringe_i) + wall_diag_i) + L_orth(nu_eff)
+/// using minimum-degree elimination with exact positive Schur-complement updates.
+priv fn fv_helmholtz_factor(g: FvMesh, mass_rate: f64, fringe: [f64], nu_cell: [f64],
+                            nu_wall: f64, wall_factor: f64) -> FittedFactor fails { Error } {
+    let n = g.cells.len()
+    let rows: Vec<Map<u64,f64>> = Vec.filled(n,Map.new())
+    let ground = [g.cells[i].area*(mass_rate+fringe[i]) for i in 0..n]
+    if nu_wall > 0.0 {
+        for fi in 0..g.faces.len() {
+            let f = g.faces[fi]
+            if f.right != std.u64.MAX {
+                let mu_f = f.alpha*nu_cell[f.left]+(1.0-f.alpha)*nu_cell[f.right]
+                fitted_connect(mut rows,f.left,f.right,mu_f*f.orth)
+            } else {
+                ground[f.left] += wall_factor*nu_wall*f.orth
+            }
+        }
+    }
+    let bins: Vec<Vec<u64>> = Vec.filled(n,[])
+    for i in 0..n { bins[rows[i].len()].push(i) }
+    let factor = FittedFactor {}
+    let d: u64 = 0
+    while factor.pivots.len() < n {
+        while d < n && bins[d].is_empty() { d += 1 }
+        if d == n { fail .InvalidGrid }
+        let k = bins[d].pop() ?? n
+        if k == n || rows[k].len() != d { continue }
+        let at = factor.links.len()
+        let gk = ground[k]
+        let diagonal = gk
+        for i in rows[k].keys_view() {
+            let value = rows[k].lookup(i) ?? 0.0
+            diagonal += value
+            factor.links.push(FittedLink { cell: i, value })
+        }
+        if !(diagonal > 0.0 && diagonal.is_finite()) { fail .Unconverged }
+        rows[k] = Map.new()
+        let end = factor.links.len()
+        for p in at..end {
+            let i = factor.links[p].cell
+            let w_ki = factor.links[p].value
+            let _ = rows[i].remove(k)
+            let scaled = w_ki/diagonal
+            factor.links[p].value = scaled
+            ground[i] += scaled*gk
+            for q in p+1..end {
+                let link = factor.links[q]
+                fitted_connect(mut rows,i,link.cell,scaled*link.value)
+            }
+            let degree = rows[i].len()
+            bins[degree].push(i)
+            if degree < d { d = degree }
+        }
+        factor.pivots.push(FittedPivot { cell: k, start: at, end, inverse: 1.0/diagonal })
+    }
+    factor
+}
+
+/// Apply the exact SPD Helmholtz Cholesky factor to a 2D vector field in one pass.
+priv fn fv_spd_solve_vec2(f: FittedFactor, rhs: [bw.math.Vec2], mut out: Vec<bw.math.Vec2>) {
+    for i in 0..rhs.len() { out[i] = rhs[i] }
+    for p in f.pivots {
+        let b = out[p.cell]
+        for j in p.start..p.end {
+            let t = f.links[j]
+            out[t.cell] = out[t.cell].add(b.scale(t.value))
+        }
+        out[p.cell] = b.scale(p.inverse)
+    }
+    let i = f.pivots.len()
+    while i > 0 {
+        i -= 1
+        let p = f.pivots[i]
+        let b = out[p.cell]
+        for j in p.start..p.end {
+            let t = f.links[j]
+            b = b.add(out[t.cell].scale(t.value))
+        }
+        out[p.cell] = b
+    }
+}
+
 /// Factorize the SPD unweighted orthogonal pressure Laplacian L_p on interior faces.
 priv fn fv_pressure_factor(g: FvMesh) -> FittedFactor fails { Error } {
     fv_pressure_factor_d(g,Vec.filled(g.faces.len(),1.0f64))?
 }
 
 priv fn fv_helmholtz_apply(g: FvMesh, mass_rate: f64, fringe: [f64], nu_cell: [f64], nu_wall: f64,
-                           slip: bool, x: [bw.math.Vec2], mut y: Vec<bw.math.Vec2>) {
+                           slip: bool, wall_factor: f64, x: [bw.math.Vec2], mut y: Vec<bw.math.Vec2>) {
     for i in 0..g.cells.len() {
         y[i] = x[i].scale(g.cells[i].area*(mass_rate+fringe[i]))
     }
@@ -73,17 +156,18 @@ priv fn fv_helmholtz_apply(g: FvMesh, mass_rate: f64, fringe: [f64], nu_cell: [f
             let un = x[f.left].dot(n)/n.norm_sq()
             y[f.left] = y[f.left].add(n.scale(w*un))
         } else {
-            // No-slip wall: 2nd-order quadratic wall stencil puts (4/3)*orth on LHS.
-            y[f.left] = y[f.left].add(x[f.left].scale((4.0/3.0)*nu_wall*f.orth))
+            // No-slip wall: wall_factor = 4/3 (laminar quadratic) or 1.0 (SA linear sublayer).
+            y[f.left] = y[f.left].add(x[f.left].scale(wall_factor*nu_wall*f.orth))
         }
     }
 }
 
 /// Solve the SPD coupled 2-component viscous Helmholtz + sponge system
 ///   ((mass_rate + fringe_i) * A_i) u_i + L_orth(nu_eff, u)_i = rhs_i
-/// using Jacobi-preconditioned Conjugate Gradient with caller-owned scratch buffers.
+/// using cached Cholesky-preconditioned CG (no-slip) or 2x2 block-Jacobi CG (slip).
 priv fn fv_solve_helmholtz(g: FvMesh, mass_rate: f64, fringe: [f64], nu_cell: [f64], nu_wall: f64,
-                           slip: bool, rhs: [bw.math.Vec2], mut x: Vec<bw.math.Vec2>,
+                           slip: bool, wall_factor: f64, has_factor_h: bool, factor_h: FittedFactor,
+                           rhs: [bw.math.Vec2], mut x: Vec<bw.math.Vec2>,
                            mut dxx: Vec<f64>, mut dxy: Vec<f64>, mut dyy: Vec<f64>,
                            mut ax: Vec<bw.math.Vec2>, mut r: Vec<bw.math.Vec2>,
                            mut z: Vec<bw.math.Vec2>, mut p: Vec<bw.math.Vec2>) fails { Error } {
@@ -92,68 +176,84 @@ priv fn fv_solve_helmholtz(g: FvMesh, mass_rate: f64, fringe: [f64], nu_cell: [f
         for i in 0..nc { x[i] = rhs[i].scale(1.0/((mass_rate+fringe[i])*g.cells[i].area)) }
         return
     }
-    // Assemble exact 2x2 block-diagonal inverse for Jacobi preconditioning.
-    for i in 0..nc {
-        let a = g.cells[i].area*(mass_rate+fringe[i])
-        dxx[i] = a; dxy[i] = 0.0; dyy[i] = a
-    }
-    for f in g.faces {
-        if f.right != std.u64.MAX {
-            let w = (f.alpha*nu_cell[f.left]+(1.0-f.alpha)*nu_cell[f.right])*f.orth
-            dxx[f.left] += w; dyy[f.left] += w
-            dxx[f.right] += w; dyy[f.right] += w
-        } else if slip {
-            let w = nu_wall*f.orth
-            let n = f.normal
-            let inv_ns = w/n.norm_sq()
-            dxx[f.left] += inv_ns*n.x*n.x
-            dxy[f.left] += inv_ns*n.x*n.y
-            dyy[f.left] += inv_ns*n.y*n.y
-        } else {
-            let w = (4.0/3.0)*nu_wall*f.orth
-            dxx[f.left] += w; dyy[f.left] += w
+    let use_chol = !slip && has_factor_h
+    if !use_chol {
+        for i in 0..nc {
+            let a = g.cells[i].area*(mass_rate+fringe[i])
+            dxx[i] = a; dxy[i] = 0.0; dyy[i] = a
+        }
+        for f in g.faces {
+            if f.right != std.u64.MAX {
+                let w = (f.alpha*nu_cell[f.left]+(1.0-f.alpha)*nu_cell[f.right])*f.orth
+                dxx[f.left] += w; dyy[f.left] += w
+                dxx[f.right] += w; dyy[f.right] += w
+            } else if slip {
+                let w = nu_wall*f.orth
+                let n = f.normal
+                let inv_ns = w/n.norm_sq()
+                dxx[f.left] += inv_ns*n.x*n.x
+                dxy[f.left] += inv_ns*n.x*n.y
+                dyy[f.left] += inv_ns*n.y*n.y
+            } else {
+                let w = wall_factor*nu_wall*f.orth
+                dxx[f.left] += w; dyy[f.left] += w
+            }
         }
     }
-    fv_helmholtz_apply(g,mass_rate,fringe,nu_cell,nu_wall,slip,x,mut ax)
+    fv_helmholtz_apply(g,mass_rate,fringe,nu_cell,nu_wall,slip,wall_factor,x,mut ax)
     let rhs_norm_sq: f64 = 0.0
-    let rz: f64 = 0.0
+    let r_norm_sq: f64 = 0.0
     for i in 0..nc {
         rhs_norm_sq += rhs[i].norm_sq()
         let ri = rhs[i].sub(ax[i])
         r[i] = ri
-        let det = dxx[i]*dyy[i]-dxy[i]*dxy[i]
-        let zi = bw.math.Vec2.new((dyy[i]*ri.x-dxy[i]*ri.y)/det,(-dxy[i]*ri.x+dxx[i]*ri.y)/det)
-        z[i] = zi
-        p[i] = zi
-        rz += ri.dot(zi)
+        r_norm_sq += ri.norm_sq()
     }
-    let tol_sq = 1e-12*rhs_norm_sq.max(1e-30)
-    if rz <= 0.0 { return }
-    let r_norm_sq: f64 = 0.0
-    for i in 0..nc { r_norm_sq += r[i].norm_sq() }
+    let tol_sq = 1e-16*rhs_norm_sq.max(1e-30)
     if r_norm_sq <= tol_sq { return }
+    let rz: f64 = 0.0
+    if use_chol {
+        fv_spd_solve_vec2(factor_h,r,mut z)
+        for i in 0..nc { p[i] = z[i]; rz += r[i].dot(z[i]) }
+    } else {
+        for i in 0..nc {
+            let ri = r[i]
+            let det = dxx[i]*dyy[i]-dxy[i]*dxy[i]
+            let zi = bw.math.Vec2.new((dyy[i]*ri.x-dxy[i]*ri.y)/det,(-dxy[i]*ri.x+dxx[i]*ri.y)/det)
+            z[i] = zi; p[i] = zi; rz += ri.dot(zi)
+        }
+    }
+    if rz <= 0.0 { return }
     for _ in 0..200u64 {
-        fv_helmholtz_apply(g,mass_rate,fringe,nu_cell,nu_wall,slip,p,mut ax)
+        fv_helmholtz_apply(g,mass_rate,fringe,nu_cell,nu_wall,slip,wall_factor,p,mut ax)
         let pap: f64 = 0.0
         for i in 0..nc { pap += p[i].dot(ax[i]) }
         if !(pap > 0.0 && pap.is_finite()) { fail .Unconverged }
         let alpha = rz/pap
-        let next_rz: f64 = 0.0
         r_norm_sq = 0.0
         for i in 0..nc {
             x[i] = x[i].add(p[i].scale(alpha))
             let ri = r[i].sub(ax[i].scale(alpha))
             r[i] = ri
             r_norm_sq += ri.norm_sq()
-            let det = dxx[i]*dyy[i]-dxy[i]*dxy[i]
-            let zi = bw.math.Vec2.new((dyy[i]*ri.x-dxy[i]*ri.y)/det,(-dxy[i]*ri.x+dxx[i]*ri.y)/det)
-            z[i] = zi
-            next_rz += ri.dot(zi)
         }
         if r_norm_sq <= tol_sq { return }
+        let next_rz: f64 = 0.0
+        if use_chol {
+            fv_spd_solve_vec2(factor_h,r,mut z)
+            for i in 0..nc { next_rz += r[i].dot(z[i]) }
+        } else {
+            for i in 0..nc {
+                let ri = r[i]
+                let det = dxx[i]*dyy[i]-dxy[i]*dxy[i]
+                let zi = bw.math.Vec2.new((dyy[i]*ri.x-dxy[i]*ri.y)/det,(-dxy[i]*ri.x+dxx[i]*ri.y)/det)
+                z[i] = zi
+                next_rz += ri.dot(zi)
+            }
+        }
         let beta = next_rz/rz
         rz = next_rz
         for i in 0..nc { p[i] = z[i].add(p[i].scale(beta)) }
     }
-    if r_norm_sq > 1e-12*rhs_norm_sq.max(1e-30) { fail .Unconverged }
+    if r_norm_sq > tol_sq { fail .Unconverged }
 }

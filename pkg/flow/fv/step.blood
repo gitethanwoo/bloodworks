@@ -109,6 +109,9 @@ priv struct FvState {
     factor_d: FittedFactor
     df_ref: Vec<f64>
     has_factor_d: bool = false
+    factor_h: FittedFactor
+    h_mass_ref: f64 = 0.0
+    has_factor_h: bool = false
     sa: FvSaState
     scratch: FvScratch
     mean_drive: f64 = 0.0
@@ -345,7 +348,7 @@ priv fn fv_init_state(g: FvMesh, s: FvSolver, u0: [bw.math.Vec2], p0: [f64]) -> 
         gux_prev: gux.clone(), guy_prev: guy.clone(), gux, guy
         conv_prev: Vec.filled(nc,bw.math.Vec2.zero())
         factor_d: s.drive.factor.clone(), df_ref: Vec.filled(nf,0.0f64)
-        sa, scratch: fv_make_scratch(nc,nf)
+        factor_h: FittedFactor {}, sa, scratch: fv_make_scratch(nc,nf)
     }
 }
 
@@ -399,10 +402,35 @@ priv fn fv_advective_rate(g: FvMesh, flux: [f64], mut out: Vec<f64>) -> f64 {
 }
 
 priv fn fv_refresh_factor_d(g: FvMesh, mut st: FvState, full_step: bool, sa: bool) fails { Error } {
-    if !st.has_factor_d || (full_step && (st.steps == 50 || st.steps == 400 || (sa && (st.steps == 1500 || st.steps == 4000)))) {
+    let need = !st.has_factor_d ||
+        (full_step && (st.steps == 20 || st.steps == 100 || st.steps == 400 ||
+                       (sa && (st.steps == 1500 || st.steps == 4000))))
+    if !need && full_step && st.steps%50 == 0 {
+        for fi in 0..g.faces.len() {
+            if g.faces[fi].right == std.u64.MAX { continue }
+            let cur = st.scratch.df[fi]
+            let prev = st.df_ref[fi]
+            if cur > 2.5*prev || cur < 0.4*prev { need = true; break }
+        }
+    }
+    if need {
         st.factor_d = fv_pressure_factor_d(g,st.scratch.df)?
         for fi in 0..g.faces.len() { st.df_ref[fi] = st.scratch.df[fi] }
         st.has_factor_d = true
+    }
+}
+
+priv fn fv_refresh_factor_h(g: FvMesh, s: FvSolver, mut st: FvState,
+                            mass_rate: f64, wall_factor: f64, full_step: bool) fails { Error } {
+    if s.slip || s.nu <= 0.0 { return }
+    let need = !st.has_factor_h ||
+        (full_step && (st.steps == 20 || st.steps == 100 || st.steps == 400 ||
+                       (s.sa && (st.steps == 1500 || st.steps == 4000)) ||
+                       mass_rate > 2.5*st.h_mass_ref || mass_rate < 0.4*st.h_mass_ref))
+    if need {
+        st.factor_h = fv_helmholtz_factor(g,mass_rate,s.fringe,st.sa.nu_eff,s.nu,wall_factor)?
+        st.h_mass_ref = mass_rate
+        st.has_factor_h = true
     }
 }
 
@@ -452,6 +480,8 @@ priv fn fv_step(g: FvMesh, s: FvSolver, mut st: FvState, until: f64, cfl: f64,
         st.scratch.rhs[i] = hist.sub(st.scratch.c_rhs[i]).add(total_body.sub(st.gp[i]).scale(a)).add(sponge)
         st.scratch.u_star[i] = st.u[i]
     }
+    let wall_factor = if s.sa { 1.0 } else { 4.0/3.0 }
+    let wall_corr_w = wall_factor-1.0
     if s.nu > 0.0 {
         fv_grad_u_int(g,st.u,mut st.scratch.gux_int,mut st.scratch.guy_int)
         for f in g.faces {
@@ -461,24 +491,31 @@ priv fn fv_step(g: FvMesh, s: FvSolver, mut st: FvState, until: f64, cfl: f64,
                 let avg_gx = st.gux[f.left].scale(a).add(st.gux[f.right].scale(1.0-a))
                 let avg_gy = st.guy[f.left].scale(a).add(st.guy[f.right].scale(1.0-a))
                 let cross = bw.math.Vec2.new(avg_gx.dot(f.non_orth),avg_gy.dot(f.non_orth)).scale(mu_f)
-                if s.sa {
-                    let nut_f = a*st.sa.nu_t[f.left]+(1.0-a)*st.sa.nu_t[f.right]
-                    let trans = bw.math.Vec2.new(avg_gx.x*f.normal.x+avg_gy.x*f.normal.y,
-                                                 avg_gx.y*f.normal.x+avg_gy.y*f.normal.y).scale(nut_f)
-                    cross = cross.add(trans)
-                }
                 st.scratch.rhs[f.left] = st.scratch.rhs[f.left].add(cross)
                 st.scratch.rhs[f.right] = st.scratch.rhs[f.right].sub(cross)
             } else if !s.slip {
-                let kv = f.non_orth.sub(f.d_lr.scale((1.0/3.0)*f.orth))
+                let kv = f.non_orth.sub(f.d_lr.scale(wall_corr_w*f.orth))
                 let corr = bw.math.Vec2.new(st.scratch.gux_int[f.left].dot(kv),st.scratch.guy_int[f.left].dot(kv)).scale(s.nu)
                 st.scratch.rhs[f.left] = st.scratch.rhs[f.left].add(corr)
+            }
+        }
+        if s.sa {
+            // Non-stiff exact incompressible transpose Reynolds stress: grad(nu_t) · (grad u)^T.
+            fv_grad_sa(g,st.sa.nu_t,mut st.sa.gnt)
+            for i in 0..nc {
+                let gn = st.sa.gnt[i]
+                let tr_s = bw.math.Vec2.new(gn.x*st.gux[i].x+gn.y*st.guy[i].x,
+                                            gn.x*st.gux[i].y+gn.y*st.guy[i].y).scale(g.cells[i].area)
+                st.scratch.rhs[i] = st.scratch.rhs[i].add(tr_s)
             }
         }
     }
 
     // 4. Solve implicit viscous Helmholtz + sponge for intermediate velocity u*.
-    fv_solve_helmholtz(g,mass_rate,s.fringe,st.sa.nu_eff,s.nu,s.slip,st.scratch.rhs,mut st.scratch.u_star,
+    let full_step = fixed_dt > 0.0 || peak <= 1e-12 || dt >= 0.9*cfl/peak
+    fv_refresh_factor_h(g,s,mut st,mass_rate,wall_factor,full_step)?
+    fv_solve_helmholtz(g,mass_rate,s.fringe,st.sa.nu_eff,s.nu,s.slip,wall_factor,
+                       st.has_factor_h,st.factor_h,st.scratch.rhs,mut st.scratch.u_star,
                        mut st.scratch.h_dxx,mut st.scratch.h_dxy,mut st.scratch.h_dyy,
                        mut st.scratch.h_ax,mut st.scratch.h_r,mut st.scratch.h_z,mut st.scratch.h_p)?
 
@@ -491,20 +528,18 @@ priv fn fv_step(g: FvMesh, s: FvSolver, mut st: FvState, until: f64, cfl: f64,
         }
     }
 
-    // 5. Choi (1999) time-step-independent BDF2 Rhie-Chow face flux + consistent
-    //    momentum-diagonal pressure projection.
+    // 5. Choi (1999) + SIMPLEC (Van Doormaal & Raithby 1984) time-step-independent
+    //    Rhie-Chow face flux + consistent momentum-diagonal pressure projection.
+    //    Excluding interior diffusion from ap_steady guarantees H >= D_SIMPLEC so
+    //    every pressure-update eigenvalue lies in [0, 1) at arbitrarily large Fo / AR.
     for i in 0..nc { st.scratch.ap_steady[i] = g.cells[i].area*s.fringe[i] }
     for fi in 0..nf {
         let f = g.faces[fi]
         if f.right != std.u64.MAX {
             let fl = st.flux[fi]
             if fl > 0.0 { st.scratch.ap_steady[f.left] += fl } else { st.scratch.ap_steady[f.right] -= fl }
-            let mu_f = f.alpha*st.sa.nu_eff[f.left]+(1.0-f.alpha)*st.sa.nu_eff[f.right]
-            let vw = mu_f*f.orth
-            st.scratch.ap_steady[f.left] += vw
-            st.scratch.ap_steady[f.right] += vw
         } else if !s.slip {
-            st.scratch.ap_steady[f.left] += (4.0/3.0)*s.nu*f.orth
+            st.scratch.ap_steady[f.left] += wall_factor*s.nu*f.orth
         } else {
             st.scratch.ap_steady[f.left] += s.nu*f.orth
         }
@@ -521,7 +556,6 @@ priv fn fv_step(g: FvMesh, s: FvSolver, mut st: FvState, until: f64, cfl: f64,
             1.0/(mass_rate+f.alpha*rl+(1.0-f.alpha)*rr)
         } else { 0.0 }
     }
-    let full_step = fixed_dt > 0.0 || peak <= 1e-12 || dt >= 0.9*cfl/peak
     fv_refresh_factor_d(g,mut st,full_step,s.sa)?
     fv_grad_u(g,st.scratch.u_star,s.slip,mut st.scratch.gsx,mut st.scratch.gsy)
     for fi in 0..nf {
@@ -594,8 +628,8 @@ priv fn fv_step(g: FvMesh, s: FvSolver, mut st: FvState, until: f64, cfl: f64,
         if s.nu > 0.0 {
             let uw = fv_wall_u(st.u[f.left],f.normal,s.slip)
             if !s.slip {
-                let vf = uw.sub(st.u[f.left]).scale((4.0/3.0)*s.nu*f.orth)
-                let kv = f.non_orth.sub(f.d_lr.scale((1.0/3.0)*f.orth))
+                let vf = uw.sub(st.u[f.left]).scale(wall_factor*s.nu*f.orth)
+                let kv = f.non_orth.sub(f.d_lr.scale(wall_corr_w*f.orth))
                 let corr = bw.math.Vec2.new(st.scratch.gux_int[f.left].dot(kv),st.scratch.guy_int[f.left].dot(kv)).scale(s.nu)
                 viscous_force = viscous_force.add(vf).add(corr)
             } else {

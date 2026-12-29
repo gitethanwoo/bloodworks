@@ -237,20 +237,20 @@ priv fn fv_ring_normals(ring: [FittedVertex], smooth_passes: u64) -> Vec<bw.math
 // blending from true wall normals at the surface to fanned outer rays at the
 // collar perimeter so rays stay orthogonal in the boundary layer and never cross.
 priv fn fv_collar_rings(mut b: FvBuilder, wall: [FittedVertex], radial: [bw.math.Vec2],
-                        h: u64, collar_thickness: f64) -> (Vec<FittedVertex>,u64) fails { Error } {
+                        collar_thickness: f64, wall_beta: f64,
+                        collar_layers: u64) -> (Vec<FittedVertex>,u64) fails { Error } {
     let nw = wall.len()
-    let layers = h/2
     let previous = wall.to_vec()
     let id = nw
     let r_prev: f64 = 0.0
-    let denom = (3.5f64).exp()-1.0
-    for k in 1..=layers {
-        let f = ((7.0*k.to_f64()/h.to_f64()).exp()-1.0)/denom
+    let denom = wall_beta.exp()-1.0
+    for k in 1..=collar_layers {
+        let f = ((wall_beta*k.to_f64()/collar_layers.to_f64()).exp()-1.0)/denom
         let r_curr = collar_thickness*f
         let dr = r_curr-r_prev
         r_prev = r_curr
-        // Keep the first layer purely orthogonal to the wall; blend gently
-        // toward radial rays as distance grows so concave pressure side stays valid.
+        // Miter-scaled wall normals on the first two layers keep corner quads
+        // strictly parallel to both adjacent wall faces even for tiny y+ <= 1 dr.
         let smooth = if k <= 2 { 0u64 } else { 1u64 }
         let local_n = fv_ring_normals(previous,smooth)
         let blend = (f*f).min(1.0)
@@ -259,7 +259,18 @@ priv fn fv_collar_rings(mut b: FvBuilder, wall: [FittedVertex], radial: [bw.math
             let dir = local_n[i].scale(1.0-blend).add(radial[i].scale(blend))
             let len = dir.norm()
             if !(len > 0.1) { fail .InvalidGrid }
-            ring.push(FittedVertex { id: id+i, point: previous[i].point.add(dir.scale(dr/len)) })
+            let unit_dir = dir.scale(1.0/len)
+            let step = dr
+            if k <= 2 {
+                let d0 = previous[i].point.sub(previous[(i+nw-1)%nw].point)
+                let n0 = bw.math.Vec2.new(-d0.y,d0.x)
+                let l0 = n0.norm()
+                if l0 > 0.0 {
+                    let c0 = unit_dir.dot(n0.scale(1.0/l0)).max(0.55)
+                    step = dr/c0
+                }
+            }
+            ring.push(FittedVertex { id: id+i, point: previous[i].point.add(unit_dir.scale(step)) })
         }
         fv_quad_strip(mut b,previous,ring)?
         id += nw
@@ -268,7 +279,9 @@ priv fn fv_collar_rings(mut b: FvBuilder, wall: [FittedVertex], radial: [bw.math
     (previous,id)
 }
 
-priv fn fv_blade_skin(points: [bw.math.Vec2], h: u64) -> Vec<FittedVertex> {
+/// Wall vertices on both skins and the finite base. `ends` is the panel length at
+/// the nose and tail as a fraction of the mean panel length.
+priv fn fv_blade_skin(points: [bw.math.Vec2], h: u64, ends: f64) -> Vec<FittedVertex> {
     let last = points.len()-1
     let distance: Vec<f64> = [0.0]
     for i in 1..=last { distance.push(distance[i-1]+points[i].sub(points[i-1]).norm()) }
@@ -281,7 +294,7 @@ priv fn fv_blade_skin(points: [bw.math.Vec2], h: u64) -> Vec<FittedVertex> {
             points[last].add(points[0].sub(points[last]).scale((i-2*h).to_f64()/(h/8).to_f64()))
         } else {
             let t = (i%h).to_f64()/h.to_f64()
-            let a = 0.16*t+0.42*(1.0-(std.f64.PI*t).cos())
+            let a = ends*t+0.5*(1.0-ends)*(1.0-(std.f64.PI*t).cos())
             let d = if i < h { a*middle } else { middle+a*(distance[last]-middle) }
             let (u,_) = skin_point(distance,x,d)
             let (w,_) = skin_point(distance,z,d)
@@ -356,7 +369,8 @@ priv fn fv_poly_ray(origin: bw.math.Vec2, ring: [FittedVertex], a: f64) -> f64 {
 }
 
 /// Build an orthogonal 100%-quad body-fitted O-grid cascade mesh for a blade section.
-priv fn fv_blade_mesh(s: FittedStudy) -> FvMesh fails { Error } {
+/// Set wall_beta > 3.5 (e.g. 5.6) to cluster thin y+ <= 1 turbulent boundary-layer cells.
+priv fn fv_blade_mesh(s: FittedStudy, wall_beta: f64 = 3.5, ends: f64 = 0.16) -> FvMesh fails { Error } {
     let h = s.panels
     if h < 16 || h > 256 || h%16 != 0 { fail .InvalidGrid }
     let pitch = 0.001*s.pitch_mm
@@ -370,7 +384,7 @@ priv fn fv_blade_mesh(s: FittedStudy) -> FvMesh fails { Error } {
         if !(p.x+p.y).is_finite() { fail .InvalidMask }
         low = low.min(p.x); high = high.max(p.x); nose = nose.min(p.y)
     }
-    let wall = fv_blade_skin(pts,h)
+    let wall = fv_blade_skin(pts,h,ends)
     let fan = fitted_directions(wall,h)
     let nw = wall.len()
     let center = 0.5*(low+high)
@@ -378,8 +392,9 @@ priv fn fv_blade_mesh(s: FittedStudy) -> FvMesh fails { Error } {
     let origin = bw.math.Vec2.new(center,0.5*(wall[0].point.y+wall[h].point.y))
     let nx = 3*h/8
     let nz = 11*h/16
+    let collar_layers = if wall_beta > 4.5 { 5*h/8 } else { h/2 }
     let layers = 3*h/8
-    let rect_offset = nw*(1+h/2+layers)
+    let rect_offset = nw*(1+collar_layers+layers)
     let rectangle = fv_outer_rect(pitch,start,center,nx,nz,rect_offset)
     // Align outer periodic rectangle to the fanned blade wall before extruding
     // the collar so rays naturally turn toward their outer rectangle targets.
@@ -401,7 +416,7 @@ priv fn fv_blade_mesh(s: FittedStudy) -> FvMesh fails { Error } {
         radial.push(d.scale(1.0/d.norm()))
     }
     let b = FvBuilder { mesh: FvMesh { pitch, start, center, height: 2.0*pitch, is_blade: true } }
-    let (collar,id) = fv_collar_rings(mut b,wall,radial,h,0.145*pitch)?
+    let (collar,id) = fv_collar_rings(mut b,wall,radial,0.145*pitch,wall_beta,collar_layers)?
     for i in 0..nw {
         let p = collar[i].point
         let q = collar[(i+1)%nw].point
@@ -458,24 +473,31 @@ priv fn fv_ch_vid(nx: u64, nz: u64, i: u64, j: u64) -> u64 { i+(nx+1)*(j%nz) }
 
 priv fn fv_box_vid(nx: u64, nz: u64, i: u64, j: u64) -> u64 { (i%nx)+nx*(j%nz) }
 
-/// Build an exact orthogonal periodic-in-z straight channel mesh with walls at
-/// x = 0 and x = width, height = length.
-priv fn fv_channel_mesh(nx: u64, nz: u64, width: f64, length: f64) -> FvMesh fails { Error } {
+/// Build an orthogonal periodic-in-z straight channel mesh with walls at
+/// x = 0 and x = width, height = length, optionally tanh-clustered near walls
+/// when beta > 0.
+priv fn fv_channel_mesh_stretched(nx: u64, nz: u64, width: f64, length: f64,
+                                  beta: f64) -> FvMesh fails { Error } {
     if nx < 2 || nz < 2 { fail .InvalidGrid }
-    let dx = width/nx.to_f64()
+    let xs: Vec<f64> = []
+    let tb = if beta > 1e-6 { beta.tanh() } else { 1.0 }
+    for i in 0..=nx {
+        let s = 2.0*i.to_f64()/nx.to_f64()-1.0
+        let x = if beta > 1e-6 { 0.5*width*(1.0+(beta*s).tanh()/tb) }
+            else { width*i.to_f64()/nx.to_f64() }
+        xs.push(x)
+    }
     let dz = length/nz.to_f64()
     let b = FvBuilder { mesh: FvMesh { pitch: width, start: 0.0, center: 0.5*width, height: length, is_blade: false } }
     for j in 0..nz {
         let z0 = j.to_f64()*dz
         let z1 = (j+1).to_f64()*dz
         for i in 0..nx {
-            let x0 = i.to_f64()*dx
-            let x1 = (i+1).to_f64()*dx
             fv_polygon(mut b,[
-                FittedVertex { id: fv_ch_vid(nx,nz,i,j), point: bw.math.Vec2.new(x0,z0) }
-                FittedVertex { id: fv_ch_vid(nx,nz,i+1,j), point: bw.math.Vec2.new(x1,z0) }
-                FittedVertex { id: fv_ch_vid(nx,nz,i+1,j+1), point: bw.math.Vec2.new(x1,z1) }
-                FittedVertex { id: fv_ch_vid(nx,nz,i,j+1), point: bw.math.Vec2.new(x0,z1) }
+                FittedVertex { id: fv_ch_vid(nx,nz,i,j), point: bw.math.Vec2.new(xs[i],z0) }
+                FittedVertex { id: fv_ch_vid(nx,nz,i+1,j), point: bw.math.Vec2.new(xs[i+1],z0) }
+                FittedVertex { id: fv_ch_vid(nx,nz,i+1,j+1), point: bw.math.Vec2.new(xs[i+1],z1) }
+                FittedVertex { id: fv_ch_vid(nx,nz,i,j+1), point: bw.math.Vec2.new(xs[i],z1) }
             ])?
         }
     }
@@ -491,6 +513,12 @@ priv fn fv_channel_mesh(nx: u64, nz: u64, width: f64, length: f64) -> FvMesh fai
     }
     fv_finish(mut b,width*length)?
     b.mesh
+}
+
+/// Build an exact orthogonal periodic-in-z straight channel mesh with walls at
+/// x = 0 and x = width, height = length.
+priv fn fv_channel_mesh(nx: u64, nz: u64, width: f64, length: f64) -> FvMesh fails { Error } {
+    fv_channel_mesh_stretched(nx,nz,width,length,0.0)?
 }
 
 /// Build a doubly periodic orthogonal box mesh of side (width, length).
