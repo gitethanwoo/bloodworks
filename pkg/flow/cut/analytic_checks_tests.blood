@@ -1,0 +1,121 @@
+namespace bw.flow
+
+@derive(Copy)
+priv struct AnalyticBoundary {
+    normal: bw.math.Vec2 = bw.math.Vec2.zero()
+    first: bw.math.Vec2 = bw.math.Vec2.zero()
+    twice_area: f64 = 0.0
+    flux: f64 = 0.0
+}
+
+// Independent divergence-theorem check about each reported centroid.
+// On a straight side (r dot n) is constant. Integrate r*(r dot n) by
+// midpoint to recover three times the first moment, including seams.
+priv fn analytic_side(mut b: AnalyticBoundary, p: OpenPiece, m: bw.math.Vec2, n: bw.math.Vec2) {
+    let r = m.sub(p.centroid)
+    if r.x > 0.5 { r.x -= 1.0 }
+    if r.y > 1.0 { r.y -= 2.0 }
+    b.normal = b.normal.add(n)
+    b.first = b.first.add(r.scale(r.dot(n)))
+    b.twice_area += r.dot(n)
+}
+
+// Differentiate the trigonometric terms and then average directly.
+// Also check the normal gradient against the tangential pressure change.
+priv fn analytic_interval(e: OpenLink, m: bw.math.Vec2, flux: f64, gradient: f64) {
+    let l = e.length
+    let a = std.f64.TAU
+    let harmonic = if e.axial { -(2.0*a*m.x).sin() } else { (2.0*a*m.y).sin() }
+    let shear = if e.axial { analytic_winding(m.x+0.5*l)-analytic_winding(m.x-0.5*l) } else { 0.0 }
+    assert (flux-harmonic*l*analytic_sinc(a*l)-shear).abs() < 1e-14
+    let d = if e.axial { bw.math.Vec2.new(0.5*l,0.0) } else { bw.math.Vec2.new(0.0,0.5*l) }
+    let dp = analytic_pressure(m.add(d))-analytic_pressure(m.sub(d))
+    assert (gradient*l-dp*(if e.axial { 0.5 } else { 2.0 })).abs() < 1e-14
+}
+
+priv fn analytic_check(t: AnalyticCut) {
+    let g = t.grid
+    let square = g.h*g.h
+    let boundary = Vec.filled(g.pieces.len(),AnalyticBoundary {})
+    let row = Vec.filled(2*g.n,0.0f64)
+    let column = Vec.filled(g.n,0.0f64)
+    for i in 0..g.links.len() {
+        let e = g.links[i]
+        assert e.a != e.b && e.length > 0.0 && e.length <= g.h
+        let n = if e.axial { bw.math.Vec2.new(0.0,e.length) } else { bw.math.Vec2.new(e.length,0.0) }
+        analytic_side(mut boundary[e.a],g.pieces[e.a],e.centre,n)
+        analytic_side(mut boundary[e.b],g.pieces[e.b],e.centre,n.scale(-1.0))
+        let flux = e.length*t.speed[i]
+        boundary[e.a].flux += flux
+        boundary[e.b].flux -= flux
+        let cell = g.pieces[e.a].cell
+        if e.axial { row[cell/g.n] += flux } else { column[cell%g.n] += flux }
+        analytic_interval(e,e.centre.sub(t.centre),flux,t.gradient[i])
+    }
+    let perimeter: f64 = 0.0
+    let circulation: f64 = 0.0
+    let force = bw.math.Vec2.zero()
+    for i in 0..g.wall.len() {
+        let e = g.wall[i]
+        let d = e.end.sub(e.start)
+        let n = bw.math.Vec2.new(d.y,-d.x)
+        let m = e.end.add(e.start).scale(0.5)
+        analytic_side(mut boundary[e.piece],g.pieces[e.piece],m,n)
+        let r = m.sub(t.centre)
+        let u = bw.math.Vec2.new((4.0*std.f64.PI*r.y).sin(),-(4.0*std.f64.PI*r.x).sin())
+        assert d.norm() > 0.0 && r.dot(n) < 0.0 && u.dot(n).abs() < 1e-14*d.norm()
+        assert analytic_stream(e.start.sub(t.centre)) == 0.0 && analytic_stream(e.end.sub(t.centre)) == 0.0
+        // The velocity components share one sinc factor on a 45-degree
+        // side. The exact circulation is 1/pi along each of four sides.
+        circulation += d.dot(u)*analytic_sinc(std.f64.TAU*d.x)
+        perimeter += d.norm()
+        force = force.sub(n.scale(t.wall[i]))
+    }
+    let area: f64 = 0.0
+    for i in 0..g.pieces.len() {
+        let p = g.pieces[i]
+        let b = boundary[i]
+        assert p.area > 0.0 && p.area <= square && b.normal.norm_sq() == 0.0
+        assert (0.5*b.twice_area-p.area).abs() < 1e-13*p.area
+        assert b.first.norm() < 1e-14*p.area && b.flux.abs() < 1e-14
+        area += p.area
+    }
+    for q in row { assert (q-1.0).abs() < 1e-13 }
+    for q in column { assert q.abs() < 1e-13 }
+    assert (area-1.875).abs() < 1e-13 && (perimeter-2.0f64.sqrt()).abs() < 1e-13
+    assert (circulation-4.0/std.f64.PI).abs() < 1e-14
+    assert force.sub(t.force).norm() < 1e-14
+}
+
+test "analytic cut balances every piece and every periodic traverse at subcell shifts" {
+    for n in [8u64,16,32,64] {
+        for (x,z) in [(0.0f64,0.0f64),(0.375,0.125),(0.0,0.5),(0.5,0.0),(0.25,0.25)] {
+            let t = analytic_cut(n,bw.math.Vec2.new(x,z))?
+            analytic_check(t)
+            let g = t.grid
+            let count = Vec.filled(2*n*n,0u64)
+            for p in g.pieces { count[p.cell] += 1 }
+            let split: u64 = 0
+            for k in count { if k > 1 { split += 1 } }
+            if x == 0.0 && z == 0.0 {
+                let m = n/4
+                assert g.wall.len() == n && split == 0 && g.pieces.len() == 2*n*n-2*m*(m-1)
+            }
+            if x == 0.5 || z == 0.5 { assert split == 2 }
+            if x == 0.375 { assert split == 1 }
+        }
+    }
+}
+
+test "analytic cut retains the triangular slivers on both sides of a corner crossing" {
+    let epsilon: f64 = 1.0/1048576.0
+    for sign in [-1.0f64,1.0] {
+        let t = analytic_cut(32,bw.math.Vec2.new(0.375,0.375+sign*epsilon))?
+        analytic_check(t)
+        let width = t.grid.h
+        let area = width*width
+        for p in t.grid.pieces { area = area.min(p.area) }
+        for e in t.grid.links { width = width.min(e.length) }
+        assert width == epsilon*t.grid.h && area == 0.5*width*width
+    }
+}
