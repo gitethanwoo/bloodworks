@@ -74,6 +74,9 @@
 - `Limits` — The least and greatest deviation of a size, in mm
 - `Fit` — How a bearing sits in its seat: press, slip or an ISO zone
 - `Insert` — A heat-set threaded insert
+- `Dowel` — A hardened pin that lines two parts up
+- `Shoulder` — A screw with a smooth shoulder to turn on, ordered by that shoulder
+- `RetainingRing` — A spring ring in a groove, on a shaft or in a bore
 - `Gear` — An involute gear, outer or ring
 - `Meshing` — How two gears run together, with any faults named
 - `CycloidDisc` — The lobed disc of a cycloidal drive
