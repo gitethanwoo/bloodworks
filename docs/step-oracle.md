@@ -31,6 +31,22 @@ Use stable, ordinary files under one root. IDs are relative, slash-separated STE
 
 On a filesystem that resolves several spellings to the same file, two aliases cannot stand in for separate inputs or measurement records. The batch requires stable file identities. A kernel, version or declaration reason consisting only of invisible characters is invalid. Mixing reader identities in a batch produces `problem: mixed_kernels_or_versions` and prevents an overall pass even if every individual geometry comparison succeeds.
 
+### Requiring a recorded reader
+
+Add `--kernel NAME` to `--batch check` to require an exact, case-sensitive match against each replayed record. For a particular build, also pass `--version BUILD`. Set `EXPECTED_BUILD` from the agreed collection plan or operator log before running this example.
+
+```sh
+./target/bw oracle --batch check target/bundle/request.json \
+    --suffix .solidworks.json --kernel SOLIDWORKS --version "$EXPECTED_BUILD" \
+    > target/solidworks-coverage.json
+```
+
+An Open CASCADE record renamed `.solidworks.json` still reports Open CASCADE. Matching compares the original strings before path redaction, without trimming or wildcard expansion. It cannot authenticate a CAD session. Retain the operator log and raw records. These flags leave the blind request unchanged and are valid only for `check`.
+
+With `--kernel`, `expected_reader` records the requested labels and counts `matched`, `mismatched` and `unchecked`. Each `files[].reader_match` is `MATCHED`, `KERNEL_MISMATCH`, `VERSION_MISMATCH`, `KERNEL_AND_VERSION_MISMATCH` or `UNCHECKED` for a row that could not be replayed. The per-file replay verdict and diagnostics stay separate. A failed import can still match its requested labels.
+
+A mismatch sets `problem` to `unexpected_kernel_or_version` and prevents a pass. Mixed readers retain `mixed_kernels_or_versions`, even when only the kernel was requested and the builds differ. Either problem gives `INCOMPLETE` and exit 3 unless a higher-priority fault or unreadable file takes precedence. Without `--kernel`, both extra fields are absent.
+
 ### Reading coverage
 
 The `bw.step.coverage.v1` summary includes the request's SHA-256, counts and one row per ID, in order. Archive it with the original measurements. `totals.replayed` counts rows compared by the same checks as `--step`. Each row gives its first blocking problem or comparison verdict.
@@ -110,7 +126,7 @@ These steps are for an operator with independent access to SOLIDWORKS. The curre
 2. Match each leaf occurrence to its original STEP name, count its solid bodies and read its volume from [Mass Properties](https://help.solidworks.com/2025/English/SolidWorks/sldworks/t_displaying_mass_properites.htm). Use mm and mm³. Keep unavailable or ambiguous values out of the record.
 3. A collector can read [component placement relative to the assembly root](https://help.solidworks.com/2025/English/api/sldworksapi/SOLIDWORKS.Interop.sldworks~SOLIDWORKS.Interop.sldworks.IComponent2~Transform2.html). Apply the frame comparison below. For world bounds, query each body's [extreme points](https://help.solidworks.com/2025/english/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IBody2~GetExtremePoint.html?format=P&value=) in both directions along each world axis, transforming directions into body coordinates and points back to world coordinates as needed. [GetBodyBox returns approximate values](https://help.solidworks.com/2026/English/api/sldworksapi/SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks.IBody2~GetBodyBox.html) unsuitable for this comparison.
 4. Run [Interference Detection](https://help.solidworks.com/2025/english/SolidWorks/sldworks/HIDD_DVE_INTERFERENCE.htm?id=7.13.3.5) across the full assembly. Include hidden components, inspect ignored results and expand subassemblies. Record positive shared volumes between distinct occurrences, including fasteners and press fits. If any pairs were excluded or their volumes could not be established, set `complete` to `false`.
-5. Save one `.solidworks.json` measurement record per export. Use `--suffix .solidworks.json --with-fits` on the same request. Keep the operator log and raw results with the records.
+5. Save one `.solidworks.json` measurement record per export. Use `--suffix .solidworks.json --kernel SOLIDWORKS --with-fits` on the same request. Keep the operator log and raw results with the records.
 
 ## Explaining expected interference
 
@@ -167,7 +183,7 @@ The single-file report shows the design, measurement and status in `fits.matched
 
 - `measured` counts usable measurements. `within_limits`, `outside_limits` and `no_limits` divide that count according to the supplied bounds.
 - `unavailable` counts missing measurements. `invalid` counts invalid measurements or mismatched kinds. An invalid or out-of-range value adds a failed `fit_depth` check. A missing depth or missing limits leave the comparison unavailable. With no depth records at all the old output is unchanged.
-- `depth_verified` requires a nonempty set of matched pairs, a complete search, matching body counts, placements and geometry, and every matched depth within explicit limits. A record with a failed import or a missing pose keeps its raw depth counts but cannot verify them. Import warnings alone can accompany valid measurements. They still block a clean overall replay. A mixed reader batch or any blocked, stale, ambiguous or incomplete fit comparison prevents batch verification. Older matches without depth measurements count as `unavailable`.
+- `depth_verified` requires a nonempty set of matched pairs, a complete search, matching body counts, placements and geometry, and every matched depth within explicit limits. A record with a failed import or a missing pose keeps its raw depth counts but cannot verify them. Import warnings alone can accompany valid measurements. They still block a clean overall replay. A mixed or unexpected reader, or any blocked, stale, ambiguous or incomplete fit comparison, prevents batch verification. The individual depth results remain visible. Older matches without depth measurements count as `unavailable`.
 
 The checker cannot authenticate a method claim. Preserve the original geometry measurements and importer log. The [fit evidence guide](fit-evidence.md) describes the independent measurements and the separate combined cable squeeze check. Individual depth limits do not establish contact pressure, retention or a manufacturing tolerance stack.
 

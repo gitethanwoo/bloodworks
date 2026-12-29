@@ -1,0 +1,124 @@
+/// Synthetic labels on the two-box fixture exercise the CLI without any CAD session.
+namespace bw
+
+test "STEP oracle reader checks exact record labels even under a different measurement suffix" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        let m = observed(text)
+        m.kernel = "Open CASCADE"
+        m.version = "8.0 SP1"
+        std.sys.write_text("a.step", text)?
+        std.sys.write_text("a.solidworks.json", std.json.encode(m))?
+        let request = batch_call(["request", "a.step"], 0)?
+        assert !request.contains("kernel") && !request.contains("version")
+        std.sys.write_text("request.json", request)?
+        let args: Vec<str> = ["check", "request.json", "--suffix", ".solidworks.json"]
+        let plain = batch_call(args, 0)?
+        assert !plain.contains("expected_reader") && !plain.contains("reader_match")
+        args.push("--kernel=Open CASCADE")
+        let kernel = std.json.decode<BatchCoverage>(batch_call(args, 0)?)?
+        assert kernel.passed && kernel.expected_reader is .Some(x) && x.kernel == m.kernel && x.version.is_empty() && x.matched == 1
+        args.push("--version")
+        args.push(m.version.clone())
+        let exact = std.json.decode<BatchCoverage>(batch_call(args, 0)?)?
+        assert exact.expected_reader is .Some(x) && x.version == m.version && x.matched == 1 && x.mismatched == 0 && x.unchecked == 0
+        assert exact.files[0].reader_match == "MATCHED" && exact.files[0].status == "PASSED"
+        for (name, version, mismatch) in [
+            ("SOLIDWORKS", "8.0 SP1", "KERNEL_MISMATCH"), ("Open CASCADE", "8.0 sp1", "VERSION_MISMATCH"),
+            ("open cascade", "8.0 SP1", "KERNEL_MISMATCH"), ("Open CASCADE", "8.0", "VERSION_MISMATCH"),
+            ("Open CASCADE*", "8.0 SP1 ", "KERNEL_AND_VERSION_MISMATCH")
+        ] {
+            let check: Vec<str> = ["check", "request.json", "--suffix=.solidworks.json", "--kernel", name.clone(), "--version=$version"]
+            let r = std.json.decode<BatchCoverage>(batch_call(check, 3)?)?
+            assert !r.passed && r.verdict == "INCOMPLETE" && r.problem == "unexpected_kernel_or_version"
+            assert r.expected_reader is .Some(x) && x.matched == 0 && x.mismatched == 1 && x.unchecked == 0
+            assert r.files[0].reader_match == mismatch && r.files[0].kernel == m.kernel && r.files[0].version == m.version
+            assert r.files[0].status == "PASSED" && r.totals.passed == 1 && r.totals.replayed == 1
+        }
+        assert batch_call(["check", "request.json", "--suffix", ".solidworks.json"], 0)? == plain
+    }
+}
+
+test "STEP oracle reader mismatch preserves mixed builds, missing observations and stronger failures" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        for name in ["a", "b", "c"] { std.sys.write_text("$name.step", text)? }
+        std.sys.write_text("request.json", batch_call(["request", "a.step", "b.step", "c.step"], 0)?)?
+        let args: Vec<str> = ["check", "request.json", "--kernel", "analytic fixture"]
+        let empty = std.json.decode<BatchCoverage>(batch_call(args, 3)?)?
+        assert empty.expected_reader is .Some(x) && x.unchecked == 3 && x.matched == 0 && x.mismatched == 0
+        assert empty.totals.missing == 3 && empty.files.all({ row => row.reader_match == "UNCHECKED" })
+        std.sys.write_text("a.measurements.json", std.json.encode(observed(text)))?
+        let m = observed(text)
+        m.version = "2"
+        m.faulty_faces = .None
+        std.sys.write_text("b.measurements.json", std.json.encode(m))?
+        let same = std.json.decode<BatchCoverage>(batch_call(args, 3)?)?
+        assert same.expected_reader is .Some(x) && x.matched == 2 && x.mismatched == 0 && x.unchecked == 1
+        assert same.problem == "mixed_kernels_or_versions"
+        args.push("--version=1")
+        let mixed = std.json.decode<BatchCoverage>(batch_call(args, 3)?)?
+        assert mixed.problem == "mixed_kernels_or_versions" && mixed.totals.incomplete == 1 && mixed.totals.missing == 1
+        assert mixed.expected_reader is .Some(x) && x.matched == 1 && x.mismatched == 1 && x.unchecked == 1
+        assert mixed.files[0].reader_match == "MATCHED" && mixed.files[0].status == "PASSED"
+        assert mixed.files[1].reader_match == "VERSION_MISMATCH" && mixed.files[1].unavailable.lookup("faulty_faces") == .Some(1)
+        assert mixed.files[2].reader_match == "UNCHECKED" && mixed.files[2].problem == "measurements"
+        std.sys.write_text("c.measurements.json", std.json.encode(m).replace("\"kernel\":", "\"kernel\":\"second\",\"kernel\":"))?
+        let bad = std.json.decode<BatchCoverage>(batch_call(args, 4)?)?
+        assert bad.files[2].status == "UNREADABLE" && bad.files[2].reader_match == "UNCHECKED"
+        std.sys.write_text("c.measurements.json", std.json.encode(observed("$text\n")))?
+        let stale = std.json.decode<BatchCoverage>(batch_call(args, 1)?)?
+        assert stale.files[2].status == "STALE" && stale.files[2].reader_match == "UNCHECKED"
+        m.faulty_faces = .Some(2)
+        std.sys.write_text("b.measurements.json", std.json.encode(m))?
+        std.sys.write_text("c.measurements.json", std.json.encode(observed(text)))?
+        let failed = std.json.decode<BatchCoverage>(batch_call(args, 1)?)?
+        assert failed.verdict == "FAILED" && failed.totals.failed == 1 && failed.totals.passed == 2
+        assert failed.files[1].reader_match == "VERSION_MISMATCH" && failed.files[1].failed.lookup("faulty_faces") == .Some(1)
+        assert failed.files[2].reader_match == "MATCHED" && failed.files[2].status == "PASSED"
+        m.faulty_faces = .Some(0)
+        std.sys.write_text("b.measurements.json", std.json.encode(m))?
+        let clean = std.json.decode<BatchCoverage>(batch_call(["check", "request.json", "--kernel", "analytic fixture"], 3)?)?
+        assert !clean.passed && clean.totals.passed == 3 && clean.problem == "mixed_kernels_or_versions"
+        assert clean.expected_reader is .Some(x) && x.matched == 3 && x.mismatched == 0 && x.unchecked == 0
+    }
+}
+
+test "STEP oracle reader compares unredacted record and expectation but exports neither path" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = boxes()?
+        let m = observed(text)
+        m.kernel = "private/reader"
+        m.version = "internal\\build"
+        std.sys.write_text("a.step", text)?
+        std.sys.write_text("a.measurements.json", std.json.encode(m))?
+        std.sys.write_text("request.json", batch_call(["request", "a.step"], 0)?)?
+        let exact = batch_call(["check", "request.json", "--kernel", m.kernel.clone(), "--version", m.version.clone()], 0)?
+        let mismatch = batch_call(["check", "request.json", "--kernel", "withheld", "--version", "withheld"], 3)?
+        for output in [exact.clone(), mismatch.clone()] {
+            assert !output.contains("private") && !output.contains("internal")
+            let r = std.json.decode<BatchCoverage>(output)?
+            assert r.expected_reader is .Some(x) && x.kernel == "withheld" && x.version == "withheld"
+            assert r.files[0].kernel == "withheld" && r.files[0].version == "withheld"
+        }
+        assert exact.contains("MATCHED") && mismatch.contains("KERNEL_AND_VERSION_MISMATCH")
+    }
+}
+
+test "STEP oracle reader refuses flags on blind requests, nonbatch calls and invalid expectations" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        for call in [
+            "--step a.step --kernel X", "report.json --version 1", "--batch request a.step --kernel X",
+            "--batch request a.step --version 1", "--batch check r --version 1", "--batch check r --kernel",
+            "--batch check r --kernel X --kernel=Y", "--batch check r --kernel=X --version 1 --version 2",
+            "--batch check r --kernel=", "--batch check r --kernel X --version=", "--batch check r --kernel X --version"
+        ] {
+            let (code, _) = replay_call(call.split(" "))?
+            assert code == 2
+        }
+        for label in ["  ", "*", std.json.decode<str>("\"\\u200b\"")?, std.json.decode<str>("\"X\\u0000Y\"")?] {
+            let _ = batch_call(["check", "r", "--kernel", label.clone()], 2)?
+            let _ = batch_call(["check", "r", "--kernel", "X", "--version", label.clone()], 2)?
+        }
+    }
+}

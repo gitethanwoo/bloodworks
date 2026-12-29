@@ -25,7 +25,7 @@ Build `./target/bw` with `blood build bw.main -o ./target/bw`. Set `EXPORT_ROOT`
 )
 ```
 
-Before transfer, run the [replay command below](#replay-the-returns) with `target/solidworks-preflight.json` as the output. Expect exit 3, seven distinct exports, seven `MISSING` rows for `measurements` and zero replays. Stop on any other outcome. Keep the original request and STEP bytes with the reviewer. Give the operator only `request.json` and the seven named files, preserving the relative paths. Exclude reference results, test fixtures and previous measurements.
+Before transfer, run the [replay command below](#replay-the-returns) with `target/solidworks-preflight.json` as the output. Expect exit 3, seven distinct exports, seven `MISSING` rows for `measurements`, seven `UNCHECKED` reader matches and zero replays. Stop on any other outcome. Keep the original request and STEP bytes with the reviewer. Give the operator only `request.json` and the seven named files, preserving the relative paths. Exclude reference results, test fixtures and previous measurements.
 
 ## Collect one record per file
 
@@ -52,10 +52,12 @@ Put each returned record beside the original export, replacing `.step` with `.so
 
 ```sh
 ./target/bw oracle --batch check target/solidworks-handoff/request.json \
-    --suffix .solidworks.json > target/solidworks-coverage.json
+    --suffix .solidworks.json --kernel SOLIDWORKS > target/solidworks-coverage.json
 ```
 
-Verify the original request digest, all seven paths and the recorded kernel and build against the operator log. The suffix selects files and the digest binds the input bytes. Neither authenticates the reader. Archive the records, log and coverage together. Only exit 0 with all seven rows `PASSED` satisfies the [replay criteria](step-oracle.md#what-passes).
+For an agreed build, add `--version "$EXPECTED_BUILD"` using its exact label from the collection plan or operator log. Check the original request digest, all seven paths and the recorded build. The suffix selects files. The [reader check](step-oracle.md#requiring-a-recorded-reader) compares the supplied labels, so a renamed Open CASCADE record blocks a pass. A label match cannot authenticate SOLIDWORKS use.
+
+Archive the records, log and coverage together. Require exit 0, `expected_reader.matched` equal to seven and all seven rows `PASSED` under the [replay criteria](step-oracle.md#what-passes).
 
 [open]: https://help.solidworks.com/2025/English/Solidworks/sldworks/t_reading_step_iges_acis_sw.htm
 [diagnostics]: https://help.solidworks.com/2025/English/Solidworks/sldworks/HIDD_DVE_HEALING.htm
