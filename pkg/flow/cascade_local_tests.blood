@@ -1,0 +1,189 @@
+namespace bw.flow
+
+// Spatial work of the original two-stage upwind operator. Four physical
+// sites per index, in order: pressure centre, upper right corner, v, w.
+@derive(Copy)
+priv struct LocalWork {
+    face: f64 = 0.0, curvature: f64 = 0.0, gradient: f64 = 0.0
+}
+
+priv fn local_line(g: RowGrid, q: [f64], carrier: [f64], i: u64, pitch_velocity: bool, along_pitch: bool,
+                   t: f64, mut work: Vec<LocalWork>) {
+    let s = g.around[i]
+    let l = if along_pitch { s.tm } else { s.zm }
+    let r = if along_pitch { s.tp } else { s.zp }
+    let h = if along_pitch { g.around[r].tp } else { g.around[r].zp }
+    let a = q[i]-q[l]
+    let b = q[r]-q[i]
+    let c = q[h]-q[r]
+    let prev = 0.5*(carrier[l]+carrier[if pitch_velocity { g.around[l].tp } else { g.around[l].zp }])
+    let u = 0.5*(carrier[i]+carrier[if pitch_velocity { s.tp } else { s.zp }])
+    let next = 0.5*(carrier[r]+carrier[if pitch_velocity { g.around[r].tp } else { g.around[r].zp }])
+    let site = 4*i+(if pitch_velocity { 2u64 } else { 3u64 })
+    let face = if pitch_velocity == along_pitch { 4*r } else { 4*i+1 }
+    // Direct signed work at the outgoing face, independent of row_advance.
+    work[face].face += t*u*b*(if u > 0.0 { b-a } else { c-b })/6.0
+    // Summation by parts puts a square at the three-point stencil centre
+    // and leaves a signed carrier variation there and at the outgoing face.
+    let square = t*(b-a)*(b-a)/24.0
+    work[site].curvature += (prev.abs()+u.abs())*square
+    work[site].gradient += (u-prev)*square
+    work[face].gradient += t*(u.abs()-next.max(0.0)-(-prev).max(0.0))*b*b/12.0
+}
+
+priv fn local_stage(g: RowGrid, q: RowField, dt: f64, weight: f64, mut work: Vec<LocalWork>) {
+    let t = dt*weight/g.h
+    for i in 0..g.size {
+        local_line(g,q.v,q.v,i,true,true,t,mut work)
+        local_line(g,q.v,q.w,i,true,false,t,mut work)
+        local_line(g,q.w,q.v,i,false,true,t,mut work)
+        local_line(g,q.w,q.w,i,false,false,t,mut work)
+    }
+}
+
+// Fixed physical masks, independent of wall markers and grid spacing.
+// Use the input polygon including the straight closing edge at the tail.
+priv fn local_region(x: [f64], z: [f64], tail: f64, fringe: f64, radius: f64, px: f64, pz: f64) -> u64 {
+    let n = x.len()
+    let u = px-x[n/2]
+    let v = pz-z[n/2]
+    if u*u+v*v <= radius*radius { return 0 }
+    let dx = px-0.5*(x[0]+x[n-1])
+    let dz = pz-0.5*(z[0]+z[n-1])
+    if dx*dx+dz*dz <= radius*radius { return 1 }
+    let inside = false
+    let near = 2.0*radius*radius
+    for j in 0..n {
+        let k = (j+1)%n
+        let a = x[k]-x[j]
+        let b = z[k]-z[j]
+        let d = a*a+b*b
+        if d == 0.0 { continue }
+        let r = px-x[j]
+        let s = pz-z[j]
+        if (z[j] > pz) != (z[k] > pz) && r < s*a/b { inside = !inside }
+        let f = ((a*r+b*s)/d).max(0.0).min(1.0)
+        near = near.min((r-a*f)*(r-a*f)+(s-b*f)*(s-b*f))
+    }
+    if inside { return 2 }
+    if near <= 0.25*radius*radius { return 3 }
+    if near <= radius*radius { return 4 }
+    if pz >= fringe { return 6 }
+    if pz > tail { return 5 }
+    7
+}
+
+priv fn local_bins(g: RowGrid, x: [f64], z: [f64], tail: f64, chord: f64, work: [LocalWork], scale: f64) -> Vec<f64> {
+    let sums = Vec.filled(24,0.0f64)
+    let fringe = g.start+(3*g.n/2).to_f64()*g.h
+    for i in 0..g.size {
+        let j = i%g.n
+        let k = i/g.n
+        let xc = (j.to_f64()+0.5)*g.h-g.offset
+        let zc = (k.to_f64()+0.5)*g.h+g.start
+        let xp = ((j+1)%g.n).to_f64()*g.h-g.offset
+        let zp = ((k+1)%g.nz).to_f64()*g.h+g.start
+        for p in 0..4u64 {
+            let px = if p == 1 || p == 2 { xp } else { xc }
+            let pz = if p == 1 || p == 3 { zp } else { zc }
+            let b = 3*local_region(x,z,tail,fringe,chord/16.0,px,pz)
+            let w = work[4*i+p]
+            sums[b] += scale*w.face
+            sums[b+1] += scale*w.curvature
+            sums[b+2] += scale*w.gradient
+        }
+    }
+    sums
+}
+
+test "cascade local assigns cross-stream shear work to corners and curvature to velocity sites" {
+    let g = row_grid(16,1.0,0.0,0.0)
+    let q = row_field(g)
+    for pitch in [true,false] {
+        for speed in [-3.0f64,3.0] {
+            let work = Vec.filled(4*g.size,LocalWork {})
+            for i in 0..g.size {
+                q.v[i] = if pitch { speed } else if (i/g.n)%2 == 0 { 1.0 } else { -1.0 }
+                q.w[i] = if !pitch { speed } else if i%2 == 0 { 1.0 } else { -1.0 }
+            }
+            local_stage(g,q,g.h/8.0,0.5,mut work)
+            for i in 0..work.len() {
+                let site = if pitch { 3u64 } else { 2u64 }
+                assert work[i].face == (if i%4 == 1 { 0.25 } else { 0.0 })
+                assert work[i].curvature == (if i%4 == site { 0.25 } else { 0.0 })
+                assert work[i].gradient == 0.0
+            }
+        }
+    }
+}
+
+test "cascade local aligned fluxes use the centre beyond each velocity site" {
+    let g = row_grid(16,1.0,0.0,0.0)
+    let i = g.size-1
+    let q = Vec.filled(g.size,0.0f64)
+    q[i] = 1.0
+    let carrier = Vec.filled(g.size,6.0f64)
+    let work = Vec.filled(4*g.size,LocalWork {})
+    for pitch in [true,false] {
+        local_line(g,q,carrier,i,pitch,pitch,1.0,mut work)
+    }
+    assert work[4*(g.size-g.n)].face == 2.0 && work[4*(g.n-1)].face == 2.0
+    assert work[4*i].face == 0.0 && work[4*i+1].face == 0.0
+    assert work[4*i+2].curvature == 2.0 && work[4*i+3].curvature == 2.0
+}
+
+test "cascade local footprints include the enclosed fluid and wrap corner coordinates" {
+    let x = [0.02f64,0.05,0.0,-0.05,-0.02]
+    let z = [0.2f64,0.1,0.0,0.1,0.2]
+    let points = [(0.0f64,0.0f64),(0.0,0.201),(0.0,0.1),(0.051,0.1),
+                  (0.059,0.1),(-0.3,0.3),(-0.3,0.75),(-0.3,-0.1)]
+    for i in 0..points.len() {
+        let (a,b) = points[i]
+        assert local_region(x,z,0.2,0.75,0.0125,a,b) == i
+    }
+    assert local_region(x,z,0.2,0.75,0.0125,0.0,0.199) == 1
+    let g = row_grid(16,1.0,0.0,0.0)
+    let work = Vec.filled(4*g.size,LocalWork {})
+    let last = 4*(g.size-1)
+    work[last].face = 3.0
+    work[last+1].face = -1.0
+    work[last+2].curvature = 2.0
+    work[last+3].gradient = -4.0
+    let bins = local_bins(g,x,z,0.2,0.2,work,2.0)
+    assert bins[18] == 6.0 && bins[19] == 4.0
+    assert bins[21] == -2.0 && bins[23] == -8.0
+}
+
+test "cascade local face and curvature sums recover both operators on the same solenoidal stage" {
+    let g = row_grid(32,1.0,0.0,0.0)
+    let q = row_field(g)
+    let next = row_field(g)
+    let psi = [((i*37+i/7)%61).to_f64()/19.0 for i in 0..g.size]
+    for i in 0..g.size {
+        q.v[i] = 0.3+psi[i]-psi[g.around[i].zm]
+        q.w[i] = 0.6+psi[g.around[i].tm]-psi[i]
+    }
+    assert row_divergence(g,q) < 1e-12
+    let dt = 0.04*g.h
+    let work = Vec.filled(4*g.size,LocalWork {})
+    local_stage(g,q,dt,0.5,mut work)
+    let x = [0.02f64,0.05,0.0,-0.05,-0.02]
+    let z = [0.2f64,0.1,0.0,0.1,0.2]
+    let bins = local_bins(g,x,z,0.2,0.2,work,2.0)
+    let total = LocalWork {}
+    let difference = 0.0f64
+    for b in 0..8u64 {
+        total.face += bins[3*b]
+        total.curvature += bins[3*b+1]
+        total.gradient += bins[3*b+2]
+        difference += (bins[3*b]-bins[3*b+1]-bins[3*b+2]).abs()
+        assert bins[3*b+1] >= 0.0
+    }
+    let (upwind,_) = row_advance(g,q,dt,0.0,false,mut next)
+    g.dissipative = true
+    let (dissipative,_) = row_advance(g,q,dt,0.0,false,mut next)
+    assert total.gradient.abs() > 0.01 && difference > 0.01
+    assert (total.face-upwind).abs() < 1e-11
+    assert (total.curvature-dissipative).abs() < 1e-11
+    assert (total.curvature+total.gradient-upwind).abs() < 1e-11
+}
