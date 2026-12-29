@@ -14,6 +14,7 @@ The [writer](../pkg/step/write_seam.blood) can cut a periodic face open for exch
 | `ribbon seam` | An exact torus meridian joins two [fitted rims](step-ribbons.md) whose starts share the same half-plane through the axis. |
 | `cone ribbon` | Two fitted fillets meet a cone. A fixed generator joins their rims without changing either fitted boundary. |
 | `patch seam` | A [closed bicubic wall](step-patch-seam.md) can use a full row between a lower marker and an existing knot on the upper edge. The neighbouring face shares both resulting halves of the edge. |
+| `panel seam` and `panel divide` | Two [open bicubic panels](step-panels.md) preserve a C0 join. The second cut follows an interior knot and its adjoining edges split on the same points. |
 | `cone window` | Two circular rims of a cone already start on one generator. Each opening is a closed spline shared with a checked bore and clear of the line. |
 | `mouth seam` | A smaller bore ends at a closed spline on a crossing cylinder. The line through its fixed start reaches a planar section or an already aligned spline at the other end. |
 | `bore turn` | When the two closed splines start at different angles, two straight generators meet a short circular arc inside a clear section of the bore. |
@@ -30,7 +31,7 @@ The [writer](../pkg/step/seams/cone_window.blood) keeps both circle starts fixed
 
 The [audit](../pkg/io/step_cross.blood) requires both uses of the line on one conical face, a complete circle at each end, and a checked bore on the other side of each spline. Run `blood test --release -k 'cone window'` and `blood test --release -k 'passage'`. On the desk fan stand, Open CASCADE 7.9.3.1 no longer added a seam to the hollow roof. It measured 269255.64708570956 mm³ before and after the change, with identical bounds and zero faulty faces.
 
-The tilted blind and through bores both went from one warning to zero. The larger relative change in measured volume was 2.76 × 10⁻⁷. The hollow vessel retained two warnings on its outer freeform wall, and the stand retained three on the neck and column. Those imports still require review.
+The tilted blind and through bores both went from one warning to zero. The larger relative change in measured volume was 2.76 × 10⁻⁷. In that comparison the hollow vessel retained two warnings on its outer freeform wall and the stand retained three on the neck and column. See [the later panel trial](step-panels.md) for the updated stand.
 
 ## Turned profiles
 

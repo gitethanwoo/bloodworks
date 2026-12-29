@@ -10,7 +10,7 @@ Start the viewer at the repository root with `blood run view.main --release -- s
 | [`enclosure.best.show` and `enclosure.alternative.show`](enclosure-view.md) | Saved printed or milled results, with pinned dimensions read-only. Recheck any edited design. |
 | [`planetary.show`](planetary-view.md) | `sun_teeth` and `width` for the single planetary stage |
 | [`turntable.show`](turntable-view.md) | `angle` in 15° steps from 0 to 360° for reviewing the moving parts |
-| [`actuator.show`](actuator-view.md) | `second_width`, `rear_wall` for the default drive |
+| [`actuator.show`](actuator-view.md) | `second_width`, `rear_wall`, `first_width` for the default drive |
 | [`actuator.best.show`](actuator-view.md#open-a-saved-search) | The same keys for the checked result in `target/actuator-search` |
 
 ## Resize the sconce or just its wall plate
