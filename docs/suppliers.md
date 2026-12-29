@@ -24,6 +24,42 @@ Toolbox 8 contains **1,883 standard entries**. The following 203 have reviewed s
 
 Only the named option carries these ratings. Cr and C0r are basic bearing ratings. A design still needs a load case, life and fit checks. The bearing bevels, internal features and recesses are schematic. The cap screw uses a plain shank and nominal head diameter. For M4 the model uses 7 mm and the supplier permits 6.78–7.22 mm. Check clearance at the upper limit. Hole sizes and installation instructions remain outside the check.
 
+## Comparing the printed enclosure and actuator inserts
+
+**The actuator's M4 fixing bore is 0.1 mm smaller than the CNC Kitchen drawing.** The M3 example matches the listed length, outside diameter, bore and minimum wall. Both samples remain unverified. Neither insert has a joint rating in this drawing.
+
+The product pages give the manufacturer numbers. Page 2 of [Dimensions & Design Guidelines](https://cnckitchen.com/s/CNCKitchen_Heat-Set-Insert-Dimensions-and-Design-Guidelines.pdf#page=2) gives the following dimensions in mm. Blind holes require at least L + 1 mm depth. The sheet has no printed revision. The [store copy](https://cdn.shopify.com/s/files/1/0654/4821/4767/files/Poster_Dimensions-Guidlines.pdf?v=1751444185#page=2) has file version `1751444185` and a PDF modification date of 2025-06-30. Both copies had the same digest on 2026-12-29.
+
+| Candidate | Length L | Outside D1 | Bore D2 | Min. radial wall W | Min. blind depth | Sample bore |
+|---|---:|---:|---:|---:|---:|---:|
+| [TC-M3x5.7](https://cnckitchen.store/products/heat-set-insert-m3-x-5-7-100-pieces) | 5.7 | 4.6 | 4.0 | 1.6 | 6.7 | 4.0 |
+| [TC-M4x8.1](https://cnckitchen.store/products/heat-set-insert-m4-x-8-1-50-pieces) | 8.1 | 6.3 | 5.7 | 2.1 | 9.1 | 5.6 |
+
+Use `library audit NAME --blind-hole BORE DEPTH WALL LEAD` for a straight blind hole. Supply the straight bore diameter, total depth from the face, least remaining radial wall and radial width of the 45° lead in mm. Use `-` for an unknown wall. The command compares the model and your inputs independently. It reads no design geometry and saves no measurements.
+
+```sh
+target/library find CNC Kitchen
+target/library audit "M3 × 5.7 heat-set insert" --blind-hole 4 6.7 1.5 0.3
+target/library audit "M4 × 8.1 heat-set insert" --blind-hole 5.6 10 - 0
+```
+
+These are nominal inputs for the default printed versions, before print compensation. Recheck them for an edited design. See the enclosure [dimensions](../app/enclosure/params.blood) and [bores](../app/enclosure/base.blood), and the actuator [layout](../app/actuator/layout.blood) and [bores](../app/actuator/housing.blood).
+
+| Location | Thread | BORE DEPTH WALL LEAD | What to review |
+|---|---|---|---|
+| Enclosure lid post | M3 | `4 6.7 1.9 0.3` | Lead at mouth |
+| Enclosure board standoff | M3 | `4 6.7 1.5 0.3` | 1.8 mm along the bore, 1.5 mm at the mouth |
+| Actuator retainer | M3 | `4 7 - 0` | Check minimum surrounding wall |
+| Actuator cap screw | M3 | `4 8 - 0` | Check minimum surrounding wall |
+| Actuator encoder board post | M3 | `4 8 1.9 0` | Nominal match |
+| Actuator front fixing | M4 | `5.6 10 - 0` | Bore mismatch. Check surrounding wall |
+
+The enclosure's [boss check](../app/enclosure/checks_make.blood) excludes the mouth. This comparison conservatively includes it. The board standoff radius is 3.8 mm, leaving 3.8 − 2.0 − 0.3 = 1.5 mm there. The drawing shows a straight opening and gives no separate bevel limit. Review that edge before treating the 1.6 mm straight-wall criterion as sufficient.
+
+`audit` returns a report even on disagreement. Read `insert_comparison.status` for `mismatch`, `needs_review` or `nominal_match`, and inspect both `differences` and `review`. Missing hole data always requires review. The top-level status remains `unverified` and `supplier` refuses both samples. In Blood use `Metric.insert_drawing()` and `Insert.compare_blind()`.
+
+These checks assume heat installation in printed thermoplastic. Follow the [maker's guide](https://cnckitchen.com/blog/tips-and-tricks-for-heat-set-inserts) and test coupons with the same PETG-CF, print orientation, walls, infill and printer settings. Confirm the resulting bore and screw engagement, then test joint strength for the application. The table gives no process tolerance, pull-out load or torque rating. The workflow excludes milled tapped holes and bonded resin inserts.
+
 ## Selecting a length
 
 - `Metric.cap_stock()` and `Metric.cap_supplier(length)` use exact Holo-Krome pairs. The table has SKU 76066 for M4 × 14 and no row for M4 × 18. It does not interpolate between lengths. `Bearing.supplier()` requires the designation and all three envelope dimensions to match.
@@ -38,7 +74,7 @@ For an imported part, `target/library cite NAME DOCUMENT REVISION` records the u
 
 ## Rechecking the sources
 
-The compiled values live in [holo_krome.blood](../pkg/parts/holo_krome.blood) and [nsk.blood](../pkg/parts/nsk.blood). The manufacturer's catalogue title and PDF revision take precedence over a file name, especially NSK's `e1103c_partc.pdf`. Compare downloaded files with these SHA-256 digests using `shasum -a 256`. If a revision changes, check individual rows again, update the review date and increment `TOOLBOX` before running `blood test --release -k supplier`.
+The compiled values live in [holo_krome.blood](../pkg/parts/holo_krome.blood), [nsk.blood](../pkg/parts/nsk.blood) and [insert_drawings.blood](../pkg/parts/insert_drawings.blood). The manufacturer's catalogue title and PDF revision take precedence over a file name, especially NSK's `e1103c_partc.pdf`. Compare downloaded files with these SHA-256 digests using `shasum -a 256`. If a revision changes, check individual rows again and update the review date. Increment `TOOLBOX` for changes to saved entries. Insert comparisons are computed on demand. Run `blood test --release -k supplier`.
 
 | File | SHA-256 |
 |---|---|
@@ -47,3 +83,4 @@ The compiled values live in [holo_krome.blood](../pkg/parts/holo_krome.blood) an
 | E1103d Part C | `3c1acfda536bb6a77487d1fcf6812618e31c62582fb20089659d20b7af07a6e2` |
 | 3701 Japanese | `0797693c155cdcc54a26a4f5f4358e5c8a3f432132a90a2e31a16ec37910c3bb` |
 | E3701 English | `d4b41b1c58d264b41310c81161b1236092798b742c652d59f481989b8cda9dc1` |
+| CNC Kitchen Dimensions & Design Guidelines | `899ae9ae86921f6e5214883fea252cb536b8158b7c51968a4f447a202c91c706` |
