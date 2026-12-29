@@ -76,6 +76,11 @@
 - `Insert` — A heat-set threaded insert
 - `Dowel` — A hardened pin that lines two parts up
 - `SpringPin` — A slotted pin that holds itself in a plain drilled hole; also called a roll pin
+- `TaperPin` — A pin that widens 1 in 50, driven into a hole reamed to match
+- `PullPin` — A quick-release pin: a sprung ball holds it until its ring is pulled
+- `RivetNut` — A nut that is set into sheet from one side
+- `PressNut` — A nut that is pressed into a hole in sheet, flush with the far side
+- `SealingWasher` — A copper or rubber washer that keeps fluid in under a screw
 - `Shim` — A thin ring that fills a gap on a shaft
 - `RodEnd` — An eye with a ball that swivels, on a threaded shank, for linkages
 - `Shoulder` — A screw with a smooth shoulder to turn on, ordered by that shoulder
