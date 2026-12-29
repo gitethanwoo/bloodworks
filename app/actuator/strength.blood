@@ -186,6 +186,16 @@ fn reaction_moment(stress: bw.fea.StressResult, about: bw.solid.V3) -> bw.solid.
     moment
 }
 
+/// Sum of the individual pressure load magnitudes for the existing balance tolerances.
+fn Actuator.pressure_total(s: Actuator, housing: bool) -> f64 {
+    let (p, t) = (s.params.radial_load, s.params.torque * 1000.0)
+    let over = s.layout.z.flange_top - s.layout.z.front_bearing - 0.5 * s.layout.output_bearing.width
+    let bearings = p * (1.0 + 2.0 * over / (s.layout.z.front_bearing - s.layout.z.rear_bearing))
+    let ratio = s.layout.groove_ratio()
+    let pins = if housing { t * (1.0 + ratio * ratio).sqrt() / s.layout.r.ring } else { t / s.layout.second.reach }
+    bearings + pins
+}
+
 /// Derive the required reactions from the rated load, independently of the named faces and the bearing forces.
 fn Report.check_balance(mut r: Report, s: Actuator, b: BodyStress, housing: bool) {
     let (p, t) = (s.params.radial_load, s.params.torque * 1000.0)
@@ -200,12 +210,83 @@ fn Report.check_balance(mut r: Report, s: Actuator, b: BodyStress, housing: bool
         r.between("strength", "output: the torque that holds the flange, N m", 0.0 - moment.z / 1000.0, 0.98 * s.params.torque, 1.02 * s.params.torque, 2)
     }
     // The same 0.001 mm moment arm per pressure load as in the FEA pin benchmark, added by the triangle inequality.
-    let over = s.layout.z.flange_top - s.layout.z.front_bearing - 0.5 * s.layout.output_bearing.width
-    let bearings = p * (1.0 + 2.0 * over / (s.layout.z.front_bearing - s.layout.z.rear_bearing))
-    let ratio = s.layout.groove_ratio()
-    let pins = if housing { t * (1.0 + ratio * ratio).sqrt() / s.layout.r.ring } else { t / s.layout.second.reach }
-    r.between("strength", "${b.name}: reaction force error from ${hold.text()}, N", force.sub(hold).length(), 0.0, 1e-6 * (bearings + pins), 6)
-    r.between("strength", "${b.name}: moment error about the flange centre from ${turn.text()}, N mm", moment.sub(turn).length(), 0.0, 0.001 * (bearings + pins), 6)
+    let total = s.pressure_total(housing)
+    r.between("strength", "${b.name}: reaction force error from ${hold.text()}, N", force.sub(hold).length(), 0.0, 1e-6 * total, 6)
+    r.between("strength", "${b.name}: moment error about the flange centre from ${turn.text()}, N mm", moment.sub(turn).length(), 0.0, 0.001 * total, 6)
+    if housing { r.check_support_ratings(s, b.stress.grips) }
+}
+
+/// Force on the housing, signed along +Z. The same support's moment is referred to its own mounting face.
+@derive(Copy)
+struct FixingReaction { number: u64, across: f64, axial: f64, moment: bw.solid.V3, rating: FixingRatings }
+
+fn transverse(v: bw.solid.V3) -> f64 { (v.x * v.x + v.y * v.y).sqrt() }
+
+/// Require one reaction for each actual seat. The mesh follows the bore, while the wall and
+/// pullout formulas use the insert's outside diameter or the nominal thread diameter.
+fn Actuator.fixing_reactions(s: Actuator, grips: Vec<bw.fea.Grip>) -> Vec<FixingReaction> fails { bw.solid.Error } {
+    if grips.len() != FIX_SCREWS { fail refusal("expected $FIX_SCREWS housing supports, found ${grips.len()}") }
+    let l = s.layout.clone()
+    if l.process.housing != s.params.housing { fail refusal("the housing material differs from the design") }
+    let (_, length) = l.fixing_contact()?
+    let (bore, tolerance) = if l.process.printed() {
+        (insert_for(.M4)?.hole, bw.parts.Insert.Hole {}.tolerance)
+    } else { (bw.parts.Metric.M4.sizes().tap_drill(), bw.parts.Metric.Hole { depth: length }.tolerance) }
+    let (force, moment) = (bw.solid.ORIGIN, bw.solid.ORIGIN)
+    let out: Vec<FixingReaction> = []
+    for k in 0..FIX_SCREWS {
+        let name = "fixing thread ${k + 1} wall"
+        let .Some(i) = grips.find_index({ g => g.face == name }) else { fail refusal("missing support on $name") }
+        let g = grips[i]
+        let face = bw.solid.V3.around(l.r.fix, k, FIX_SCREWS, FIX_TURN, l.z.front_end)
+        let centre = face.add(DOWN.scale(0.5 * length))
+        let radius = g.area_mm2 / (2.0 * PI * length)
+        if !(g.at.sub(centre).length() <= tolerance && (radius - 0.5 * bore).abs() <= tolerance) {
+            fail refusal("support on $name does not cover the expected cylindrical band")
+        }
+        let at_face = g.torque.add(g.at.sub(face).cross(g.force))
+        let across = transverse(g.force)
+        let rating = l.fixing_ratings(across, g.force.z.abs())?
+        if !(g.force.length().is_finite() && at_face.length().is_finite() && rating.screw.is_finite()) {
+            fail refusal("invalid force or moment on $name")
+        }
+        force = force.add(g.force)
+        moment = moment.add(at_face).add(face.sub(on_axis(l.z.flange_top)).cross(g.force))
+        out.push(FixingReaction { number: k + 1, across, axial: g.force.z, moment: at_face, rating })
+    }
+    let total = s.pressure_total(true)
+    if !(total.is_finite() && force.sub(point(-s.params.radial_load, 0.0, 0.0)).length() <= 1e-6 * total &&
+        moment.sub(on_axis(1000.0 * s.params.torque)).length() <= 0.001 * total) {
+        fail refusal("fixing reactions do not balance the force and moment at the flange")
+    }
+    out
+}
+
+fn FixingReaction.label(f: FixingReaction) -> str {
+    "fixing ${f.number}, ${bw.report.fixed(f.across, 2)} N transverse, ${bw.report.fixed(f.axial, 2)} N axial"
+}
+
+/// Check all three limits independently. Combine the two force components on one screw at a time.
+fn Report.check_support_ratings(mut r: Report, s: Actuator, grips: Vec<bw.fea.Grip>) {
+    let all = s.fixing_reactions(grips) catch { e => {
+        r.yes("strength", "front housing fixing reactions", false, "$e", "six engaged supports in balance")
+        return
+    } }
+    let (screw, wall, pull, bend) = (all[0], all[0], all[0], all[0])
+    for f in all {
+        if f.rating.screw > screw.rating.screw { screw = f }
+        if f.across > wall.across { wall = f }
+        if f.axial.abs() > pull.axial.abs() { pull = f }
+        if transverse(f.moment) > transverse(bend.moment) { bend = f }
+    }
+    let by = s.params.fixing_levers()
+    r.at_least("strength", "${screw.label()}, screw section ${bw.report.fixed(screw.rating.screw, 2)} MPa, safety factor", screw.rating.section_factor, SAFETY, 2, by)
+    r.at_least("strength", "${wall.label()}, wall pressure ${bw.report.fixed(wall.rating.pressure, 2)} MPa, safety factor", wall.rating.wall_factor, SAFETY, 2, by)
+    r.at_least("strength", "${pull.label()}, pullout shear ${bw.report.fixed(pull.rating.shear, 2)} MPa, safety factor", pull.rating.pullout_factor, SAFETY, 2, by)
+    let governing: Vec<u64> = [screw.number, wall.number, pull.number, bend.number]
+    let moments = ["fixing ${f.number} ${f.moment.text()}" for f in all if governing.contains(f.number)]
+    let at_face = "Moments about each governing fixing at the mounting face in N mm are ${std.text.join(moments, ", ")}."
+    r.notes.push("The fixing checks use reactions on the housing and the magnitude of each axial force. $at_face Fixing ${bend.number} has the largest transverse moment, ${bw.report.fixed(transverse(bend.moment), 2)} N mm. How the screw, seat and mounting face share it remains unresolved.")
 }
 
 /// Everything that carries the load.
