@@ -1,0 +1,151 @@
+/// Both straight bores on one continuous hollow hub. Each ring has its own
+/// displacements. The hub compliance couples them across the spacer.
+namespace actuator
+
+struct SeatPair {
+    hub: SeatSurface, ring: SeatSurface, both: SeatSurface
+    rear_start: u64, front_start: u64, area: f64
+}
+
+fn intervals_on_seat(length: f64, dz: f64) -> u64 needs { std.test.Asserts } {
+    let k = (length / dz).round().to_u64()
+    assert (length - k.to_f64() * dz).abs() < 1e-9
+    k
+}
+
+fn SeatControl.pair(s: SeatControl, scale: u64) -> SeatPair
+    needs { std.test.Asserts }
+    fails { bw.solid.Error, bw.math.LinearError }
+{
+    let l = (Params {}).layout()?
+    let dz = s.width / (32 * scale).to_f64()
+    // The straight part begins after the first bevel on each ring.
+    let rear_start = intervals_on_seat(l.output_bearing.corner, dz)
+    let front_start = rear_start + intervals_on_seat(l.z.front_bearing - l.z.rear_bearing, dz)
+    let last = intervals_on_seat(l.hub_end() - l.z.rear_bearing, dz)
+    assert l.small_seat() + l.small_bearing.width + 3.0 < l.z.rear_bearing
+    assert last - front_start == intervals_on_seat(s.loaded, dz)
+    assert front_start > rear_start + intervals_on_seat(s.width, dz)
+    let hub = s.surface(false, scale, last)?
+    let ring = s.surface(true, scale, intervals_on_seat(s.width, dz))?
+    hub.reciprocal()
+    ring.reciprocal()
+    let rows = [rear_start + i for i in 0..ring.nodes]
+    for j in front_start..=last { rows.push(j) }
+    let n = rows.len()
+    let c = Vec.filled<f64>(n * n, 0.0)
+    for i in 0..n { for j in 0..n {
+        c[i * n + j] = hub.compliance[rows[i] * hub.nodes + rows[j]]
+        if i / ring.nodes == j / ring.nodes {
+            c[i * n + j] += ring.compliance[(i % ring.nodes) * ring.nodes + j % ring.nodes]
+        }
+    } }
+    SeatPair { hub, ring, both: SeatSurface { nodes: n, compliance: c }, rear_start, front_start, area: 2.0 * PI * s.radius * dz }
+}
+
+@derive(Copy, Show)
+struct PairReading {
+    rear: f64, front: f64, low: f64, rear_start: f64, rear_end: f64, front_start: f64, front_end: f64
+    rear_u: f64, front_u: f64, hub_u: f64, tip: f64, front_open: u64, max_gap: f64
+}
+
+fn SeatPair.loaded(pair: SeatPair, rear_fit: f64, front_fit: f64) -> PairReading
+    needs { std.test.Asserts }
+    fails { bw.math.LinearError }
+{
+    let (w, n) = (pair.ring.nodes, pair.both.nodes)
+    let delta = [if i < w { rear_fit } else { front_fit } for i in 0..n]
+    let fit = pair.both.fit(delta)?
+    let rear = Vec.filled<f64>(w, 0.0)
+    let front = Vec.filled<f64>(w, 0.0)
+    let hub = Vec.filled<f64>(pair.hub.nodes, 0.0)
+    let (rear_total, front_total, max_gap, front_open) = (0.0f64, 0.0f64, 0.0f64, 0u64)
+    let low = 2.0 * fit.force[0] / pair.area
+    for i in 0..n {
+        let q = fit.force[i]
+        if i < w {
+            rear[i] = q
+            hub[pair.rear_start + i] = q
+            rear_total += q
+        } else {
+            front[i - w] = q
+            hub[pair.front_start + (i - w)] = q
+            front_total += q
+        }
+        let pressure = (if i == 0 || i == w - 1 || i == w || i == n - 1 { 2.0 } else { 1.0 }) * q / pair.area
+        low = low.min(pressure)
+        if fit.gap[i] > 1e-11 {
+            assert q == 0.0
+            if i >= w { front_open += 1 }
+        }
+        max_gap = max_gap.max(fit.gap[i])
+    }
+    // Unopposed material is excluded, even where it moves.
+    for i in 0..hub.len() {
+        if i < pair.rear_start || (i >= pair.rear_start + w && i < pair.front_start) { assert hub[i] == 0.0 }
+    }
+    for i in n - w..w { assert front[i] == 0.0 }
+    let (u, v, h) = (pair.ring.motion(rear), pair.ring.motion(front), pair.hub.motion(hub))
+    for i in 0..n {
+        let opening = if i < w { u[i] + h[pair.rear_start + i] } else { v[i - w] + h[pair.front_start + (i - w)] }
+        let g = opening - delta[i]
+        assert g >= -1e-11 && fit.force[i] >= 0.0 && (g * fit.force[i]).abs() < 1e-9
+    }
+    PairReading {
+        rear: rear_total / (pair.area * (w - 1).to_f64()), front: front_total / (pair.area * (n - w - 1).to_f64())
+        low, rear_start: 2.0 * rear[0] / pair.area, rear_end: 2.0 * rear[w - 1] / pair.area
+        front_start: 2.0 * front[0] / pair.area, front_end: 2.0 * front[n - w - 1] / pair.area
+        rear_u: pair.ring.mean(u), front_u: pair.ring.mean(v), hub_u: 0.0 - pair.hub.mean(h), tip: v[w - 1], front_open, max_gap
+    }
+}
+
+/// The work of a uniform test pressure through the recovered displacement
+/// equals the work of the recovered tractions through the Lamé displacement.
+fn SeatControl.check_pair_work(s: SeatControl, q: PairReading, length: f64) needs { std.test.Asserts } {
+    let exact = s.uniform()
+    let front = q.front * s.loaded / s.width
+    let hub = (q.front * s.loaded + q.rear * s.width) / length
+    assert (q.rear_u * exact.pressure / (exact.ring_mm * q.rear) - 1.0).abs() < 0.0002
+    assert (q.front_u * exact.pressure / (exact.ring_mm * front) - 1.0).abs() < 0.0002
+    assert (q.hub_u * exact.pressure / (exact.hub_mm * hub) - 1.0).abs() < 0.001
+}
+
+test "seat contact on both rings of a continuous hub" {
+    provide { std.sys.SystemStdio } {
+        let s = seat_control()?
+        let l = (Params {}).layout()?
+        let length = l.hub_end() - l.z.rear_bearing
+        let covered = s.width + s.loaded
+        let upper = s.upper(covered, length, 2.0 * s.width)
+        let (low, _) = bw.parts.zone_fit(s.radius * 2.0, "k6", false)?
+        let tight = low + BORE_LESS / 2.0
+        let nominal: Vec<PairReading> = []
+        for scale in [2u64, 4u64] {
+            let g = s.pair(scale)?
+            // Same shaft. Change which bearing has the estimated smaller bore.
+            for (a, b) in [(s.interference, s.interference), (low, tight), (tight, low)] {
+                let q = g.loaded(a, b)?
+                s.check_pair_work(q, length)
+                std.sys.Stdio.eprintln("$scale $a $b $q")
+                assert q.low > 0.0 && q.front_open == 0
+                if a == b {
+                    let mean = (q.rear * s.width + q.front * s.loaded) / covered
+                    assert mean > s.uniform().pressure && mean < upper
+                    nominal.push(q)
+                } else { assert (q.rear < q.front) == (a < b) }
+            }
+            // Synthetic line-to-line front bore. The two ends of the same
+            // opposed surface must be able to open and press independently.
+            let loose = g.loaded(s.interference, 0.0)?
+            s.check_pair_work(loose, length)
+            std.sys.Stdio.eprintln("$scale line-to-line front $loose")
+            assert loose.front_start == 0.0 && loose.front_end > 0.0
+            assert loose.front_open > 0 && loose.front_open < g.both.nodes - g.ring.nodes
+            assert loose.max_gap > 7e-5 && loose.max_gap < 8e-5
+        }
+        let (coarse, fine) = (nominal[0], nominal[1])
+        assert (fine.front / coarse.front - 1.0).abs() < 0.0002
+        assert (fine.rear / coarse.rear - 1.0).abs() < 0.0002
+        assert fine.rear_end > 1.2 * coarse.rear_end && fine.front_start > 1.2 * coarse.front_start
+    }
+}

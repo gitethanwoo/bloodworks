@@ -1,0 +1,170 @@
+/// Frictionless fit on a common meridian grid. Positive q is compressive
+/// normal force in N integrated around the circle, positive gap is open.
+namespace actuator
+
+struct SeatContact { force: Vec<f64>, gap: Vec<f64> }
+
+/// Minimize ½ qᵀCq − δᵀq with q ≥ 0. Remove a tensile station, or put a
+/// penetrating free station back. Refuse any unresolved active set.
+fn SeatSurface.fit(c: SeatSurface, delta: Vec<f64>) -> SeatContact fails { bw.math.LinearError } {
+    let n = c.nodes
+    if n == 0 || n > 257 || c.compliance.len() != n * n || delta.len() != n { fail .DimensionMismatch }
+    if delta.any({ d => !d.is_finite() }) { fail .NonConvergent }
+    let closed = Vec.filled<bool>(n, true)
+    for _ in 0..4 * n {
+        let ids = [i for i in 0..n if closed[i]]
+        let m = ids.len()
+        let q = Vec.filled<f64>(n, 0.0)
+        if m > 0 {
+            let block = Vec.filled<f64>(m * m, 0.0)
+            for i in 0..m { for j in 0..m { block[i * m + j] = c.compliance[ids[i] * n + ids[j]] } }
+            let rhs = [delta[i] for i in ids]
+            let answer = bw.math.solve_dense(m, block.view_of(), rhs.view_of())?
+            for i in 0..m { q[ids[i]] = answer[i] }
+        }
+        let release = n
+        for i in ids { if q[i] < 0.0 && (release == n || q[i] < q[release]) { release = i } }
+        if release != n { closed[release] = false; continue }
+        let gap = c.motion(q)
+        let close = n
+        for i in 0..n {
+            gap[i] -= delta[i]
+            if !(gap[i].is_finite() && q[i].is_finite()) { fail .NonConvergent }
+            if closed[i] && gap[i].abs() > 1e-11 { fail .NonConvergent }
+            if gap[i] < -1e-11 && (close == n || gap[i] < gap[close]) { close = i }
+        }
+        if close == n { return SeatContact { force: q, gap } }
+        closed[close] = true
+    }
+    fail .NonConvergent
+}
+
+test "seat contact updates the remaining reactions after a node opens" {
+    // Dimensionless two-node check. The bilateral answer is (7/6, −1/3).
+    let c = SeatSurface { nodes: 2, compliance: [2.0, 1.0, 1.0, 2.0] }
+    let partial = c.fit([2.0, 0.5])?
+    assert partial.force[0] == 1.0 && partial.force[1] == 0.0
+    assert partial.gap[0] == 0.0 && partial.gap[1] == 0.5
+    let loose = c.fit([-1.0, -1.0])?
+    assert loose.force[0] == 0.0 && loose.force[1] == 0.0 && loose.gap[0] == 1.0 && loose.gap[1] == 1.0
+    let singular = SeatSurface { nodes: 2, compliance: [1.0, 1.0, 1.0, 1.0] }
+    assert (try singular.fit([1.0, 1.0])) is .Err(_)
+    assert (try c.fit([1.0])) is .Err(_)
+}
+
+fn SeatSurface.combined(hub: SeatSurface, ring: SeatSurface) -> SeatSurface {
+    let c = hub.compliance.clone()
+    for i in 0..hub.nodes { for j in 0..hub.nodes { c[i * hub.nodes + j] += ring.compliance[i * ring.nodes + j] } }
+    SeatSurface { nodes: hub.nodes, compliance: c }
+}
+
+fn SeatSurface.mean(c: SeatSurface, u: Vec<f64>) -> f64 {
+    let sum = (u[0] + u[c.nodes - 1]) / 2.0
+    for i in 1..c.nodes - 1 { sum += u[i] }
+    sum / (c.nodes - 1).to_f64()
+}
+
+fn SeatSurface.reciprocal(c: SeatSurface) needs { std.test.Asserts } {
+    for i in 0..c.nodes { for j in 0..c.nodes {
+        let a = c.compliance[i * c.nodes + j]
+        let b = c.compliance[j * c.nodes + i]
+        assert (a - b).abs() < 1e-14
+    } }
+}
+
+@derive(Copy, Show)
+struct ContactReading {
+    n: u64, mean_mpa: f64, first: f64, last: f64, low: f64, end_band: f64
+    ring_start: f64, ring_end: f64, free_end: f64, hub_mean: f64, ring_mean: f64, energy: f64
+}
+
+fn seat_contact(scale: u64, full: bool) -> ContactReading
+    needs { std.test.Asserts }
+    fails { bw.solid.Error, bw.math.LinearError }
+{
+    let s = seat_control()?
+    let n = (if full { 32u64 } else { 31u64 }) * scale
+    let hub = s.surface(false, scale, n)?
+    let ring = s.surface(true, scale, 32 * scale)?
+    hub.reciprocal()
+    ring.reciprocal()
+    let fit = hub.combined(ring).fit(Vec.filled(n + 1, s.interference))?
+    let dz = s.width / (32 * scale).to_f64()
+    let area = 2.0 * PI * s.radius * dz
+    let low = 2.0 * fit.force[0] / area
+    let (total, tail) = (0.0f64, 0.0f64)
+    let h = hub.motion(fit.force)
+    let r = ring.motion(fit.force)
+    let energy = 0.0f64
+    for i in 0..n + 1 {
+        let force = fit.force[i]
+        let pressure = force / area * (if i == 0 || i == n { 2.0 } else { 1.0 })
+        low = low.min(pressure)
+        total += force
+        if i > n - scale { tail += force } else if i == n - scale { tail += 0.5 * force }
+        let gap = r[i] + h[i] - s.interference
+        assert force >= 0.0 && gap >= -1e-11 && (force * gap).abs() < 1e-9
+        energy += 0.5 * force * (h[i] + r[i])
+    }
+    assert (energy - 0.5 * total * s.interference).abs() < 1e-9
+    // Reciprocal work with a uniform 1 MPa on each entire surface.
+    let exact = s.uniform()
+    let mean = total / (area * n.to_f64())
+    let ratio = (n.to_f64() / (ring.nodes - 1).to_f64()) * mean / exact.pressure
+    assert (ring.mean(r) / (exact.ring_mm * ratio) - 1.0).abs() < 0.0002
+    assert (hub.mean(h) / (0.0 - exact.hub_mm * mean / exact.pressure) - 1.0).abs() < 0.003
+    ContactReading {
+        n, mean_mpa: mean, first: 2.0 * fit.force[0] / area, last: 2.0 * fit.force[n] / area
+        low, end_band: tail / (area * scale.to_f64()), ring_start: r[0], ring_end: r[n], free_end: r[ring.nodes - 1]
+        hub_mean: 0.0 - hub.mean(h), ring_mean: ring.mean(r), energy
+    }
+}
+
+/// Compatible trial fields with uniform traction on each entire annulus.
+/// Their common scalar force gives an upper bound on mean fit pressure.
+fn SeatControl.upper(s: SeatControl, covered: f64, hub: f64, rings: f64) -> f64 {
+    let q = s.uniform()
+    q.pressure * s.interference / (covered * (q.ring_mm / rings - q.hub_mm / hub))
+}
+
+test "seat contact whole annulus recovers the free Lamé solution" {
+    provide { std.sys.SystemStdio } {
+        let exact = seat_control()?.uniform()
+        let previous = 1.0f64
+        for scale in [1u64, 2u64, 4u64] {
+            let q = seat_contact(scale, true)?
+            std.sys.Stdio.eprintln("$q")
+            let error = (q.mean_mpa / exact.pressure - 1.0).abs()
+            assert q.low > 0.0 && error < previous && (q.first - q.last).abs() < 1e-8
+            previous = error
+            if scale == 4 {
+                assert error < 5e-5 && (q.last / exact.pressure - 1.0).abs() < 0.001
+                assert (q.hub_mean / exact.hub_mm - 1.0).abs() < 0.0002
+                assert (q.ring_mean / exact.ring_mm - 1.0).abs() < 0.0001
+            }
+        }
+    }
+}
+
+test "seat contact shortened hub has stable mean pressure but a rising edge reading" {
+    provide { std.sys.SystemStdio } {
+        let s = seat_control()?
+        let upper = s.upper(s.loaded, s.loaded, s.width)
+        let last = seat_contact(1, false)?
+        std.sys.Stdio.eprintln("$last")
+        // The coarsest displacement grid is too stiff to meet the continuum bound.
+        assert last.mean_mpa > upper
+        for scale in [2u64, 4u64, 8u64] {
+            let q = seat_contact(scale, false)?
+            std.sys.Stdio.eprintln("$q")
+            assert q.mean_mpa > s.uniform().pressure && q.mean_mpa < upper && q.low > 0.0
+            assert q.last > 1.05 * last.last && q.free_end < q.ring_end
+            if scale == 8 {
+                assert (q.mean_mpa / last.mean_mpa - 1.0).abs() < 5e-5
+                assert (q.end_band / last.end_band - 1.0).abs() < 0.001
+                assert (q.free_end - last.free_end).abs() < 2e-7
+            }
+            last = q
+        }
+    }
+}

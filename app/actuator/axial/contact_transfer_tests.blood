@@ -1,0 +1,154 @@
+/// Transfer station forces independently to each TET10 mesh. Divide each
+/// force over its tributary strip and integrate the overlaps with the panels.
+namespace actuator
+
+struct PressureStrip { start: f64, length: f64, panels: u64, q: Vec<f64> }
+
+fn PressureStrip.panel(strip: PressureStrip, j: u64, radius: f64) -> f64 {
+    let dz = strip.length / (strip.q.len() - 1).to_f64()
+    let width = strip.length / strip.panels.to_f64()
+    let a = width * j.to_f64()
+    let sum = 0.0f64
+    for i in 0..strip.q.len() {
+        let lo = ((i.to_f64() - 0.5) * dz).max(0.0)
+        let hi = ((i.to_f64() + 0.5) * dz).min(strip.length)
+        let overlap = (hi.min(a + width) - lo.max(a)).max(0.0)
+        sum += strip.q[i] * overlap / (hi - lo)
+    }
+    sum / (2.0 * PI * radius * width)
+}
+
+fn SeatControl.press(s: SeatControl, move m: bw.tet.TetMesh, ring: bool, strips: Vec<PressureStrip>) -> bw.fea.StressResult
+    needs { std.test.Asserts }
+    fails { bw.fea.StressError }
+{
+    let side = if ring { "left" } else { "right" }
+    let loads: Vec<bw.fea.Load> = []
+    let resultant = 0.0f64
+    for strip in strips {
+        let base = m.faces.len()
+        for j in 0..strip.panels {
+            let pressure = strip.panel(j, s.radius)
+            assert pressure > 0.0
+            m.faces.push("panel $base $j")
+            loads.push(.Pressure { face: "panel $base $j", mpa: pressure })
+        }
+        for t in mut m.skin {
+            if m.faces[t.face] != side { continue }
+            let z = (m.nodes[t.a].z + m.nodes[t.b].z + m.nodes[t.c].z) / 3.0 - strip.start
+            if z >= 0.0 && z < strip.length { t.face = base + (z * strip.panels.to_f64() / strip.length).floor().to_u64() }
+        }
+        for force in strip.q { resultant += force / (2.0 * PI) }
+    }
+    let datum = bw.fea.Spot.Box { centre: m.nodes[0], size: point(0.1, 0.1, 0.1) }
+    let r = bw.fea.solve_stress(m, bw.fea.StressStudy {
+        material: if ring { steel() } else { bw.fea.Material.al_7075_t6() }
+        supports: [
+            .Along { face: "front", direction: bw.solid.V3.Y }, .Along { face: "rear", direction: bw.solid.V3.X }
+            .Along { face: "base", direction: bw.solid.V3.Z, within: .Some(datum) }
+        ]
+        loads
+    })?
+    let part = if ring { resultant } else { 0.0 - resultant }
+    assert r.load.sub(point(part, part, 0.0)).length() < 1e-6
+    assert r.load.add(r.reaction).length() < 1e-5
+    r
+}
+
+/// At the front ring keep the extra layer overhanging the hub. For a fully
+/// loaded surface use nine equal axial layers on the first mesh.
+fn SeatControl.transfer(s: SeatControl, q: Vec<f64>, trial: SeatTrial, n: u64) -> (SeatReading, f64)
+    needs { std.test.Asserts }
+    fails { bw.fea.StressError }
+{
+    let length = if trial == .Ring { s.width } else { s.loaded }
+    let shape = if trial == .ShortStrip { s } else { SeatControl { width: length, loaded: 8.0 * length / 9.0, ..s } }
+    let m = shape.quadrant(trial, n)
+    let count = m.tets.len()
+    let panels = if trial == .ShortStrip { 8 * n } else { 9 * n }
+    let r = s.press(m, trial != .Hub, [PressureStrip { start: 0.0, length, panels, q: q.clone() }])?
+    (shape.read(n, count, r), s.at_station(r, length / 2.0, n))
+}
+
+test "seat contact pressures transferred to independent curved tetrahedra" {
+    provide { std.sys.SystemStdio } {
+        let s = seat_control()?
+        let c = s.surface(false, 4, 124)?.combined(s.surface(true, 4, 128)?)
+        let fit = c.fit(Vec.filled(c.nodes, s.interference))?
+        let previous = s.interference
+        for n in [1u64, 2u64] {
+            let (ring, ring_mid) = s.transfer(fit.force, .ShortStrip, n)?
+            let (hub, hub_mid) = s.transfer(fit.force, .Hub, n)?
+            let (a, b) = (ring.start - hub.start - s.interference, ring.edge - hub.end - s.interference)
+            let middle = ring_mid - hub_mid - s.interference
+            std.sys.Stdio.eprintln("short hub n=$n errors $a $middle $b mm")
+            let worst = a.abs().max(b.abs()).max(middle.abs())
+            assert worst < previous / 2.0
+            if n == 2 { assert worst < 1e-5 }
+            previous = worst
+        }
+    }
+}
+
+/// One continuous quadrant starting at the rear shoulder. Put layer boundaries
+/// at both straight bores and leave the intervening bands unloaded.
+fn SeatControl.long_hub(s: SeatControl, rear: PressureStrip, front: PressureStrip, n: u64) -> bw.tet.TetMesh {
+    let levels: Vec<f64> = [0.0]
+    for (end, layers) in [(rear.start, n), (rear.start + rear.length, rear.panels), (front.start, 3 * n), (front.start + front.length, front.panels)] {
+        let from = levels[levels.len() - 1]
+        for i in 1..=layers { levels.push(from + (end - from) * i.to_f64() / layers.to_f64()) }
+    }
+    let nz = levels.len() - 1
+    let m = bw.tet.TetMesh.block(point(s.radius - s.hollow, std.f64.HALF_PI, nz.to_f64()), (2 * n, 6 * n, nz))
+    for p in mut m.nodes {
+        p.x += s.hollow
+        p.z = levels[p.z.round().to_u64()]
+    }
+    bend_seat_mesh(m)
+}
+
+fn SeatControl.at_station(s: SeatControl, r: bw.fea.StressResult, z: f64, n: u64) -> f64 needs { std.test.Asserts } {
+    let (sum, weight) = (0.0f64, 0.0f64)
+    for i in 0..r.nodes.len() {
+        let p = r.nodes[i]
+        let radial = point(p.x, p.y, 0.0)
+        if (p.z - z).abs() > 1e-8 || (radial.length() - s.radius).abs() > 1e-8 { continue }
+        let w = if p.x.abs() < 1e-8 || p.y.abs() < 1e-8 { 0.5f64 } else { 1.0 }
+        weight += w
+        sum += w * radial.unit().dot(r.moved[i])
+    }
+    assert weight == 12.0 * n.to_f64()
+    sum / weight
+}
+
+test "seat contact paired pressures transferred to three independent solids" {
+    provide { std.sys.SystemStdio } {
+        let s = seat_control()?
+        let g = s.pair(4)?
+        let fit = g.both.fit(Vec.filled(g.both.nodes, s.interference))?
+        let dz = s.width / (g.ring.nodes - 1).to_f64()
+        let previous = s.interference
+        for n in [1u64, 2u64] {
+            let rear = PressureStrip { start: g.rear_start.to_f64() * dz, length: s.width, panels: 6 * n, q: fit.force.slice(0, g.ring.nodes) }
+            let front = PressureStrip { start: g.front_start.to_f64() * dz, length: s.loaded, panels: 6 * n, q: fit.force.slice(g.ring.nodes, fit.force.len()) }
+            let (a, rear_mid) = s.transfer(rear.q, .Ring, n)?
+            let (b, front_mid) = s.transfer(front.q, .ShortStrip, n)?
+            let mesh = s.long_hub(rear, front, n)
+            let cells = mesh.tets.len()
+            let h = s.press(mesh, false, [rear.clone(), front.clone()])?
+            let worst = 0.0f64
+            for (z, moved) in [
+                (rear.start, a.start), (rear.start + rear.length / 2.0, rear_mid), (rear.start + rear.length, a.end)
+                (front.start, b.start), (front.start + front.length / 2.0, front_mid), (front.start + front.length, b.edge)
+            ] {
+                let inward = s.at_station(h, z, n)
+                let miss = moved - inward - s.interference
+                worst = worst.max(miss.abs())
+                std.sys.Stdio.eprintln("n=$n $cells at z=$z ring=$moved hub=$inward mismatch=$miss")
+            }
+            assert worst < previous && worst < 4e-5
+            if n == 2 { assert worst < 2.5e-5 }
+            previous = worst
+        }
+    }
+}
