@@ -34,12 +34,22 @@ The mesh tolerance is in mm and defaults to 0.02. The separate seam limit is **0
 
 1. Split edges at patch knots and sketch spans. Map the UV lines, arcs and cubics through each bicubic cell in rational Bézier form. Subdivide until the chord and mesh step limits hold.
 2. Insert neighboring corners into the shared boundary. Compare each pair of complete mapped spans using a Bernstein bound on the difference of the two rational curves. Different parameter speeds can require further subdivision. The cubic conversion uses up to 0.000001 mm per surface, leaving 0.000008 mm for the mapped pair.
-3. Require two distinct incident faces per edge. Orient the faces consistently and give the two triangulations shared vertex indices. Inspect the closed mesh for crossings, touches, folds, slivers and pinched vertices.
+3. Require two distinct incident faces per edge. Orient the faces consistently and check for crossings of a retained plane as described below. Give adjacent triangulations shared vertex indices. Inspect the closed mesh for crossings, touches, folds, slivers and pinched vertices.
 
-The projection check covers the complete underlying patch along its middle normal. Split a surface first if that projection might fold. The algorithm can also refuse very small features, ill-conditioned knots and dense overlaps. It limits the shell to 100,000 initial boundary spans and 500,000 mesh vertices. The self-intersection check concerns the resulting mesh. Features below its resolution still need finer checks.
+The projection check covers the complete underlying patch along its middle normal. Split a surface first if that projection might fold. The algorithm can also refuse very small features, ill-conditioned knots and dense overlaps. It limits the shell to 100,000 initial boundary spans and 500,000 mesh vertices.
+
+## Crossings between mesh vertices
+
+A shallow dip can pass through a plane even when every mesh vertex stays above it. Before meshing, sewing checks single-span, unweighted Bézier faces of degree at most three in each direction with polygonal trims. The opposing face must be an affine patch whose four straight sides retain the whole knot domain.
+
+The check samples the original surface at interior Bernstein grid points and interval midpoints, excluding trim boundaries and holes. It reports a crossing only when two retained samples lie on opposite sides by more than 0.000008 mm each and the entire control hull projects inside the opposing face. The retained region is connected, so some path between those samples must cross the finite face. Overlapping control hulls alone do not establish a crossing.
+
+This is a limited search. It can miss a dip between samples or a tangency. Other surface pairs still rely on the mesh inspection. Refine the mesh for features below its resolution.
 
 ## Reproduce the checks
 
 Run `blood test --release -k "trim split"` and `blood test --release -k "trim sewing"`. The [geometry tests](../pkg/solid/shape/trim_sew_tests.blood) cover two adjacent notched panels sharing a through-hole, a circular bore with rational walls, a hidden cubic gap, a pinched corner and two skins that cross away from their boundaries.
+
+The [crossing tests](../pkg/solid/shape/trim_cross_tests.blood) use a cubic lid that dips 0.000079 mm below a flat base. They also check a small positive clearance, a tilted and translated shell, and an opening through which the dip can pass.
 
 The [STEP test](../pkg/step/trim_sew_tests.blood) uses a saddle at z = 2 + xy/24 mm above a flat base. The plate spans x = ±4 mm and y = ±3 mm, with a centered 2 × 2 mm through-hole. Symmetry cancels the xy term on both rectangles, giving **88 mm³**. Before export and after import, the test checks one body, one hole, 10 faces, 12 loops, 24 edges and 16 vertices. It checks that each edge lies on its two faces and that they traverse it in opposite directions.
