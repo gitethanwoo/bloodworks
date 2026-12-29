@@ -1,0 +1,564 @@
+// Scratch observer for docs/cascade-leakage.md. The solver constrains the
+// signed flux. Integrate its magnitude on the actual curved wall as well.
+namespace bw.flow
+
+// A cubic Hermite coordinate in Bernstein form, in cell units.
+priv fn leak_at(p: [f64; 4], t: f64) -> (f64,f64) {
+    let r = 1.0-t
+    let a = r*r*p[0]+2.0*r*t*p[1]+t*t*p[2]
+    let b = r*r*p[1]+2.0*r*t*p[2]+t*t*p[3]
+    (r*a+t*b,b-a) // position and one third of the derivative
+}
+
+priv fn leak_sub(p: [f64; 4], a: f64, b: f64) -> [f64; 4] {
+    let (u,du) = leak_at(p,a)
+    let (v,dv) = leak_at(p,b)
+    [u,u+(b-a)*du,v-(b-a)*dv,v]
+}
+
+// Both staggered components have knots at integer MAC cell boundaries.
+// Find the turning points first so even two crossings between endpoints
+// on the same side of a grid line are found.
+priv fn leak_breaks(p: [f64; 4], mut cuts: Vec<f64>) {
+    let c = p[1]-p[0]
+    let b = p[2]-p[1]-c
+    let a = p[3]-p[2]-c-2.0*b
+    let d = b*b-a*c
+    let turns: Vec<f64> = [0.0,1.0]
+    if d > 0.0 {
+        let q = if b < 0.0 { -b+d.sqrt() } else { -b-d.sqrt() }
+        let v = c/q
+        if v > 0.0 && v < 1.0 { turns.push(v) }
+        if a != 0.0 {
+            let u = q/a
+            if u > 0.0 && u < 1.0 { turns.push(u) }
+        }
+        turns.sort()
+    }
+    for j in 1..turns.len() {
+        let lo = turns[j-1]
+        let hi = turns[j]
+        let x = leak_at(p,lo).0
+        let y = leak_at(p,hi).0
+        let line = x.min(y).floor()+1.0
+        while line < x.max(y) {
+            let l = lo
+            let r = hi
+            for _ in 0..54 {
+                let t = 0.5*(l+r)
+                if (leak_at(p,t).0 < line) == (x < y) { l = t } else { r = t }
+            }
+            cuts.push(0.5*(l+r))
+            line += 1.0
+        }
+        if hi < 1.0 { cuts.push(hi) }
+    }
+}
+
+// Bernstein product. Binomial coefficients are small at degrees <= 17.
+priv fn leak_choose(n: u64, k: u64) -> f64 {
+    let x: u64 = 1
+    for i in 0..k { x = x*(n-i)/(i+1) }
+    x.to_f64()
+}
+
+priv fn leak_product(x: [f64], y: [f64]) -> Vec<f64> {
+    let m = x.len()-1
+    let n = y.len()-1
+    let z = Vec.filled(m+n+1,0.0f64)
+    for i in 0..m+1 {
+        for j in 0..n+1 {
+            z[i+j] += x[i]*y[j]*leak_choose(m,i)*leak_choose(n,j)
+        }
+    }
+    for i in 0..z.len() { z[i] /= leak_choose(m+n,i) }
+    z
+}
+
+// Cardinal cubic weights at faces and quadratic weights at centres. The
+// fractional coordinate p is a polynomial of degree three on this piece.
+priv fn leak_basis(p: [f64]) -> (Vec<Vec<f64>>,Vec<Vec<f64>>) {
+    let r = [1.0-u for u in p]
+    let rr = leak_product(r,r)
+    let pp = leak_product(p,p)
+    let rrr = leak_product(rr,r)
+    let ppp = leak_product(pp,p)
+    let square = leak_product(pp,[1.0,1.0,1.0,1.0])
+    let a = [v/6.0 for v in rrr]
+    let b = [2.0/3.0-square[i]+0.5*ppp[i] for i in 0..10u64]
+    let c = [1.0-a[i]-b[i]-ppp[i]/6.0 for i in 0..10u64]
+    let d = [v/6.0 for v in ppp]
+    let f = [0.5*v for v in rr]
+    let g = [1.0-0.5*(rr[i]+pp[i]) for i in 0..7u64]
+    let h = [0.5*v for v in pp]
+    ([a,b,c,d],[f,g,h])
+}
+
+priv struct LeakPiece {
+    panel: u64, band: u64
+    x: [f64; 4], z: [f64; 4]
+    sites: Vec<u64> = [], coefficients: Vec<f64> = []
+}
+
+// The tensor-product spline has degrees 3 and 2. Along a cubic path
+// the velocity has degree <=15 and the oriented flux -v dz + w dx <=17.
+priv fn leak_cell(g: RowGrid, x: [f64; 4], z: [f64; 4], panel: u64, band: u64) -> LeakPiece {
+    let j = leak_at(x,0.5).0.floor()
+    let k = leak_at(z,0.5).0.floor()
+    let (cx,qx) = leak_basis([u-j for u in x])
+    let (cz,qz) = leak_basis([u-k for u in z])
+    let dx = [3.0*g.h*(x[i+1]-x[i]) for i in 0..3u64]
+    let minus_dz = [3.0*g.h*(z[i]-z[i+1]) for i in 0..3u64]
+    let piece = LeakPiece { panel, band, x, z }
+    for a in 0..4u64 {
+        for b in 0..3u64 {
+            let v = leak_product(leak_product(cx[a],qz[b]),minus_dz)
+            let w = leak_product(leak_product(cz[a],qx[b]),dx)
+            let u = j.to_u64()+g.n
+            let r = k.to_u64()+g.nz
+            piece.sites.push((u+a-2)%g.n+g.n*((r+b-1)%g.nz))
+            piece.sites.push((u+b-1)%g.n+g.n*((r+a-2)%g.nz))
+            for i in 0..18u64 {
+                piece.coefficients.push(v[i])
+                piece.coefficients.push(w[i])
+            }
+        }
+    }
+    piece
+}
+
+priv fn leak_curve(g: RowGrid, x: [f64; 4], z: [f64; 4], panel: u64, band: u64, mut out: Vec<LeakPiece>) {
+    let cuts: Vec<f64> = [0.0,1.0]
+    leak_breaks(x,mut cuts)
+    leak_breaks(z,mut cuts)
+    cuts.sort()
+    for i in 1..cuts.len() {
+        let a = cuts[i-1]
+        let b = cuts[i]
+        if b > a { out.push(leak_cell(g,leak_sub(x,a,b),leak_sub(z,a,b),panel,band)) }
+    }
+}
+
+priv fn leak_skin(s: [f64], x: [f64], a: f64, b: f64, offset: f64, h: f64) -> [f64; 4] {
+    let (u,du) = skin_point(s,x,a)
+    let (v,dv) = skin_point(s,x,b)
+    let p = (u+offset)/h
+    let q = (v+offset)/h
+    [p,p+(b-a)*du/(3.0*h),q-(b-a)*dv/(3.0*h),q]
+}
+
+// Keep the same physical bands around the nominal nose and both trailing
+// endpoints. Split the straight base in half for observation in both runs.
+priv fn leak_plan(g: RowGrid, x: [f64], z: [f64], spacing: f64, panels: u64, radius: f64) -> Vec<LeakPiece> {
+    let last = x.len()-1
+    let s: Vec<f64> = [0.0]
+    for i in 0..last {
+        let a = x[i+1]-x[i]
+        let b = z[i+1]-z[i]
+        s.push(s[i]+(a*a+b*b).sqrt())
+    }
+    let nose = s[last/2]
+    let m = (s[last]/(g.h*spacing)).ceil().to_u64()
+    let ds = s[last]/m.to_f64()
+    let cuts = s.clone()
+    for i in 1..m { cuts.push(i.to_f64()*ds) }
+    for t in [radius,nose-radius,nose+radius,s[last]-radius] { cuts.push(t) }
+    cuts.sort()
+    let out: Vec<LeakPiece> = []
+    for i in 1..cuts.len() {
+        let a = cuts[i-1]
+        let b = cuts[i]
+        if b <= a { continue }
+        let u = 0.5*(a+b)
+        let band: u64 = if (u-nose).abs() < radius { 0 }
+            else if u < radius || u > s[last]-radius { 1 } else { 2 }
+        let px = leak_skin(s,x,a,b,g.offset,g.h)
+        let pz = leak_skin(s,z,a,b,-g.start,g.h)
+        leak_curve(g,px,pz,(u/ds).floor().to_u64(),band,mut out)
+    }
+    let bx = [(x[last]+g.offset)/g.h,(x[0]+g.offset)/g.h]
+    let bz = [(z[last]-g.start)/g.h,(z[0]-g.start)/g.h]
+    assert panels == m+1 || panels == m+2
+    for i in 0..2u64 {
+        let a = i.to_f64()*0.5
+        let px = leak_skin([0.0,1.0],bx,a,a+0.5,0.0,1.0)
+        let pz = leak_skin([0.0,1.0],bz,a,a+0.5,0.0,1.0)
+        leak_curve(g,px,pz,m+i*(panels-m-1),3+i,mut out)
+    }
+    out
+}
+
+priv fn leak_coefficients(piece: LeakPiece, q: RowField) -> [f64; 18] {
+    let f: [f64; 18] = [0.0; 18]
+    for i in 0..12u64 {
+        let v = q.v[piece.sites[2*i]]
+        let w = q.w[piece.sites[2*i+1]]
+        for j in 0..18u64 {
+            let k = 36*i+2*j
+            f[j] += v*piece.coefficients[k]+w*piece.coefficients[k+1]
+        }
+    }
+    f
+}
+
+// The Bernstein basis is nonnegative. Absolute value of the mean bounds
+// the integral of |f| below, mean absolute coefficient bounds it above.
+// Subdivide only the uncertain pieces. Child coefficients include the
+// half interval width. Return signed integral, midpoint and half-width.
+priv fn leak_integrals(f: [f64; 18], depth: u64) -> (f64,f64,f64) {
+    let pos: f64 = 0.0
+    let neg: f64 = 0.0
+    for x in f {
+        if x >= 0.0 { pos += x } else { neg -= x }
+    }
+    let net = (pos-neg)/18.0
+    let bound = pos.min(neg)/18.0
+    if bound <= 1e-15 || depth == 24 { return (net,pos.max(neg)/18.0,bound) }
+    let t = f
+    let left: [f64; 18] = [0.0; 18]
+    let right: [f64; 18] = [0.0; 18]
+    for i in 0..18u64 {
+        left[i] = 0.5*t[0]
+        right[17-i] = 0.5*t[17-i]
+        for j in 0..17-i { t[j] = 0.5*(t[j]+t[j+1]) }
+    }
+    let (_,x,a) = leak_integrals(left,depth+1)
+    let (_,y,b) = leak_integrals(right,depth+1)
+    (net,x+y,a+b)
+}
+
+priv struct LeakWindow {
+    time: f64 = 0.0
+    net: [f64; 5] = [0.0; 5]
+    magnitude: [f64; 5] = [0.0; 5]
+    gross: [f64; 5] = [0.0; 5]
+    panel: f64 = 0.0
+    closure: f64 = 0.0
+    difference: f64 = 0.0
+    bound: f64 = 0.0
+}
+
+// Measure each accepted field before any time averaging. A panel can
+// straddle an observation band, so also sum by panel independently.
+priv fn leak_step(plan: [LeakPiece], points: [RowMarker], q: RowField, dt: f64, mut window: LeakWindow) {
+    let net: [f64; 5] = [0.0; 5]
+    let panel: f64 = 0.0
+    let closure: f64 = 0.0
+    let bound: f64 = 0.0
+    for i in 0..plan.len() {
+        let piece = plan[i]
+        let j = piece.panel
+        let (flux,total,error) = leak_integrals(leak_coefficients(piece,q),0)
+        net[piece.band] += flux
+        window.gross[piece.band] += dt*total
+        panel += flux
+        closure += flux
+        bound += error
+        if i+1 == plan.len() || j != plan[i+1].panel {
+            window.panel = window.panel.max(panel.abs())
+            if j < points.len() {
+                let expected = row_normal(points[j],q)*points[j].length
+                window.difference = window.difference.max((panel-expected).abs())
+            }
+            panel = 0.0
+        }
+    }
+    for i in 0..5u64 {
+        window.net[i] += dt*net[i]
+        window.magnitude[i] += dt*net[i].abs()
+    }
+    window.time += dt
+    window.closure = window.closure.max(closure.abs())
+    window.bound = window.bound.max(bound)
+}
+
+priv fn leak_read(windows: [LeakWindow]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for w in windows {
+        for v in [w.time,w.panel,w.closure,w.difference,w.bound] { out.push(v) }
+        for i in 0..5u64 {
+            out.push(w.net[i]/w.time)
+            out.push(w.magnitude[i]/w.time)
+            out.push(w.gross[i]/w.time)
+        }
+    }
+    out
+}
+
+// Independent arclength check. Use the solver's pointwise spline weights
+// directly here. Gauss integrates signed flux at order 9. Check the RMS
+// separately at 9, 18 and 36 nodes because the arc Jacobian varies.
+priv fn leak_legendre(n: u64, x: f64) -> (f64,f64) {
+    let a = 1.0f64
+    let b = x
+    for k in 2..n+1 {
+        let j = k.to_f64()
+        let p = ((2.0*j-1.0)*x*b-(j-1.0)*a)/j
+        a = b
+        b = p
+    }
+    (b,n.to_f64()*(a-x*b)/(1.0-x*x))
+}
+
+priv fn leak_gauss(n: u64) -> Vec<(f64,f64)> {
+    let nodes: Vec<(f64,f64)> = []
+    for j in 0..n {
+        let x = (std.f64.PI*(j.to_f64()+0.75)/(n.to_f64()+0.5)).cos()
+        for _ in 0..7 {
+            let (p,d) = leak_legendre(n,x)
+            x -= p/d
+        }
+        let (_,d) = leak_legendre(n,x)
+        nodes.push((0.5*(1.0+x),1.0/((1.0-x*x)*d*d)))
+    }
+    nodes
+}
+
+priv struct LeakRule {
+    probes: Vec<(u64,RowMarker)> = []
+    length: [f64; 5] = [0.0; 5]
+    square: [f64; 5] = [0.0; 5]
+    net: [f64; 5] = [0.0; 5]
+    absolute: [f64; 5] = [0.0; 5]
+}
+
+priv fn leak_rule(g: RowGrid, pieces: [LeakPiece], order: u64) -> LeakRule {
+    let rule = LeakRule {}
+    let nodes = leak_gauss(order)
+    for p in pieces {
+        for (t,weight) in nodes {
+            let (x,dx) = leak_at(p.x,t)
+            let (z,dz) = leak_at(p.z,t)
+            let norm = (dx*dx+dz*dz).sqrt()
+            if norm == 0.0 { continue }
+            let length = 3.0*norm*g.h*weight
+            rule.length[p.band] += length
+            rule.probes.push((p.band,RowMarker {
+                v: row_weights(g,x-1.0,z-0.5,true), w: row_weights(g,x-0.5,z-1.0,false)
+                nx: -dz/norm, nz: dx/norm, length
+            }))
+        }
+    }
+    rule
+}
+
+priv fn leak_rms_step(q: RowField, dt: f64, mut rule: LeakRule) {
+    let square: [f64; 5] = [0.0; 5]
+    let net: [f64; 5] = [0.0; 5]
+    let absolute: [f64; 5] = [0.0; 5]
+    for (i,p) in rule.probes {
+        let u = row_normal(p,q)
+        square[i] += p.length*u*u
+        net[i] += p.length*u
+        absolute[i] += p.length*u.abs()
+    }
+    for i in 0..5u64 {
+        rule.square[i] += dt*square[i]
+        rule.net[i] += dt*net[i]
+        rule.absolute[i] += dt*absolute[i]
+    }
+}
+
+priv fn leak_rms_read(rules: [LeakRule], time: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in rules {
+        let length: f64 = 0.0
+        let square: f64 = 0.0
+        for i in 0..5u64 {
+            length += r.length[i]
+            square += r.square[i]
+            out.push(r.length[i])
+            out.push(r.net[i]/time)
+            out.push(r.absolute[i]/time)
+            out.push(r.square[i]/time)
+        }
+        out.push(length)
+        out.push((square/(time*length)).sqrt())
+    }
+    out
+}
+
+test "cascade leakage Gauss nodes integrate the expected range of polynomial moments" {
+    for n in [9u64,18,36] {
+        let sums = Vec.filled(2*n,0.0f64)
+        for (x,w) in leak_gauss(n) {
+            let value = w
+            for i in 0..2*n {
+                sums[i] += value
+                value *= x
+            }
+        }
+        for i in 0..2*n { assert (sums[i]-1.0/(i+1).to_f64()).abs() < 1e-14 }
+    }
+}
+
+test "cascade leakage RMS uses physical arclength and time under reversal" {
+    let g = row_grid(16,16.0,0.0,0.0)
+    let plan: Vec<LeakPiece> = []
+    // Unequal control point spacing stretches the parameter on this line.
+    leak_curve(g,[5.0,5.5,5.9,7.0],[16.2; 4],0,0,mut plan)
+    let q = row_field(g)
+    for n in [9u64,18,36] {
+        let rule = leak_rule(g,plan,n)
+        for i in 0..g.size { q.w[i] = (i%g.n).to_f64()+0.5-6.0 }
+        leak_rms_step(q,0.5,mut rule)
+        for i in 0..g.size { q.w[i] *= -2.0 }
+        leak_rms_step(q,0.25,mut rule)
+        let r = leak_rms_read([rule],0.75)
+        assert r.len() == 22 && (r[20]-2.0).abs() < 1e-13
+        assert r[1].abs() < 1e-13 && (r[2]-4.0/3.0).abs() < 1e-13
+        assert (r[21]-(2.0f64/3.0).sqrt()).abs() < 1e-13
+    }
+}
+
+test "cascade leakage vanishes on an exact closed streamline with moving fluid" {
+    let g = row_grid(16,16.0,0.0,0.0)
+    let q = row_field(g)
+    // Streamfunction (x²-9)(z²-9) about (8,16). Subtract the axial
+    // cubic spline's second moment, 1/3, from the matching quadratic.
+    for i in 0..g.size {
+        let x = (i%g.n).to_f64()+1.0-8.0
+        let z = (i/g.n).to_f64()+1.0-16.0
+        q.v[i] = (x*x-9.0-1.0/3.0)*(2.0*z-1.0)
+        q.w[i] = -(z*z-9.0-1.0/3.0)*(2.0*x-1.0)
+    }
+    assert row_divergence(g,q) < 1e-12
+    assert (row_gather(row_weights(g,7.0,18.5,true),q.v)+54.0).abs() < 1e-12
+    let plan: Vec<LeakPiece> = []
+    let x: [f64; 5] = [5.0,5.0,11.0,11.0,5.0]
+    let z: [f64; 5] = [13.0,19.0,19.0,13.0,13.0]
+    for j in 0..4u64 {
+        let px = leak_skin([0.0,1.0],x[j..j+2],0.0,1.0,0.0,1.0)
+        let pz = leak_skin([0.0,1.0],z[j..j+2],0.0,1.0,0.0,1.0)
+        leak_curve(g,px,pz,j,j,mut plan)
+    }
+    let a = LeakWindow {}
+    leak_step(plan,[],q,1.0,mut a)
+    for j in 0..4u64 { assert a.gross[j] < 1e-12 && a.net[j].abs() < 1e-12 }
+    // Add a known translation. The enclosing signed flux is still zero.
+    for i in 0..g.size { q.v[i] += 2.0; q.w[i] += 3.0 }
+    let b = LeakWindow {}
+    leak_step(plan,[],q,1.0,mut b)
+    let expected = [-12.0f64,18.0,12.0,-18.0]
+    for j in 0..4u64 {
+        assert (b.gross[j]-expected[j].abs()).abs() < 1e-12
+        assert (b.net[j]-expected[j]).abs() < 1e-12
+    }
+    assert b.closure < 1e-12
+}
+
+test "cascade leakage resolves zero net shear exchange inside a single cell" {
+    let g = row_grid(16,16.0,0.0,0.0)
+    let q = row_field(g)
+    for i in 0..g.size { q.w[i] = (i%g.n).to_f64()+0.5-8.35 }
+    assert row_divergence(g,q) == 0.0
+    for half in [0.3f64,2.2] {
+        let p = row_arc(g,8.35-half,16.2,8.35+half,16.2,2.0*half)
+        let plan: Vec<LeakPiece> = []
+        let x = leak_skin([0.0,1.0],[8.35-half,8.35+half],0.0,1.0,0.0,1.0)
+        leak_curve(g,x,[16.2; 4],0,0,mut plan)
+        let w = LeakWindow {}
+        leak_step(plan,[p],q,1.0,mut w)
+        assert w.panel < 1e-13 && w.difference < 1e-13
+        assert (w.gross[0]-half*half).abs() < 1e-13
+    }
+}
+
+test "cascade leakage separates spatial cancellation from time reversal" {
+    let g = row_grid(16,16.0,0.0,0.0)
+    let plan: Vec<LeakPiece> = []
+    leak_curve(g,[5.0,5.5,5.9,7.0],[16.2; 4],0,0,mut plan)
+    let w = LeakWindow {}
+    let q = row_field(g)
+    for i in 0..g.size { q.w[i] = 1.0 }
+    leak_step(plan,[],q,0.5,mut w)
+    for i in 0..g.size { q.w[i] = -2.0 }
+    leak_step(plan,[],q,0.25,mut w)
+    assert w.net[0].abs() < 1e-14 && w.time == 0.75
+    assert (w.magnitude[0]-2.0).abs() < 1e-14 && (w.gross[0]-2.0).abs() < 1e-14
+    assert (w.panel-4.0).abs() < 1e-14
+}
+
+test "cascade leakage finds a reversed pocket missed by the endpoints and quarter points" {
+    let g = row_grid(16,16.0,0.0,0.0)
+    let q = row_field(g)
+    let a = 0.08f64
+    let b = 0.18f64
+    for i in 0..g.size {
+        let x = (i%g.n).to_f64()+0.5-8.0
+        q.w[i] = (x-a)*(x-b)-0.25
+    }
+    let x = leak_skin([0.0,1.0],[8.0,9.0],0.0,1.0,0.0,1.0)
+    let p = leak_cell(g,x,[16.2; 4],0,0)
+    let (net,total,error) = leak_integrals(leak_coefficients(p,q),0)
+    let exact = 1.0/3.0-0.5*(a+b)+a*b
+    assert (net-exact).abs() < 1e-14 && error < 1e-14
+    assert (total-exact-(b-a)*(b-a)*(b-a)/3.0).abs() < 1e-14
+}
+
+test "cascade leakage matches independent panel fluxes before and after wall projection" {
+    let g = row_grid(24,1.0,0.0,0.0)
+    let x = [0.22f64,0.0,-0.2,-0.23,-0.2,0.0,0.22]
+    let z = [0.17f64,0.03,-0.02,0.0,0.06,0.13,0.25]
+    let wall = row_wall(g,x,z,.Contour,1.25)?
+    let plan = leak_plan(g,x,z,1.25,wall.points.len()+1,0.04)
+    let q = row_field(g)
+    for i in 0..g.size {
+        q.v[i] = ((i*37+13*i*i)%127).to_f64()/17.0
+        q.w[i] = ((i*53+i*i)%93).to_f64()/17.0
+    }
+    let phi = Vec.filled(g.size,0.0f64)
+    row_project(g,mut q,mut phi,2.0)
+    let a = LeakWindow {}
+    leak_step(plan,wall.points,q,0.2,mut a)
+    assert a.difference < 1e-13 && a.closure < 1e-13 && a.panel > 0.01
+    let _ = constrain_row(g,q.clone(),mut wall,mut q,mut phi,2.0,0.0,0.0)
+    let b = LeakWindow {}
+    leak_step(plan,wall.points,q,0.3,mut b)
+    assert b.difference < 1e-13 && b.panel < 1e-13 && b.closure < 1e-13
+    assert b.gross[2] > 1e-5 && b.bound < 1e-12
+    let previous: f64 = 0.0
+    for n in [9u64,18,36] {
+        let rule = leak_rule(g,plan,n)
+        leak_rms_step(q,0.3,mut rule)
+        for j in 0..5u64 { assert (b.net[j]-rule.net[j]).abs() < 1e-13 }
+        let rms = leak_rms_read([rule],0.3)[21]
+        if n == 36 { assert (rms-previous).abs() < 1e-10 }
+        previous = rms
+    }
+    let expected = b.gross[2]/b.time
+    let data = leak_read([a,b])
+    assert data.len() == 40 && data[20] == 0.3 && data[33] == expected
+}
+
+test "cascade leakage resolves a double grid crossing and reproduces direct spline samples" {
+    let g = row_grid(16,1.0,0.0,0.0)
+    let q = row_field(g)
+    for i in 0..g.size {
+        q.v[i] = ((i*3+7*i*i)%49).to_f64()/7.0
+        q.w[i] = ((i*13+5*i*i)%139).to_f64()/11.0
+    }
+    let x = [8.2f64,7.4,7.4,8.2]
+    let z = [13.5f64,13.9,13.4,13.75]
+    let cuts: Vec<f64> = [0.0,1.0]
+    leak_breaks(x,mut cuts)
+    cuts.sort()
+    assert cuts.len() == 5 && (cuts[2]-0.5).abs() < 1e-14
+    assert (leak_at(x,cuts[1]).0-8.0).abs() < 1e-14 && (leak_at(x,cuts[3]).0-8.0).abs() < 1e-14
+    for i in 1..cuts.len() {
+        let a = leak_sub(x,cuts[i-1],cuts[i])
+        let b = leak_sub(z,cuts[i-1],cuts[i])
+        let f = leak_coefficients(leak_cell(g,a,b,0,0),q)
+        for t in [0.0f64,0.17,0.5,0.63,1.0] {
+            let (u,du) = leak_at(a,t)
+            let (r,dr) = leak_at(b,t)
+            let v = row_gather(row_weights(g,u-1.0,r-0.5,true),q.v)
+            let w = row_gather(row_weights(g,u-0.5,r-1.0,false),q.w)
+            let value = f
+            for k in 1..18u64 {
+                for j in 0..18-k { value[j] = (1.0-t)*value[j]+t*value[j+1] }
+            }
+            assert (value[0]-3.0*g.h*(w*du-v*dr)).abs() < 1e-13
+        }
+    }
+}
