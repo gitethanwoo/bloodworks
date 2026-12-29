@@ -1,0 +1,181 @@
+namespace bw.flow
+
+priv fn project_work(g: OpenGrid, input: [f64], r: OpenProjection) {
+    let change: f64 = 0.0
+    let correction: f64 = 0.0
+    let scale: f64 = 0.0
+    for i in 0..g.links.len() {
+        let m = g.h*g.links[i].length
+        let q = r.velocity[i]
+        let u = input[i]
+        change += 0.5*m*(q*q-u*u)
+        correction += 0.5*m*(q-u)*(q-u)
+        scale += m*(q*q+u*u)
+    }
+    let source = 2.0*(g.n.to_f64()*g.h)*(g.n.to_f64()*g.h)*r.drive*r.bulk
+    assert (change+correction-source).abs() <= 1e-11*scale
+}
+
+test "cut projection matches the periodic MAC projection and its pressure gauge" {
+    for n in [16u64,24] {
+        let g = open_domain(n,0.75)
+        let mac = row_grid(n,0.75,0.0,0.0)
+        let q = row_field(mac)
+        let input: Vec<f64> = []
+        for i in 0..mac.size {
+            q.v[i] = (0.71*i.to_f64()).sin()
+            q.w[i] = 0.1+(1.65*i.to_f64()).cos()
+            input.push(q.v[i])
+            input.push(q.w[i])
+        }
+        let phi = Vec.filled(mac.size,0.0f64)
+        row_project(mac,mut q,mut phi,0.7)
+        let r = open_project(g,input,.Some(0.7))?
+        assert r.components == 1 && r.residual < 1e-11 && (r.bulk-0.7).abs() < 1e-13
+        assert r.iterations > 0 && r.iterations < 40
+        for i in 0..mac.size {
+            assert (r.velocity[2*i]-q.v[i]).abs() < 1e-11
+            assert (r.velocity[2*i+1]-q.w[i]).abs() < 1e-11
+            assert (r.pressure[i]-phi[i]*g.h).abs() < 1e-11
+        }
+        project_work(g,input,r)
+    }
+}
+
+// Independent pressure and two nonconstant shears on an unsupported FFT
+// size. Both shears are solenoidal even on the periodic seams.
+test "cut projection recovers a gradient, retains both shears and is idempotent" {
+    let n = 10u64
+    let g = open_domain(n,0.4)
+    let exact = [g.h*((i*7+i*i)%23).to_f64() for i in 0..g.pieces.len()]
+    let mean: f64 = 0.0
+    for p in exact { mean += p/exact.len().to_f64() }
+    let input: Vec<f64> = []
+    let shear: Vec<f64> = []
+    for e in g.links {
+        let u = if e.axial { ((e.a%n).to_f64()-4.5)*0.2+0.4 } else { (e.a/n).to_f64()-7.0 }
+        shear.push(u)
+        input.push(u+(exact[e.b]-exact[e.a])/g.h)
+    }
+    let r = open_project(g,input)?
+    assert r.drive == 0.0 && (r.bulk-0.4).abs() < 1e-13
+    for i in 0..exact.len() { assert (r.pressure[i]-exact[i]+mean).abs() < 1e-11 }
+    let again = open_project(g,r.velocity)?
+    for i in 0..input.len() {
+        assert (r.velocity[i]-shear[i]).abs() < 1e-10
+        assert (r.velocity[i]-again.velocity[i]).abs() < 1e-10
+    }
+    project_work(g,input,r)
+    assert (try open_project(g,input,.None,1e-11,1)).err() is .Some(.Unconverged)
+}
+
+// Two independent strips share the same squares. The thin strip ends
+// halfway up the last square. The wider strip may wind round the seam.
+priv fn project_strips(wind: bool) -> OpenGrid {
+    let n = 4u64
+    let h = 0.125f64
+    let g = OpenGrid { n, h, origin: bw.math.Vec2.zero(), pieces: [], links: [], wall: [] }
+    for k in 0..2*n {
+        let z = k.to_f64()*h
+        for s in 0..2u64 {
+            let (lo,hi) = if s == 0 { (0.0f64,0.5*h) } else { (h-h/1048576.0,h) }
+            let a = g.pieces.len()
+            let x = 0.5*(lo+hi)
+            let height = if s == 1 && k+1 == 2*n { 0.5*h } else { h }
+            let centre = bw.math.Vec2.new(x,z+h)
+            g.pieces.push(OpenPiece { cell: k*n, area: height*(hi-lo), centroid: bw.math.Vec2.new(x,z+0.5*height) })
+            let l = bw.math.Vec2.new(lo,z)
+            let r = bw.math.Vec2.new(hi,z)
+            let u = bw.math.Vec2.new(lo,z+height)
+            let v = bw.math.Vec2.new(hi,z+height)
+            g.wall.push(ClosedSide { piece: a, start: u, end: l })
+            g.wall.push(ClosedSide { piece: a, start: r, end: v })
+            let sealed = s == 1 || !wind
+            if sealed && k == 0 { g.wall.push(ClosedSide { piece: a, start: l, end: r }) }
+            if sealed && k+1 == 2*n {
+                g.wall.push(ClosedSide { piece: a, start: v, end: u })
+            } else {
+                g.links.push(OpenLink { a, b: (a+2)%(4*n), axial: true, length: hi-lo, centre })
+            }
+        }
+    }
+    g
+}
+
+test "cut projection keeps blocked and winding fragments independent even at sliver width" {
+    let g = project_strips(true)
+    let input: Vec<f64> = []
+    for e in g.links { input.push(if e.a%2 == 0 { 0.5 } else { -0.35 }) }
+    let free = open_project(g,input)?
+    assert free.components == 2 && (free.bulk-0.0625).abs() < 1e-13
+    let fixed = open_project(g,input,.Some(0.15))?
+    let again = open_project(g,fixed.velocity,.Some(0.15))?
+    assert (fixed.drive-0.7).abs() < 1e-12 && again.drive.abs() < 1e-12
+    assert fixed.divergence < 1e-10 && (fixed.bulk-0.15).abs() < 1e-13
+    for i in 0..g.links.len() {
+        let open = g.links[i].a%2 == 0
+        assert (free.velocity[i]-(if open { 0.5 } else { 0.0 })).abs() < 1e-12
+        assert (fixed.velocity[i]-(if open { 1.2 } else { 0.0 })).abs() < 1e-12
+        assert (again.velocity[i]-fixed.velocity[i]).abs() < 1e-12
+    }
+    for k in 0..2*g.n {
+        assert fixed.pressure[2*k].abs() < 1e-12
+        let mean = (28.0f64-3.5)/7.5
+        assert (fixed.pressure[2*k+1]-0.35*g.h*(k.to_f64()-mean)).abs() < 1e-12
+    }
+    project_work(g,input,free)
+    project_work(g,input,fixed)
+}
+
+test "cut projection rejects impossible discharge and treats isolated pressure gauges locally" {
+    let g = project_strips(false)
+    let input = Vec.filled(g.links.len(),1.0f64)
+    assert (try open_project(g,input,.Some(1e-35))).err() is .Some(.InvalidDrive)
+    let r = open_project(g,input,.Some(0.0))?
+    assert r.drive == 0.0 && r.components == 2 && r.bulk.abs() < 1e-13
+    for v in r.velocity { assert v.abs() < 1e-12 }
+    g.links = []
+    let pockets = open_project(g,[],.Some(0.0))?
+    assert pockets.components == g.pieces.len() && pockets.iterations == 0
+    for p in pockets.pressure { assert p == 0.0 }
+}
+
+test "cut projection rejects malformed topology, geometry and controls before solving" {
+    let g = project_strips(true)
+    let u = Vec.filled(g.links.len(),0.0f64)
+    assert (try open_project(g,[])).err() is .Some(.InvalidDrive)
+    assert (try open_project(g,u,.Some(std.f64.NAN))).err() is .Some(.InvalidDrive)
+    assert (try open_project(g,u,.None,0.0)).err() is .Some(.InvalidLimit)
+    assert (try open_project(g,u,.None,std.f64.NAN)).err() is .Some(.InvalidLimit)
+    assert (try open_project(g,u,.None,1e-10,0)).err() is .Some(.InvalidLimit)
+    u[0] = std.f64.INFINITY
+    assert (try open_project(g,u)).err() is .Some(.InvalidDrive)
+    u[0] = 0.0
+    let h = g.h
+    g.h = std.f64.NAN
+    assert (try open_project(g,u)).err() is .Some(.InvalidGrid)
+    g.h = h
+    let e = g.links[1]
+    g.links[1].a = g.pieces.len()
+    assert (try open_project(g,u)).err() is .Some(.InvalidMask)
+    g.links[1] = e
+    g.links[1].b = e.a
+    assert (try open_project(g,u)).err() is .Some(.InvalidMask)
+    g.links[1] = e
+    g.links[1].length = 0.0
+    assert (try open_project(g,u)).err() is .Some(.InvalidMask)
+    g.links[1] = e
+    g.links[1].centre = g.links[0].centre
+    assert (try open_project(g,u)).err() is .Some(.InvalidMask)
+    g.links[1] = g.links[0]
+    assert (try open_project(g,u)).err() is .Some(.InvalidMask)
+    g.links[1] = e
+    let area = g.pieces[0].area
+    for bad in [0.0f64,-area,std.f64.NAN,h*h] {
+        g.pieces[0].area = bad
+        assert (try open_project(g,u)).err() is .Some(.InvalidMask)
+    }
+    g.pieces[0].area = area
+    g.wall[0].piece = g.pieces.len()
+    assert (try open_project(g,u)).err() is .Some(.InvalidMask)
+}

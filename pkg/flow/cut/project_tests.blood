@@ -1,0 +1,96 @@
+// Trial projection on the open intervals of the doubly periodic cut graph.
+namespace bw.flow
+
+priv struct OpenProjection {
+    velocity: Vec<f64> // m/s, normal from a to b
+    pressure: Vec<f64> // periodic pressure times dt/rho, m^2/s
+    drive: f64 // uniform axial increment before pressure correction, m/s
+    bulk: f64 // axial discharge per nominal pitch, m/s
+    iterations: u64 // total across both solves
+    components: u64
+    residual: f64 // worst local flux / open perimeter / reference speed
+    divergence: f64 // worst local flux / actual fragment area, 1/s
+}
+
+// Each axial plane cuts one period. Incompressibility makes its flow
+// independent of the plane. Average all 2n planes with compensated sums.
+priv fn project_bulk(g: OpenGrid, input: [f64], y: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    let error: f64 = 0.0
+    for i in 0..g.links.len() {
+        let e = g.links[i]
+        if !e.axial { continue }
+        let change = if y.is_empty() { 0.0 } else { y[e.a]-y[e.b] }
+        let term = (e.length/g.h)*(input[i]+change)-error
+        let next = sum+term
+        error = (next-sum)-term
+        sum = next
+    }
+    sum/(2*g.n*g.n).to_f64()
+}
+
+// Repeat the balance independently on the returned speeds, in SI units.
+priv fn project_balance(g: OpenGrid, system: OpenSystem, q: [f64], speed: f64) -> (f64,f64) fails { Error } {
+    let sum = Vec.filled(g.pieces.len(),0.0f64)
+    for i in 0..g.links.len() {
+        let e = g.links[i]
+        let flux = e.length*q[i]
+        sum[e.a] += flux
+        sum[e.b] -= flux
+    }
+    let residual: f64 = 0.0
+    let divergence: f64 = 0.0
+    for i in 0..sum.len() {
+        if !sum[i].is_finite() { fail .Unstable }
+        if system.degree[i] > 0.0 {
+            residual = residual.max(sum[i].abs()/g.h/system.degree[i])
+            divergence = divergence.max(sum[i].abs()/g.pieces[i].area)
+        }
+    }
+    if speed > 0.0 { residual /= speed }
+    if !residual.is_finite() || !divergence.is_finite() { fail .Unstable }
+    (residual,divergence)
+}
+
+// Minimize sum h*length*(velocity-input)^2. The second right-hand side
+// projects the Riesz representative of axial discharge onto the same
+// divergence-free subspace. A raw constant shift would violate cut walls.
+priv fn open_project(g: OpenGrid, input: [f64], bulk: Option<f64> = .None,
+                     tolerance: f64 = 1e-11, limit: u64 = 8192) -> OpenProjection fails { Error } {
+    if !(tolerance > 0.0 && tolerance < 1.0) || limit == 0 { fail .InvalidLimit }
+    let (fixed,target) = match bulk { .None => (false,0.0f64), .Some(value) => (true,value) }
+    if input.len() != g.links.len() || !target.is_finite() { fail .InvalidDrive }
+    let speed = target.abs()
+    for u in input {
+        if !u.is_finite() { fail .InvalidDrive }
+        speed = speed.max(u.abs())
+    }
+    let system = project_system(g)?
+    if target != 0.0 && !system.winding { fail .InvalidDrive }
+    let iterations = 0u64
+    let pressure = project_solve(g,system,input,0.05*tolerance*speed,limit,mut iterations)?
+    let drive: f64 = 0.0
+    let gap = if fixed && system.winding { target-project_bulk(g,input,pressure) } else { 0.0 }
+    if gap != 0.0 {
+        let unit: Vec<f64> = []
+        for e in g.links { unit.push(if e.axial { 1.0 } else { 0.0 }) }
+        let response = project_solve(g,system,unit,0.05*tolerance,limit,mut iterations)?
+        let mobility = project_bulk(g,unit,response)
+        if !(mobility > 0.0 && mobility.is_finite()) { fail .Unconverged }
+        drive = gap/mobility
+        for i in 0..pressure.len() { pressure[i] += drive*response[i] }
+    }
+    project_gauge(g,system,mut pressure)
+    for p in pressure { if !p.is_finite() { fail .Unstable } }
+    let velocity: Vec<f64> = []
+    for i in 0..g.links.len() {
+        let e = g.links[i]
+        let change = if e.axial { drive } else { 0.0 }
+        velocity.push(input[i]+change+(pressure[e.a]-pressure[e.b])/g.h)
+    }
+    let actual = project_bulk(g,velocity,[])
+    if !actual.is_finite() || !drive.is_finite() { fail .Unstable }
+    let (residual,divergence) = project_balance(g,system,velocity,speed)?
+    if residual > tolerance || (fixed && (actual-target).abs() > speed*tolerance) { fail .Unconverged }
+    OpenProjection { velocity, pressure, drive, bulk: actual, iterations, components: system.components, residual, divergence }
+}
