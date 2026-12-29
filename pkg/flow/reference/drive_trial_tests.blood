@@ -1,0 +1,141 @@
+/// Isolate the uniform axial drive. Leave the initial condition, reset,
+/// advection, diffusion and production reporting unchanged.
+namespace bw.flow
+
+@derive(std.Json)
+priv struct DriveTrial {
+    mean: FittedMean
+    early: FittedMean
+    late: FittedMean
+    traced: FittedMean
+    energy: FittedEnergy
+    response: f64
+    original: f64
+    work_change_w_m: f64
+    cut_work_w_m: f64
+    steps: u64
+}
+
+// The production work formula uses the edge mass times unit axial
+// acceleration. Add the difference between that load and the actual one.
+priv fn drive_power(q: [bw.math.Vec2], delta: [bw.math.Vec2]) -> f64 {
+    let change: f64 = 0.0
+    for i in 0..q.len() { change += q[i].dot(delta[i]) }
+    change
+}
+
+priv fn drive_step(g: FittedMesh, op: FittedTransport, delta: [bw.math.Vec2],
+                   mut state: FittedState, until: f64, cfl: f64, mut sum: FittedSum) -> (f64,f64) fails { Error } {
+    let one = fitted_stage(g,op,state.q,mut state.a,mut state.work,until,cfl)?
+    fitted_collect(g,state.q,state.work,one,1.0/6.0,op.nu,mut sum)
+    fitted_worked(g,op,state.q,state.q,state.a,one,1.0/6.0,0.0,mut state.budget)
+    let change = one.drive*drive_power(state.q,delta)/6.0
+    let two = fitted_stage(g,op,state.a,mut state.b,mut state.work,one.dt,0.0)?
+    fitted_collect(g,state.a,state.work,two,1.0/6.0,op.nu,mut sum)
+    fitted_worked(g,op,state.q,state.a,state.b,two,1.0/6.0,1.0/16.0,mut state.budget)
+    change += two.drive*drive_power(state.a,delta)/6.0
+    fitted_mix(state.q,mut state.b,0.25)
+    let three = fitted_stage(g,op,state.b,mut state.a,mut state.work,one.dt,0.0)?
+    fitted_collect(g,state.b,state.work,three,2.0/3.0,op.nu,mut sum)
+    fitted_worked(g,op,state.q,state.b,state.a,three,2.0/3.0,1.0/9.0,mut state.budget)
+    change += three.drive*drive_power(state.b,delta)*2.0/3.0
+    fitted_mix(state.q,mut state.a,2.0/3.0)
+    std.mem.swap(mut state.q,mut state.a)
+    (one.dt,change)
+}
+
+// The reaction must cancel the changed load on the constrained DOFs.
+priv fn drive_reaction(g: FittedMesh, delta: [bw.math.Vec2], mut sum: FittedSum) {
+    for i in g.wall {
+        let n = g.edges[i].normal
+        let d = if g.slip { n.scale(delta[i].dot(n)/n.norm_sq()) } else { delta[i] }
+        sum.reaction = sum.reaction.sub(d.scale(sum.drive))
+    }
+}
+
+priv fn drive_trial(s: FittedStudy, split: bool) -> DriveTrial fails { Error } {
+    let (duration,dynamic,_) = fitted_validate(s)?
+    let g = fitted_mesh(s)?
+    let inlet = bw.math.Vec2.new(s.tangential_m_s,s.axial_m_s)
+    let nu = s.fluid.viscosity_pa_s/s.fluid.density_kg_m3
+    let op = fitted_transport(g,inlet,nu,s.upwind,true,s.trace)?
+    let state = fitted_start(g,op,Vec.filled(g.edges.len(),inlet))
+    let original = op.projection.discharge
+    let unit = bw.math.Vec2.new(0.0,1.0)
+    let load = drive_load(g,Vec.filled(g.cells.len(),unit))?
+    let delta = Vec.filled(g.edges.len(),bw.math.Vec2.zero())
+    if split {
+        drive_response(g,load,mut op.projection)
+        if !(op.projection.discharge > 0.0) { fail .InvalidDrive }
+        for i in 0..g.edges.len() { delta[i] = load.force[i].sub(unit.scale(g.edges[i].area)) }
+    }
+    let bins = [fitted_sum(g),fitted_sum(g)]
+    let samples = fitted_samples(s,g)?
+    let time: f64 = 0.0
+    let steps: u64 = 0
+    let initial: f64 = 0.0
+    let change: f64 = 0.0
+    for window in 0..4u64 {
+        let end = (window+1).to_f64()*0.25*duration
+        let storage = fitted_storage(g,state.q)
+        if window == 2 { initial = fitted_kinetic(g,state.q) }
+        while time < end {
+            if steps >= 2_000_000 { fail .Unconverged }
+            let dt = if window < 2 {
+                fitted_advance(g,op,mut state,end-time,s.cfl,false,mut bins[0])?
+            } else {
+                let (step,work) = drive_step(g,op,delta,mut state,end-time,s.cfl,mut bins[window-2])?
+                change += work
+                step
+            }
+            if !(time+dt > time) { fail .Unstable }
+            time += dt
+            steps += 1
+        }
+        if window >= 2 {
+            assert (fitted_discharge(g,state.q)/inlet.y-1.0).abs() < 1e-11
+            bins[window-2].storage = fitted_storage(g,state.q).sub(storage)
+            drive_reaction(g,delta,mut bins[window-2])
+        }
+    }
+    let (early,_,_) = fitted_window(s,g,samples,bins[0],duration*0.25,dynamic)?
+    let (late,_,_) = fitted_window(s,g,samples,bins[1],duration*0.25,dynamic)?
+    let sum = fitted_sum(g)
+    for part in bins { fitted_join(mut sum,part) }
+    let (mean,wall,pa) = fitted_window(s,g,samples,sum,duration*0.5,dynamic)?
+    state.budget.drive += change
+    let energy = fitted_energy(state.budget,fitted_kinetic(g,state.q)-initial,pa.scale)?
+    // A second estimator restores only the drive contribution at the
+    // wall. Keep the conventional adjacent-cell force for comparison.
+    if split {
+        for j in 0..g.wall.len() {
+            let i = g.wall[j]
+            let offset = load.trace[i]-load.pressure[g.edges[i].left]
+            wall[j].pressure_pa += pa.scale*sum.drive*offset
+            wall[j].cp = wall[j].pressure_pa/dynamic
+        }
+    }
+    let traced = fitted_mean(s,g,sum,wall,pa.scale,row_chord(s.section)?)?
+    DriveTrial {
+        mean, early, late, traced, energy, original, steps
+        response: op.projection.discharge, work_change_w_m: pa.scale*change
+        cut_work_w_m: pa.scale*sum.drive*g.height*g.pitch*s.axial_m_s
+    }
+}
+
+test "fitted drive replay preserves the ordinary update and closes the modified budgets" {
+    for slip in [false,true] {
+        let s = fitted_case(16)
+        s.laplacian_slip = slip
+        s.pitches = 2
+        let original = solve_fitted(s)?
+        let replay = drive_trial(s,false)?
+        assert original.mean.lift == replay.mean.lift && original.mean.drag == replay.mean.drag
+        assert original.energy.drive_w_m == replay.energy.drive_w_m && original.steps == replay.steps
+        let pitch = 0.001*s.pitch_mm
+        assert (replay.cut_work_w_m+2.0*pitch*pitch*s.axial_m_s*original.field.gradient_pa_m).abs() < 1e-10
+        let trial = drive_trial(s,true)?
+        assert trial.work_change_w_m.abs() > 1e-10 && trial.energy.residual_w_m.abs() < 1e-8
+        for m in [trial.early,trial.late,trial.mean] { assert m.momentum_residual_n_m < 1e-9 }
+    }
+}

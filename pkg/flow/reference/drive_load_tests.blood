@@ -1,0 +1,138 @@
+/// Test-only forcing assembly. Split a cell acceleration into a broken
+/// scalar gradient and a field with a single normal flux on each edge.
+namespace bw.flow
+
+priv struct DriveLoad {
+    force: Vec<bw.math.Vec2>
+    trace: Vec<f64>
+    pressure: Vec<f64>
+    iterations: u64
+    residual: f64
+}
+
+// For the scalar CR basis grad N_i = n_i / area. The natural boundary
+// equations set (f - grad chi).n = 0 on solid edges. At an interior
+// edge they equate the two normal velocities, including periodic pairs.
+priv fn drive_potential(g: FittedMesh, f: [bw.math.Vec2]) -> bw.math.PcgResult fails { bw.math.LinearError } {
+    let n = g.edges.len()
+    if f.len() != g.cells.len() || n == 0 { fail .DimensionMismatch }
+    let groups: Vec<u64> = []
+    for t in g.cells {
+        groups.push(t.a)
+        groups.push(t.b)
+        groups.push(t.c)
+    }
+    let matrix = bw.math.Sparse.linking(n,1,groups,3)?
+    let rhs = Vec.filled(n,0.0f64)
+    for k in 0..g.cells.len() {
+        let t = g.cells[k]
+        let normals = [t.na,t.nb,t.nc]
+        let local: [f64; 9] = [0.0; 9]
+        for i in 0..3u64 {
+            rhs[groups[3*k+i]] += f[k].dot(normals[i])
+            for j in 0..3u64 { local[3*i+j] = normals[i].dot(normals[j])/t.area }
+        }
+        matrix.add_group([t.a,t.b,t.c],local)?
+    }
+    let fixed: Vec<Option<f64>> = Vec.filled(n,.None)
+    fixed[0] = .Some(0.0)
+    matrix.solve_fixed(rhs,fixed,bw.math.PcgOptions { tol: 1e-13 })?
+}
+
+// The normal-continuous part uses the consistent edge mass. The
+// gradient acts on an RT0 reconstruction of each velocity test function.
+// Integration by parts gives n_i times edge minus cell potential.
+priv fn drive_load(g: FittedMesh, f: [bw.math.Vec2]) -> DriveLoad fails { Error } {
+    let potential = drive_potential(g,f) catch { _ => fail .Unconverged }
+    let trace = potential.x
+    let force = Vec.filled(g.edges.len(),bw.math.Vec2.zero())
+    let pressure: Vec<f64> = []
+    for k in 0..g.cells.len() {
+        let t = g.cells[k]
+        let a = trace[t.a]
+        let b = trace[t.b]
+        let c = trace[t.c]
+        let mean = (a+b+c)/3.0
+        pressure.push(mean)
+        let integral = t.na.scale(a-c).add(t.nb.scale(b-c))
+        let part = f[k].scale(t.area).sub(integral).scale(1.0/3.0)
+        force[t.a] = force[t.a].add(part).add(t.na.scale(a-mean))
+        force[t.b] = force[t.b].add(part).add(t.nb.scale(b-mean))
+        force[t.c] = force[t.c].add(part).add(t.nc.scale(c-mean))
+    }
+    DriveLoad { force, trace, pressure, iterations: potential.steps, residual: potential.residual }
+}
+
+priv fn drive_response(g: FittedMesh, load: DriveLoad, mut p: FittedProjection) {
+    for i in 0..g.edges.len() { p.response[i] = load.force[i].scale(1.0/g.edges[i].area) }
+    fitted_project(g,p.factor,mut p.response,mut p.potential)
+    p.discharge = fitted_discharge(g,p.response)
+}
+
+test "fitted drive keeps a uniform acceleration on a periodic square" {
+    let g = vortex_mesh(8)?
+    let p = fitted_projection(g)?
+    let uniform = bw.math.Vec2.new(0.0,1.0)
+    let load = drive_load(g,Vec.filled(g.cells.len(),uniform))?
+    drive_response(g,load,mut p)
+    assert load.iterations == 0 && load.residual == 0.0
+    assert (p.discharge-1.0).abs() < 1e-13
+    for u in p.response { assert u.sub(uniform).norm() < 1e-13 }
+    for v in p.potential { assert v.abs() < 1e-13 }
+}
+
+// On a vertical interior edge an axial test velocity is tangent. It has
+// zero divergence and zero throughflow. A uniform acceleration still does
+// positive work on it in the CR mass inner product. No force alone can
+// make both work measures agree for every velocity while retaining unit
+// acceleration on this unblocked mesh.
+test "fitted drive distinguishes edge work from cut work on a tangential degree of freedom" {
+    let g = vortex_mesh(8)?
+    let unit = bw.math.Vec2.new(0.0,1.0)
+    let f = Vec.filled(g.cells.len(),unit)
+    let load = drive_load(g,f)?
+    let q = Vec.filled(g.edges.len(),bw.math.Vec2.zero())
+    for i in 0..q.len() {
+        if g.edges[i].normal.y == 0.0 {
+            q[i] = unit
+            assert load.force[i].y == g.edges[i].area
+            break
+        }
+    }
+    for c in g.cells { assert fitted_flux(c,q) == 0.0 }
+    assert fitted_discharge(g,q) == 0.0 && drive_power(q,load.force) > 0.0
+    // Weighting the entire source by RT0 retains the cut work but
+    // accelerates the same empty periodic mesh by 9/4.
+    let raw = hydrostatic_rt(g,Vec.filled(g.edges.len(),unit))
+    let phi = Vec.filled(g.cells.len(),0.0f64)
+    fitted_project(g,fitted_factor(g)?,mut raw,mut phi)
+    assert (fitted_discharge(g,raw)-2.25).abs() < 1e-12
+}
+
+test "fitted drive satisfies both the RT flux identity and the discrete edge work identity on a blade" {
+    for h in [16u64,32] {
+        let g = fitted_mesh(fitted_case(h))?
+        let p = fitted_projection(g)?
+        let unit = bw.math.Vec2.new(0.0,1.0)
+        let load = drive_load(g,Vec.filled(g.cells.len(),unit))?
+        drive_response(g,load,mut p)
+        assert load.iterations > 0 && load.residual < 1e-10
+        let volume: f64 = 0.0
+        let square: f64 = 0.0
+        for t in g.cells {
+            // Reconstruct the constant vector from two face fluxes.
+            let a = t.na.dot(p.response[t.a])
+            let b = t.nb.dot(p.response[t.b])
+            let r = bw.math.Vec2.new(t.nb.y*a-t.na.y*b,t.na.x*b-t.nb.x*a).scale(0.5/t.area)
+            let grad = t.na.scale(load.trace[t.a]).add(t.nb.scale(load.trace[t.b])).add(t.nc.scale(load.trace[t.c]))
+            assert r.add(grad.scale(1.0/t.area)).sub(unit).norm() < 1e-9
+            volume += t.area*r.y
+            square += t.area*r.norm_sq()
+        }
+        let area = g.pitch*g.height
+        assert (volume/area-p.discharge).abs() < 1e-11
+        assert (square/area-p.discharge).abs() < 1e-10
+        let work = drive_power(p.response,load.force)
+        assert (work-2.0*fitted_kinetic(g,p.response)).abs() < 1e-12
+    }
+}
