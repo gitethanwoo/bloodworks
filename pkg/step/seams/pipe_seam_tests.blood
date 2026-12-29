@@ -1,0 +1,194 @@
+namespace bw.step
+
+/// Check the whole circular section and the connecting edge geometrically.
+/// The height on a parallel is constant, and its circle radius can differ
+/// from the spine radius or the minor radius.
+priv fn pipe_checked(b: Brep, turns: Vec<f64>, straight: u64, volume: f64) needs { std.test.Asserts, std.tasks.Tasks } fails { ReadError, bw.solid.Error } {
+    let source = b.corners.clone()
+    let (markers, cuts) = b.seam_starts()
+    assert markers.len() == source.len()
+    for e in b.edges {
+        let .Circle { centre, axis, radius } = e.curve else { std.test.fail_msg("pipe section lost its circle"); return }
+        let offset = markers[e.from].sub(centre)
+        assert e.from == e.to && offset.dot(axis).abs() < SAME && (offset.length() - radius).abs() < SAME
+    }
+    let angles: Vec<f64> = []
+    let lines: u64 = 0
+    for k in 0..cuts.len() {
+        let f = b.faces[k]
+        if f.surface.kind is .Plane { .. } { assert cuts[k].is_none(); continue }
+        let .Some(cut) = cuts[k] else { std.test.fail_msg("missing pipe seam on ${f.surface.name}"); return }
+        assert cut.from == b.start(f.loops[0][0]) && cut.to == b.start(f.loops[1][0])
+        let (p, q) = (markers[cut.from], markers[cut.to])
+        let edge = Edge { from: cut.from, to: cut.to, curve: cut.curve(f, p, q) }
+        if f.surface.kind is .Torus { centre, spin, radius: minor } {
+            let .Circle { centre: at, axis, radius } = edge.curve else { std.test.fail_msg("straight seam at a bend"); return }
+            assert axis.cross(spin).length() < SAME && at.sub(centre).cross(axis).length() < SAME
+            assert ((radius - spin.length()).hypot(at.sub(centre).length()) - minor).abs() < SAME
+            angles.push(edge.sweep(p, q).1)
+        } else {
+            assert edge.curve is .Line
+            lines += 1
+        }
+        assert edge.spot(p, q, 1.0).0.sub(q).length() < SAME
+        for j in 0..17 { assert reading(f.surface, edge.spot(p, q, j.to_f64() / 16.0).0).off.abs() < SAME }
+    }
+    assert angles.len() == turns.len() && lines == straight
+    for j in 0..angles.len() { assert (angles[j] - turns[j]).abs() < 1e-9 }
+    let text = b.step("bent tube")
+    for i in 0..source.len() { assert b.corners[i].sub(source[i]).length() == 0.0 }
+    assert !text.contains("B_SPLINE")
+    assert text.split("EDGE_CURVE('arc seam',").len() == turns.len() + 1
+    assert text.split("EDGE_CURVE('seam',").len() == straight + 1
+    assert text.split("EDGE_LOOP(").len() + straight + turns.len() == loops_in(b) + 1
+    let result = read(text, 0.005)?
+    assert result.notes.is_empty() && result.parts.len() == 1
+    let solid = result.parts[0].solid
+    let health = solid.inspect()
+    assert health.sound && health.bodies == 1 && (health.volume - volume).abs() < 0.005 * area_of(solid)
+    let again = trace(solid)?
+    assert again.faces.len() == b.faces.len() && again.edges.len() == b.edges.len() && again.corners.len() == b.corners.len()
+}
+
+test "STEP pipe seams keep three alternating wire bends and all four straight runs" {
+    provide { std.tasks.PoolTasks } {
+        let path = [v(-1.5, -44.0, 19.0), v(-1.5, -34.0, 19.0), v(-42.0, -34.0, 19.0), v(-42.0, 47.0, 19.0), v(-25.5, 47.0, 19.0)].to_vec()
+        let b = trace(bw.solid.Solid.pipe(path: path, radius: 1.3, bend: 8.0)?)?
+        let turn = std.f64.PI / 2.0
+        assert b.faces.len() == 9 && b.edges.len() == 8
+        // 148 mm of sharp path less six 8 mm tangents plus three quarter circles.
+        pipe_checked(b, [turn, turn, turn], 4, std.f64.PI * 1.3 * 1.3 * (100.0 + 12.0 * std.f64.PI))?
+    }
+}
+
+test "STEP pipe seams transport arbitrary starts through oblique hollow bends in different planes" {
+    provide { std.tasks.PoolTasks } {
+        let path: Vec<bw.solid.V3> = [bw.solid.ORIGIN, v(30.0, 0.0, 0.0), v(30.0, 27.0, 0.0), v(30.0, 27.0, 35.0)]
+        let pipe = bw.solid.Solid.pipe(path: path, radius: 3.1, inner_radius: 1.7, bend: 7.5)?
+        let b = trace(pipe.rotated(axis: v(2.0, 1.0, -3.0), degrees: 41.0)?.moved(v(3.0, -19.0, 25.0))?)?
+        for e in b.edges {
+            let p = b.corners[e.from]
+            b.corners[e.from] = e.spot(p, p, 0.125 + 0.06 * e.from.to_f64()).0
+        }
+        let turn = std.f64.PI / 2.0
+        let area = std.f64.PI * (3.1 * 3.1 - 1.7 * 1.7)
+        pipe_checked(b, [turn, turn, turn, turn], 6, area * (62.0 + 7.5 * std.f64.PI))?
+    }
+}
+
+test "STEP pipe seams follow acute and obtuse turns instead of their complements" {
+    provide { std.tasks.PoolTasks } {
+        for degrees in [37.0f64, 125.0] {
+            let angle = degrees * std.f64.PI / 180.0
+            let (s, c) = angle.sin_cos()
+            let path: Vec<bw.solid.V3> = [bw.solid.ORIGIN, v(45.0, 0.0, 0.0), v(45.0 + 40.0 * c, -40.0 * s, 0.0)]
+            let b = trace(bw.solid.Solid.pipe(path: path, radius: 1.0, bend: 8.0)?)?
+            pipe_checked(b, [angle], 2, std.f64.PI * (85.0 - 16.0 * (angle * 0.5).tan() + 8.0 * angle))?
+        }
+    }
+}
+
+priv fn single_elbow() -> Brep needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    trace(bw.solid.Solid.pipe(path: [bw.solid.ORIGIN, v(20.0, 0.0, 0.0), v(20.0, 20.0, 0.0)], radius: 2.0, bend: 6.0)?)?
+}
+
+/// Replace a flat end with a hemisphere sharing the same rim. Its circle
+/// start belongs to another face and is fixed, even if the other end disagrees.
+test "STEP pipe seams respect fixed endpoints and never partly move a conflicting run" {
+    provide { std.tasks.PoolTasks } {
+        for fixed in [0u64, 1] {
+            let b = single_elbow()?
+            let caps = [i for i in 0..b.faces.len() if b.faces[i].surface.kind is .Plane { .. }]
+            let ends = [b.edges[b.faces[i].loops[0][0].edge].clone() for i in caps]
+            let .Circle { centre, radius, .. } = ends[fixed].curve else { std.test.fail_msg("missing end circle"); return }
+            b.faces[caps[fixed]].surface.kind = .Sphere { centre, radius }
+            let held = ends[fixed].from
+            b.corners[held] = centre.add(bw.solid.V3.Z.scale(radius))
+            let (points, cuts) = b.seam_starts()
+            assert points[held].sub(b.corners[held]).length() == 0.0
+            assert [cut for cut in cuts if cut.is_some()].len() == 3
+            for p in points { assert (p.z - radius).abs() < SAME }
+
+            let other = 1 - fixed
+            let .Circle { centre: at, .. } = ends[other].curve else { std.test.fail_msg("missing second circle"); return }
+            b.faces[caps[other]].surface.kind = .Sphere { centre: at, radius }
+            let offset = if other == 1 { bw.solid.V3.X } else { bw.solid.V3.Y }
+            b.corners[ends[other].from] = at.add(offset.scale(radius))
+            let (kept, refused) = b.seam_starts()
+            for k in 0..kept.len() { assert kept[k].sub(b.corners[k]).length() == 0.0 }
+            for k in 0..b.faces.len() { if b.faces[k].surface.kind is .Torus { .. } { assert refused[k].is_none() } }
+        }
+    }
+}
+
+test "STEP pipe seams reject reversed walls shared starts incomplete and displaced rims" {
+    provide { std.tasks.PoolTasks } {
+        let good = single_elbow()?
+        let bends = [i for i in 0..good.faces.len() if good.faces[i].surface.kind is .Torus { .. }]
+        let k = bends[0]
+        let u = good.faces[k].loops[0][0]
+        let a = good.start(u)
+        let d = good.start(good.faces[k].loops[1][0])
+        let reversed = good.clone()
+        reversed.faces[k].flipped = !reversed.faces[k].flipped
+        assert reversed.seam_starts().1[k].is_none()
+        let inverted = good.clone()
+        inverted.faces[k].loops[0][0].forward = !u.forward
+        assert inverted.seam_starts().1[k].is_none()
+        let shared = good.clone()
+        shared.edges.push(Edge { from: a, to: d, curve: .Line })
+        assert shared.seam_starts().1[k].is_none()
+        let split = good.clone()
+        split.faces[k].loops[0].push(u)
+        assert split.seam_starts().1[k].is_none()
+        let shifted = good.clone()
+        let .Circle { centre, axis, radius } = shifted.edges[u.edge].curve else { std.test.fail_msg("lost circle"); return }
+        shifted.edges[u.edge].curve = .Circle { centre: centre.add(axis.scale(0.001)), axis, radius }
+        assert shifted.seam_starts().1[k].is_none()
+    }
+}
+
+test "STEP pipe seams cover a bare elbow capped in both meridian planes" {
+    provide { std.tasks.PoolTasks } {
+        let b = trace(bw.solid.Solid.pipe(path: [bw.solid.ORIGIN, v(8.0, 0.0, 0.0), v(8.0, 8.0, 0.0)], radius: 1.5, bend: 8.0)?)?
+        pipe_checked(b, [0.5 * std.f64.PI], 0, std.f64.PI * 1.5 * 1.5 * 4.0 * std.f64.PI)?
+    }
+}
+
+test "STEP pipe seams cover adjacent elbows without an intermediate straight" {
+    provide { std.tasks.PoolTasks } {
+        let path: Vec<bw.solid.V3> = [bw.solid.ORIGIN, v(20.0, 0.0, 0.0), v(20.0, 16.0, 0.0), v(20.0, 16.0, 20.0)]
+        let b = trace(bw.solid.Solid.pipe(path: path, radius: 1.5, bend: 8.0)?)?
+        let turn = 0.5 * std.f64.PI
+        pipe_checked(b, [turn, turn], 2, std.f64.PI * 1.5 * 1.5 * (24.0 + 8.0 * std.f64.PI))?
+    }
+}
+
+test "STEP pipe seams require one whole section on both true surfaces" {
+    // At the +X point of an XY spine the tangent is Y. All points
+    // (8 + 1.5 cos t, 0, 1.5 sin t) lie on both skins.
+    let hub = v(8.0, 0.0, 0.0)
+    let all: Vec<bw.solid.Surface> = [
+        bw.solid.Surface { name: "bend", kind: .Torus { centre: bw.solid.ORIGIN, spin: v(0.0, 0.0, 8.0), radius: 1.5 } }
+        bw.solid.Surface { name: "run", kind: .Cylinder { origin: hub, axis: bw.solid.V3.Y, radius: 1.5 } }
+    ]
+    let pts: Vec<bw.solid.V3> = []
+    for i in 0..33 {
+        let p = bw.solid.V3.around(1.5, i % 16, 16, 0.0, 0.0)
+        pts.push(hub.add(v(p.x, 0.0, p.y)))
+    }
+    let once = pts.slice(0, 17)
+    assert pipe_section(all, [0, 1], once) is .Some(.Circle { .. })
+    assert pipe_section(all, [0, 1], pts).is_none()
+    let crooked = once.clone()
+    crooked[2].y += 2.0 * SAME
+    assert pipe_section(all, [0, 1], crooked).is_none()
+    let reversed = once.clone()
+    reversed[3] = once[4]
+    reversed[4] = once[3]
+    assert pipe_section(all, [0, 1], reversed).is_none()
+    // Moving a tangent cylinder just off its true spine must fail the
+    // section check even though all samples remain a perfect circle.
+    all[1].kind = .Cylinder { origin: hub.add(v(0.0, 0.0, 0.0002)), axis: bw.solid.V3.Y, radius: 1.5 }
+    assert pipe_section(all, [0, 1], once).is_none()
+}

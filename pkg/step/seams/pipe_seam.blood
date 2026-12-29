@@ -1,0 +1,182 @@
+namespace bw.step
+
+/// A section of a round pipe bend lies in a meridian plane. Its centre is
+/// on the spine circle and its normal is tangent to that circle.
+priv fn pipe_section_at(kind: bw.solid.SurfaceKind, at: bw.solid.V3, normal: bw.solid.V3, size: f64) -> bool {
+    let .Torus { centre, spin, radius } = kind else { return false }
+    let major = spin.length()
+    if !(major > radius + SAME && radius > SAME && size > SAME) { return false }
+    let axis = spin.unit()
+    let (height, reach, out) = about(centre, axis, at)
+    let along = axis.cross(out)
+    // Turning one unit normal to the other moves any radius by at most
+    // its length times the chord between the normals. Either sign works.
+    let tilt = normal.sub(along).length().min(normal.add(along).length())
+    height.hypot(reach - major) + (size - radius).abs() + size * tilt < SAME
+}
+
+/// ring_axis normally tries the torus spin. A full pipe section turns
+/// about the cylinder axis or the cap normal instead. Where two bends
+/// meet directly, the first vertex determines the spine tangent. Keep
+/// the existing fit against every source vertex and both surfaces.
+fn pipe_section(all: Vec<bw.solid.Surface>, on: Vec<u64>, pts: Vec<bw.solid.V3>) -> Option<Curve> {
+    if on.len() != 2 || pts.len() < 4 || pts[0].sub(pts[pts.len() - 1]).length() != 0.0 { return .None }
+    let (a, b) = if all[on[0]].kind is .Torus { .. } { (on[0], on[1]) } else { (on[1], on[0]) }
+    let .Torus { centre: hub, spin, radius } = all[a].kind else { return .None }
+    if !(spin.length() > radius + SAME && radius > SAME) { return .None }
+    let (_, _, out) = about(hub, spin.unit(), pts[0])
+    let spine = hub.add(out.scale(spin.length()))
+    let (origin, axis) = match all[b].kind {
+        .Cylinder { origin, axis, radius: other } => {
+            if (radius - other).abs() >= SAME { return .None }
+            (origin, axis)
+        }
+        .Plane { normal, .. } => (spine, normal)
+        .Torus { .. } => {
+            if is_same(all[a].kind, all[b].kind) { return .None }
+            (spine, spin.unit().cross(out))
+        }
+        _ => return .None
+    }
+    let .Some(c) = circle_about(all, on, pts, origin, axis) else { return .None }
+    let .Circle { centre, radius: size, axis: way } = c else { return .None }
+    if !pipe_section_at(all[a].kind, centre, axis, size) { return .None }
+    if all[b].kind is .Torus { .. } && !pipe_section_at(all[b].kind, centre, axis, size) { return .None }
+    // A fitted circle also needs one turn without backtracking. Strict
+    // positive motion makes every upward crossing lie on the same ray.
+    let previous = pts[0].sub(centre)
+    let across = way.cross(previous)
+    let rises: u64 = 0
+    for i in 1..pts.len() {
+        let next = pts[i].sub(centre)
+        if !(previous.cross(next).dot(way) > 0.0) { return .None }
+        if previous.dot(across) <= 0.0 && next.dot(across) > 0.0 { rises += 1 }
+        previous = next
+    }
+    if rises == 1 { .Some(c) } else { .None }
+}
+
+/// A pipe cut follows a parallel centred on the spin axis. A fillet cut
+/// instead has its centre on the spine and keeps the minor radius.
+fn pipe_parallel(f: Face, at: bw.solid.V3, p: bw.solid.V3, q: bw.solid.V3) -> Option<Curve> {
+    let .Torus { centre, spin, .. } = f.surface.kind else { return .None }
+    let axis = spin.unit()
+    if !(at.sub(centre).cross(axis).length() < SAME) { return .None }
+    let out = p.sub(at)
+    let forward = out.cross(q.sub(at)).dot(axis) > 0.0
+    .Some(.Circle { centre: at, axis: if forward { axis } else { axis.scale(-1.0) }, radius: out.length() })
+}
+
+priv fn Brep.pipe_end(b: Brep, f: Face, u: Use, count: Vec<u64>) -> Option<BandEnd> {
+    let .Circle { centre, axis, radius } = b.edges[u.edge].curve else { return .None }
+    if !pipe_section_at(f.surface.kind, centre, axis, radius) { return .None }
+    b.band_end(u, count, centre, axis)
+}
+
+/// Only a short elbow, bounded by two distinct whole cross sections. On
+/// its outer wall the first rim runs about the forward tangent and the
+/// second against it. A bore reverses both. Reject the complementary bend.
+priv fn Brep.pipe_bend(b: Brep, f: Face, count: Vec<u64>) -> Option<(BandEnd, BandEnd)> {
+    let .Torus { centre, spin, radius } = f.surface.kind else { return .None }
+    if f.loops.len() != 2 || f.loops[0].len() != 1 || f.loops[1].len() != 1 { return .None }
+    let (u, v) = (f.loops[0][0], f.loops[1][0])
+    let .Some(a) = b.pipe_end(f, u, count) else { return .None }
+    let .Some(d) = b.pipe_end(f, v, count) else { return .None }
+    let axis = spin.unit()
+    let x = a.centre.sub(centre).unit()
+    let y = d.centre.sub(centre).unit()
+    let turn = x.cross(y).dot(axis)
+    let first = u.forward == (a.normal.dot(axis.cross(x)) > 0.0)
+    let last = v.forward == (d.normal.dot(axis.cross(y)) > 0.0)
+    if !(turn.abs() * (spin.length() - radius) > SAME && first != last && first == ((turn > 0.0) != f.flipped)) { return .None }
+    .Some((a, d))
+}
+
+/// Parallel transport keeps the axial and radial components of the offset
+/// from the spine. Along a generator the direction stays constant.
+priv fn pipe_next(f: Face, a: BandEnd, d: BandEnd, p: bw.solid.V3) -> bw.solid.V3 {
+    let offset = p.sub(a.centre)
+    let .Torus { centre, spin, .. } = f.surface.kind else { return d.facing(offset) }
+    let axis = spin.unit()
+    let (_, _, x) = about(centre, axis, a.centre)
+    let (_, _, y) = about(centre, axis, d.centre)
+    d.facing(axis.scale(offset.dot(axis)).add(y.scale(offset.dot(x))))
+}
+
+/// A constant height and distance from the axis suffice for a complete
+/// parallel by rotational symmetry. Check the supplied ends even when
+/// one or both starts were fixed by another face.
+priv fn Brep.pipe_cut(b: Brep, f: Face, a: BandEnd, d: BandEnd, p: bw.solid.V3, q: bw.solid.V3) -> Option<Seam> {
+    let from = b.start(f.loops[0][0])
+    let to = b.start(f.loops[1][0])
+    let .Torus { centre, spin, .. } = f.surface.kind else {
+        if !f.generator(a, d, p, q) { return .None }
+        return .Some(Seam { from, to })
+    }
+    let axis = spin.unit()
+    let (h, r, _) = about(centre, axis, p)
+    let middle = centre.add(axis.scale(h))
+    let (_, _, x) = about(centre, axis, a.centre)
+    let (_, _, y) = about(centre, axis, d.centre)
+    let turn = p.sub(middle).cross(q.sub(middle)).dot(axis)
+    if !(turn * x.cross(y).dot(axis) > 0.0 && p.sub(middle.add(x.scale(r))).length() < SAME &&
+         q.sub(middle.add(y.scale(r))).length() < SAME && reading(f.surface, p).off.abs() < SAME && reading(f.surface, q).off.abs() < SAME) {
+        return .None
+    }
+    .Some(Seam { from, to, meridian: .Some(middle) })
+}
+
+/// Travel each open run containing a bend from a fixed end if there is one.
+/// The links at an interior circle are the only two faces that use it.
+/// Change the file's markers together or leave the entire run unchanged.
+fn Brep.pipe_seams(b: Brep, bands: Vec<Option<(BandEnd, BandEnd)>>, count: Vec<u64>, flat: Vec<bool>,
+    mut corners: Vec<bw.solid.V3>, mut seams: Vec<Option<Seam>>) {
+    if !b.faces.any({ f => f.surface.kind is .Torus { .. } }) { return }
+    let pieces = bands.clone()
+    let found = false
+    for k in 0..pieces.len() {
+        if b.pipe_bend(b.faces[k], count) is .Some(pair) {
+            pieces[k] = .Some(pair)
+            found = true
+        }
+    }
+    if !found { return }
+    let beside = b.faces_beside()
+    let links = Vec.filled<Vec<u64>>(count.len(), [])
+    for k in 0..pieces.len() {
+        let .Some((a, d)) = pieces[k] else { continue }
+        let f = b.faces[k]
+        if !f.loops.all({ ring => beside[ring[0].edge].len() == 2 && beside[ring[0].edge][0] != beside[ring[0].edge][1] }) { continue }
+        links[a.corner].push(k)
+        links[d.corner].push(k)
+    }
+    for start in 0..links.len() {
+        if links[start].len() != 1 { continue }
+        let run: Vec<(u64, BandEnd, BandEnd)> = []
+        let (here, k) = (start, links[start][0])
+        let bend = false
+        while pieces[k] is .Some((a, d)) {
+            let (near, far) = if here == a.corner { (a, d) } else { (d, a) }
+            if b.faces[k].surface.kind is .Torus { .. } { bend = true }
+            run.push((k, near, far))
+            here = far.corner
+            if links[here].len() != 2 { break }
+            k = if links[here][0] == k { links[here][1] } else { links[here][0] }
+        }
+        if !bend || links[here].len() != 1 || (flat[start] && !flat[here]) || (flat[start] == flat[here] && start > here) { continue }
+        let changes: Vec<(u64, Seam, u64, bw.solid.V3)> = []
+        let p = corners[start]
+        for (face, near, far) in run {
+            let f = b.faces[face]
+            let q = if far.corner == here && !flat[here] { corners[here] } else { pipe_next(f, near, far, p) }
+            let .Some(cut) = b.pipe_cut(f, near, far, p, q) else { break }
+            changes.push((face, cut, far.corner, q))
+            p = q
+        }
+        if changes.len() != run.len() { continue }
+        for (face, cut, corner, q) in changes {
+            corners[corner] = q
+            seams[face] = .Some(cut)
+        }
+    }
+}
