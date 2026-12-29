@@ -27,7 +27,7 @@ The last call needs a tasks context and constructs the solid internally. Omit th
 
 ## Why the hole goes all the way through
 
-For degrees n and m, write Cᵢⱼ = (Pᵢⱼ − P₀₀) × d, where d is the translation. The [projection check](../pkg/solid/trim/bore_projection.blood) takes A = Cₙ₀ and B = C₀ₘ and requires
+For degrees n and m, write Cᵢⱼ = (Pᵢⱼ − P₀₀) × d, where d is the translation. For an axis-aligned UV loop starting at positive U, the [projection check](../pkg/solid/trim/bore_projection.blood) takes A = Cₙ₀ and B = C₀ₘ and requires
 
 ```text
 nm Cᵢⱼ = mi A + nj B                 at every control
@@ -41,11 +41,11 @@ Consequently the projection is one-to-one with independent derivatives everywher
 
 ## Scope and numerical checks
 
-Use one unweighted clamped Bézier cell of degree 1–3 in each direction. Supply one clockwise, axis-aligned loop of four rational quadratic quadrants, beginning at positive U. The [quadrant and weight checks](ellipse-trim.md#which-splines-qualify) also apply here, with equal radii allowed. More holes, non-affine projections and unrelated upper surfaces are outside this construction.
+Use one unweighted clamped Bézier cell of degree 1–3 in each direction. Supply one clockwise loop of four rational quadratic quadrants. The [quadrant and weight checks](ellipse-trim.md#which-splines-qualify) also apply here, with equal radii allowed. For a skew projection or a different starting phase on a curved cap, see [rotated UV bores](skew-bore.md). More holes, non-affine projections and unrelated upper surfaces are outside this construction.
 
 Expansion arithmetic tests the identities on the supplied binary numbers before normalization. Nonzero control coordinates, direction components, radii and spans must have magnitudes from 10⁻¹⁶ to 10¹⁰. The spans must be exactly representable and the usual part and sketch limits still apply. Rounded rotations can violate an exact identity. Use an exactly representable tilted frame, or rotate the finished solid.
 
-The [mesher](../pkg/solid/trim/bore.blood) uses a second chart with a unit circle. For each proposed chord it composes the rational arc with the bicubic representation of the cap. All 13 positive-weight controls must lie inside the tube of the requested tolerance around the segment, reserving 10⁻⁶ mm for the surface. Convexity bounds the entire arc. Continuity between the endpoints covers every position along the chord in projection. Up to two finer trials are allowed, within the existing 0.0001–10 mm mesh limits and work budgets. Wall vertices must agree with their supports to 10⁻⁸ mm.
+For the aligned loop, the [mesher](../pkg/solid/trim/bore.blood) uses a second chart with a unit circle. For each proposed chord it composes the rational arc with the bicubic representation of the cap. All 13 positive-weight controls must lie inside the tube of the requested tolerance around the segment, reserving 10⁻⁶ mm for the surface. Convexity bounds the entire arc. Continuity between the endpoints covers every position along the chord in projection. Up to two finer trials are allowed, within the existing 0.0001–10 mm mesh limits and work budgets. Wall vertices must agree with their supports to 10⁻⁸ mm.
 
 The [STEP helper](../pkg/step/seams/bore_plate.blood) requires a closed cubic spline rim on each curved cap. These are fitted space curves. The original weighted UV loop remains available from the trim. The helper checks the whole cubic chains against the caps and cylinder with the existing 10⁻⁵ mm fit budget. It requires opposite uses, a single winding of each rim, separated axial ranges and matching starts a full translation apart. One straight generator runs both ways in the cylinder loop. A sound short plate can fail this conservative separation check. For planar sections on a flat plate use [ellipse_plate](ellipse-trim.md).
 
