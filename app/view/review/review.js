@@ -107,7 +107,8 @@ window.reviewViewer = function (design, canvas, draw, under) {
   }
   function select(p, fromCanvas) {
     if (!p && solo) return;
-    const reveal = hidden.delete(p);
+    // Browsing isolated parts must leave the assembly's visibility untouched.
+    const reveal = !solo && hidden.delete(p);
     selected = p;
     if (p && fromCanvas) {
       if (p.row.hidden) { search.value = ''; filter(); }
@@ -132,7 +133,11 @@ window.reviewViewer = function (design, canvas, draw, under) {
   }
   search.oninput = filter;
   $('all').onclick = () => { solo = false; hidden.clear(); refresh(true); };
-  $('isolate').onclick = () => { solo = !solo; refresh(true); };
+  $('isolate').onclick = () => {
+    solo = !solo;
+    if (!solo && hidden.has(selected)) selected = null;
+    refresh(true);
+  };
   filter();
   refresh(true);
 
