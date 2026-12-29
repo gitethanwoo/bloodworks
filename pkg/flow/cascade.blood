@@ -127,14 +127,57 @@ priv fn cascade_mean(s: CascadeStudy, g: RowGrid, sum: RowSum, time: f64, chord:
     }
 }
 
+// In a solenoidal cell the total outflow is half the sum of its absolute
+// face speeds. Bound this by the larger speed on each pair of opposite
+// faces. The dual volumes average the fluxes of two adjacent cells, so the
+// same maximum also bounds both transported components by convexity.
 priv fn row_rate(g: RowGrid, q: RowField, nu: f64) -> f64 fails { Error } {
     let peak: f64 = 0.0
     for i in 0..g.size {
-        let v = q.v[i].abs()+q.w[i].abs()
-        if !v.is_finite() { fail .Unstable }
-        peak = peak.max(v)
+        let a = g.around[i]
+        let v = q.v[i].abs()
+        let w = q.w[i].abs()
+        if !(v+w).is_finite() { fail .Unstable }
+        peak = peak.max(v.max(q.v[a.tm].abs())+w.max(q.w[a.zm].abs()))
     }
     (peak+4.0*nu/g.h)/g.h
+}
+
+priv struct RowFringe { v: Vec<f64>, w: Vec<f64>, peak: f64 }
+
+// The last half-pitch contains the reset. v is half a cell upstream of w.
+priv fn row_fringe(g: RowGrid, bulk: f64) -> RowFringe {
+    let rate = 10.0*bulk/(g.h*g.n.to_f64())
+    let step = 2.0*std.f64.TAU/g.n.to_f64()
+    let f = RowFringe { v: Vec.filled(g.nz,0.0), w: Vec.filled(g.nz,0.0), peak: 2.0*rate }
+    for k in 3*g.n/2..g.nz {
+        let j = (k-3*g.n/2).to_f64()
+        f.v[k] = rate*(1.0-((j+0.5)*step).cos())
+        f.w[k] = rate*(1.0-((j+1.0)*step).cos())
+    }
+    f
+}
+
+// Treat reset like every other explicit right-hand side. Relaxing the
+// provisional field implicitly in each stage gives first-order splitting
+// error even for pure relaxation. Return work and net axial impulse.
+priv fn row_reset(g: RowGrid, s: CascadeStudy, q: RowField, dt: f64, fringe: RowFringe,
+                  mut next: RowField) -> (f64,f64) {
+    let work: f64 = 0.0
+    let shift: f64 = 0.0
+    for k in 3*g.n/2..g.nz {
+        let a = dt*fringe.v[k]
+        let b = dt*fringe.w[k]
+        for i in k*g.n..(k+1)*g.n {
+            let dv = a*(s.tangential_m_s-q.v[i])
+            let dw = b*(s.axial_m_s-q.w[i])
+            next.v[i] += dv
+            next.w[i] += dw
+            work += dv*q.v[i]+dw*q.w[i]
+            shift += dw
+        }
+    }
+    (work,shift)
 }
 
 priv fn row_kinetic(q: RowField) -> f64 {
@@ -143,29 +186,49 @@ priv fn row_kinetic(q: RowField) -> f64 {
     0.5*sum
 }
 
-priv fn row_stage(g: RowGrid, s: CascadeStudy, q: RowField, dt: f64, nu: f64, fringe: [f64],
+priv fn row_stage(g: RowGrid, s: CascadeStudy, q: RowField, dt: f64, nu: f64, fringe: RowFringe,
                   mut wall: RowWall, mut next: RowField, mut phi: Vec<f64>) -> RowSum {
     let (adv,visc) = row_advance(g,q,dt,nu,s.limited,mut next)
-    let reset: f64 = 0.0
-    let shift: f64 = 0.0
-    let v = s.tangential_m_s
+    let (reset,shift) = row_reset(g,s,q,dt,fringe,mut next)
     let w = s.axial_m_s
-    for k in 3*g.n/2..g.nz {
-        let a = 1.0/(1.0+dt*fringe[k])
-        for i in k*g.n..(k+1)*g.n {
-            let v0 = next.v[i]
-            let w0 = next.w[i]
-            next.v[i] = v+a*(v0-v)
-            next.w[i] = w+a*(w0-w)
-            reset += (next.v[i]-v0)*q.v[i]+(next.w[i]-w0)*q.w[i]
-            shift += next.w[i]-w0
-        }
-    }
     let (x,z,loss) = constrain_row(g,q,mut wall,mut next,mut phi,w,s.cf,dt)
     // Axial advection and diffusion telescope. The uniform drive cancels
     // both the axial wall impulse and the axial contribution of the fringe.
     let near = row_loss(g,q,wall.sites,dt,s.limited)
     RowSum { x, z, adv, visc, near, reset, drive: -w*(z+shift), wall: loss }
+}
+
+// A Heun average preserves the wall constraint only when both endpoints
+// obey it. Choose the solenoidal, no-penetration start nearest the inlet.
+// Volume penalties have no such exact projection and start uniformly.
+priv fn row_initial(g: RowGrid, s: CascadeStudy, mut wall: RowWall, mut phi: Vec<f64>) -> RowField {
+    let q = RowField { v: Vec.filled(g.size,s.tangential_m_s), w: Vec.filled(g.size,s.axial_m_s) }
+    if !wall.points.is_empty() {
+        let _ = constrain_row(g,q.clone(),mut wall,mut q,mut phi,s.axial_m_s,0.0,0.0)
+    }
+    q
+}
+
+// Check the rate at each stage input, including the projected predictor.
+// A small reserve avoids recomputing it on every accelerating step. No
+// impulse or work from a rejected trial enters the measurement windows.
+priv fn row_predict(g: RowGrid, s: CascadeStudy, q: RowField, remaining: f64, nu: f64, fringe: RowFringe,
+                    mut wall: RowWall, mut next: RowField, mut phi: Vec<f64>) -> (RowSum,f64,f64) fails { Error } {
+    let limit = 50.0*(s.tangential_m_s+s.axial_m_s)
+    let rate = row_rate(g,q,nu)?.max(fringe.peak)
+    if !(rate*g.h < limit) { fail .Unstable }
+    let target = if s.limited { s.cfl } else { 0.99*s.cfl }
+    let dt = (target/rate).min(remaining)
+    for trial in 0..8u64 {
+        if !(dt > 0.0) { fail .Unstable }
+        let delta = row_stage(g,s,q,dt,nu,fringe,mut wall,mut next,mut phi)
+        if s.limited { return (delta,dt,dt*rate) }
+        let peak = rate.max(row_rate(g,next,nu)?)
+        if !(peak*g.h < limit) { fail .Unstable }
+        if dt*peak <= s.cfl { return (delta,dt,dt*peak) }
+        dt = target/peak
+    }
+    fail .Unstable
 }
 
 /// Solve one translating pitch with periodic streamwise reset. Use a family
@@ -204,15 +267,11 @@ pub fn solve_cascade(s: CascadeStudy) -> CascadeResult fails { Error } {
     g.offset += s.phase*g.h
     g.sharp = s.wall == .Sharp
     let wall = row_wall(g,x,z,s.wall,s.spacing)?
-    let fringe: Vec<f64> = []
-    for k in 0..g.nz {
-        let f = ((k.to_f64()+0.5)/n.to_f64()-1.5)*2.0
-        fringe.push(if f < 0.0 { 0.0 } else { (1.0-(std.f64.TAU*f).cos())*10.0*w/pitch })
-    }
-    let q = RowField { v: Vec.filled(g.size,v), w: Vec.filled(g.size,w) }
+    let fringe = row_fringe(g,w)
+    let phi = Vec.filled(g.size,0.0f64)
+    let q = row_initial(g,s,mut wall,mut phi)
     let tmp = row_field(g)
     let next = row_field(g)
-    let phi = Vec.filled(g.size,0.0f64)
     let sums = [RowSum {},RowSum {},RowSum {}]
     let start_energy: f64 = 0.0
     let temporal: f64 = 0.0
@@ -230,12 +289,11 @@ pub fn solve_cascade(s: CascadeStudy) -> CascadeResult fails { Error } {
         if window == 2 && s.field { samples = row_samples(s,g,x,z,tail,time,mut wall.pressure)? }
         let until = (window+1).to_f64()*0.25*duration
         while time < until-1e-12*duration {
-            let rate = row_rate(g,q,nu)?
-            let dt = (s.cfl/rate).min(until-time)
-            if !(dt > 0.0 && rate*g.h < 50.0*(v+w) && steps < 2000000) { fail .Unstable }
-            peak_cfl = peak_cfl.max(dt*rate)
+            if steps >= 2000000 { fail .Unstable }
+            let (first,dt,cfl) = row_predict(g,s,q,until-time,nu,fringe,mut wall,mut next,mut phi)?
+            peak_cfl = peak_cfl.max(cfl)
             for stage in 0..stages {
-                let delta = if stage == 0 { row_stage(g,s,q,dt,nu,fringe,mut wall,mut next,mut phi) }
+                let delta = if stage == 0 { first }
                     else { row_stage(g,s,tmp,dt,nu,fringe,mut wall,mut next,mut phi) }
                 if window >= 2 {
                     if s.field { collect_pressure(mut wall.pressure,phi,weight) }
