@@ -25,6 +25,25 @@ The [tracer](../pkg/step/weave.blood) checks adjacent facets assigned to differe
 
 The two caps of `Case.found(1361)` occupy 183.650748 mm³. Subtracting them inside a 30 mm cube must leave one body with two cavities and volume 26816.349252 mm³. Six of nine rigid placements previously produced a spurious second body. All nine now retain both cavities under separate Open CASCADE checks.
 
+## Reproduce the 179 measured exports
+
+From the workspace root, give the [fixture generator](../app/bw/contact_samples/main.blood) a new directory under an existing parent.
+
+```sh
+blood run bw.contact_samples.main --release -- target/contact-samples
+```
+
+The command writes 179 STEP files and reads each back at 0.01 mm. It checks the body count, tries to recover a second exact volume from the imported facets, then writes `manifest.csv` last. Existing destinations, failed exports or body-count changes cause a nonzero exit. A partial run has no manifest. The command prints the manifest's SHA-256.
+
+For the [measured set](step-contact-results.csv), the manifest SHA-256 is `c9d7b878c8dc5d34dcf0e32c01f29013e9ce9de7a0e622ae020b78b462a639b9`. Its first six columns match the manifest, including each file's SHA-256. These measurements used the integrated writer at `74b47b9`. The command runs Bloodworks only. A changed STEP hash needs a fresh external measurement.
+
+The set includes [43 fixed historical placements](../app/bw/contact_samples/placements.blood), analytic controls, short corners and deliberate rigid motions. It covers the successful exports. The original search also recorded 14 historical and seven offset cases that stopped before export. These are outside the 179.
+
+- Open CASCADE 7.9.3.1 read all 179 with the expected body and shell counts and no faulty faces. Across 135 files it reported 159 added seam edges, 44 faces given natural bounds and 12 surfaces made periodic.
+- In 23 files the optional second exact measurement was unavailable. The `read_brep_available` column records this. For example, tracing an imported cavity can stop where a circular rim touches the other sphere.
+- The comparison uses 54 closed formulas and 87 numerical section integrals. For the other 38 cases, `source_brep` compares the external result with the original traced volume. All volumes are in mm³.
+- The CSV retains the original Gauss integration results. For the pinched cylinder and cone these differ from the section integrals by about 0.034% and 0.031%. A separate Gauss–Kronrod check at 10⁻⁹ on the same Under files recovered 91.068308615 and 205.050579044 mm³. Cases 28, 29 and 35 also showed integration sensitivity.
+
 ## Regression checks
 
 Run `blood test --release -k 'STEP contact'` for the [writer checks](../pkg/step/contact_write_tests.blood). They inspect the actual file frames and edge uses, compare split curves with the original and read the results back. External measurements are a separate check.
@@ -38,4 +57,4 @@ The original 104-file list is unavailable. Among 69 baseline exports reconstruct
 | `Case.found(3396)`, a plane cutting a cylinder and a toroidal cavity | 683.574275 | Invalid plane, about 747.730 |
 | `Case.of(21)`, perpendicular planes clipping a ball | 140.040804 | Valid but measured 139.976692 |
 
-The sphere and ring reference integrates disk intersection areas over the torus height, subtracting the overlap with the inner disk. For the saw cut, integrate circular segments on the cylinder and subtract the corresponding annular segments on the torus. For the clipped ball, integrate disk segments between the nearer plane and the pole. Numerical references used successive Simpson integrations with 65,536 and 131,072 subintervals. The agreement between resolutions is a convergence check.
+The sphere and ring reference integrates disk intersection areas over the torus height, subtracting the overlap with the inner disk. For the saw cut, integrate circular segments on the cylinder and subtract the corresponding annular segments on the torus. For the clipped ball, integrate disk segments between the nearer plane and the pole. The CSV rows marked `slice_integral` used Simpson integrations with 16,384 and 32,768 subintervals. Those marked `sections` used 65,536 and 131,072. The agreement between resolutions is a convergence check.
