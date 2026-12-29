@@ -1,0 +1,154 @@
+/// The rear housing depends on the position of the motor. A wider first stage
+/// shortens a pocket even though the manufacturing finding names only housing sizes.
+namespace actuator
+
+const POCKET_GOAL: str = "housing=al6061_t6, ratio=64..64, module=0.8, ring_teeth=84, output_bearing=6807..6808, housing_screws=4..6, first_width=8..9, second_width=8, first_seat=6.5, second_seat=7, shank=3.5, ring_rim=4.5, first_backlash=0.2, second_backlash=0.065, wall=4.5, rear_wall=4, rear_flange=3, mount=4, cap=4, flange=8"
+
+/// Run the real milling check on just the pocketed part.
+fn rear_pocket(p: Params, depth: f64) -> Vec<Finding> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let l = p.layout()?
+    assert (0.0 - p.mount - p.rear_flange - l.z.rear_end - depth).abs() < 1e-9
+    let b = Bench { all: [] }
+    b.put("rear housing", .Frame, .Milled, l.process.material(), (0.0, 0.0, 0.0), p.rear_housing(l)?)
+    let r = Report {}
+    r.check_making(Actuator { params: p.clone(), layout: l, pieces: b.all })?
+    assert !r.findings.is_empty()
+    [Finding { ..f.clone() } for f in r.findings if !f.passed]
+}
+
+test "the actuator shortlist recovers one passing neighbour in each of four failed roots" {
+    provide { std.tasks.PoolTasks } {
+        let s = read_goal(POCKET_GOAL, Params {})?.space
+        let found = s.search(KEPT)
+        assert !found.all_by_formula && found.roots == 4 && found.tried == 8 && found.best.len() == 4
+        let out = Search { goal: POCKET_GOAL.clone(), ratio_between: [64.0, 64.0], by_formula: found.tried }
+        let seen = [Params { ..d.params.clone() } for d in found.best]
+        let pool: Vec<Judged> = []
+        // Choose all twelve designs independently of the search axes and the shortlist.
+        for bearing in ["6807", "6808"] { for screws in [4u64, 6] {
+            let p = Params { housing: .Al6061, output_bearing: bearing.clone(), housing_screws: screws, second_width: 8.0, mount: 4.0, rear_flange: 3.0 }
+            let next = Params { first_width: 8.5, ..p.clone() }
+            let last = Params { first_width: 9.0, ..p.clone() }
+            for direct in [p.clone(), next.clone(), last.clone()] { assert calculated(direct)?.failures() == 0 }
+            let failed = rear_pocket(p, 78.1)?
+            assert failed.len() == 1 && failed[0].measured.contains("78.1 mm deep")
+            assert rear_pocket(next, 77.6)?.is_empty() && rear_pocket(last, 77.1)?.is_empty()
+            let i = found.best.find_index({ d => d.params.same(p) }) ?? 4
+            assert i < 4 && s.repairs(found.best[i], failed).is_empty()
+            out.retry(s, found.best[i], failed, mut seen, mut pool)
+            let mass = next.mass_by_formula(next.layout()?)?
+            assert pool.any({ d => d.params.same(next) && (d.mass - mass).abs() < 1e-9 })
+            assert !pool.any({ d => d.params.same(last) })
+        } }
+        assert pool.len() == 4 && seen.len() == 8 && out.alternatives_queued == .Some(4)
+        assert out.by_formula == 8 && out.repair_trials.is_none() && !out.met && out.designs.is_empty()
+        assert pool.all({ d => d.alternative.is_none() && s.design(d.params, d.at).same(d.params) })
+        let saved = std.json.decode<Search>(std.json.encode(out))?
+        assert saved.alternatives_queued == .Some(4) && saved.text().contains("4 alternatives from the initial formula trials")
+        assert saved.text().contains("did not establish complete coverage")
+    }
+}
+
+test "the actuator shortlist keeps repairs ahead of the fallback and never chains it" {
+    provide { std.tasks.PoolTasks } {
+        let text = POCKET_GOAL.replace("rear_flange=3", "rear_flange=3..3.5")
+        let s = read_goal(text, Params {})?.space
+        let found = s.search(KEPT)
+        let d = found.best[0]
+        let failed = rear_pocket(d.params, 78.1)?
+        assert s.repairs(d, failed).len() == 1
+        let seen = [Params { ..candidate.params.clone() } for candidate in found.best]
+        let pool: Vec<Judged> = []
+        let out = Search { goal: text, ratio_between: [64.0, 64.0] }
+        out.retry(s, d, failed, mut seen, mut pool)
+        assert pool.len() == 1 && pool[0].params.rear_flange == 3.5 && pool[0].params.first_width == 8.0
+        assert pool[0].alternative.is_none() && out.alternatives_queued.is_none()
+        assert out.repair_trials == .Some(2) && out.repairs_cut_short.is_none()
+        assert out.text().contains("2 additional formula trials")
+        // An unavailable build or a full check without advice also has a bounded way forward.
+        let other = found.best[1]
+        let report = Report {}
+        report.between("strength", "mesh stress ratio", 1.161, 0.85, 1.15)
+        out.retry(s, other, report.findings, mut seen, mut pool)
+        assert pool.len() == 2 && pool[1].alternative.is_none() && out.alternatives_queued == .Some(1)
+        assert out.text().contains("1 alternative from the initial formula trials")
+        let spare = pool[1].clone()
+        out.retry(s, spare, [], mut seen, mut pool)
+        out.retry(s, other, [], mut seen, mut pool)
+        assert pool.len() == 2 && out.alternatives_queued == .Some(1)
+        out.retry(s, found.best[2], [], mut seen, mut pool)
+        assert pool.len() == 3 && out.alternatives_queued == .Some(2)
+        out.built = MOST_BUILT - 1
+        assert out.quick_batch(pool, []) == 1
+        out.built += 1
+        assert out.quick_batch(pool, []) == 0
+    }
+}
+
+test "the actuator shortlist distinguishes a rejected build from a limit that can be loosened" {
+    provide { std.tasks.PoolTasks } {
+        let text = POCKET_GOAL.replace("output_bearing=6807..6808", "output_bearing=6807").replace("housing_screws=4..6", "housing_screws=4..8")
+        let s = read_goal(text, Params {})?.space
+        let found = s.search(KEPT)
+        assert !found.all_by_formula && found.roots == 3 && found.tried == 6 && found.best.len() == 3
+        let out = Search { goal: text, ratio_between: [64.0, 64.0] }
+        let pool: Vec<Judged> = []
+        let seen = [Params { ..d.params.clone() } for d in found.best]
+        for d in found.best {
+            let failed = rear_pocket(d.params, 78.1)?
+            out.retry(s, d, failed, mut seen, mut pool)
+            out.dropped_when_built.push(d.params.as_design(d.mass, "quick checks", failed))
+        }
+        assert pool.len() == 3 && out.alternatives_queued == .Some(3)
+        let next = pool[0]
+        assert next.params.housing_screws == 4 && next.params.first_width == 8.5
+        let (holds, limits) = s.holds_of(next, out.dropped_when_built)
+        assert holds.len() == 1 && holds[0].parameter == "first_width" && holds[0].to == 8.0
+        assert holds[0].saves > 0.0 && holds[0].saves < WORTH
+        assert holds[0].stopped_by[0].contains("rejected during quick checks") && limits.is_empty()
+        assert !s.loosened(next, limits)?.any({ n => n.change.starts_with("without the limit") })
+        let other_roots = out.dropped_when_built.slice(1, 3)
+        let (unknown, _) = s.holds_of(next, other_roots)
+        assert unknown[0].stopped_by[0].contains("no build rejection was recorded")
+
+        let narrow = read_goal(WIDTH_GOAL.replace("11..12", "7.5..8"), Params {})?.space
+        let passing = narrow.search(KEPT)
+        let (_, ring) = narrow.holds_of(passing.best[0], [])
+        assert ring.any({ reason => reason.contains("ring behind a pin notch") })
+    }
+}
+
+test "the actuator shortlist excludes invalid neighbours and never requeues tiny grids" {
+    provide { std.tasks.PoolTasks } {
+        let one = POCKET_GOAL.replace("output_bearing=6807..6808", "output_bearing=6807").replace("housing_screws=4..6", "housing_screws=4")
+        let text = one.replace("rear_flange=3", "rear_flange=3..3.5")
+        let small = read_goal(text, Params {})?.space
+        let tiny = small.search(KEPT)
+        assert tiny.all_by_formula && tiny.best.len() == 6 && tiny.best.all({ d => d.alternative.is_none() })
+        let out = Search { goal: text, ratio_between: [64.0, 64.0], all_by_formula: true }
+        let failed = rear_pocket(tiny.best[0].params, 78.1)?
+        assert !small.repairs(tiny.best[0], failed).is_empty()
+        let seen = [Params { ..d.params.clone() } for d in tiny.best]
+        let pool: Vec<Judged> = []
+        out.retry(small, tiny.best[0], failed, mut seen, mut pool)
+        assert pool.is_empty() && out.repair_trials.is_none() && out.alternatives_queued.is_none()
+
+        let fixed = POCKET_GOAL.replace("first_width=8..9", "first_width=8")
+        let s = read_goal(fixed, Params {})?.space
+        // The larger backlash exceeds the lost motion limit. The larger shank cannot be drawn.
+        for a in mut s.axes {
+            if a.key == "second_backlash" { a.values = [0.065, 0.2] }
+            if a.key == "shank" { a.values = [3.5, 5.0] }
+        }
+        let found = s.search(KEPT)
+        assert !found.all_by_formula && found.roots == 4 && found.tried == 12 && found.best.len() == 4
+        for d in found.best {
+            assert d.alternative.is_none()
+            let loose = Params { second_backlash: 0.2, ..d.params.clone() }
+            let large = Params { shank: 5.0, ..d.params.clone() }
+            assert calculated(loose)?.failures() > 0
+            let layout: Option<Layout> = try large.layout()
+            assert layout.is_none()
+        }
+    }
+}
