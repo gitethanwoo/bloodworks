@@ -1,0 +1,131 @@
+/// Real solids, volumes and search records. Stand-ins for the slow findings exercise the reader only.
+namespace enclosure
+
+fn paired(s: Search, report: Report) -> Search {
+    Search { review_sha256: s.review_digest(report), ..s.clone() }
+}
+
+fn unavailable() -> bool needs { std.tasks.Tasks, std.sys.Fs } {
+    let got: Option<Review> = try saved_review(false)
+    got.is_none()
+}
+
+fn records_for_review(alternative: bool) -> (Search, Report) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let process: Process = if alternative { .Mill } else { .Print }
+    let p = Params { wall: if alternative { 3.0 } else { 2.5 }, load_n: 121.5, ..Params.of(process) }
+    let g = if alternative { Goal { headroom_mm: 40.0, max_g: .Some(200.0) } } else { Goal { headroom_mm: 17.0, max_g: .Some(130.0) } }
+    let job = Job { p: p.clone(), fixed: ["wall", "load_n"], goal: .Some(g), pictures: false }
+    let s = job.ranked(g)
+    let .Some(i) = s.ranked.find_index({ d => d.height_mm == p.height }) else { fail stale("fixture has no chosen height") }
+    for j in 0..i {
+        s.ranked[j].failed.push(Finding { check: "making", what: "pocket", measured: "too deep", limit: "tool reach", passed: false })
+    }
+    s.ranked[i].verified = true
+    let d = s.ranked[i]
+    s.met = !alternative
+    s.selected = .Some(Selection {
+        parameters: p.clone(), replay: job.replay(p), bundle: if alternative { "alternative" } else { "design" }
+        headroom_mm: d.headroom_mm, mass_g: d.mass_g, limiting: g.missed(d)
+    })
+    let r = Report { version: if alternative { "milled from 6061-T6" } else { "printed from PETG-CF" } }
+    r.check_solids(Makes.of(p).build()?)
+    for name in ["files", "making", "fit, nominal", "tolerance", "fit, all at worst, base holes far out", "fit, all at worst, base holes far in"] {
+        r.note(name, "reader fixture", true, "ok", "ok")
+    }
+    for size in ["5.00", "2.00"] {
+        r.note("load", "tetrahedra of $size mm: safety factor, sharp edges of the seats included", true, "3", "at least 2")
+    }
+    (paired(s, r), r)
+}
+
+test "enclosure review pairs the exact saved result with its inspection and carries fixed inputs" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let root = "target/enclosure-search"
+        let (s, r) = records_for_review(false)?
+        assert unavailable()
+        std.sys.Fs.make_dir_all("$root/design")?
+        std.sys.Fs.write_atomic("$root/search.json", std.bytes.of_str(std.json.encode(s)))?
+        assert unavailable()
+        std.sys.Fs.write_atomic("$root/design/report.json", std.bytes.of_str(r.json()))?
+        let got = saved_review(false)?
+        assert got.met && got.parameters.process == .Print && got.parameters.load_n == 121.5
+        assert got.walls == [2.5] && got.heights == [30.0, 35.0, 40.0] && got.original.pieces.len() == 24
+        assert got.minimum_mm == 17.0 && got.maximum_g == .Some(130.0)
+        std.sys.Fs.write_atomic("$root/search.json", std.bytes.of_str(std.json.encode(Search { review_sha256: "", ..s.clone() })))?
+        assert unavailable()
+        std.sys.Fs.write_atomic("$root/search.json", std.bytes.of_str(std.json.encode(s)))?
+        let changed = Report { ..r.clone() }
+        changed.findings[0].measured = "different part"
+        std.sys.Fs.write_atomic("$root/design/report.json", std.bytes.of_str(changed.json()))?
+        assert unavailable()
+        std.sys.Fs.write_atomic("$root/design/report.json", std.bytes.of_str("invalid"))?
+        assert unavailable()
+    }
+}
+
+test "enclosure review excludes the failed milled point and never promotes a missed goal" {
+    provide { std.tasks.PoolTasks } {
+        let (s, r) = records_for_review(true)?
+        let got = s.review(r, true)?
+        assert !got.met && got.parameters.process == .Mill && got.original.pieces.len() == 12
+        assert got.heights == [30.0, 35.0] && got.walls == [3.0] && !got.choices.contains((40.0, 3.0))
+        assert got.maximum_g == .Some(200.0) && got.mass_g > 250.0
+        assert (try s.review(r, false)).is_err()
+        let .Some(pick) = s.selected else { fail stale("fixture") }
+        assert pick.limiting.len() == 2
+        let lie = Selection { limiting: [], bundle: "design", ..pick.clone() }
+        let promoted = Search { met: true, selected: .Some(lie), ..s.clone() }
+        assert (try paired(promoted, r).review(r, false)).is_err()
+        let bad = Search { ..s.clone() }
+        bad.ranked[0].failed = []
+        assert (try paired(bad, r).review(r, true)).is_err()
+        let no_choice = Search { selected: .None, ..s.clone() }
+        assert (try paired(no_choice, r).review(r, true)).is_err()
+    }
+}
+
+test "enclosure review recomputes shell mass and headroom and checks the original parameters" {
+    provide { std.tasks.PoolTasks } {
+        let (s, r) = records_for_review(false)?
+        let .Some(pick) = s.selected else { fail stale("fixture") }
+        let p = pick.parameters
+        for changed in [
+            Selection { parameters: Params { process: .Mill, ..p.clone() }, ..pick.clone() }
+            Selection { parameters: Params { load_n: 121.6, ..p.clone() }, ..pick.clone() }
+            Selection { parameters: Params { length: p.length + 0.01, ..p.clone() }, ..pick.clone() }
+            Selection { bundle: "../design", ..pick.clone() }
+            Selection { replay: "wrong job", ..pick.clone() }
+            Selection { headroom_mm: 18.0, ..pick.clone() }
+        ] {
+            let altered = Search { selected: .Some(changed.clone()), ..s.clone() }
+            assert (try paired(altered, r).review(r, false)).is_err()
+        }
+        let inflated = Selection { mass_g: pick.mass_g + 0.00001, ..pick.clone() }
+        let heavier = Search { selected: .Some(inflated), ..s.clone() }
+        heavier.ranked[0].mass_g += 0.00001
+        let error = try paired(heavier, r).review(r, false)
+        assert error is .Err(bw.solid.Error.BadInput { message }) && message.contains("shell mass")
+        let stale_volume = Search { ..s.clone() }
+        stale_volume.ranked[0].base_mm3 += 0.00001
+        assert (try paired(stale_volume, r).review(r, false)).is_err()
+        let unchecked = Search { ..s.clone() }
+        unchecked.ranked[0].verified = false
+        assert (try paired(unchecked, r).review(r, false)).is_err()
+    }
+}
+
+test "enclosure review checks the process, both load meshes and evidence behind the pass flag" {
+    provide { std.tasks.PoolTasks } {
+        let (s, r) = records_for_review(false)?
+        let lied = Report { ..r.clone() }
+        lied.findings[0].passed = false
+        for bad in [
+            Report { version: "milled from 6061-T6", ..r.clone() }
+            Report { passed: false, ..r.clone() }
+            Report { findings: r.findings.filter({ f => f.check != "files" }), ..r.clone() }
+            Report { findings: r.findings.filter({ f => !f.what.contains("tetrahedra of 2.00") }), ..r.clone() }
+            Report { findings: r.findings.slice(1, r.findings.len()), ..r.clone() }
+            lied
+        ] { assert (try paired(s, bad).review(bad, false)).is_err() }
+    }
+}

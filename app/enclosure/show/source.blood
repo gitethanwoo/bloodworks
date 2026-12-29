@@ -1,0 +1,109 @@
+/// Validate the saved search inside its own namespace so the viewer never has to duplicate its schema.
+namespace enclosure
+
+/// A checked starting point and the unpinned settings that remain available for review.
+pub struct Review {
+    pub parameters: Params, pub original: Enclosure
+    pub met: bool, pub minimum_mm: f64, pub maximum_g: Option<f64>, pub mass_g: f64
+    pub heights: Vec<f64>, pub walls: Vec<f64>, pub choices: Vec<(f64, f64)>
+}
+
+fn stale(message: str) -> bw.solid.Error { bw.solid.Error.BadInput { message: "Enclosure review refused. $message" } }
+
+/// Read the recorded inputs with the ordinary option parser. Never run a command from the search file.
+fn Search.matches_inputs(s: Search, pick: Selection) -> bool {
+    let quoted = s.replay.split("\"")
+    if quoted.len() != 3 { return false }
+    let first = quoted[0].trim().split(" ")
+    if first.len() != 4 || first[0] != "enclosure" || first[2] != "OUT_DIR" || first[3] != "--goal" { return false }
+    let args = first.slice(1, first.len())
+    args.push(quoted[1].clone())
+    for word in quoted[2].split(" ") { if !word.is_empty() { args.push(word.clone()) } }
+    let .Some(job) = read_job(args) else { return false }
+    let p = Params { height: pick.parameters.height, wall: pick.parameters.wall, ..job.p.clone() }
+    std.json.encode(job.p) == std.json.encode(s.inputs) && std.json.encode(p) == std.json.encode(pick.parameters) &&
+        std.json.encode(job.domain()) == std.json.encode(s.domain) && std.json.encode(job.goal) == std.json.encode(s.goal) &&
+        job.replay(job.p, job.goal) == s.replay && job.replay(p) == pick.replay
+}
+
+/// Every grid point has one disposition. Only failed checks may precede the single verified choice.
+fn Search.valid_order(s: Search, chosen: u64) -> bool {
+    if s.ranked.len() + s.refused.len() != s.domain.heights_mm.len() * s.domain.walls_mm.len() { return false }
+    for h in s.domain.heights_mm { for w in s.domain.walls_mm {
+        if !s.ranked.any({ d => d.height_mm == h && d.wall_mm == w }) &&
+            !s.refused.any({ f => f.height_mm == h && f.wall_mm == w && !f.reason.is_empty() }) { return false }
+    } }
+    for i in 0..s.ranked.len() {
+        let d = s.ranked[i]
+        if d.verified != (i == chosen) || d.failed.is_empty() != (i >= chosen) || d.failed.any({ f => f.passed }) { return false }
+        if i > 0 && s.goal.rank(s.ranked[i - 1], d) != .Less { return false }
+    }
+    s.cross_check(chosen)
+}
+
+fn Report.supports(r: Report, p: Params) -> bool {
+    let version = if p.process == .Print { "printed from PETG-CF" } else { "milled from 6061-T6" }
+    if r.version != version || !r.passed || !r.has_checks() || !r.findings.all({ f => f.passed }) { return false }
+    for size in MESHES {
+        let name = "tetrahedra of ${bw.report.fixed(size, 2)} mm: safety factor, sharp edges of the seats included"
+        if !r.findings.any({ f => f.check == "load" && f.what == name }) { return false }
+    }
+    true
+}
+
+/// Compare against today's nominal solids before permitting any edit, including discovery.
+fn Search.review(s: Search, report: Report, alternative: bool) -> Review needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let .Some(pick) = s.selected else { fail stale("There is no verified selection.") }
+    if s.met == alternative || pick.bundle != (if alternative { "alternative" } else { "design" }) {
+        fail stale("Use the matching view for a met goal or a missed goal.")
+    }
+    if s.review_sha256.is_empty() || s.review_sha256 != s.review_digest(report) {
+        fail stale("Run the search again. The search and report must come from the same current run.")
+    }
+    let p = pick.parameters
+    let material = p.material()
+    if !s.matches_inputs(pick) || s.material != material.name || s.density_kg_m3 != material.density_kg_m3 || !report.supports(p) {
+        fail stale("The process, dimensions or checks do not agree.")
+    }
+    let .Some(i) = s.ranked.find_index({ d => d.verified }) else { fail stale("The chosen design has no verification.") }
+    let d = s.ranked[i]
+    let missed = s.goal.missed(d)
+    if !s.valid_order(i) || d.height_mm != p.height || d.wall_mm != p.wall || s.met != missed.is_empty() ||
+        std.json.encode(missed) != std.json.encode(pick.limiting) {
+        fail stale("The ranked choice or goal verdict is inconsistent.")
+    }
+    let box = Makes.of(p).build()?
+    let base_mm3 = volume_of(box.solid("base"), "base")?
+    let lid_mm3 = volume_of(box.solid("lid"), "lid")?
+    let mass = bw.fea.mass_grams(base_mm3 + lid_mm3, material)
+    if d.base_mm3 != base_mm3 || d.lid_mm3 != lid_mm3 || d.mass_g != mass || pick.mass_g != mass ||
+        d.headroom_mm != p.joint() - (p.board_seat() + p.board) || pick.headroom_mm != d.headroom_mm {
+        fail stale("Rebuilt volumes, shell mass or headroom differ from the search.")
+    }
+    let actual = Report { version: report.version.clone() }
+    actual.check_solids(box)
+    if !actual.passed || std.json.encode(actual.findings) != std.json.encode(report.findings.filter({ f => f.check == "parts" })) {
+        fail stale("The rebuilt parts differ from the report.")
+    }
+    let choices = [(q.height_mm, q.wall_mm) for q in s.ranked if q.failed.is_empty()]
+    Review {
+        parameters: p.clone(), original: box, met: s.met, minimum_mm: s.goal.headroom_mm, maximum_g: s.goal.max_g, mass_g: mass
+        heights: [h for h in s.domain.heights_mm if choices.any({ x => x.0 == h })]
+        walls: [w for w in s.domain.walls_mm if choices.any({ x => x.1 == w })], choices
+    }
+}
+
+/// Only these local paths can supply a search. The bundle name in JSON never selects a file.
+pub fn saved_review(alternative: bool) -> Review needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, bw.solid.Error } {
+    let root = if alternative { "target/enclosure-alternative" } else { "target/enclosure-search" }
+    let bundle = if alternative { "alternative" } else { "design" }
+    let record = std.sys.Fs.read("$root/search.json")?
+    let s = std.json.decode_bytes<Search>(record)?
+    if s.selected.is_none() || s.met == alternative { fail stale("No verified selection for this view.") }
+    let bytes = std.sys.Fs.read("$root/$bundle/report.json")?
+    let report = std.json.decode_bytes<Report>(bytes)?
+    if record != std.bytes.of_str(std.json.encode(s)) || bytes != std.bytes.of_str(report.json()) {
+        fail stale("Use the original JSON files from the enclosure search.")
+    }
+    s.review(report, alternative)?
+}

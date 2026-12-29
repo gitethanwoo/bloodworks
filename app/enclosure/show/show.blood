@@ -1,15 +1,34 @@
-/// A review of the printed enclosure, using the same nominal assembly as enclosure.main.
+/// Review the nominal enclosure. Only explicitly named search views read a result from disk.
 namespace enclosure.show
 
 const TITLE: str = "Printed enclosure"
 
-fn whole(p: enclosure.Params) -> bw.show.Facts {
-    bw.show.Facts { description: "Printed enclosure, ${p.height} mm high", note: "Geometry review only. Check fit and loads separately." }
+@derive(Copy, Eq)
+pub enum Mode { Printed, Best, Alternative }
+
+fn Mode.design(mode: Mode) -> str {
+    match mode { .Printed => "enclosure.show", .Best => "enclosure.best.show", .Alternative => "enclosure.alternative.show" }
+}
+
+fn Mode.title(mode: Mode, p: enclosure.Params, edited: bool) -> str {
+    if mode == .Printed { return TITLE.clone() }
+    let kind = if p.process == .Print { "Printed enclosure" } else { "Milled enclosure" }
+    let from = if mode == .Best { "search design" } else { "alternative, goal missed" }
+    if edited { "$kind - edited $from - preview only" } else { "$kind - $from" }
+}
+
+fn whole(p: enclosure.Params, mode: Mode = .Printed, edited: bool = false) -> bw.show.Facts {
+    bw.show.Facts { description: "${mode.title(p, edited)}, ${p.height} mm high", note: "Geometry review only. Check fit and loads separately." }
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { preview(.Printed) }
+}
+
+pub fn preview(mode: Mode) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let design = mode.design()
     let .Some(wish) = bw.show.request(std.os.args(), true) else {
-        std.sys.Stdio.eprintln("usage: enclosure.show FILE [--with PLACED] [--step [--part NAME] | --pages] [--set key=value]...\n       enclosure.show --params [--set key=value]...")
+        std.sys.Stdio.eprintln("usage: $design FILE [--with PLACED] [--step [--part NAME] | --pages] [--set key=value]...\n       $design --params [--set key=value]...")
         return 2
     }
     if wish.pages && wish.step || !wish.step && wish.part.is_some() {
@@ -17,28 +36,36 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdi
         return 2
     }
     try {
-        let p = params_of(wish)?
+        let source: Option<enclosure.Review> = if mode == .Printed { .None } else { .Some(enclosure.saved_review(mode == .Alternative)?) }
+        let p = params_of(wish, source)?
+        let sizes = sizes_of(p, source)
+        let pieces: Vec<bw.show.Piece> = if wish.list && source.is_none() { [] } else { pieces_of(p, source)? }
+        if source is .Some(r) {
+            let volume = 0.0f64
+            for q in pieces { if q.name == "base" || q.name == "lid" { volume += q.solid.inspect().volume } }
+            measurements(mut sizes, p, r, bw.fea.mass_grams(volume, p.material()))
+        }
         if wish.list {
-            let sizes = bw.show.Parameters { design: "enclosure.show", sizes: sizes_of(p) }
-            std.sys.Stdio.write_out("${std.json.encode(sizes)}\n")?
+            std.sys.Stdio.write_out("${std.json.encode(bw.show.Parameters { design, sizes })}\n")?
             return 0
         }
         let list = if wish.placed is .Some(path) { std.sys.Fs.read_text(path)? } else { "[]" }
-        provide { std.tasks.PoolTasks } {
-            let all = bw.show.filled(pieces_of(p)?, list)?
-            if wish.pages {
-                let done = pages.write(wish.file, TITLE, all.pieces, whole(p), std.time.format_date(std.time.local(std.sys.Clock.wall())?.date))?
-                for f in done.faults { std.sys.Stdio.eprintln("drawing: $f") }
-            } else if wish.step {
-                let step = bw.show.step_of(TITLE, all.pieces, wish.part)?
-                std.sys.Fs.write_atomic(wish.file, std.bytes.of_str(step))?
-            } else {
-                std.sys.Fs.write_atomic(wish.file, all.model(TITLE, sizes_of(p))?)?
-            }
+        let all = bw.show.filled(pieces, list)?
+        let edited = !bw.show.settings(sizes).is_empty() || !all.added.is_empty()
+        let title = mode.title(p, edited)
+        if wish.pages {
+            let done = pages.write(wish.file, title, all.pieces, whole(p, mode, edited), std.time.format_date(std.time.local(std.sys.Clock.wall())?.date))?
+            for f in done.faults { std.sys.Stdio.eprintln("drawing: $f") }
+        } else if wish.step {
+            let step = bw.show.step_of(title, all.pieces, wish.part)?
+            std.sys.Fs.write_atomic(wish.file, std.bytes.of_str(step))?
+        } else {
+            std.sys.Fs.write_atomic(wish.file, all.model(title, sizes)?)?
         }
-        0
+        0u8
     } catch {
         std.sys.IoError { path, .. } => stopped("cannot read or write $path")
+        std.json.Bad { .. } => stopped("cannot read the saved enclosure search or report")
         std.Malformed { .. } => stopped("the list of library parts is not text")
         bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => stopped(message)
         bw.solid.Error.Empty => stopped("nothing is left of a part")
