@@ -20,5 +20,6 @@ Run `osascript -l JavaScript app/view/client_tests.js` from the repository root 
 For an end-to-end check, run `blood run view.main --release -- sconce.show --port 4188` in a test checkout and open the printed address.
 
 1. Open **Design Dimensions**. Hide one part, pick another and click **Isolate**. Pause **Exploded View** with its slider, then turn and zoom the model.
-2. In **Wall plate**, drag **Width as drawn** from 123 to 125 mm. Verify the new model keeps the selected component, orientation, zoom and exploded step. Reload and click **Isolate** again. The first part should still be hidden.
+2. In **Whole sconce scale**, drag **Reference plate width** from 123 to 125 mm. Verify the new model keeps the selected component, orientation, zoom and exploded step. Reload and click **Isolate** again. The first part should still be hidden.
 3. Enter 124.5 mm. Verify the step error and restored 125 mm. The slider should stay in place. Drag to 123 mm and back to 125 mm before releasing. Both fields should read 125 mm without a rebuild. Then release at 123 mm to restore the original width. On **fan.show**, try **Rotor → Blades** to exercise a count in a second design.
+4. In **Wall plate only**, change **Plate size factor** to 1.4. At a 123 mm reference width the finished side should read 172.2 mm. Verify that the glass and arm keep their sizes, then reset the factor.
