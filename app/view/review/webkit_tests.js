@@ -7,9 +7,16 @@ function checkPage(which, state) {
   const check = (ok, what) => { if (!ok) throw Error(what); };
   const q = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
   const c = q('canvas'), box = c.getBoundingClientRect(), gl = c.getContext('webgl2');
+  if (state === 'static') {
+    const png = q('#still');
+    check(!gl && q('main').hidden && png.complete && png.naturalWidth > 0 && !png.hidden, 'offline image without WebGL');
+    check(q('#geometry').textContent.includes('checks failed') && !q('#geometry').hidden, 'static verdict');
+    return 'ok';
+  }
   check(gl && gl.getError() === 0 && c.width === Math.round(devicePixelRatio * c.clientWidth), 'initial paint');
   check(!window.fault, window.fault);
   if (state) {
+    check(q('#still').hidden, 'interactive view replaces still');
     check(location.protocol === 'file:' && !performance.getEntriesByType('resource').length, 'standalone file');
     check(document.body.scrollWidth === innerWidth && document.body.scrollHeight === innerHeight, 'responsive size');
     const info = q('#evidence'), summary = info.querySelector('summary');
@@ -129,6 +136,7 @@ function run(files) {
   const projects = files[0] === '--projects';
   if (projects) files = files.slice(1);
   if (files.length !== 3) throw Error('Pass actuator, sconce and drawing files or --projects with checked, preview and failed reviews.');
+  if (projects) files.push(files[2]);
   $.NSApplication.sharedApplication;
   const cfg = $.WKWebViewConfiguration.alloc.init;
   cfg.websiteDataStore = $.WKWebsiteDataStore.nonPersistentDataStore;
@@ -137,6 +145,7 @@ function run(files) {
   cfg.userContentController.addUserScript($.WKUserScript.alloc.initWithSourceInjectionTimeForMainFrameOnly(start, 0, true));
   const spin = () => $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(.03));
   for (const [i, file] of files.entries()) {
+    if (i === 3) cfg.userContentController.addUserScript($.WKUserScript.alloc.initWithSourceInjectionTimeForMainFrameOnly('HTMLCanvasElement.prototype.getContext = () => null', 0, true));
     const view = $.WKWebView.alloc.initWithFrameConfiguration($.NSMakeRect(0, 0, i === 1 ? 390 : 1280, 820), cfg);
     const url = $.NSURL.fileURLWithPath(file);
     view.loadFileURLAllowingReadAccessToURL(url, i === 2 ? url.URLByDeletingLastPathComponent : url);
@@ -150,10 +159,11 @@ function run(files) {
       for (let j = 0; j < 150 && !result; j++) spin();
       if (result !== 'ok') throw Error(file + ' ' + (result || 'timed out'));
     };
-    const state = projects ? ['checked', 'preview', 'failed'][i] : '';
+    const state = projects ? ['checked', 'preview', 'failed', 'static'][i] : '';
     verify('try { (' + checkPage + ')(' + i + ',' + JSON.stringify(state) + ') } catch(e) { e.message + " " + e.stack }');
+    if (i === 3) continue;
     if (i === 2 && !projects) verify("location.pathname.includes('/parts/') && !window.fault && gl.getError() === 0 ? 'ok' : 'drawing link'");
     else verify("!window.fault && gl.getError() === 0 ? 'ok' : 'repaint'");
   }
-  return projects ? 'Checked, preview and failed reviews passed' : 'Actuator, sconce and drawing page checks passed';
+  return projects ? 'Checked, preview, failed and static reviews passed' : 'Actuator, sconce and drawing page checks passed';
 }

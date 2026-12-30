@@ -4,6 +4,22 @@
 
 Describe parts, assemblies, tolerances, manufacturing rules and load cases in code. Edit a design in the [live viewer](docs/parameters.md), inspect a [STEP export](docs/step-oracle.md) against another CAD kernel or hand someone the [offline instructions](docs/assembly-instructions.md). The [roadmap](PLAN.md) separates internal checks, independent comparisons and physical tests.
 
+## Give an agent a design job
+
+> Use Bloodworks to make a printable case for an 80 × 50 × 1.6 mm board. The four 4.1 mm holes are centred on a 60 × 43 mm pattern. Leave room for a 6 mm round cable. Show me the assembly before we print.
+
+The agent runs one command from a checkout on a supported Mac or Linux host.
+
+```sh
+scripts/setup-agent.sh --fetch-blood
+```
+
+Use the returned `skill` and `binary` paths. The [skill](skills/bloodworks/SKILL.md) covers discovery, design, revision and handoff. The installer uses Blood 0.0.25, fetching a temporary checksum-verified copy only if necessary. Omit `--fetch-blood` to require a local compiler. Everything needed at runtime travels in `target/agent/bloodworks`. The installer leaves global skills and Git hooks alone.
+
+The person receives an interactive offline 3D review and can point to a face with **Copy for agent**. Only a checked revision can produce a handoff ZIP. It contains the editable job, scope, checks and exports for that revision. Physical fit still needs a real build.
+
+See [agent projects](docs/agent-projects.md) for the enclosure, mounting shim and [custom assembly recipe](skills/bloodworks/references/assembly.md). These are the current project workflows. The wider engine below is available to contributors.
+
 ## Workspace Layout (Strict Compile-Time DAG)
 
 `bw.math` → `bw.solid` → `bw.step` → `{ bw.blend, bw.shell, bw.parts, bw.mass, bw.reuse, bw.io, bw, sconce }`
@@ -14,7 +30,9 @@ Describe parts, assemblies, tolerances, manufacturing rules and load cases in co
 
 `{ bw.dfm, bw.fea, bw.flow, bw.io }` → `bw` (CLI & Pure-Blood Oracle)
 
-Parts are Blood programs in `app/` that call the engine.
+`{ app/pages, app/enclosure, app/parametric, app/shim }` → `app/project` → `bw`
+
+Design programs in `app/` call the engine. The project command also accepts bounded JSON recipes.
 
 | Package | Path | Capabilities | Role |
 | --- | --- | --- | --- |
@@ -42,7 +60,7 @@ Parts are Blood programs in `app/` that call the engine.
 | `turntable` | `app/turntable` | `.Fs`, `.Env`, `.Stdio`, `.Scheduler`, `.Clock` | [42-component powered turntable](docs/turntable.md), [live angle control](docs/turntable-view.md), [alignment tools](docs/turntable-tools.md), cable routing and a shop guide |
 | `bw` | `app/bw` | `.Fs`, `.Env`, `.Stdio`, `.Process`, `.Scheduler` | CLI for parameter sweeps, modeling, load cases, physics benchmarks and independent import comparisons |
 
-## Quickstart
+## Contributor quickstart
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

@@ -1,5 +1,9 @@
 # Bloodworks Agent Guide
 
+For a **design job**, run `scripts/setup-agent.sh` from the checkout and follow its returned [skill](skills/bloodworks/SKILL.md) with the returned `binary`. With permission to download the pinned compiler, use `--fetch-blood`. Work in the person's project folder. Give them the current review, limitations and checked files. See [agent projects](docs/agent-projects.md).
+
+The rest of this file applies when changing the repository itself.
+
 A pure Blood workspace. Limits on size, layout, privacy and slow code are checks, not advice: they run after each edit and each commit, and say what to do.
 
 ## Before work is done

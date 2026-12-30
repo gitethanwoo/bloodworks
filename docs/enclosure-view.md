@@ -8,6 +8,8 @@ Run the commands from the repository root. Open the loopback address printed by 
 | `enclosure.best.show` | A verified selection that met the goal | `target/enclosure-search/search.json` and `target/enclosure-search/design/report.json` |
 | `enclosure.alternative.show` | A verified alternative that missed the goal | `target/enclosure-alternative/search.json` and `target/enclosure-alternative/alternative/report.json` |
 
+The direct printed example accepts `height`, `wall`, `board_length`, `board_width`, `pitch_x` and `pitch_y` in mm. The case adds 11 mm on each side, and the lid screws stay the same distance from the outside. The bare board and its posts share the measured hole pattern. Resizing the board leaves that pattern unchanged. Each hole centre must stay at least 3.5 mm from the edge. Use an [agent project](agent-projects.md) to apply related changes together or to check a saved `/parameters` response.
+
 Both result views support printed and milled shells. The search fixes the process, board, hardware and loads. The viewer preserves every override. A pinned height or wall appears as a read-only value. Edits can explore other measured combinations on the same grid. A combination refused by the geometry engine or rejected by a check stays unavailable.
 
 ## Open a successful search

@@ -1,5 +1,7 @@
 # Review a saved design offline
 
+For an [agent project](agent-projects.md), open the returned `review.html` directly. Choose the result in the header for dimensions, scope, issues and limitations. Tap a surface, then **Copy for agent**, to send the revision, part, face and approximate assembly coordinates back in your message. A selection from the list refers to a whole part. The review sends nothing automatically. If copying is blocked, select and copy the text shown. Browsers without WebGL can still show an embedded image and the result. The commands below create a geometry-only review from a packed model.
+
 From the repository root, use the packed model from any design’s `*.show` command. If you already have a model, skip the first line and pass its path on the second.
 
 ```sh
@@ -26,3 +28,5 @@ blood run enclosure.show.main --release -- target/drawings --pages
 osascript -l JavaScript app/view/review/webkit_tests.js target/review.html target/sconce.html target/drawings/index.html
 osascript -l JavaScript app/pages/axes_tests.js
 ```
+
+To check the [installed project flow](agent-projects.md), create a guide from `examples/guide.json`, edit it with `--preview`, then edit `radial_gap` to 0.1 mm. The last command should return failed checks. Pass those three HTML files in order to `osascript -l JavaScript app/view/review/webkit_tests.js --projects`. The test also disables WebGL in an isolated page to check the static fallback.

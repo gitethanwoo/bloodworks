@@ -107,6 +107,7 @@ window.reviewViewer = function (design, canvas, draw, under) {
   $('title').title = title;
   document.title = title + ' · Geometry review only';
   const evidence = showEvidence(design, title);
+  if ($('still')) $('still').hidden = true;
   let point, reset;
   $('reference').hidden = !evidence;
   // Only the explicit button writes to the clipboard. Offline browsers can
