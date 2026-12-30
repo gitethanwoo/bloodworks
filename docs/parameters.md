@@ -6,6 +6,7 @@ Start the viewer at the repository root with `blood run view.main --release -- s
 | --- | --- |
 | [`shim.show`](authoring-parameters.md) | `length`, `width`, `thickness` and `pitch` in mm. The hole spacing and remaining wall must fit together. |
 | `sconce.show` | `plate_width`, `plate_grown`, `glass_wall`, `glass_lip`, `lamp_radius`, `lamp_length` |
+| [`wind.show`](fluid.md#see-the-flow) | `slant`, `speed` and `detail`, the fineness of the grid. Each edit solves the flow again. |
 | `fan.show` | `blades`, `tip_radius`, `blade_turn`, `lid` |
 | [`enclosure.show`](enclosure-view.md) | `height`, `wall` for the printed design |
 | [`enclosure.best.show` and `enclosure.alternative.show`](enclosure-view.md) | Saved printed or milled results, with pinned dimensions read-only. Recheck any edited design. |

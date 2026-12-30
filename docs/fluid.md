@@ -7,23 +7,25 @@ let r = bw.fluid.Tunnel { speed: 40.0, road: .Some(0.0), mirrored: true, detail:
 r.drag_coefficient
 ```
 
-Coarser grids run first and hand their flow on. The finest stops when the flow is at rest, or when the mean force of 50 rounds is within 0.5% of the 50 before. `settled` is false when the rounds ran out first: do not trust such a result. `swing_n` is how far the force still moves.
+Coarser grids run first and hand their flow on. The finest stops when the mean force over 50 rounds is within 0.5% of the 50 before and of those 150 before, and not before 200 rounds. `settled` is false when the rounds ran out first: the force is then the mean of the last half of the run. `swing_n` is how far the force still moves.
 
 ## Ahmed body
 
-The standard plain car shape, 40 m/s, without its stilts, half of it with a mirror plane. Times are for an M5 Ultra and count every grid and level.
+The standard plain car shape, 40 m/s, without its stilts, half of it with a mirror plane.
 
-| Slant | Model | Cells | Time | Drag coefficient | Measured | |
+| Slant | Model | Cells | Drag coefficient | Measured | At rest | |
 |---|---|---|---|---|---|---|
-| 25° | Spalart | 0.65 million | 27 s | 0.310 | 0.285 to 0.300 | 3% high, the wake swings |
-| 25° | Menter | 0.65 million | 32 s | 0.281 | 0.285 to 0.300 | 1% low, the wake swings |
-| 35° | Spalart | 0.65 million | 25 s | 0.263 | 0.257 to 0.279 | agrees |
-| 35° | Menter | 0.65 million | 33 s | 0.252 | 0.257 to 0.279 | 2% low, not settled |
-| 25° | Spalart | 3.2 million | 63 s | 0.205 | 0.285 to 0.300 | **wrong: hardly any pull on the tail** |
-| 35° | Spalart | 3.3 million | 65 s | 0.326 | 0.257 to 0.279 | **wrong, not settled** |
-| 35° | Menter | 3.3 million | 75 s | 0.341 | 0.257 to 0.279 | **wrong, not settled** |
+| 25° | Spalart | 0.65 million | 0.310 | 0.285 to 0.300 | no, the wake swings | 3% high, mean of 3,000 rounds |
+| 25° | Menter | 0.65 million | 0.283 | 0.285 to 0.300 | mean only, the wake swings | 1% low |
+| 35° | Spalart | 0.65 million | 0.263 | 0.257 to 0.279 | yes | agrees |
+| 35° | Menter | 0.65 million | 0.256 | 0.257 to 0.279 | no | at the low end |
+| 25° | Spalart | 3.2 million | 0.230 | 0.285 to 0.300 | yes | **19% low** |
+| 35° | Spalart | 3.3 million | 0.304 | 0.257 to 0.279 | yes | **9% high** |
+| 35° | Menter | 3.3 million | 0.328 | 0.257 to 0.279 | no | **18% high** |
 
-**Finer is not better here yet.** All three runs with over 3 million cells are far off, so agreement with 0.65 million cells is partly luck. Use this grid to compare shapes, not to quote a drag.
+On an M5 Ultra a run with 0.65 million cells takes about a minute, 1,000 rounds and the coarser grids included, and one with over 3 million takes 2 to 3 minutes. One run keeps some 19 of 36 cores busy, so start several at once.
+
+**Finer is not better here yet.** With over 3 million cells the drag comes to rest, and at the wrong value, so agreement with 0.65 million cells is partly luck. Use this grid to compare shapes, not to quote a drag. The fine 25° car also has less drag than the 35° one, where the measurements have more.
 
 The 25° car by its parts, Spalart, 0.65 million cells:
 
@@ -38,7 +40,17 @@ With 0.16 million cells the drag comes out a third low: the wake behind the tail
 
 SOLIDWORKS Flow Simulation publishes 0.284 and 0.274 with 0.95 million cells.
 
-Open: why finer grids move away from the measurement, and why the tail of the 25° car pulls over half as much again as measured. The first is down to the thinner cells on the skin: a finer wake or road does not cause it. The 25° run also creeps from 0.203 to 0.228 over 450 rounds and is called settled all the same, so the rule for that is too lax.
+What was ruled out: a finer wake or road does not cause the gap, and neither do runs that stop too soon (they did, and gave 0.205 and 0.326). Holding the eddies back inside a vortex (Dacles-Mariani) took the coarse 35° car out of the measured range and the fine 25° car further off. What is left is the kind of model: both take the wake as steady, and at 25° the air on the slant leaves and lands again in a way that is not. The next step is a run in real time that resolves the large eddies.
+
+## See the flow
+
+```sh
+blood run view.main --release -- wind.show
+```
+
+The viewer shows the Ahmed car with pressure on its skin, a cut through the air and the paths it takes, each with a colour bar. **Design Dimensions** has the slant, the air speed and the fineness of the grid, and gives the drag. A change takes some 10 seconds to solve with 0.2 million cells.
+
+`Gale.skin`, `Gale.middle` and `Gale.paths` give the same pictures of any solid in the tunnel, as triangles with a value at each corner. Hand them to `bw.show` with a `Scale`. The cut shows the grid's own cells: nothing between them is made up.
 
 ## Fans
 

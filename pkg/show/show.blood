@@ -1,7 +1,8 @@
 /// Turns the parts of a design into what a graphics card draws, for the live viewer (app/view).
 ///
 /// The bytes are: the length of the heading, the heading as JSON filled up with spaces to a multiple of 4, then for all parts one after
-/// the other the corners (three f32 for the place, four i8 for the direction it faces), the triangles (three u32 each) and the lines
+/// the other the corners (three f32 for the place, three i8 for the direction it faces and one, 0 to 127, for where
+/// its value lies on the part's scale), the triangles (three u32 each) and the lines
 /// (six f32 each), edge by edge. Everything is little-endian.
 namespace bw.show
 
@@ -12,6 +13,20 @@ pub struct Piece {
     pub name: str, pub solid: bw.solid.Solid, pub colour: (f64, f64, f64), pub clear: bool = false, pub way: Option<bw.solid.V3> = .None, pub finish: str = ""
     pub facts: Facts = Facts {}, pub threads: Vec<Tap> = []
     pub turn_deg: Option<f64> = .None
+    pub scale: Option<Scale> = .None
+}
+
+/// Colours a part by a value at each corner of its solid, as a result plot does. Values beyond the ends take the end's colour.
+/// `is_air` marks what is not a thing one could make: a cut through the air or its paths. It does not count in the design's size.
+pub struct Scale { pub name: str, pub unit: str, pub low: f64, pub high: f64, pub values: Vec<f64>, pub is_air: bool = false }
+
+/// Ends for a scale that a few wild corners do not stretch: one in 200 may lie beyond either.
+pub fn ends_of(values: [f64]) -> (f64, f64) {
+    let v = [x for x in values if x.is_finite()]
+    if v.is_empty() { return (0.0, 1.0) }
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let (low, high) = (v[v.len()/200], v[v.len()-1-v.len()/200])
+    if high > low { (low, high) } else { (low, low+1.0) }
 }
 
 /// A size that the design was made with, in plain words. Only a size with `edit` can be changed.
@@ -28,7 +43,15 @@ pub struct Size {
 /// `mark` changes when the part does. `way` has three numbers or none. The lines come edge by edge, as in `seams`, and there are none of
 /// those where nobody can say what the edges are.
 @derive(std.Json)
-struct Entry { name: str, colour: Vec<f64>, finish: str, clear: bool, way: Vec<f64>, corners: u64, tris: u64, lines: u64, mark: str, faces: Vec<Patch>, seams: Vec<Seam> }
+struct Entry {
+    name: str, colour: Vec<f64>, finish: str, clear: bool, way: Vec<f64>, corners: u64, tris: u64, lines: u64, mark: str, faces: Vec<Patch>, seams: Vec<Seam>
+    @std.Json(omit_empty)
+    scale: Option<Ends> = .None
+}
+
+/// What the page has to know of a scale.
+@derive(std.Json)
+struct Ends { name: str, unit: str, low: f64, high: f64, is_air: bool }
 
 /// `added` are the parts that came from the library, and `astray` those of them that lost their face.
 @derive(std.Json)
@@ -63,9 +86,10 @@ fn prepared(title: str, pieces: Vec<Piece>, sizes: Vec<Size>, y_up: bool, added:
     let lost: Vec<str> = []
     let all = std.tasks.par_map_dynamic(pieces, 1) { p => {
         let exact = measured(p.solid)
+        let shade: Vec<f64> = if p.scale is .Some(s) { [((v-s.low)/(s.high-s.low)).max(0.0).min(1.0) for v in s.values] } else { [] }
         let missing = exact.is_none()
         let m = exact ?? as_named(p.solid)
-        (draw(p.solid, m), m, missing)
+        (draw(p.solid, m, shade), m, missing)
     } }
     for k in 0..pieces.len() {
         if all[k].2 && !added.contains(pieces[k].name) { lost.push(pieces[k].name.clone()) }
@@ -73,6 +97,7 @@ fn prepared(title: str, pieces: Vec<Piece>, sizes: Vec<Size>, y_up: bool, added:
         entries.push(Entry {
             name: pieces[k].name.clone(), colour: [r, g, b], finish: pieces[k].finish.clone(), clear: pieces[k].clear, way: if pieces[k].way is .Some(w) { [w.x, w.y, w.z] } else { [] }, corners: all[k].0.corners.len() / 16, tris: all[k].0.tris.len() / 12
             lines: all[k].0.lines.len() / 24, mark: "${mark_of(all[k].0.corners.view_of()) ^ mark_of(all[k].0.tris.view_of())}", faces: all[k].1.faces.clone(), seams: all[k].1.seams.clone()
+            scale: if pieces[k].scale is .Some(s) { .Some(Ends { name: s.name.clone(), unit: s.unit.clone(), low: s.low, high: s.high, is_air: s.is_air }) } else { .None }
         })
     }
     let (whole, sharp) = whole_of(pieces)
@@ -95,7 +120,7 @@ fn mark_of(bytes: [u8]) -> u64 {
 }
 
 /// Triangles in the order of their faces. Inside a face the corners share one smooth direction, and across its edge they do not.
-fn draw(s: bw.solid.Solid, m: Measured) -> Drawn {
+fn draw(s: bw.solid.Solid, m: Measured, shade: Vec<f64> = []) -> Drawn {
     let out = Drawn { corners: std.bytes.Bytes.new(), tris: std.bytes.Bytes.new(), lines: std.bytes.Bytes.new() }
     // Where the triangles of each face start in the new order.
     let start = Vec.filled<u64>(m.faces.len() + 1, 0)
@@ -111,6 +136,7 @@ fn draw(s: bw.solid.Solid, m: Measured) -> Drawn {
     let given = Vec.filled<u64>(s.verts.len(), std.u64.MAX)
     let places: Vec<bw.solid.V3> = []
     let ways: Vec<bw.solid.V3> = []
+    let tints: Vec<f64> = []
     for f in 0..m.faces.len() {
         let first = places.len()
         for k in start[f]..start[f + 1] {
@@ -123,6 +149,7 @@ fn draw(s: bw.solid.Solid, m: Measured) -> Drawn {
                     given[v] = places.len()
                     places.push(s.verts[v])
                     ways.push(bw.solid.ORIGIN)
+                    tints.push(if v < shade.len() { shade[v] } else { 0.0 })
                 }
                 ways[given[v]] = ways[given[v]].add(way)
                 out.tris.push_u32_le(given[v].to_u32())
@@ -132,7 +159,7 @@ fn draw(s: bw.solid.Solid, m: Measured) -> Drawn {
     for k in 0..places.len() {
         put(mut out.corners, places[k])
         let n = ways[k].unit()
-        for x in [n.x, n.y, n.z, 0.0] { out.corners.push_byte(((x * 127.0).round().to_i64() & 255).to_u8()) }
+        for x in [n.x, n.y, n.z, tints[k]] { out.corners.push_byte(((x * 127.0).round().to_i64() & 255).to_u8()) }
     }
     for row in m.rows {
         for k in 1..row.len() {
