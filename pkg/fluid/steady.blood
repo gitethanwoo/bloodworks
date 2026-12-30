@@ -117,14 +117,14 @@ fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error }
     for f in 0..nf {
         // The mean of the grid's own motion over a face is its motion at the face's centre.
         let v = c.start
-        flux.push(v.sub(swirl(c.spin, c.mesh.at[f])).dot(c.mesh.area[f]))
+        flux.push(v.sub(c.ground(c.mesh.at[f])).dot(c.mesh.area[f]))
     }
     for k in 0..c.mesh.patches.len() {
         for f in c.mesh.patches[k].from..c.mesh.patches[k].to {
             match c.rims[k] {
                 .Wall { .. } => { flux[f] = 0.0 }
                 .Slip => { flux[f] = 0.0 }
-                .Inlet { velocity, .. } => { flux[f] = velocity.sub(swirl(c.spin, c.mesh.at[f])).dot(c.mesh.area[f]) }
+                .Inlet { velocity, .. } => { flux[f] = velocity.sub(c.ground(c.mesh.at[f])).dot(c.mesh.area[f]) }
                 .Outlet { .. } => {}
             }
         }
@@ -181,7 +181,7 @@ fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error }
 /// Velocity of air that comes in through an opening.
 @inline fn Solver.entry(s: Solver, f: u64) -> bw.math.Vec3 {
     let a = s.case.mesh.area[f]
-    a.scale((s.flux[f]+swirl(s.case.spin, s.case.mesh.at[f]).dot(a))/a.norm_sq())
+    a.scale((s.flux[f]+s.case.ground(s.case.mesh.at[f]).dot(a))/a.norm_sq())
 }
 
 /// Velocity at a rim face for the slope of its cell. Where the cell is too thick to see the sublayer, the wall's own speed
@@ -219,8 +219,8 @@ fn Solver.slopes(mut s: Solver) needs { std.tasks.Tasks } {
         }
     })
     s.slope = slope
-    s.bound()
     s.tug()
+    s.bound()
     let press = std.mem.take(mut s.press)
     let face_p = std.mem.take(mut s.face_p)
     s.press_faces(s.p, true, mut press, mut face_p)
@@ -248,8 +248,9 @@ fn Solver.tug(mut s: Solver) needs { std.tasks.Tasks } {
     s.pull = pull
 }
 
-/// Keep what a cell passes on within the speeds around it, give or take half their range. A smooth flow never gets
-/// there. A cell that wraps a sharp edge can: its slope is drawn from one side and reaches far to the other.
+/// Keep what a cell passes on within the speeds around it, or little beyond. A cell that wraps a sharp edge can leave them: its slope is
+/// drawn from one side and reaches far to the other. With half their range to spare, small whirls gain
+/// speed from nothing. With none, wakes on coarse grids are smeared.
 fn Solver.bound(mut s: Solver) needs { std.tasks.Tasks } {
     let hold = std.mem.take(mut s.hold)
     std.tasks.par_for_chunks_mut(mut hold, CHUNK, { k, mut part =>
@@ -274,7 +275,9 @@ fn Solver.bound(mut s: Solver) needs { std.tasks.Tasks } {
                 down = down.min_components(d)
                 up = up.max_components(d)
             }
-            let room = high.sub(low).scale(0.5)
+            let room = high.sub(low).scale(0.15)
+            // Beside a wall speed bows by the friction speed over 0.41, and the bow is reckoned from the whole slope.
+            if !s.pull.is_empty() { let b = s.pull[i]; room = room.add(bw.math.Vec3.new(b.x.abs(), b.y.abs(), b.z.abs())) }
             let (above, below) = (high.sub(u).add(room), u.sub(low).add(room))
             part[q] = bw.math.Vec3 { x: share_of(above.x, up.x).min(share_of(below.x, -down.x)), y: share_of(above.y, up.y).min(share_of(below.y, -down.y)), z: share_of(above.z, up.z).min(share_of(below.z, -down.z)) }
         }
@@ -282,7 +285,11 @@ fn Solver.bound(mut s: Solver) needs { std.tasks.Tasks } {
     s.hold = hold
 }
 
-@inline fn share_of(room: f64, need: f64) -> f64 { if need > room { room/need } else { 1.0 } }
+/// What may be added to a speed without leaving the range of two others.
+@inline fn within(more: bw.math.Vec3, now: bw.math.Vec3, a: bw.math.Vec3, b: bw.math.Vec3) -> bw.math.Vec3 {
+    let (low, high) = (a.min_components(b).sub(now).min_components(bw.math.Vec3.zero()), a.max_components(b).sub(now).max_components(bw.math.Vec3.zero()))
+    more.max_components(low).min_components(high)
+}
 
 @inline fn each(a: bw.math.Vec3, b: bw.math.Vec3) -> bw.math.Vec3 { bw.math.Vec3 { x: a.x*b.x, y: a.y*b.y, z: a.z*b.z } }
 
@@ -295,14 +302,16 @@ fn Solver.press_faces(s: Solver, value: [f64], whole: bool, mut slope: [bw.math.
             let i = k*CHUNK+q
             let p = value[i]
             let g = bw.math.Vec3.zero()
+            let room: f64 = 0.0
             for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
                 let f = m.face[e].to_u64()
                 let v = p
                 if f < m.inner { v = value[(if m.own[f].to_u64() == i { m.far[f] } else { m.own[f] }).to_u64()] }
                 else if s.case.rims[m.patch_of(f)] is .Outlet { pressure } { v = if whole { s.outside(f, pressure) } else { s.sway(f) } }
                 g = g.add(s.shape.press_slope[e].scale(v-p))
+                room = room.max((v-p).abs())
             }
-            part[q] = g
+            part[q] = g.scale(s.shape.reach(m, i, g, room))
         }
     })
     std.tasks.par_for_chunks_mut(mut face, CHUNK, { k, mut part =>
@@ -363,7 +372,8 @@ fn Solver.carry(mut s: Solver) needs { std.tasks.Tasks } {
                 if !s.pull.is_empty() {
                     let b = s.bend.bow[f]
                     let (l, w) = if flow >= 0.0 { (s.pull[i], b.near) } else { (s.pull[j], b.far) }
-                    carried = carried.add(l.scale(w.to_f64()))
+                    let (from, to) = if flow >= 0.0 { (u, if joined { m.join.turn(v) } else { v }) } else { (v, if joined { m.join.back(u) } else { u }) }
+                    carried = carried.add(within(l.scale(w.to_f64()), carried, from, to))
                     // The fast part of a face carries more of the flow than the slow part.
                     curl = l.scale(l.dot(t.area)*b.spread.to_f64())
                 }
@@ -436,7 +446,7 @@ fn Solver.balance(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } {
             let i = k*CHUNK+q
             let u = s.u[i]
             let v = m.volume[i]
-            let rest = s.case.body.sub(s.press[i]).sub(swirl(s.case.spin, u)).scale(v)
+            let rest = s.case.body.sub(s.press[i]).sub(swirl(s.case.spin_at(m.centre[i].z), u)).scale(v)
             let (links, drag, out, skin): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
             // Air almost at rest crosses its cell slowly, but the push on it can speed it up within one step. The step is short
             // enough for the speed that push gives it over the length of the cell, or a still cell beside a fast one is thrown.
@@ -533,15 +543,15 @@ fn Solver.lead(mut s: Solver) needs { std.tasks.Tasks } {
             let t: view Seat = s.shape.seat[f]
             let i = m.own[f].to_u64()
             let c = s.cell[i]
-            let ground = swirl(s.case.spin, m.at[f]).dot(t.area)
+            let ground = s.case.ground(m.at[f]).dot(t.area)
             if f < m.inner {
                 let j = m.far[f].to_u64()
                 let d = s.cell[j]
                 let (a, b) = (t.share, 1.0-t.share)
                 let miss = if f >= m.join_from { m.join.back(t.miss) } else { t.miss }
-                let (v, dv, g) = (s.u[j].add(s.slope[j].along(miss)), s.move_u[j], s.press[j])
+                let (v, dv, g) = (s.u[j].add(each(s.slope[j].along(miss), s.hold[j])), s.move_u[j], s.press[j])
                 if f >= m.join_from { v = m.join.turn(v); dv = m.join.turn(dv); g = m.join.turn(g) }
-                let now = s.u[i].add(s.slope[i].along(t.miss)).scale(a).add(v.scale(b)).dot(t.area)-ground
+                let now = s.u[i].add(each(s.slope[i].along(t.miss), s.hold[i])).scale(a).add(v.scale(b)).dot(t.area)-ground
                 if !s.pull.is_empty() { let w = s.bend.bow[f]; now += s.pull[i].scale(a*w.mid_near.to_f64()).add(s.pull[j].scale(b*w.mid_far.to_f64())).dot(t.area) }
                 let next = now+s.move_u[i].scale(a).add(dv.scale(b)).dot(t.area)
                 let rate = a*c.rate+b*d.rate
