@@ -30,6 +30,11 @@ revision() {
     sed -n 's/.*"revision":"\([0-9a-f]\{64\}\)".*/\1/p' reply.json
 }
 request 0 ready doctor
+# Compile the actual quick start to catch syntax drift in published examples.
+awk '/^```blood$/ {sample=1; next} /^```$/ && sample {exit} sample {print}' "$kit/references/native.md" > foot.blood
+request 0 checked new foot --source foot.blood --set width=36.5
+request 2 refused edit foot --set width=36.1
+grep -Fq 'steps of 0.5' reply.json || fail 'The documented step was ignored'
 mkdir 'my part'
 cp "$kit/examples/mount.blood" 'my part/design.blood'
 request 0 preview run "my part" --preview
