@@ -1,0 +1,105 @@
+/// One bounded arithmetic evaluator for shared lengths and positions. Names
+/// resolve only to declared controls. No loops, calls or nested expressions.
+namespace project
+
+struct Values { numbers: Map<str,f64>, used: Set<str> }
+
+fn Values.term(mut v: Values, text: str) -> f64 fails { bw.solid.Error } {
+    let name = text.trim()
+    if v.numbers.lookup(name) is .Some(x) {
+        let _ = v.used.insert(name.clone())
+        return x
+    }
+    let parsed = try std.num.parse_f64(name)
+    if parsed is .Ok(x) && x.is_finite() { return x }
+    fail bad("Unknown dimension or invalid number '$name'.")
+}
+
+/// Multiplication and division bind tighter than addition and subtraction.
+fn Values.eval(mut v: Values, text: str) -> f64 fails { bw.solid.Error } {
+    let word = text.trim()
+    if word.is_empty() || word.len() > 96 { fail bad("Use a short dimension expression.") }
+    let (sum, product) = (0.0f64, 0.0f64)
+    let bytes = std.bytes.of_str(word)
+    let op: u8 = '+'
+    let start = 0u64
+    if bytes[0] == '-' || bytes[0] == '+' { op = bytes[0]; start = 1 }
+    for i in start..(bytes.len()+1) {
+        if i < bytes.len() && bytes[i] != '+' && bytes[i] != '-' && bytes[i] != '*' && bytes[i] != '/' { continue }
+        let x = v.term(word[start..i])?
+        if op == '+' || op == '-' {
+            sum += product
+            product = if op == '-' { -x } else { x }
+        } else if op == '*' { product *= x } else {
+            if x == 0.0 { fail bad("Division by zero in $word.") }
+            product /= x
+        }
+        if i < bytes.len() { op = bytes[i]; start = i+1 }
+    }
+    let out = sum + product
+    if !(out.abs() <= 2000.0) { fail bad("Position or size outside ±2000 mm in $word.") }
+    out
+}
+
+fn Feature.solid(f: Feature, mut v: Values) -> bw.solid.Solid fails { bw.solid.Error } {
+    let pos: Vec<f64> = []
+    let size: Vec<f64> = []
+    for a in f.centre { pos.push(v.eval(a)?) }
+    for a in f.size { size.push(v.eval(a)?) }
+    let at = bw.solid.v3(pos[0], pos[1], pos[2])
+    for i in 0..size.len() {
+        if size[i] < 0.01 && !(i == 3 && size[i] == 0.0) { fail bad("Sizes must be at least 0.01 mm.") }
+    }
+    if f.op.ends_with("block") {
+        let corner = if size.len() == 4 { size[3] } else { 0.0 }
+        if 2.0 * corner >= size[0].min(size[1]) { fail bad("Reduce the corner radius below half the shorter side.") }
+        return bw.solid.Solid.block(width: size[0], depth: size[1], height: size[2], corner: corner, centred: true, at: at, name: f.name.clone())?
+    }
+    bw.solid.Solid.cylinder(radius: size[0]*0.5, height: size[1], centred: true, at: at, axis: f.axis, name: f.name.clone())?
+}
+
+fn Feature.apply(f: Feature, mut v: Values, stock: Option<bw.solid.Solid>) -> bw.solid.Solid fails { bw.solid.Error } {
+    let tool = f.solid(mut v)?
+    let .Some(body) = stock else { return tool }
+    let before = body.mesh().volume()
+    let cut = f.op.starts_with("cut_")
+    let after = if cut { body.cut(tool)? } else { body.join(tool)? }
+    let delta = after.mesh().volume() - before
+    if (if cut { -delta } else { delta }) <= 1e-10 * before.abs() {
+        fail bad("The feature did not change the stock. Check the tool size and centre.")
+    }
+    after
+}
+
+fn Member.make(part: Member, mut v: Values, index: u64) -> bw.show.Piece needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let stock: Option<bw.solid.Solid> = .None
+    for f in part.steps {
+        let label = "${part.name}.${f.name}"
+        let solid = f.apply(mut v, stock) catch {
+            bw.solid.Error.Empty => fail bad("$label removed the whole body.")
+            bw.solid.Error.BadInput { message } => fail bad("$label — $message")
+            bw.solid.Error.Stuck { message } => fail bw.solid.Error.Stuck { message: "$label — $message" }
+        }
+        let h = solid.inspect()
+        if !h.sound || h.bodies != 1 { fail bad("$label must produce one sound body. Check intersecting faces and disjoint stock.") }
+        stock = .Some(solid)
+    }
+    let .Some(s) = stock else { fail bad("Missing stock") }
+    let colours: Vec<(f64, f64, f64)> = [(0.24, 0.47, 0.53), (0.89, 0.58, 0.24), (0.55, 0.65, 0.78), (0.45, 0.72, 0.64)]
+    bw.show.Piece { name: part.name.clone(), solid: s, way: part.way, colour: colours[index % colours.len()] }
+}
+
+fn Recipe.make(r: Recipe, wish: bw.show.Request) -> (Vec<bw.show.Size>, Vec<bw.show.Piece>)
+    needs { std.tasks.Tasks } fails { bw.solid.Error }
+{
+    let rows = r.controls.clone()
+    for (key, value) in wish.settings(rows)? { rows = bw.show.changed(rows, key, value)? }
+    let v = Values { numbers: Map.new(), used: Set.new() }
+    for row in rows { if row.edit is .Some(e) { v.numbers.insert(e.key.clone(), row.value) } }
+    let parts: Vec<bw.show.Piece> = []
+    for i in 0..r.parts.len() { parts.push(r.parts[i].make(mut v, i)?) }
+    for row in rows {
+        if row.edit is .Some(e) && !v.used.contains(e.key) { fail bad("No feature uses ${e.key}.") }
+    }
+    (rows, parts)
+}

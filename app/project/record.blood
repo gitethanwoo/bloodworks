@@ -1,0 +1,154 @@
+/// The revision is the SHA-256 of manifest.json. Project history pins the HTML
+/// separately because the HTML itself displays the revision. Paths in an
+/// imported project are data only. Only fixed names and serial numbers are used.
+namespace project
+
+const FORMAT: str = "bloodworks.project.v1"
+const META_LIMIT: u64 = 1048576
+const FILE_LIMIT: u64 = 134217728
+
+struct Runtime { root: str, engine: str, program: str = "" }
+
+fn digest(data: [u8]) -> str { std.text.to_hex(std.crypto.sha256(data).to_vec()) }
+
+fn regular(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow(path, limit)?)
+}
+
+fn require_directory(path: str) needs { std.sys.Fs } fails { bw.solid.Error, std.sys.IoError } {
+    if std.sys.Fs.lstat(path)?.kind != .Dir { fail bad("Expected a project directory at $path") }
+}
+
+fn runtime() -> Runtime needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bw.solid.Error, std.Malformed } {
+    let .Some(raw) = std.os.argv0_bytes() else { fail bad("Cannot identify the running bw binary") }
+    let program = std.bytes.Bytes.into_str(move raw)?
+    if !program.contains("/") {
+        for dir in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+            if !dir.is_empty() && std.sys.Fs.exists("$dir/$program")? {
+                program = "$dir/$program"
+                break
+            }
+        }
+    }
+    if !program.contains("/") { fail bad("Invoke bw by path to identify the running engine.") }
+    let exe = std.sys.Fs.resolve(program)?
+    let bin = std.path.parent(exe) ?? "."
+    Runtime { root: std.path.parent(bin) ?? ".", engine: digest(regular(exe, FILE_LIMIT)?), program: exe.clone() }
+}
+
+@derive(std.Json)
+struct File { name: str, sha256: str }
+
+@derive(std.Json)
+struct Manifest {
+    schema: str = FORMAT, engine_sha256: str, design: str, state: str, scope: Scope
+    checks: u64, failed: u64, files: Vec<File>
+}
+
+@derive(std.Json)
+struct Entry { number: u64, revision: str, review_sha256: str }
+
+fn Manifest.export_start(m: Manifest) -> u64 { if m.design == CUSTOM { 4 } else { 3 } }
+
+@derive(std.Json)
+struct Book {
+    schema: str = FORMAT, trail: Vec<Entry> = [], cursor: u64 = 0, next: u64 = 1
+}
+
+fn Book.current(b: Book) -> Entry { b.trail[b.cursor].clone() }
+
+fn Book.append(mut b: Book, entry: Entry) {
+    if !b.trail.is_empty() { b.trail.truncate(b.cursor + 1) }
+    b.cursor = b.trail.len()
+    b.next = entry.number + 1
+    b.trail.push(entry.clone())
+}
+
+fn valid_hash(s: str) -> bool { s.len() == 64 && std.enc.is_lower_hex(s) }
+
+fn load_book(path: str) -> Book needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error, std.json.Bad } {
+    let bytes = regular("$path/project.json", META_LIMIT)?
+    let b = std.json.decode_bytes<Book>(bytes)?
+    let invalid = bad("Invalid project history. Restore the original project.json and its revision folders.")
+    if std.bytes.of_str(std.json.encode(b)) != bytes || b.schema != FORMAT || b.cursor >= b.trail.len() || b.next > 10000000 {
+        fail invalid
+    }
+    let previous = 0u64
+    for e in b.trail {
+        if e.number <= previous || e.number >= b.next || !valid_hash(e.revision) || !valid_hash(e.review_sha256) { fail invalid }
+        previous = e.number
+    }
+    b
+}
+
+fn content(path: str, sha256: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error } {
+    let bytes = regular(path, limit)?
+    if digest(bytes) != sha256 { fail bad("Content changed in $path. Restore the original or recheck intact inputs with bw project check.") }
+    bytes
+}
+
+struct Snapshot { record: Manifest, parameters: bw.show.Parameters, findings: Vec<Finding> = [], source: Vec<u8> = [] }
+
+/// In a recheck, only read the verified inputs. Damaged output can be replaced in a fresh revision.
+fn snapshot(root: str, entry: Entry, inputs_only: bool) -> Snapshot
+    needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error, std.json.Bad }
+{
+    let dir = "$root/r${entry.number}"
+    require_directory(dir)?
+    let bytes = content("$dir/manifest.json", entry.revision, META_LIMIT)?
+    let m = std.json.decode_bytes<Manifest>(bytes)?
+    let invalid = bad("Inconsistent revision at $dir. Restore the original revision or make a fresh project.")
+    if m.schema != FORMAT || !valid_hash(m.engine_sha256) || std.bytes.of_str(std.json.encode(m)) != bytes ||
+        m.files.len() < m.export_start() || m.files[0].name != "parameters.json" || m.files[1].name != "report.json" ||
+        m.files[2].name != "overview.png" { fail invalid }
+    let params = content("$dir/parameters.json", m.files[0].sha256, bw.show.PREVIEW_LIMIT)?
+    let p = std.json.decode_bytes<bw.show.Parameters>(params)?
+    if p.design != m.design || p.version.is_some() || p.placed_count.is_some() || p.sizes.is_empty() || std.bytes.of_str(std.json.encode(p)) != params { fail invalid }
+    let source: Vec<u8> = []
+    if m.design == CUSTOM {
+        if m.files[3].name != "recipe.json" { fail invalid }
+        source = content("$dir/recipe.json", m.files[3].sha256, bw.show.PREVIEW_LIMIT)?
+    }
+    if inputs_only { return Snapshot { record: m, parameters: p, source } }
+    let _ = content("$dir/review.html", entry.review_sha256, FILE_LIMIT)?
+    let _ = content("$dir/overview.png", m.files[2].sha256, FILE_LIMIT)?
+    let findings = std.json.decode_bytes<Vec<Finding>>(content("$dir/report.json", m.files[1].sha256, META_LIMIT)?)?
+    let failed = findings.filter({ f => !f.passed }).len()
+    let state = if findings.is_empty() { "preview" } else if failed > 0 { "failed" } else { "checked" }
+    if state != m.state || m.checks != findings.len() || m.failed != failed { fail invalid }
+    let names = if state == "checked" { outputs(m.design, source)? } else { [] }
+    let first = m.export_start()
+    if names.len() + first != m.files.len() { fail invalid }
+    for i in 0..names.len() {
+        let file = m.files[i + first]
+        if file.name != names[i] { fail invalid }
+        let _ = content("$dir/${names[i]}", file.sha256, FILE_LIMIT)?
+    }
+    Snapshot { record: m, parameters: p, findings, source }
+}
+
+fn outputs(design: str, source: Vec<u8> = []) -> Vec<str> fails { bw.solid.Error } {
+    if design == CASE { return ["base.3mf", "base.step", "base.stl", "enclosure.step", "lid.3mf", "lid.step", "lid.stl"] }
+    if design == SHIM { return ["shim.step"] }
+    if design == CUSTOM {
+        let names: Vec<str> = ["assembly.step"]
+        for p in recipe(source)?.parts {
+            for suffix in ["step", "3mf", "stl"] { names.push("${p.name}.$suffix") }
+        }
+        return names
+    }
+    fail bad("Unknown export format")
+}
+
+fn issues(findings: Vec<Finding>) -> Vec<str> {
+    let rows: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for f in findings {
+        if f.passed { continue }
+        // Source and STEP often find the same obstruction. The report keeps both.
+        if !seen.insert("${f.name} · ${f.limit}") { continue }
+        rows.push("${f.name} · ${f.measured} (limit ${f.limit})")
+        if rows.len() == 3 { break }
+    }
+    rows
+}

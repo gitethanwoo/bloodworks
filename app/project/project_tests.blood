@@ -1,0 +1,123 @@
+namespace project
+
+fn fixture() -> Runtime needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("install/app/pages")?
+    std.sys.Fs.make_dir_all("install/app/view/review")?
+    for name in ["layout.html", "review.css", "review.js"] {
+        std.sys.Fs.write_atomic("install/app/view/review/$name", std.bytes.of_str("/* review style */"))?
+    }
+    std.sys.Fs.write_atomic("install/app/pages/page.js", std.bytes.of_str("/* renderer */"))?
+    Runtime { root: "install", engine: digest(std.bytes.of_str("bw")) }
+}
+
+fn call(args: Vec<str>, rt: Runtime) -> Reply needs { std.sys.Fs, std.tasks.Tasks }
+    fails { bw.solid.Error, std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    let (code, text) = run(parse(args)?, rt)?
+    let answer = std.json.decode<Reply>(text)?
+    assert code == if answer.state == "checked" || answer.state == "preview" { 0 } else if answer.state == "failed" { 1 } else { 3 }
+    answer
+}
+
+test "project accepts simultaneous edits, refuses ambiguous commands and describes its limits" {
+    provide { std.tasks.PoolTasks } {
+        let data = std.json.decode<Description>(describe("enclosure")?)?
+        assert data.design == CASE && data.exports.len() == 7
+        assert data.dimensions.any({ r => r.edit is .Some(e) && e.key == "board_width" })
+        let start = bw.show.Parameters { design: CASE, sizes: data.dimensions.clone() }
+        let small = enclosure.show.params_of(revised(start, ["board_width=42", "pitch_y=35"])?)?
+        assert small.width == 64.0 && small.board_screw_y == 17.5
+        for wrong in ["pitch_y=12", "pitch_y=34.55", "pitch_y=xyz", "pitch_y=nan", "length=100", "pitch_x="] {
+            assert (try revised(start, [wrong.clone()])).is_err()
+        }
+        assert (try revised(start, ["pitch_y=43", "pitch_y=45"])).is_err()
+        for words in ["new my-dir", "edit box", "status box --preview", "check box --set wall=4",
+            "edit box --from-preview f --set wall=3", "new test --design shim --design enclosure",
+            "edit test --expect x --set wall=3", "redo", "doctor dirname", "edit x --bad", "delete entire"] {
+            assert (try parse(words.split(" "))).is_err()
+        }
+    }
+}
+
+test "project reopens portable revisions, guards stale edits and preserves history across undo and redo" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let rt = fixture()?
+        let a = call(["new", "my part", "--design", "shim", "--set", "pitch=36"], rt)?
+        assert a.checks == 16 && a.failed == 0 && a.exports.len() == 1 && !a.can_undo
+        assert a.image == .Some("my part/r1/overview.png")
+        assert std.sys.Fs.read_text("my part/r1/review.html")?.contains("window.BW_EVIDENCE=")
+        let step_name = a.exports[0].clone()
+        assert bw.step.read(std.sys.Fs.read_text(step_name)?)?.parts.len() == 1
+        let before = std.sys.Fs.read("my part/project.json")?
+        let invalid: Option<(u8,str)> = try run(parse(["edit", "my part", "--set", "length=42"])?, rt)
+        assert invalid.is_none() && std.sys.Fs.read("my part/project.json")? == before
+        let b = call(["edit", "my part", "--set", "length=55", "--expect", a.revision.clone(), "--preview"], rt)?
+        assert b.state == "preview" && b.exports.is_empty() && b.can_undo && !std.sys.Fs.exists("my part/r2/shim.step")?
+        assert b.inputs_mm.contains("pitch=36.0")
+        let wrong: Option<(u8,str)> = try run(parse(["undo", "my part", "--expect", a.revision.clone()])?, rt)
+        assert wrong.is_none()
+        std.sys.Fs.rename("my part", "moved")?
+        let previous = call(["undo", "moved"], rt)?
+        assert previous.revision == a.revision && previous.exports[0] == "moved/r1/shim.step" && previous.can_redo
+        assert call(["redo", "moved"], rt)?.revision == b.revision
+        let c = call(["check", "moved"], rt)?
+        assert c.state == "checked" && c.revision != b.revision && c.revision != a.revision
+        let _ = call(["undo", "moved"], rt)?
+        let d = call(["edit", "moved", "--set", "pitch=32"], rt)?
+        assert !d.can_redo && d.inputs_mm.contains("pitch=32.0") && d.inputs_mm.contains("length=55.0")
+        assert std.sys.Fs.exists("moved/r3/shim.step")?
+        let other = Runtime { engine: digest(std.bytes.of_str("new build")), ..rt.clone() }
+        let stale = call(["status", "moved"], other)?
+        assert stale.state == "stale" && stale.exports.is_empty() && stale.review.is_none()
+        let checked = call(["check", "moved"], other)?
+        assert checked.state == "checked" && checked.revision != d.revision
+    }
+}
+
+test "project catches altered or missing files and will repair only with intact inputs" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let rt = fixture()?
+        let a = call(["new", "job", "--design", "shim"], rt)?
+        let undo = std.sys.Fs.read("job/project.json")?
+        for file in ["review.html", "overview.png", "shim.step", "manifest.json", "report.json", "parameters.json"] {
+            let path = "job/r1/$file"
+            let bytes = std.sys.Fs.read(path)?
+            std.sys.Fs.write_atomic(path, std.bytes.of_str("{}"))?
+            let status: Option<(u8,str)> = try run(parse(["status", "job"])?, rt)
+            assert status.is_none() && std.sys.Fs.read("job/project.json")? == undo
+            if file == "parameters.json" || file == "manifest.json" {
+                let repaired: Option<(u8,str)> = try run(parse(["check", "job"])?, rt)
+                assert repaired.is_none()
+            }
+            std.sys.Fs.write_atomic(path, bytes)?
+        }
+        std.sys.Fs.rename(a.exports[0], "other.step")?
+        std.sys.Fs.symlink("other.step", a.exports[0])?
+        let linked: Option<(u8,str)> = try run(parse(["status", "job"])?, rt)
+        assert linked.is_none()
+        let recovered = call(["check", "job"], rt)?
+        assert recovered.exports[0] == "job/r2/shim.step" && std.sys.Fs.exists("other.step")?
+        let dup: Option<(u8,str)> = try run(parse(["new", "job", "--design", "shim"])?, rt)
+        assert dup.is_none()
+    }
+}
+
+test "project imports exact live inputs and refuses placements or changed measurements" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let rt = fixture()?
+        let sizes = dimensions(CASE, bw.show.Request { edits: ["board_length=85", "board_width=52"] })?
+        let record = bw.show.Parameters { design: CASE, sizes, version: .Some(15) }
+        std.sys.Fs.write_atomic("input.json", std.bytes.of_str(std.json.encode(record)))?
+        let a = call(["new", "case", "--design", "enclosure", "--from-preview", "input.json", "--preview"], rt)?
+        assert a.state == "preview" && a.inputs_mm.contains("board_width=52.0") && a.inputs_mm.contains("board_length=85.0")
+        record.placed_count = .Some(1)
+        std.sys.Fs.write_atomic("input.json", std.bytes.of_str(std.json.encode(record)))?
+        let extra: Option<bw.show.Request> = try from_preview(CASE, "input.json")
+        assert extra.is_none()
+        record.placed_count = .None
+        record.sizes[2].value += 0.1
+        std.sys.Fs.write_atomic("input.json", std.bytes.of_str(std.json.encode(record)))?
+        let wrong: Option<bw.show.Request> = try from_preview(CASE, "input.json")
+        assert wrong.is_none()
+    }
+}

@@ -1,0 +1,110 @@
+namespace project
+
+const GUIDE: str = r##"{
+    "title":"Fixture",
+    "dimensions":[
+        {"key":"shaft","value":10,"min":6,"max":14,"step":1},
+        {"key":"space","value":0.3,"min":0.1,"max":0.6,"step":0.1}
+    ],
+    "parts":[
+        {"name":"block","steps":[
+            {"name":"blank","op":"block","center":[0,0,0],"size":[32,24,6,2]},
+            {"name":"bore","op":"cut_cylinder","center":[0,0,0],"size":["shaft+2*space",8]}
+        ]},
+        {"name":"pin","insert":"-z","steps":[
+            {"name":"rod","op":"cylinder","center":[0,0,0],"size":["shaft",30]},
+            {"name":"head","op":"join_cylinder","center":[0,0,16],"size":["shaft+6",4]}
+        ]}
+    ],
+    "gaps":[{"a":"block","b":"pin","min":0.2,"max":0.4}]
+}"##
+
+test "assembly recipe rejects ambiguous, misspelled and non-portable instructions" {
+    let r = recipe(std.bytes.of_str(GUIDE))?
+    assert r.parts.len() == 2 && r.controls.len() == 2 && r.gaps.len() == 1
+    for (word, broken) in [
+        ("Fixture", ""), ("\"title\":", "\"title\":\"old\",\"title\":"), ("\"title\":", "\"other\":"),
+        ("shaft\"", "space\""), ("\"pin\"", "\"assembly\""), ("\"pin\"", "\"aux\""), ("\"pin\"", "\"../outside\""),
+        ("\"pin\"", "\"block\""), ("\"head\"", "\"rod\""), ("\"insert\"", "\"place\""), ("\"-z\"", "\"down\""),
+        ("\"min\":0.2", "\"min\":0.5"), ("\"a\":\"block\"", "\"a\":\"pin\""),
+        ("\"op\":\"cut_cylinder\"", "\"op\":\"cylinder\""), ("[32,24,6,2]", "[32,24]"),
+        ("\"step\":1", "\"step\":0"), ("\"step\":1", "\"step\":0.7")
+    ] {
+        assert (try recipe(std.bytes.of_str(GUIDE.replace(word, broken)))).is_err()
+    }
+    assert (try recipe(std.bytes.of_str("$GUIDE {}"))).is_err()
+}
+
+test "assembly terms use arithmetic precedence and refuse impossible geometry and unused controls" {
+    provide { std.tasks.PoolTasks } {
+        let v = Values { numbers: Map.new(), used: Set.new() }
+        v.numbers.insert("width", 46.0)
+        assert v.eval("-width/2 + 2 * 3 - 4")? == -21.0 && v.used.contains("width")
+        for x in ["width/0", "width/", "width+2*", "width - w", "width*1000", "3+system()", "NaN", ""] {
+            assert (try v.eval(x)).is_err()
+        }
+        for (word, broken) in [
+            ("shaft+2*space", "shaft+0.6"), ("shaft+2*space", "shaft+wrong"), ("shaft+2*space", "0"),
+            ("[0,0,16]", "[0,0,21]"), ("[32,24,6,2]", "[32,24,6,13]"),
+            ("\"center\":[0,0,0],\"size\":[\"shaft+2*space\",8]", "\"center\":[0,0,42],\"size\":[\"shaft+2*space\",8]")
+        ] {
+            let r = recipe(std.bytes.of_str(GUIDE.replace(word, broken)))?
+            assert (try r.make(bw.show.Request {})).is_err()
+        }
+    }
+}
+
+test "assembly checks seats and insertion on STEP and source, retaining edits across feature changes" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let rt = fixture()?
+        std.sys.Fs.write_atomic("guide.json", std.bytes.of_str(GUIDE))?
+        std.sys.Fs.write_atomic("wrong.json", std.bytes.of_str(GUIDE.replace("-z", "+z")))?
+        let a = call(["new", "guide", "--recipe", "guide.json", "--set", "shaft=12"], rt)?
+        assert a.state == "checked" && a.checks == 15 && a.exports.len() == 7
+        assert bw.step.read(std.sys.Fs.read_text("guide/r1/assembly.step")?)?.parts.len() == 2
+        let b = call(["edit", "guide", "--recipe", "wrong.json", "--expect", a.revision.clone()], rt)?
+        assert b.state == "failed" && b.inputs_mm.contains("shaft=12.0") && b.failed == 2 && b.exports.is_empty()
+        assert b.issues.len() == 1 && b.issues[0].contains("pin insertion") && b.issues[0].contains("21 mm short")
+        assert !std.sys.Fs.exists("guide/r2/assembly.step")? && std.sys.Fs.exists("guide/r2/review.html")?
+        let delivery = parse(["handoff", "guide", "--out", "wrong.zip"])?
+        assert run(delivery, rt)?.0 == 3 && !std.sys.Fs.exists("wrong.zip")?
+        let c = call(["edit", "guide", "--recipe", "guide.json", "--set", "space=0.1"], rt)?
+        assert c.state == "failed" && c.failed == 2 && c.issues[0].contains("block to pin")
+        assert c.inputs_mm.contains("shaft=12.0") && !std.sys.Fs.exists("guide/r3/pin.stl")?
+        let d = call(["edit", "guide", "--set", "space=0.3"], rt)?
+        assert d.state == "checked" && d.inputs_mm.contains("shaft=12.0")
+        std.sys.Fs.write_atomic("guide/r4/recipe.json", std.bytes.of_str(GUIDE.replace("Fixture", "other")))?
+        for verb in ["status", "check"] {
+            let damaged: Option<(u8, str)> = try run(parse([verb.clone(), "guide"])?, rt)
+            assert damaged.is_none()
+        }
+        assert call(["undo", "guide"], rt)?.revision == c.revision
+    }
+}
+
+test "handoff includes exactly one checked revision, ignores unrelated files and refuses overwrites" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let rt = fixture()?
+        let a = call(["new", "job", "--design", "shim", "--preview"], rt)?
+        let pack = parse(["handoff", "job", "--out", "part.zip"])?
+        assert run(pack, rt)?.0 == 3 && !std.sys.Fs.exists("part.zip")?
+        let b = call(["check", "job"], rt)?
+        let old = Runtime { engine: digest(std.bytes.of_str("other")), ..rt.clone() }
+        assert run(pack, old)?.0 == 3 && !std.sys.Fs.exists("part.zip")?
+        let wrong: Option<(u8, str)> = try run(Job { expect: a.revision.clone(), ..pack.clone() }, rt)
+        assert wrong.is_none()
+        std.sys.Fs.write_atomic("job/r2/private.txt", std.bytes.of_str("do not share"))?
+        let (code, text) = run(Job { expect: b.revision.clone(), ..pack.clone() }, rt)?
+        let sent = std.json.decode<Delivery>(text)?
+        let data = regular("part.zip", FILE_LIMIT)?
+        assert code == 0 && sent.revision == b.revision && sent.archive_sha256 == digest(data)
+        let audit = bw.io.audit_stored_zip(data, 8)
+        assert audit.entry_count == 8 && audit.ok
+        let ascii = std.text.from_utf8([if byte < 128 { byte } else { '?' } for byte in data])?
+        assert ascii.contains("bloodworks/r1/shim.step") && ascii.contains(sent.inside) && ascii.contains(b.revision)
+        assert !ascii.contains("private.txt") && !ascii.contains("do not share") && !ascii.contains(a.revision)
+        let repeated: Option<(u8, str)> = try run(pack, rt)
+        assert repeated.is_none() && regular("part.zip", FILE_LIMIT)? == data
+        assert (try parse(["handoff", "job"])).is_err() && (try parse(["status", "job", "--out", "part.zip"])).is_err()
+    }
+}

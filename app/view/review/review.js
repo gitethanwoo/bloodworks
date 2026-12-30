@@ -29,6 +29,76 @@ function planReview(parts, gap) {
   }
 }
 
+// The review is a snapshot. It never requests files, commands or geometry from the host.
+function showEvidence(design, title) {
+  if (!window.BW_EVIDENCE) return;
+  const info = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(window.BW_EVIDENCE), c => c.charCodeAt(0))));
+  const panel = $('evidence');
+  $('geometry').hidden = true;
+  panel.hidden = false;
+  panel.dataset.state = info.state;
+  $('verdict').textContent = info.state === 'checked' ? info.checks + ' checks passed' :
+    info.state === 'failed' ? info.failed + ' checks failed' : 'Preview only';
+  document.title = title + ' · ' + $('verdict').textContent;
+  $('revision').textContent = info.revision.slice(0, 12);
+  $('revision').title = info.revision;
+  $('scope').textContent = info.state === 'preview' ? 'Geometry only. Run the checks before using this design.' : info.scope;
+  const add = (id, tag, value) => {
+    const node = document.createElement(tag);
+    node.textContent = value;
+    $(id).append(node);
+  };
+  for (const item of info.issues) add('issues', 'li', item);
+  for (const row of design.sizes) {
+    add('dimensions', 'dt', row.name);
+    add('dimensions', 'dd', Number(row.value.toFixed(5)) + ' ' + row.unit);
+  }
+  for (const item of info.limits) add('limits', 'li', item);
+  document.addEventListener('pointerdown', e => { if (!panel.contains(e.target)) panel.open = false; });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && panel.open) { panel.open = false; panel.querySelector('summary').focus(); }
+  });
+  return info;
+}
+
+// The GPU identifies the part. On a tap only, interpolate the nearest triangle
+// at that pixel in this orthographic view. Report the original assembly point,
+// even when the person points at a component in an exploded or isolated view.
+function reviewPoint(part, cam, canvas, event) {
+  const box = canvas.getBoundingClientRect();
+  const pixel = (v, span, n) => 2 * (Math.floor(v * n / span) + .5) / n - 1;
+  const x = pixel(event.clientX - box.left, box.width, canvas.width);
+  const y = -pixel(event.clientY - box.top, box.height, canvas.height);
+  const v = part.cornersData, indices = part.trisData, screen = new Float64Array(v.length);
+  for (let i = 0; i < v.length; i += 4) {
+    for (let k = 0; k < 3; k++) {
+      screen[i + k] = (v[i] + part.shift[0]) * cam[k] + (v[i + 1] + part.shift[1]) * cam[k + 4] +
+        (v[i + 2] + part.shift[2]) * cam[k + 8] + cam[k + 12];
+    }
+  }
+  let nearest = Infinity, chosen, first = 0;
+  for (const face of part.faces) {
+    const end = first + 3 * face.tris;
+    for (let i = first; i < end; i += 3) {
+      const a = 4 * indices[i], b = 4 * indices[i + 1], c = 4 * indices[i + 2];
+      const bx = screen[b] - screen[a], by = screen[b + 1] - screen[a + 1];
+      const cx = screen[c] - screen[a], cy = screen[c + 1] - screen[a + 1];
+      const area = bx * cy - by * cx;
+      if (Math.abs(area) < 1e-15) continue;
+      const dx = x - screen[a], dy = y - screen[a + 1];
+      const u = (dx * cy - dy * cx) / area, w = (bx * dy - by * dx) / area;
+      if (u < 0 || w < 0 || u + w > 1) continue;
+      const depth = (1 - u - w) * screen[a + 2] + u * screen[b + 2] + w * screen[c + 2];
+      if (depth >= nearest) continue;
+      nearest = depth;
+      const point = [0, 1, 2].map(k => +((1 - u - w) * v[a + k] + u * v[b + k] + w * v[c + k]).toFixed(3));
+      chosen = { face: face.name, approx_mm: point };
+    }
+    first = end;
+  }
+  return chosen;
+}
+
 window.reviewViewer = function (design, canvas, draw, under) {
   const parts = design.parts, hidden = new Set(), list = $('list'), search = $('search');
   let selected, solo = false;
@@ -36,6 +106,26 @@ window.reviewViewer = function (design, canvas, draw, under) {
   $('title').textContent = title;
   $('title').title = title;
   document.title = title + ' · Geometry review only';
+  const evidence = showEvidence(design, title);
+  let point, reset;
+  $('reference').hidden = !evidence;
+  // Only the explicit button writes to the clipboard. Offline browsers can
+  // deny it, so the same short reference is selectable as plain text.
+  $('copy').onclick = async () => {
+    const text = 'Bloodworks ' + JSON.stringify({
+      revision: evidence.revision, state: evidence.state, part: selected?.name, ...(selected && point)
+    });
+    clearTimeout(reset);
+    try {
+      await navigator.clipboard.writeText(text);
+      $('copy').textContent = 'Copied';
+      reset = setTimeout(() => { $('copy').textContent = 'Copy for agent'; }, 1600);
+    } catch {
+      $('snippet').value = text;
+      $('snippet').hidden = false;
+      $('snippet').select();
+    }
+  };
   document.querySelector('main').hidden = false;
   $('told').hidden = true;
 
@@ -96,6 +186,10 @@ window.reviewViewer = function (design, canvas, draw, under) {
     }
     $('selected').textContent = selected ? selected.name : 'Assembly';
     $('selected').title = $('selected').textContent;
+    $('snippet').hidden = true;
+    $('copy').textContent = 'Copy for agent';
+    $('subject').textContent = !selected ? 'Entire design' : point ? point.face || 'Surface point' : 'Whole part';
+    $('subject').title = selected && point ? point.face + ' · ≈ ' + point.approx_mm.join(', ') + ' mm' : '';
     const xyz = selected ? sub(selected.high, selected.low) : design.whole;
     const dims = xyz.map(x => Number(x.toFixed(2))).join(' × ');
     $('extent').textContent = '≈ ' + dims + ' mm · ' + (design.y_up ? 'Y' : 'Z') + ' up';
@@ -105,12 +199,13 @@ window.reviewViewer = function (design, canvas, draw, under) {
     $('spread').hidden = !canSeparate || solo;
     if (refit) fit(); else draw();
   }
-  function select(p, fromCanvas) {
+  function select(p, event) {
     if (!p && solo) return;
+    point = p && event && evidence ? reviewPoint(p, camera(design, frame, canvas.clientWidth, canvas.clientHeight).cam, canvas, event) : null;
     // Browsing isolated parts must leave the assembly's visibility untouched.
     const reveal = !solo && hidden.delete(p);
     selected = p;
-    if (p && fromCanvas) {
+    if (p && event) {
       if (p.row.hidden) { search.value = ''; filter(); }
       p.row.scrollIntoView({ block: 'nearest' });
     }
@@ -123,7 +218,7 @@ window.reviewViewer = function (design, canvas, draw, under) {
     p.pick.querySelector('span').textContent = p.name;
     p.pick.title = p.name;
     p.pick.querySelector('i').style.backgroundColor = 'rgb(' + p.colour.map(x => Math.round(255 * x ** .625)).join(',') + ')';
-    p.pick.onclick = () => select(p === selected && !solo ? null : p, false);
+    p.pick.onclick = () => select(p === selected && !solo ? null : p);
     p.eye.onclick = () => {
       if (!hidden.delete(p)) hidden.add(p);
       if (p === selected) selected = null;
@@ -215,7 +310,7 @@ window.reviewViewer = function (design, canvas, draw, under) {
     held.set(e.pointerId, e);
   };
   canvas.onpointerup = e => {
-    if (held.delete(e.pointerId) && tapping) select(under(e), true);
+    if (held.delete(e.pointerId) && tapping) select(under(e), e);
     tapping = false;
   };
   canvas.onlostpointercapture = canvas.onpointercancel = e => {

@@ -1,0 +1,108 @@
+/// Fit in the final pose and an unobstructed path to that pose are different checks.
+namespace project
+
+fn Build.note(mut b: Build, group: str, name: str, ok: bool, measured: str, limit: str) {
+    b.findings.push(Finding {
+        group: group.clone(), name: name.clone(), passed: ok, measured: measured.clone(), limit: limit.clone()
+    })
+}
+
+fn fixed(parts: Vec<bw.show.Piece>, index: u64) -> view bw.solid.Solid from { parts } { parts[index].solid }
+
+fn millimetres(value: f64) -> str {
+    let s = ""
+    s.push_f64_trimmed(value, 5)
+    "$s mm"
+}
+
+fn Build.fit(mut b: Build, parts: Vec<bw.show.Piece>, r: Recipe, stage: str)
+    needs { std.tasks.Tasks } fails { bw.solid.Error }
+{
+    let earlier: Vec<view bw.solid.Solid> = []
+    for i in 1..parts.len() {
+        let p = parts[i]
+        earlier.push(fixed(parts, i-1))
+        for j in 0..i {
+            let q = parts[j]
+            let c = p.solid.clearance(q.solid, 0.001)?
+            let ok = c.state != .Overlapping
+            let limit = "no overlap beyond the 0.001 mm contact tolerance"
+            for g in r.gaps {
+                if !g.between(p.name, q.name) { continue }
+                ok = ok && c.gap >= g.min && c.gap <= g.max
+                limit = "gap ${g.min} to ${g.max} mm"
+            }
+            let got = if c.state == .Overlapping { "overlap ${millimetres(c.depth)}" } else { "gap ${millimetres(c.gap)}" }
+            b.note(stage, "${q.name} to ${p.name}", ok, got, limit)
+        }
+        let .Some(way) = p.way else { fail bad("Specify how to insert ${p.name}.") }
+        let travel = p.solid.insertion(way, earlier, .None, 0.001)?
+        let at = if travel.bump is .Some(stop) { " at ${parts[stop.part].name}" } else { "" }
+        b.note(stage, "${p.name} insertion", travel.seats && travel.starts_clear,
+            if !travel.starts_clear { "start blocked$at" } else if travel.seats { "seated" }
+            else { "blocked$at, ${millimetres(travel.short)} short" }, "clear path from outside")
+    }
+}
+
+fn Build.readback(mut b: Build, name: str, bytes: str, expected: Vec<bw.show.Piece>) -> Vec<bw.show.Piece>
+    needs { std.tasks.Tasks }
+{
+    let back = bw.step.read(bytes) catch { e => {
+        b.note("STEP", name, false, e.message, "readable STEP")
+        return []
+    } }
+    b.note("STEP", "$name readback", back.parts.len() == expected.len() && back.notes.is_empty(),
+        "${back.parts.len()} parts, ${back.notes.len()} notes", "${expected.len()} parts, no notes")
+    let out: Vec<bw.show.Piece> = []
+    for p in expected {
+        let .Some(i) = back.parts.find_index({ q => q.name == p.name }) else {
+            b.note("STEP", name, false, "missing ${p.name}", "all named parts")
+            continue
+        }
+        let solid = back.parts[i].solid
+        let health = solid.inspect()
+        let vol = p.solid.mesh().volume()
+        let (a, z) = p.solid.mesh().bounds()
+        let (lo, hi) = solid.mesh().bounds()
+        let shift = a.sub(lo).length().max(z.sub(hi).length())
+        let delta = (health.volume - vol).abs() / vol
+        b.note("STEP", "$name ${p.name}", health.sound && health.bodies == 1 && delta <= 0.002 && shift <= 0.025,
+            "${health.bodies} bodies, bounds off $shift mm, volume off ${delta * 100.0}%", "one sound body, 0.025 mm bounds, 0.2% volume")
+        if health.sound && health.bodies == 1 {
+            out.push(bw.show.Piece { solid: solid.clone(), ..p.clone() })
+        }
+    }
+    out
+}
+
+fn Build.export(mut b: Build, p: bw.show.Piece) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let base = p.name
+    let step = bw.show.step_of(base, [p.clone()], .Some(base.clone()))?
+    let _ = b.readback("$base.step", step, [p.clone()])
+    let mesh = p.solid.mesh()
+    let stl = std.bytes.Bytes.into_vec(mesh.stl())
+    let payload = bw.io.encode_3mf(p.solid, base)?
+    let check = bw.io.audit_stl_binary(stl)
+    let zip = bw.io.audit_3mf_archive(payload)
+    let volume = mesh.volume()
+    b.note("STL", base, check.ok && (check.volume_mm3 - volume).abs() <= 0.0001 * volume,
+        "${check.volume_mm3} mm³", "${volume} mm³ within 0.01%")
+    b.note("3MF", base, zip.ok, "${zip.entry_count} entries, ${zip.crc_mismatches} damaged", "intact archive")
+    b.files.push(("$base.step", std.bytes.of_str(step)))
+    b.files.push(("$base.stl", stl))
+    b.files.push(("$base.3mf", payload))
+}
+
+fn assembly(r: Recipe, wish: bw.show.Request, preview: bool) -> Build needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let (rows, parts) = r.make(wish)?
+    let b = Build { scope: description(CUSTOM)?, model: bw.show.pack(r.title, parts, rows, true), image: picture(parts, r.title, true)? }
+    if !preview {
+        b.fit(parts, r, "design")?
+        let step = bw.show.step_of("assembly", parts)?
+        let back = b.readback("assembly.step", step, parts)
+        if back.len() == parts.len() { b.fit(back, r, "STEP")? }
+        b.files.push(("assembly.step", std.bytes.of_str(step)))
+        for part in parts { b.export(part)? }
+    }
+    b
+}

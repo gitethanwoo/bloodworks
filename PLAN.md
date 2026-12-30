@@ -2,6 +2,30 @@
 
 **Goal** — Give an agent a brief or reference photos and get back an editable design, engineering evidence and the files needed to build and inspect it. A failed check should identify the part, the feature and the next useful measurement or edit.
 
+## Release priorities · 30 December 2026
+
+**The agent operates Bloodworks.** The person describes a part, reviews it in 3D, asks for a change and gets the files for that revision. The agent installs the tools, discovers the design inputs, makes and checks edits, recovers from failures and presents the result. Measure success from a fresh workspace with no knowledge of the repository.
+
+### P0 · Put the first complete job in an agent's hands
+
+Start with a printed electronics enclosure. Give the agent a board outline, hole pattern and constraints. Ask for a change after seeing the first result. Use a second design to expose anything specific to the example.
+
+- [ ] **Install and discover.** One local setup command, pinned tools, portable viewer and a short skill. Return machine-readable capabilities or a precise recovery step. Keep contributor hooks and test suites out of installation.
+- [ ] **Own the design.** Persist editable inputs and revisions. Reopen, edit together, undo and recover after a refused change. Keep the agent and the person's 3D review on the same revision.
+- [ ] **Carry design intent across parts.** Start with the 80 × 50 to 85 × 52 mm board change. Move the shell, posts and matching holes together. Preserve measured constraints and explain incompatible requests. Extend [parameter discovery and replay](#5-generalize-autonomous-redesign) to assemblies an agent authors from scratch.
+- [ ] **Check before handoff.** Distinguish a preview, failed checks, a checked export and a measured build. Tie the evidence, review and files to the exact inputs and engine. Never offer stale or failed print files as the current result.
+- [ ] **Try it blind.** Give a fresh agent a brief and the shipped entry point. Record tool calls, retries, interventions and time to a review. Reopen the edited project somewhere else. Verify that an impossible request leads to an actionable explanation.
+
+### P1 · Prove fit with makers
+
+Invite five people with real jobs and printers. Start with electronics cases, brackets and adapters. Watch for where their agents need developer intervention. Record the first custom review, one requested change, an independent file import, measured fit and whether the person returns for a second part. Compare the actual inserts, cable squeeze, lid and mounting pattern with the [hardware trials](#hardware-trials).
+
+### P2 · Expand where a job fails
+
+Prioritize engine gaps, new simulation work and alternate layouts by the jobs they block. Keep [CFD experimental](docs/ahmed.md). The corrected cut-edge flow still ranks the two slants incorrectly. Resume when an actual design decision needs the comparison and a reference can test it. Fix correctness issues in any shipped path as they surface.
+
+The numbered engineering milestones below track evidence and open problems. The release priorities above determine the order of work.
+
 **Review · 29 December 2026 UTC** — All 365 [STEP paths](docs/step-validation.md#coverage-beyond-the-main-request) imported in Open CASCADE without transfer warnings. The original replay passed 354 and failed eleven. A separate [edge-to-face audit](docs/step-face-audit.md) found sampled errors above tolerance in 41, including 31 that passed replay. [Regenerating the original 365 paths](docs/step-face-retest.md) reduced the affected count to 39. The [seam fix](docs/retrace-seams.md) removed 28 warnings in a separate re-export study. The next external comparison is the [seven-file SOLIDWORKS handoff](docs/solidworks-handoff.md). **Hold R3 purchasing and machining.** Its [bearing shoulders](docs/turntable-bearing.md) conflict with the manufacturer’s mounting dimensions. The 3D rotor study also remains on hold pending 2D convergence.
 
 [Current capabilities](#current-capabilities) · [Next milestones](#next-milestones) · [Hardware trials](#hardware-trials) · [How to verify progress](#how-to-verify-progress)
@@ -134,7 +158,7 @@ A checked box below records the scope actually exercised. For example, a CAD imp
 - [x] Query a [saved standard part](docs/saved-library.md), preview an alternate size without writing to the library and verify three exports independently. Imported STEP files have no editable recipe.
 - [x] Edit a [control point](docs/rhino.md#point-edits) on an open curve or surface in a separate geometry-only 3DM file. Three edits agreed with McNeel at 3,249 sample points. Closed and trimmed geometry remains read-only for this command.
 - [x] Let a new [single-part design publish dimensions](docs/authoring-parameters.md), validate edits, generate pages and verify measurements against its own STEP import. Two shim sizes passed all 32 model checks and 384 independent bore probes.
-- [ ] Extend parameter discovery and replay to user-authored assemblies with relationships between parts. Repeat the handoff on a measured physical build.
+- [ ] [P0](#release-priorities--30-december-2026) extends parameter discovery and replay to user-authored assemblies with relationships between parts. P1 repeats the handoff on a measured physical build.
 
 **Later work** — Nonlinear contact and friction, fatigue and wear, sheet-metal unfolding, SubD, aeroacoustics, alternate CAD layouts and Metal acceleration. Use a hardware failure or a benchmark to prioritize each.
 

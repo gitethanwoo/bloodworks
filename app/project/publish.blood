@@ -1,0 +1,116 @@
+/// No file path from the CLI or a recipe is used as a member of a revision.
+/// A reader sees only complete revisions via the atomically replaced project.json.
+namespace project
+
+struct Publication {
+    entry: Entry, saved: Snapshot, files: Vec<(str, Vec<u8>)>
+}
+
+fn prepare(runtime: Runtime, design: str, wish: bw.show.Request, preview: bool, source: Vec<u8> = []) -> Publication
+    needs { std.tasks.Tasks, std.sys.Fs } fails { bw.solid.Error, std.sys.IoError, std.Malformed }
+{
+    let result = if design == CUSTOM { assembly(recipe(source)?, wish, preview)? } else { build(design, wish, preview)? }
+    let parameters = bw.show.parameters_in(result.model, design)?
+    let count = result.findings.len()
+    let failed = result.findings.filter({ f => !f.passed }).len()
+    if preview != (count == 0) { fail bad("The checker did not return the expected evidence.") }
+    let state = if preview { "preview" } else if failed == 0 { "checked" } else { "failed" }
+    let files: Vec<(str, Vec<u8>)> = [
+        ("parameters.json", std.bytes.of_str(std.json.encode(parameters)))
+        ("report.json", std.bytes.of_str(std.json.encode(result.findings)))
+        ("overview.png", result.image.clone())
+    ]
+    if design == CUSTOM { files.push(("recipe.json", source.clone())) }
+    if state == "checked" {
+        let expected = outputs(design, source)?
+        if result.files.len() != expected.len() { fail bad("Incomplete export. Nothing published.") }
+        for name in expected {
+            let .Some(i) = result.files.find_index({ item => item.0 == name }) else { fail bad("Missing export $name") }
+            files.push((name.clone(), result.files[i].1.clone()))
+        }
+    }
+    let hashes: Vec<File> = []
+    for (name, bytes) in files {
+        let limit = if name == "parameters.json" { bw.show.PREVIEW_LIMIT } else if name == "report.json" { META_LIMIT } else { FILE_LIMIT }
+        if bytes.is_empty() || bytes.len() > limit { fail bad("Missing or oversized $name") }
+        hashes.push(File { name: name.clone(), sha256: digest(bytes) })
+    }
+    let record = Manifest {
+        design: design.clone(), engine_sha256: runtime.engine.clone(), state: state.clone(), scope: result.scope.clone()
+        checks: count, failed, files: hashes
+    }
+    let manifest = std.bytes.of_str(std.json.encode(record))
+    let revision = digest(manifest)
+    let evidence = pages.review.Evidence {
+        revision: revision.clone(), state, checks: count, failed, scope: result.scope.checked.clone()
+        issues: issues(result.findings), limits: result.scope.limits.clone()
+    }
+    let html = std.bytes.of_str(pages.review.html(runtime.root, result.model, .Some(evidence))?)
+    if html.len() > FILE_LIMIT { fail bad("The offline review exceeds the project size limit.") }
+    let entry = Entry { number: 0, revision, review_sha256: digest(html) }
+    files.push(("manifest.json", manifest))
+    files.push(("review.html", html))
+    Publication { entry, saved: Snapshot { parameters, record, findings: result.findings.clone(), source: source.clone() }, files }
+}
+
+fn commit(root: str, b: Book) needs { std.sys.Fs } fails { bw.solid.Error, std.sys.IoError } {
+    let data = std.bytes.of_str(std.json.encode(b))
+    if data.len() > META_LIMIT || b.next > 10000000 { fail bad("History is full. Create a new project with these inputs.") }
+    std.sys.Fs.write_atomic("$root/project.json", data)?
+}
+
+/// Keep any previous or interrupted revisions intact. Reserve the next directory exclusively.
+fn publish(root: str, mut b: Book, item: Publication)
+    needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error }
+{
+    let n = b.next
+    while std.sys.Fs.exists("$root/r$n")? && n < b.next + 128 { n += 1 }
+    let dir = "$root/r$n"
+    std.sys.Fs.create_dir(dir)?
+    for (name, bytes) in item.files { std.sys.Fs.write_atomic("$dir/$name", bytes)? }
+    let e = item.entry.clone()
+    e.number = n
+    b.append(e)
+    commit(root, b)?
+}
+
+@derive(std.Json)
+struct Reply {
+    design: str, state: str, revision: str, directory: str, inputs_mm: Vec<str>
+    can_undo: bool, can_redo: bool
+    checks: u64, failed: u64, issues: Vec<str>, exports: Vec<str>
+    @std.Json(omit_empty)
+    review: Option<str> = .None
+    @std.Json(omit_empty)
+    image: Option<str> = .None
+    next: str
+}
+
+fn reply(root: str, b: Book, saved: Snapshot, runtime: Runtime) -> (u8, str) {
+    let e = b.current()
+    let dir = "$root/r${e.number}"
+    let m = saved.record
+    let stale = runtime.engine != m.engine_sha256
+    let state = if stale { "stale" } else { m.state.clone() }
+    let files: Vec<str> = []
+    if state == "checked" { for i in m.export_start()..m.files.len() { files.push("$dir/${m.files[i].name}") } }
+    let inputs: Vec<str> = []
+    for s in saved.parameters.sizes {
+        if s.edit is .Some(key) { inputs.push("${key.key}=${std.json.encode(s.value)}") }
+    }
+    let (code, next): (u8, str) = match state {
+        "checked" => (0, "Inspect the image, present the 3D review and read manifest.json for limits. Physical fit is untested. Use bw project handoff for a ZIP.")
+        "failed" => (1, "Inspect report.json. Correct the design or undo this revision. No exports released.")
+        "preview" => (0, "Geometry only. Run bw project check before handing off files.")
+        _ => (3, "The engine changed. Run bw project check to make a new revision with current evidence.")
+    }
+    let message = Reply {
+        design: m.design.clone(), state, revision: e.revision.clone(), directory: dir.clone(), inputs_mm: inputs
+        can_undo: b.cursor > 0, can_redo: b.cursor + 1 < b.trail.len()
+        checks: if stale { 0 } else { m.checks }, failed: if stale { 0 } else { m.failed }
+        issues: if stale { [] } else { issues(saved.findings) }, exports: files
+        review: if stale { .None } else { .Some("$dir/review.html") }
+        image: if stale { .None } else { .Some("$dir/overview.png") }, next
+    }
+    (code, std.json.encode(message))
+}

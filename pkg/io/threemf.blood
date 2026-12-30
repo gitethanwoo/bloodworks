@@ -74,6 +74,31 @@ priv fn ZipWriter.finish(move zw: ZipWriter) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Store named files in a deterministic ZIP for offline delivery. Paths are
+/// relative, lowercase ASCII with no empty, hidden or parent components.
+/// At most 4096 members, 240 bytes per name and 256 MiB of payload.
+pub fn stored_zip(files: Vec<(str, Vec<u8>)>) -> Vec<u8> fails { bw.solid.Error } {
+    let too_many = bw.solid.Error.BadInput { message: "A ZIP needs 1 to 4096 files and at most 256 MiB of data." }
+    if files.is_empty() || files.len() > 4096 { fail too_many }
+    let seen: Set<str> = Set.new()
+    let total = 0u64
+    let zw = ZipWriter.new()
+    for (name, data) in files {
+        let bad = bw.solid.Error.BadInput { message: "Invalid or repeated ZIP path." }
+        if name.is_empty() || name.len() > 240 || !seen.insert(name.clone()) { fail bad }
+        for part in name.split("/") {
+            if part.is_empty() || part.starts_with(".") || part.ends_with(".") { fail bad }
+            for ch in std.bytes.of_str(part) {
+                if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '_' || ch == '-' || ch == '.') { fail bad }
+            }
+        }
+        total += data.len()
+        if total > 268435456 { fail too_many }
+        zw.push_entry(name, data)
+    }
+    zw.finish()
+}
+
 /// Encode a `Solid` as a valid OPC/ZIP 3MF Core Specification 1.2.3 archive (millimeters).
 ///
 /// Refuses a mesh with nothing in it, or with an edge that is not shared by just two triangles: 3MF does not allow one.
@@ -146,8 +171,14 @@ pub struct ArchiveAudit {
 
 /// Independently verify a stored ZIP/3MF archive's local headers, EOCD record, and IEEE CRC-32 values.
 pub fn audit_3mf_archive(data: [u8]) -> ArchiveAudit {
+    audit_stored_zip(data, 3)
+}
+
+/// Check stored ZIP members against the central directory, CRCs and expected count.
+pub fn audit_stored_zip(data: [u8], expected: u64) -> ArchiveAudit {
     let pos: u64 = 0
     let entries: u64 = 0
+    let offsets: Vec<u64> = []
     let bad_crc: u64 = 0
     let n = data.len()
 
@@ -159,14 +190,12 @@ pub fn audit_3mf_archive(data: [u8]) -> ArchiveAudit {
         let extra_len = read_u16_le(data, pos + 28).to_u64()
         let data_start = pos + 30 + name_len + extra_len
         let data_end = data_start + comp_size
-        if comp_size != uncomp_size || data_end > n {
+        if comp_size != uncomp_size || data_end > n || read_u16_le(data, pos + 8) != ZIP_METHOD_STORE ||
+            entries >= 65535 {
             return ArchiveAudit { entry_count: entries, crc_mismatches: bad_crc + 1, ok: false }
         }
-        let payload: Vec<u8> = Vec.with_capacity(comp_size)
-        for i in data_start..data_end {
-            payload.push(data[i])
-        }
-        let actual_crc = std.hash.crc32(payload.view_of())
+        offsets.push(pos)
+        let actual_crc = std.hash.crc32(data[data_start..data_end])
         if actual_crc != stored_crc {
             bad_crc += 1
         }
@@ -175,21 +204,31 @@ pub fn audit_3mf_archive(data: [u8]) -> ArchiveAudit {
     }
 
     // Walk central directory entries to EOCD
+    let central = pos
     let cd_entries: u64 = 0
     while pos + 46 <= n && read_u32_le(data, pos) == ZIP_CENTRAL_SIG {
         let name_len = read_u16_le(data, pos + 28).to_u64()
         let extra_len = read_u16_le(data, pos + 30).to_u64()
         let comment_len = read_u16_le(data, pos + 32).to_u64()
         let next_pos = pos + 46 + name_len + extra_len + comment_len
-        if next_pos > n {
+        if next_pos > n || cd_entries >= entries {
             return ArchiveAudit { entry_count: entries, crc_mismatches: bad_crc + 1, ok: false }
+        }
+        let local = offsets[cd_entries]
+        if read_u32_le(data, pos + 42).to_u64() != local ||
+            data[(pos+6)..(pos+30)] != data[(local+4)..(local+28)] ||
+            data[(pos+46)..(pos+46+name_len)] != data[(local+30)..(local+30+name_len)] {
+            return ArchiveAudit { entry_count: entries, crc_mismatches: bad_crc, ok: false }
         }
         cd_entries += 1
         pos = next_pos
     }
 
-    let has_eocd = pos + 22 == n && read_u32_le(data, pos) == ZIP_END_SIG
-    let ok = has_eocd && entries == 3 && cd_entries == entries && bad_crc == 0
+    let has_eocd = pos + 22 == n && read_u32_le(data, pos) == ZIP_END_SIG && read_u32_le(data, pos+4) == 0 &&
+        read_u16_le(data, pos+8).to_u64() == entries && read_u16_le(data, pos+10).to_u64() == entries &&
+        read_u32_le(data, pos+12).to_u64() == pos - central && read_u32_le(data, pos+16).to_u64() == central &&
+        read_u16_le(data, pos+20) == 0
+    let ok = has_eocd && entries == expected && cd_entries == entries && bad_crc == 0
     ArchiveAudit { entry_count: entries, crc_mismatches: bad_crc, ok }
 }
 

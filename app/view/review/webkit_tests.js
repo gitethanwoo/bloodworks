@@ -3,12 +3,54 @@
 ObjC.import('AppKit');
 ObjC.import('WebKit');
 
-function checkPage(which) {
+function checkPage(which, state) {
   const check = (ok, what) => { if (!ok) throw Error(what); };
   const q = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
   const c = q('canvas'), box = c.getBoundingClientRect(), gl = c.getContext('webgl2');
   check(gl && gl.getError() === 0 && c.width === Math.round(devicePixelRatio * c.clientWidth), 'initial paint');
   check(!window.fault, window.fault);
+  if (state) {
+    check(location.protocol === 'file:' && !performance.getEntriesByType('resource').length, 'standalone file');
+    check(document.body.scrollWidth === innerWidth && document.body.scrollHeight === innerHeight, 'responsive size');
+    const info = q('#evidence'), summary = info.querySelector('summary');
+    check(!info.hidden && info.dataset.state === state && q('#geometry').hidden, 'state ' + state);
+    summary.click();
+    const rect = info.querySelector('section').getBoundingClientRect();
+    check(info.open && rect.left >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight, 'details fit');
+    check(q('#revision').textContent.length === 12 && all('#dimensions dt').length && all('#limits li').length, 'scope');
+    check((state === 'failed') === !!all('#issues li').length, 'failures');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    check(!info.open, 'escape');
+    let reference;
+    const clipboard = { writeText: text => { reference = JSON.parse(text.slice('Bloodworks '.length)); } };
+    Object.defineProperty(navigator, 'clipboard', { value: clipboard });
+    q('#copy').click();
+    check(!q('#reference').hidden && reference.revision === q('#revision').title && reference.state === state && !reference.part, 'copy revision');
+    if (all('.part').length > 1) {
+      q('#explode').click();
+      check(q('#gap').value === '100', 'exploded');
+      const pin = all('.pick').find(b => b.textContent.trim() === 'pin');
+      (pin || q('.pick')).click(); q('#isolate').click();
+      check(all('.part:not(.muted)').length === 1, 'isolated');
+      q('#copy').click();
+      check(reference.part === q('#selected').textContent && !reference.approx_mm, 'copy part');
+      if (pin && q('#title').textContent === 'Guide plate and pin') {
+        check(q('#extent').textContent.endsWith('Y up'), 'custom assembly up axis');
+        all('#angles button')[1].click();
+        c.setPointerCapture = () => {};
+        const rect = c.getBoundingClientRect();
+        for (const kind of ['down', 'up']) c.dispatchEvent(new PointerEvent('pointer' + kind, {
+          pointerId: 1, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2
+        }));
+        q('#copy').click();
+        check(reference.part === 'pin' && reference.face && reference.approx_mm[2] === 18, 'original head point while exploded');
+      }
+    }
+    clipboard.writeText = () => { throw Error('disabled in test'); };
+    q('#copy').click();
+    check(!q('#snippet').hidden && q('#snippet').value.includes(reference.revision), 'manual copy fallback');
+    return 'ok';
+  }
   if (which === 2) {
     const rows = all('tr[data-part]');
     check(rows.length > 1, 'ordinary parts page');
@@ -25,6 +67,7 @@ function checkPage(which) {
   check(location.protocol === 'file:' && !performance.getEntriesByType('resource').length, 'standalone file');
   check(document.body.scrollWidth === innerWidth && document.body.scrollHeight === innerHeight, 'responsive size');
   check(q('#extent').textContent.endsWith(which ? 'Y up' : 'Z up'), 'up axis');
+  check(q('#reference').hidden, 'plain model has no revision reference');
   const parts = all('.part'), names = all('.pick');
   check(which ? parts.length > 1 : parts.length === 100, 'parts');
   q('#search').value = names[1].textContent;
@@ -83,7 +126,9 @@ function checkPage(which) {
 }
 
 function run(files) {
-  if (files.length !== 3) throw Error('Pass an actuator review, a sconce review and a drawing set index.');
+  const projects = files[0] === '--projects';
+  if (projects) files = files.slice(1);
+  if (files.length !== 3) throw Error('Pass actuator, sconce and drawing files or --projects with checked, preview and failed reviews.');
   $.NSApplication.sharedApplication;
   const cfg = $.WKWebViewConfiguration.alloc.init;
   cfg.websiteDataStore = $.WKWebsiteDataStore.nonPersistentDataStore;
@@ -105,9 +150,10 @@ function run(files) {
       for (let j = 0; j < 150 && !result; j++) spin();
       if (result !== 'ok') throw Error(file + ' ' + (result || 'timed out'));
     };
-    verify('try { (' + checkPage + ')(' + i + ') } catch(e) { e.message + " " + e.stack }');
-    if (i === 2) verify("location.pathname.includes('/parts/') && !window.fault && gl.getError() === 0 ? 'ok' : 'drawing link'");
+    const state = projects ? ['checked', 'preview', 'failed'][i] : '';
+    verify('try { (' + checkPage + ')(' + i + ',' + JSON.stringify(state) + ') } catch(e) { e.message + " " + e.stack }');
+    if (i === 2 && !projects) verify("location.pathname.includes('/parts/') && !window.fault && gl.getError() === 0 ? 'ok' : 'drawing link'");
     else verify("!window.fault && gl.getError() === 0 ? 'ok' : 'repaint'");
   }
-  return 'Actuator, sconce and drawing page checks passed';
+  return projects ? 'Checked, preview and failed reviews passed' : 'Actuator, sconce and drawing page checks passed';
 }

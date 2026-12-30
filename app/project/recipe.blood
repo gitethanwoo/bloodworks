@@ -1,0 +1,157 @@
+/// Portable assembly inputs. There are no script, process or file references.
+namespace project
+
+const CUSTOM: str = "assembly.show"
+
+struct Recipe {
+    title: str, controls: Vec<bw.show.Size> = [], parts: Vec<Member> = [], gaps: Vec<Gap> = []
+}
+struct Member { name: str, way: Option<bw.solid.V3>, steps: Vec<Feature> = [] }
+struct Feature { name: str, op: str, centre: Vec<str>, size: Vec<str>, axis: bw.solid.V3 }
+@derive(std.Json)
+struct Gap { a: str, b: str, min: f64, max: f64 }
+@derive(std.Json)
+struct Control { key: str, value: f64, min: f64, max: f64, step: f64 }
+
+fn identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 { return false }
+    let bytes = std.bytes.of_str(name)
+    if bytes[0] < 'a' || bytes[0] > 'z' { return false }
+    bytes.all({ b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' })
+}
+
+fn direction(text: str) -> bw.solid.V3 fails { bw.solid.Error } {
+    match text {
+        "+x" => bw.solid.V3.X
+        "+y" => bw.solid.V3.Y
+        "+z" => bw.solid.V3.Z
+        "-x" => bw.solid.V3.X.scale(-1.0)
+        "-y" => bw.solid.V3.Y.scale(-1.0)
+        "-z" => bw.solid.V3.Z.scale(-1.0)
+        _ => fail bad("Use +x, -x, +y, -y, +z or -z for a direction.")
+    }
+}
+
+/// Do not silently drop a misspelled dimension or an unknown constraint.
+fn fields(row: std.json.Cursor, required: Vec<str>, optional: Vec<str> = []) fails { bw.solid.Error, std.json.Bad } {
+    let seen: Set<str> = Set.new()
+    let copy = row
+    while copy.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if !required.contains(key) && !optional.contains(key) { fail bad("Unknown recipe field $key.") }
+        if !seen.insert(key.clone()) { fail bad("Repeated recipe field $key.") }
+    }
+    for key in required { if !seen.contains(key) { fail bad("Missing recipe field $key.") } }
+}
+
+fn vector(row: std.json.Cursor) -> Vec<str> fails { bw.solid.Error, std.json.Bad } {
+    let v = row
+    let values: Vec<str> = []
+    while v.next_elem()? is .Some(x) {
+        if values.len() == 4 { fail bad("Too many coordinates or sizes.") }
+        match x.kind()? {
+            .Str => values.push(x.as_str()?)
+            .Number => values.push(std.json.encode(x.as_f64()?))
+            _ => fail bad("Coordinates and sizes are numbers or dimension expressions.")
+        }
+    }
+    values
+}
+
+fn feature(row: std.json.Cursor, first: bool) -> Feature fails { bw.solid.Error, std.json.Bad } {
+    fields(row, ["name", "op", "center", "size"], ["axis"])?
+    let op = row.field("op")?.as_str()?
+    let name = row.field("name")?.as_str()?
+    let centre = vector(row.field("center")?)?
+    let size = vector(row.field("size")?)?
+    if !identifier(name) || centre.len() != 3 { fail bad("Give each feature a lowercase name and a three-number center.") }
+    let allowed: Vec<str> = if first { ["block", "cylinder"] } else { ["cut_block", "cut_cylinder", "join_block", "join_cylinder"] }
+    if !allowed.contains(op) { fail bad("$name must use one of ${std.text.join(allowed, ", ")}.") }
+    let axis = bw.solid.V3.Z
+    if op.ends_with("block") {
+        if row.get_field("axis")?.is_some() || size.len() < 3 {
+            fail bad("$name needs length, width, height and optionally a corner radius. Blocks use the world axes.")
+        }
+    } else {
+        if size.len() != 2 { fail bad("$name needs diameter and axial length.") }
+        if row.get_field("axis")? is .Some(field) { axis = direction(field.as_str()?)? }
+    }
+    Feature { name, op, centre, size, axis }
+}
+
+fn member(row: std.json.Cursor, base: bool) -> Member fails { bw.solid.Error, std.json.Bad } {
+    fields(row, if base { ["name", "steps"] } else { ["name", "insert", "steps"] })?
+    let name = row.field("name")?.as_str()?
+    let reserved: Vec<str> = ["assembly", "con", "prn", "aux", "nul"]
+    let device = name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) &&
+        std.bytes.of_str(name)[3] >= '0' && std.bytes.of_str(name)[3] <= '9'
+    if !identifier(name) || reserved.contains(name) || device { fail bad("Use short lowercase part names with digits or underscores. Assembly and device filenames are reserved.") }
+    let way: Option<bw.solid.V3> = if base { .None } else { .Some(direction(row.field("insert")?.as_str()?)?) }
+    let part = Member { name, way }
+    let steps = row.field("steps")?
+    let names: Set<str> = Set.new()
+    while steps.next_elem()? is .Some(s) {
+        let f = feature(s, part.steps.is_empty())?
+        if !names.insert(f.name.clone()) { fail bad("Repeated feature ${f.name} in ${part.name}.") }
+        if part.steps.len() == 32 { fail bad("At most 32 features per part.") }
+        part.steps.push(f)
+    }
+    if part.steps.is_empty() { fail bad("Give ${part.name} an initial block or cylinder.") }
+    part
+}
+
+fn parse_recipe(bytes: [u8]) -> Recipe fails { bw.solid.Error, std.json.Bad } {
+    if bytes.len() > bw.show.PREVIEW_LIMIT { fail bad("Assembly recipes can use up to 64 KiB.") }
+    let c = std.json.Cursor.new(bytes)
+    let end = c
+    end.skip_value()?
+    if !end.at_end() { fail bad("Expected one recipe.") }
+    fields(c, ["title", "dimensions", "parts"], ["gaps"])?
+    let r = Recipe { title: c.field("title")?.as_str()? }
+    if r.title.trim().is_empty() || r.title.len() > 96 || std.bytes.of_str(r.title).any({ ch => ch < 32 || ch == 127 }) {
+        fail bad("Choose a short one-line title.")
+    }
+    let dims = c.field("dimensions")?
+    while dims.next_elem()? is .Some(row) {
+        fields(row, ["key", "value", "min", "max", "step"])?
+        let d = row.decode<Control>()?
+        if !identifier(d.key) || d.min < -2000.0 || d.max > 2000.0 || r.controls.len() == 32 {
+            fail bad("Use up to 32 named dimensions between -2000 and 2000 mm.")
+        }
+        r.controls.push(parametric.control(d.key.replace("_", " "), d.key, d.value, d.min, d.max, d.step))
+    }
+    if r.controls.is_empty() { fail bad("Declare at least one editable dimension.") }
+    let _ = bw.show.Request {}.settings(r.controls)?
+    let parts = c.field("parts")?
+    let names: Set<str> = Set.new()
+    while parts.next_elem()? is .Some(row) {
+        let piece = member(row, r.parts.is_empty())?
+        if !names.insert(piece.name.clone()) { fail bad("Repeated part name ${piece.name}.") }
+        if r.parts.len() == 12 { fail bad("At most 12 parts in a portable assembly.") }
+        r.parts.push(piece)
+    }
+    if r.parts.is_empty() { fail bad("Provide at least one part.") }
+    if c.get_field("gaps")? is .Some(array) {
+        let gaps = array
+        while gaps.next_elem()? is .Some(row) {
+            fields(row, ["a", "b", "min", "max"])?
+            let gap = row.decode<Gap>()?
+            if !names.contains(gap.a) || !names.contains(gap.b) || gap.a == gap.b ||
+                !(gap.min >= 0.0 && gap.min <= gap.max && gap.max <= 4000.0) {
+                fail bad("A gap needs two different parts and 0 <= min <= max <= 4000 mm.")
+            }
+            if r.gaps.any({ g => g.between(gap.a, gap.b) }) { fail bad("Repeated gap between ${gap.a} and ${gap.b}.") }
+            r.gaps.push(gap)
+        }
+    }
+    r
+}
+
+fn Gap.between(g: Gap, a: str, b: str) -> bool { g.a == a && g.b == b || g.a == b && g.b == a }
+
+fn recipe(bytes: [u8]) -> Recipe fails { bw.solid.Error } {
+    parse_recipe(bytes) catch {
+        std.json.Bad { at, .. } => fail bad("Malformed assembly recipe near byte $at. Check field types against bw project describe assembly.")
+        e => fail e
+    }
+}
