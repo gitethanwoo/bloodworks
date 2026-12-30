@@ -11,11 +11,11 @@ struct Pass { push: bw.math.Vec3, near: f64, far: f64, nu: f64 }
 
 /// Momentum left over in a cell, its slowest rate, and its diagonal.
 @derive(Copy)
-struct Cell { rest: bw.math.Vec3, rate: f64, links: f64, drag: f64 }
+struct Cell { rest: bw.math.Vec3, rate: f64, links: f64, drag: f64, free: f64 }
 
 /// How much velocity a cell gains from a push. Neighbours move together, so their pull is mostly left out.
 /// Faces take the plain mean of their two cells: any smaller mean overshoots where cells change size.
-@inline fn Cell.answer(c: Cell) -> f64 { 1.0/(c.rate+c.drag+0.1*(c.links-c.drag)) }
+@inline fn Cell.answer(c: Cell) -> f64 { 1.0/(c.rate+c.drag+0.1*c.free) }
 
 /// Flow through a face before pressure closes it, and how much a pressure difference adds.
 @derive(Copy)
@@ -155,7 +155,7 @@ fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error }
         beat: Vec.filled(if second { n } else { 0 }, beat), beat_slope: Vec.filled(if second { n } else { 0 }, zero)
         eddy: Vec.filled(n, if second { energy } else { first*nu }), thick: Vec.filled(n, thick)
         slope: Vec.filled(n, blank), hold: Vec.filled(n, bw.math.Vec3.new(1.0, 1.0, 1.0)), press: Vec.filled(n, zero)
-        pass: Vec.filled(nf, Pass { push: zero, near: 0.0, far: 0.0, nu: 0.0 }), cell: Vec.filled(n, Cell { rest: zero, rate: 0.0, links: 0.0, drag: 0.0 })
+        pass: Vec.filled(nf, Pass { push: zero, near: 0.0, far: 0.0, nu: 0.0 }), cell: Vec.filled(n, Cell { rest: zero, rate: 0.0, links: 0.0, drag: 0.0, free: 0.0 })
         move_u: Vec.filled(n, zero), old_u: Vec.filled(n, zero), link: Vec.filled(links, 0.0f64), diag: Vec.filled(n, 0.0f64)
         lead: Vec.filled(nf, Lead { flow: 0.0, give: 0.0 }), fix: Vec.filled(n, 0.0f64), rest: Vec.filled(n, 0.0f64), face_p: Vec.filled(nf, 0.0f64), pace
         pull: Vec.filled(bend.foot.len(), zero), bend
@@ -448,6 +448,8 @@ fn Solver.balance(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } {
             let v = m.volume[i]
             let rest = s.case.body.sub(s.press[i]).sub(swirl(s.case.spin_at(m.centre[i].z), u)).scale(v)
             let (links, drag, out, skin): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+            // Links the step must be short for: all but most of those to its stack and to walls, which are solved in one go.
+            let free: f64 = 0.0
             // Air almost at rest crosses its cell slowly, but the push on it can speed it up within one step. The step is short
             // enough for the speed that push gives it over the length of the cell, or a still cell beside a fast one is thrown.
             let brisk = (u.norm()+(rest.norm()/v*v.cbrt()).sqrt())/6.0
@@ -457,17 +459,25 @@ fn Solver.balance(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } {
                 let f = m.face[e].to_u64()
                 let p = s.pass[f]
                 skin += m.area[f].norm()
-                if m.own[f].to_u64() == i { rest = rest.sub(p.push); lift = lift.add(m.area[f].scale(p.nu)); links += p.near; out += s.flux[f]; if f >= m.inner { drag += p.near; walled = walled || s.case.rims[m.patch_of(f)] is .Wall { .. } } }
+                if m.own[f].to_u64() == i { rest = rest.sub(p.push)
+                    lift = lift.add(m.area[f].scale(p.nu)); links += p.near; out += s.flux[f]
+                    if f >= m.inner { drag += p.near; walled = walled || s.case.rims[m.patch_of(f)] is .Wall { .. } }
+                    else if !s.shape.together(i, m.far[f].to_u64()) { free += p.near }
+                }
                 else {
                     let (push, area) = if f >= m.join_from { (m.join.back(p.push), m.join.back(m.area[f])) } else { (p.push, m.area[f]) }
                     rest = rest.add(push); lift = lift.sub(area.scale(p.nu)); links += p.far; out -= s.flux[f]
+                    if !s.shape.together(i, m.own[f].to_u64()) { free += p.far }
                 }
             }
             rest = rest.add(u.scale(out))
             // The turned part of the stress acts only where viscosity changes from place to place. It dies out at a wall,
             // and the slope of a cell cut by a sharp edge is too rough for it: there it would feed itself.
             if !walled { rest = rest.add(s.slope[i].across(lift)) }
-            part[q] = Cell { rest, rate: links.max(floor.max(brisk)*skin)/(v*cfl)+1e-30, links: links/v, drag: drag/v }
+            // Laminar flow turns slowly through its thin cells, and long steps make it swing: there all links count.
+            // With less than a fifth of the links of a stack, the thin twisted cells of a fan blow up.
+            let tight = if s.case.model is .Laminar { links } else { free+0.25*(links-free) }
+            part[q] = Cell { rest, rate: tight.max(floor.max(brisk)*skin)/(v*cfl)+1e-30, links: links/v, drag: drag/v, free: free/v }
         }
     })
     s.cell = cell
@@ -501,36 +511,6 @@ fn row_at(start: [u32], e: u64) -> u64 {
     let (low, high): (u64, u64) = (0, start.len()-1)
     while high-low > 1 { let mid = (low+high)/2; if start[mid].to_u64() <= e { low = mid } else { high = mid } }
     low
-}
-
-/// Change of velocity in one step: Gauss-Seidel inside pieces, forward and back.
-fn Solver.relax(mut s: Solver, sweeps: u64) needs { std.tasks.Tasks } {
-    let now = std.mem.take(mut s.move_u)
-    let old = std.mem.take(mut s.old_u)
-    let zero = bw.math.Vec3.zero()
-    std.tasks.par_for_chunks_mut(mut now, 4*CHUNK, { _, mut part => std.slice.fill(mut part, zero) })
-    for pass in 0..2*sweeps {
-        std.tasks.par_for_chunks_mut(mut old, 4*CHUNK, { k, mut part => let _ = std.slice.copy_from(mut part, now[4*k*CHUNK..4*k*CHUNK+part.len()]) })
-        std.tasks.par_for_chunks_mut(mut now, CHUNK, { k, mut part =>
-            let h: view Shape = s.shape
-            let from = k*CHUNK
-            let n = part.len()
-            for q in 0..n {
-                let i = if pass%2 == 0 { q } else { n-1-q }
-                let r = s.cell[from+i].rest
-                for e in h.start[from+i].to_u64()..h.start[from+i+1].to_u64() {
-                    let j = h.col[e].to_u64()
-                    let v = if j >= from && j < from+n { part[j-from] } else { old[j] }
-                    let way = h.turn[e]
-                    if way == 1u8 { v = s.case.mesh.join.turn(v) } else if way == 2u8 { v = s.case.mesh.join.back(v) }
-                    r = r.add(v.scale(s.link[e]))
-                }
-                part[i] = r.scale(1.0/s.diag[from+i])
-            }
-        })
-    }
-    s.move_u = now
-    s.old_u = old
 }
 
 /// Flow through the faces after the momentum step, before pressure closes it, and the face's answer to pressure.
@@ -639,7 +619,7 @@ fn Solver.close(mut s: Solver) needs { std.tasks.Tasks } fails { Error } {
         for q in 0..part.len() {
             let i = k*CHUNK+q
             let c = s.cell[i]
-            part[q] = part[q].add(s.move_u[i]).sub(s.press[i].scale(c.answer()))
+            part[q] = s.follow(i, part[q].add(s.move_u[i]).sub(s.press[i].scale(c.answer())))
         }
     })
     s.u = u
@@ -657,6 +637,19 @@ fn Solver.close(mut s: Solver) needs { std.tasks.Tasks } fails { Error } {
 /// Share of each pressure change that is kept. Its flow through slanted faces is left out of the solve, and with all of it
 /// a grid slanted by 35 degrees blows up. Less costs no rounds.
 priv const TAKEN: f64 = 0.7
+
+/// Air this many times faster than anything that drives it is a broken run. Round the nose of a steep wing it is 4.
+priv const WILD: f64 = 10.0
+
+priv fn Solver.fastest(s: Solver) -> f64 needs { std.tasks.Tasks } {
+    let most = Vec.filled((s.u.len()+CHUNK-1)/CHUNK, 0.0f64)
+    std.tasks.par_for_chunks_mut(mut most, 1, { k, mut part =>
+        for i in k*CHUNK..std.num.min((k+1)*CHUNK, s.u.len()) { part[0] = part[0].max(s.u[i].norm_sq()) }
+    })
+    let all: f64 = 0.0
+    for m in most { all = all.max(m) }
+    all.sqrt()
+}
 
 /// Momentum left over in all cells, over what passes through them.
 priv fn Solver.measure(mut s: Solver) needs { std.tasks.Tasks } {
@@ -681,7 +674,7 @@ fn Solver.round(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } fails { Error
     s.carry()
     s.balance(cfl)
     s.measure()
-    if !s.imbalance.is_finite() { fail .Unstable }
+    if !s.imbalance.is_finite() || (s.turn > 50 && s.fastest() > WILD*s.pace) { fail .Unstable }
     s.weave()
     s.relax(2)
     s.lead()
@@ -693,8 +686,8 @@ fn Solver.round(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } fails { Error
 @derive(Copy)
 pub struct Effort {
     pub rounds: u64 = 3000
-    /// Momentum left over, as a share of what passes through the cells.
-    pub goal: f64 = 1e-6
+    /// Momentum left over, as a share of what passes through the cells. At 1e-6 the drag of a thin layer is still 2% off.
+    pub goal: f64 = 3e-7
     /// Length of a cell's step, in times the flow takes to cross it.
     pub cfl: f64 = 20.0
     /// Rounds remembered to speed up the settling of laminar flow. 0 for none. Turbulent flow settles no sooner with it.

@@ -1,0 +1,175 @@
+/// Stacks of thin cells. Beside a wall cells are so thin that each hangs on the ones above and below it far more than on
+/// those beside it. Such a stack is numbered in a row and solved in one go, so the thin way through it sets no limit on
+/// the step.
+namespace bw.fluid
+
+/// A link this many times stronger than a cell's third strongest ties it into a stack. At most two can be.
+priv const TIE: f64 = 4.0
+
+/// Third strongest link of each cell.
+priv fn thirds(a: System) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(a.size())
+    for i in 0..a.size() {
+        let (x, y, z): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        for e in a.start[i].to_u64()..a.start[i+1].to_u64() {
+            let w = a.link[e]
+            if w > x { z = y; y = x; x = w } else if w > y { z = y; y = w } else if w > z { z = w }
+        }
+        out.push(z)
+    }
+    out
+}
+
+/// The same order with each stack in a row, where its first cell was.
+fn stacked(a: System, order: [u32]) -> Vec<u32> {
+    let third = thirds(a)
+    let n = a.size()
+    let (one, two) = (Vec.filled(n, RIM), Vec.filled(n, RIM))
+    for i in 0..n { for e in a.start[i].to_u64()..a.start[i+1].to_u64() {
+        let j = a.col[e].to_u64()
+        if a.link[e] <= TIE*third[i].max(third[j]) { continue }
+        if one[i] == RIM { one[i] = j.to_u32() } else if two[i] == RIM { two[i] = j.to_u32() }
+    } }
+    let done = Vec.filled(n, false)
+    let out = Vec.with_capacity<u32>(n)
+    for o in order {
+        if done[o.to_u64()] { continue }
+        // To one end of the stack, or once round a closed one.
+        let (at, from) = (o, RIM)
+        loop {
+            let next = if one[at.to_u64()] != from { one[at.to_u64()] } else { two[at.to_u64()] }
+            if next == RIM || next == o { break }
+            from = at
+            at = next
+        }
+        from = RIM
+        while at != RIM && !done[at.to_u64()] {
+            done[at.to_u64()] = true
+            out.push(at)
+            let next = if one[at.to_u64()] != from { one[at.to_u64()] } else { two[at.to_u64()] }
+            from = at
+            at = next
+        }
+    }
+    out
+}
+
+/// Whether each cell is in one stack with the next.
+fn ties(a: System) -> Vec<bool> {
+    let third = thirds(a)
+    let out = Vec.filled(a.size(), false)
+    for i in 0..a.size() { for e in a.start[i].to_u64()..a.start[i+1].to_u64() {
+        if a.col[e].to_u64() == i+1 && a.link[e] > TIE*third[i].max(third[i+1]) { out[i] = true }
+    } }
+    out
+}
+
+/// First and last cell of the stack at a place of a piece, seen from its last cell when going back.
+@inline priv fn stack_at(tied: [bool], from: u64, n: u64, at: u64, back: bool) -> (u64, u64) {
+    let (a, b) = (at, at)
+    if back { while a > 0 && tied[from+a-1] { a -= 1 } } else { while b+1 < n && tied[from+b] { b += 1 } }
+    (a, b)
+}
+
+/// Change of velocity in one step: Gauss-Seidel from stack to stack inside pieces, forward and back.
+fn Solver.relax(mut s: Solver, sweeps: u64) needs { std.tasks.Tasks } {
+    let now = std.mem.take(mut s.move_u)
+    let old = std.mem.take(mut s.old_u)
+    let zero = bw.math.Vec3.zero()
+    std.tasks.par_for_chunks_mut(mut now, 4*CHUNK, { _, mut part => std.slice.fill(mut part, zero) })
+    for pass in 0..2*sweeps {
+        std.tasks.par_for_chunks_mut(mut old, 4*CHUNK, { k, mut part => let _ = std.slice.copy_from(mut part, now[4*k*CHUNK..4*k*CHUNK+part.len()]) })
+        std.tasks.par_for_chunks_mut(mut now, CHUNK, { k, mut part =>
+            let h: view Shape = s.shape
+            let from = k*CHUNK
+            let n = part.len()
+            let keep = Vec.filled(n, 0.0f64)
+            let left = n
+            while left > 0 {
+                let (a, b) = stack_at(h.tied, from, n, if pass%2 == 0 { n-left } else { left-1 }, pass%2 == 1)
+                left -= b-a+1
+                for i in a..b+1 {
+                    let r = s.cell[from+i].rest
+                    let (low, up): (f64, f64) = (0.0, 0.0)
+                    for e in h.start[from+i].to_u64()..h.start[from+i+1].to_u64() {
+                        let j = h.col[e].to_u64()
+                        if i < b && j == from+i+1 { up += s.link[e]; continue }
+                        if i > a && j+1 == from+i { low += s.link[e]; continue }
+                        let v = if j >= from && j < from+n { part[j-from] } else { old[j] }
+                        let way = h.turn[e]
+                        if way == 1u8 { v = s.case.mesh.join.turn(v) } else if way == 2u8 { v = s.case.mesh.join.back(v) }
+                        r = r.add(v.scale(s.link[e]))
+                    }
+                    let d = s.diag[from+i]
+                    if i > a { d -= low*keep[i-1]; r = r.add(part[i-1].scale(low)) }
+                    keep[i] = up/d
+                    part[i] = r.scale(1.0/d)
+                }
+                for back in 1..b-a+1 { let i = b-back; part[i] = part[i].add(part[i+1].scale(keep[i])) }
+            }
+        })
+    }
+    s.move_u = now
+    s.old_u = old
+}
+
+/// The same for a system of plain numbers. `old` holds x from before the pass and is read across pieces.
+fn System.sweep_stacks(a: System, tied: [bool], b: [f64], old: [f64], backward: bool, mut x: [f64]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut x, CHUNK, { k, mut part =>
+        let from = k*CHUNK
+        let n = part.len()
+        let keep = Vec.filled(n, 0.0f64)
+        let left = n
+        while left > 0 {
+            let (first, last) = stack_at(tied, from, n, if backward { left-1 } else { n-left }, backward)
+            left -= last-first+1
+            for i in first..last+1 {
+                let r = b[from+i]
+                let (low, up): (f64, f64) = (0.0, 0.0)
+                for e in a.start[from+i].to_u64()..a.start[from+i+1].to_u64() {
+                    let c = a.col[e].to_u64()
+                    if i < last && c == from+i+1 { up += a.link[e]; continue }
+                    if i > first && c+1 == from+i { low += a.link[e]; continue }
+                    r += a.link[e]*(if c >= from && c < from+n { part[c-from] } else { old[c] })
+                }
+                let d = a.diag[from+i]
+                if i > first { d -= low*keep[i-1]; r += low*part[i-1] }
+                keep[i] = up/d
+                part[i] = r/d
+            }
+            for back in 1..last-first+1 { let i = last-back; part[i] += keep[i]*part[i+1] }
+        }
+    })
+}
+
+/// Cells less than this many times as long as they are thick keep the velocity their momentum gives.
+priv const SLIM: f64 = 10.0
+
+/// Velocity of a cell of a stack, with the part that runs through the stack taken from the flow through its faces. Such a
+/// cell is so thin that the least error in pressure would throw that part, and the flow through it would not follow.
+@inline fn Solver.follow(s: Solver, i: u64, u: bw.math.Vec3) -> bw.math.Vec3 {
+    let h: view Shape = s.shape
+    if s.case.model is .Laminar || !h.tied[i] && (i == 0 || !h.tied[i-1]) { return u }
+    let m: view Mesh = s.case.mesh
+    let (way, most) = (bw.math.Vec3.zero(), 0.0f64)
+    for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+        let f = m.face[e].to_u64()
+        let a = m.area[f]
+        if f < m.inner && m.far[f].to_u64() == i && f >= m.join_from { a = m.join.back(a) }
+        if f < m.inner && h.together(m.own[f].to_u64(), m.far[f].to_u64()) && a.norm_sq() > most { most = a.norm_sq(); way = a }
+    }
+    way = way.scale(1.0/most.sqrt())
+    // Length of the cell over its thickness: the side it shows its stack, against its volume.
+    if most.pow(0.75) < SLIM*m.volume[i] { return u }
+    let (gap, size): (f64, f64) = (0.0, 0.0)
+    for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+        let f = m.face[e].to_u64()
+        let a = m.area[f]
+        let ground = s.case.ground(m.at[f]).dot(a)
+        if f >= m.join_from && f < m.inner && m.own[f].to_u64() != i { a = m.join.back(a) }
+        let share = a.dot(way)/a.norm()
+        gap += (s.flux[f]+ground-u.dot(a))*share
+        size += a.norm()*share*share
+    }
+    u.add(way.scale(gap/size))
+}

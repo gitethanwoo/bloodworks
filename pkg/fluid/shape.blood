@@ -57,7 +57,14 @@ struct Shape {
     /// 0 for a plain link, 1 where the neighbour is seen turned, 2 where it is seen turned back.
     turn: Vec<u8>
     wall: Vec<f64>
+    /// Whether each cell is in one stack with the next.
+    tied: Vec<bool>
 }
+
+/// Whether two cells are solved in one go.
+@inline fn Shape.together(s: Shape, i: u64, j: u64) -> bool { couple(s.tied, i, j) }
+
+@inline priv fn couple(tied: [bool], i: u64, j: u64) -> bool { if j == i+1 { tied[i] } else if i == j+1 { tied[j] } else { false } }
 
 /// Rows per piece of loops that do real work per row.
 const CHUNK: u64 = 4096
@@ -125,9 +132,9 @@ fn Shape.of(m: Mesh, rims: [Rim]) -> Shape needs { std.tasks.Tasks } fails { Err
     }
     let brace = [m.brace(f) for f in m.inner..m.own.len()]
     let thick = [m.half_thick(f) for f in m.inner..m.own.len()]
-    let s = Shape { seat, brace, speed_slope: [], press_slope: [], start, col, turn, wall: [] }
-    s.speed_slope = slope_weights(m, s.seat, speed_use, thick)
-    s.press_slope = slope_weights(m, s.seat, press_use, thick)
+    let s = Shape { seat, brace, speed_slope: [], press_slope: [], start, col, turn, wall: [], tied: ties(m.links()) }
+    s.speed_slope = slope_weights(m, s.seat, speed_use, thick, s.tied)
+    s.press_slope = slope_weights(m, s.seat, press_use, thick, s.tied)
     s
 }
 
@@ -147,26 +154,66 @@ priv fn Mesh.strides(m: Mesh, i: u64, step: bw.math.Vec3) -> f64 {
 /// thin cell along a curved wall the way there can cross many cells, and a slope reaches that far only by luck.
 priv const REACHED: f64 = 0.2
 
-priv fn slope_weights(m: Mesh, seat: [Seat], count: [f64], thick: [f64]) -> Vec<bw.math.Vec3> needs { std.tasks.Tasks } {
-    let n = m.volume.len()
-    let rows = [i for i in 0..n]
+/// Weights that give the slope of a value from its differences across the faces of a cell.
+/// The cells above and below in a stack count as one difference between them. Taken apart, the least offset of their centres
+/// would let them decide the slope along the cell, over the neighbours that lie that way.
+priv fn slope_weights(m: Mesh, seat: [Seat], count: [f64], thick: [f64], tied: [bool]) -> Vec<bw.math.Vec3> needs { std.tasks.Tasks } {
+    let rows = [i for i in 0..m.volume.len()]
     let parts = std.tasks.par_map_dynamic(rows, CHUNK, { i =>
         let a = [0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let up = stack_way(m, seat, tied, i)
+        let pair = bw.math.Vec3.zero()
         for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
             let (d, w) = lean(m, seat, count, thick, i, m.face[e].to_u64())
+            let side = side_of(m, tied, i, m.face[e].to_u64(), d, up, count, thick)
+            if side != 0.0 { pair = pair.add(d.scale(side)); continue }
             a[0] += w*d.x*d.x; a[1] += w*d.x*d.y; a[2] += w*d.x*d.z
             a[3] += w*d.y*d.y; a[4] += w*d.y*d.z; a[5] += w*d.z*d.z
         }
-        a
+        let long = pair.norm()
+        if long > 0.0 {
+            let w = 1.0/long
+            a[0] += w*pair.x*pair.x; a[1] += w*pair.x*pair.y; a[2] += w*pair.x*pair.z
+            a[3] += w*pair.y*pair.y; a[4] += w*pair.y*pair.z; a[5] += w*pair.z*pair.z
+        }
+        let there = if long > 0.0 { solve_small(a, pair.scale(1.0/long)) } else { pair }
+        (a, up, there)
     })
     let out = Vec.with_capacity<bw.math.Vec3>(m.face.len())
-    for i in 0..n {
+    for i in 0..parts.len() {
+        let (a, up, there) = parts[i]
         for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
             let (d, w) = lean(m, seat, count, thick, i, m.face[e].to_u64())
-            out.push(solve_small(parts[i], d.scale(w)))
+            let side = side_of(m, tied, i, m.face[e].to_u64(), d, up, count, thick)
+            out.push(if side != 0.0 { there.scale(side) } else { solve_small(a, d.scale(w)) })
         }
     }
     out
+}
+
+/// The way through the stack at a cell. Nothing for a cell of no stack.
+priv fn stack_way(m: Mesh, seat: [Seat], tied: [bool], i: u64) -> bw.math.Vec3 {
+    if !tied[i] && (i == 0 || !tied[i-1]) { return bw.math.Vec3.zero() }
+    let other = if tied[i] { i+1 } else { i-1 }
+    for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+        let f = m.face[e].to_u64()
+        if f < m.inner && m.own[f].to_u64()+m.far[f].to_u64() == i+other {
+            let a = if f >= m.join_from && m.own[f].to_u64() != i { m.join.back(m.area[f]) } else { m.area[f] }
+            return a.scale((if m.own[f].to_u64() == i { 1.0 } else { -1.0 })/a.norm())
+        }
+    }
+    bw.math.Vec3.zero()
+}
+
+/// Share of the neighbour across face f in the difference through the stack, below nothing for one on the far side of the way.
+/// Nothing for a neighbour beside the stack. In a long thin cell the next centre in the stack can lie further along than
+/// through, and so can the middle of the wall below it, so their direction alone does not tell.
+@inline priv fn side_of(m: Mesh, tied: [bool], i: u64, f: u64, d: bw.math.Vec3, up: bw.math.Vec3, count: [f64], thick: [f64]) -> f64 {
+    let rise = d.dot(up)
+    let next = if f < m.inner { couple(tied, m.own[f].to_u64(), m.far[f].to_u64()) } else { m.area[f].dot(up).abs() > 0.7*m.area[f].norm() }
+    if !next && rise.abs() <= 0.7*d.norm() { return 0.0 }
+    let size = d.norm().max(if f < m.inner { 0.0 } else { thick[f-m.inner] })
+    count[f]*(if rise > 0.0 { 1.0 } else { -1.0 })/(size*size)
 }
 
 /// Direction from cell i across face f, and the weight of the difference along it.
