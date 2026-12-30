@@ -22,7 +22,7 @@ Packages only use what stands to their left; `blood map --deps` shows it as it i
 - `bw.show` → the `show` program of a design (`app/sconce/show`), which `app/view` compiles and runs at every save
 - `bw.show`, `bw.step`, `bw.mass`, `app/pages` → [`app/parametric`](docs/authoring-parameters.md) → a single-part design such as `app/shim/show`
 - `app/library` (parts by name in one SQLite file, by Blood's own `sql.sqlite`) → `app/view`, which writes the parts placed in a design to `DESIGN.placed`; `bw.show.filled` seats them on the true faces
-- `bw.solid` → `bw.grow` → `app/shelf`, which checks what was grown with `bw.tet` and `bw.fea`
+- `bw.solid` → `bw.grow`, `bw.flat` (flat patterns, bends and DXF) → `app/shelf`, which checks what was grown with `bw.tet` and `bw.fea`
 - `bw.report` → `bw.mass`, `bw.dfm`, `bw.teeth`, and the programs
 - `bw.parts`, `bw.tet`, `bw.fea` → `bw.teeth`
 - `bw.math`, `bw.solid`, `bw.tet` → `bw.fea`
@@ -165,5 +165,5 @@ Tests hold it to exact pipe and turning-cylinder flow, a published lid-driven bo
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.
 - **Questions about any STEP file (`app/bw`):** `inspect`, `pick`, `verify`, `compare` and `draw` read our files and foreign ones. `verify` never says CLEAN when a check could not run. Exit codes: 0 good, 1 faults or differences, 2 called wrongly, 3 something could not be checked, 4 bad file. `inspect` weighs by the true faces and says so where it could not. `catalog` finds calls by plain words in a list made from the source (`bw index`), which a test holds against the code; materials and standard parts are asked of the engine itself.
-- **Next:** 3MF with units/materials, DXF/SVG 2D profiles, headless GPU orthographic/section renderer using Blood's `pkg/gpu`.
+- **Next:** 3MF with units/materials, SVG 2D profiles, headless GPU orthographic/section renderer using Blood's `pkg/gpu`.
 - **Oracle:** STEP imports into SolidWorks/FreeCAD as a valid closed solid with 0 faulty faces; binary STL exact byte-size & watertight check.

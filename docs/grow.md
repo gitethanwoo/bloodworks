@@ -21,6 +21,24 @@ On an M5 Ultra with 36 cores the race takes 24 s, the part and its mesh about 7 
 
 The tetrahedra follow the finished skin, and `bw.fea` solves them. That solver shares no code with the one that grew the part. The material yields at 52 MPa along its layers and at less across them, so the sideways bump leaves little in hand. The peak of 38 MPa is in one small notch and has not been checked on a finer mesh. The upper screw is pulled with 360 N at most.
 
+## The folded bracket
+
+[`app/shelf/folded.blood`](../app/shelf/folded.blood) is the same job for a sheet shop: one piece of 5052-H32 aluminium, 0.187 inch thick, with a flange on the wall and one under the shelf. The web between them is grown, and stays the same all the way through (`Job.through`). `blood run shelf.cut.main --release` leaves a DXF of the flat piece and a STEP of the folded one in `target`, in 12 s.
+
+- `Growth.contour` traces the web, and `bw.flat.arcs_through` turns the trace into arcs that flow into each other. So the DXF and the STEP hold the same true arcs and planes, not facets.
+- `bw.flat.Stock` has SendCutSend's bend radius, deduction and distances, as published on 2026-12-30. `Pattern.check` refuses gaps too near a bend, strips and holes too small for the sheet, and legs too short to bend.
+- The strips beside the bends are kept solid, because the tool needs them.
+
+It weighs 323 g and is 204 mm deep, 152 mm high and 38 mm wide.
+
+| Load | Most it gives, mm | Largest stress, MPa |
+| --- | --- | --- |
+| 445 N along the shelf | 2.5 | 95 |
+| 222 N on the front edge | 2.0 | 61 |
+| 50 N sideways there | 6.1 | 73 |
+
+A finer mesh changes these stresses by less than 1%. The sheet yields at 193 MPa. The upper screw is pulled with 470 N. The flanges are on one side of the web, so the load twists it, and that is most of what it gives. The cubes see only 60% of that work here, because two of them across a sheet bend too stiffly: trust the tetrahedra. Twelve starts all ended in nearly the same web. Buckling was not calculated.
+
 ## How it works
 
 1. Every cube has a density. One solve per load tells for all cubes at once how much stiffer the part would be with more in each, and material moves to where it does most (SIMP with optimality criteria).
@@ -44,5 +62,5 @@ Each growth only walks downhill, so where it starts decides where it ends. On 68
 - **Least thickness.** Three of the first four finalists had a wall under 0.8 mm somewhere and were passed over. Softening the skin more made it worse. The cure is to grow a thinner and a thicker version of each shape along with it, so that no thin wall pays.
 - **Stress.** It looks for stiffness only. Stress is checked afterwards and does not steer.
 - **Printing.** Overhangs and the direction of the layers do not count yet.
-- **Shelf screws.** The holes that hold the shelf to the bracket are not there.
-- **Editable surfaces.** The part is a fine mesh with true flats and holes. It can be printed and cut, but its grown faces are not smooth CAD surfaces and there is no STEP file.
+- **Shelf screws.** The printed bracket has no holes for the shelf. The folded one does.
+- **Editable surfaces.** Except for plates, the part is a fine mesh with true flats and holes. It can be printed and cut, but its grown faces are not smooth CAD surfaces and there is no STEP file.

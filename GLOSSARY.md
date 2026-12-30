@@ -138,6 +138,8 @@
 - `PanelResult` — Independent inviscid cascade lift, pressure integration and conservation checks
 - `Growth`, `Seed`, `Race`, `Entrant` — A shape on cubes that is being found, where it starts, and many of them against each other
 - `Zone`, `Hold`, `Case` — A piece of space, what holds the part there, and one set of loads, of a `bw.grow.Job`
+- `Contour` — The outline of a plate that was grown the same all the way through
+- `Side`, `Outline`, `Pattern`, `Stock` — A straight side or arc, a closed ring of them, a flat piece with its bends, and the sheet it is cut from (`bw.flat`)
 
 ## Closed Suffixes & Style Laws
 - **`Spec`** — Input geometry/design definition (`LBracketSpec`)
