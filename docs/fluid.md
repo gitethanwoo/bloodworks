@@ -15,27 +15,41 @@ The standard plain car shape, 40 m/s, without its stilts, half of it with a mirr
 
 | Slant | Model | Cells | Time | Drag coefficient | Measured | |
 |---|---|---|---|---|---|---|
-| 25° | Spalart | 0.65 million | 19 s | 0.301 | 0.285 to 0.300 | agrees |
-| 25° | Menter | 0.65 million | 20 s | 0.270 | 0.285 to 0.300 | 5% low |
-| 25° | Menter | 3.2 million | 69 s | 0.307 | 0.285 to 0.300 | 2% high, still moving |
-| 35° | Spalart | 0.65 million | 23 s | 0.299 | 0.257 to 0.279 | 7% high |
-| 35° | Menter | 0.65 million | 30 s | 0.272 | 0.257 to 0.279 | total agrees, its parts do not |
-| 35° | Menter | 3.3 million | 68 s | 0.36 | 0.257 to 0.279 | **wrong, not settled** |
+| 25° | Spalart | 0.65 million | 25 s | 0.310 | 0.285 to 0.300 | 3% high, the wake swings |
+| 25° | Menter | 0.65 million | 24 s | 0.279 | 0.285 to 0.300 | 2% low |
+| 25° | Spalart | 3.2 million | 68 s | 0.205 | 0.285 to 0.300 | **wrong: hardly any pull on the tail** |
+| 35° | Spalart | 0.65 million | 30 s | 0.263 | 0.257 to 0.279 | agrees |
+| 35° | Menter | 0.65 million | 40 s | 0.250 | 0.257 to 0.279 | 3% low, not settled |
+| 35° | Menter | 3.3 million | 87 s | 0.345 | 0.257 to 0.279 | **wrong, not settled** |
+
+**Finer is not better here yet.** Both runs with over 3 million cells are far off, so agreement with 0.65 million cells is partly luck. Use this grid to compare shapes, not to quote a drag.
 
 The 25° car by its parts, Spalart, 0.65 million cells:
 
 | Part | Here | Measured |
 |---|---|---|
 | Front | 0.020 | 0.020 |
-| Slant | 0.134 | 0.140 |
-| Tail | 0.106 | 0.070 |
+| Slant | 0.113 | 0.140 |
+| Tail | 0.115 | 0.070 |
 | Friction | 0.053 | 0.055 |
 
 With 0.16 million cells the drag comes out a third low: the wake behind the tail is lost between the cells.
 
 SOLIDWORKS Flow Simulation publishes 0.284 and 0.274 with 0.95 million cells.
 
-Open: at 35° air is drawn back onto the slant where the real flow has left it, more so on finer grids. Do not trust a slope just past the angle where flow lets go. The tail of the 25° car pulls half as much again as measured.
+Open: why both finer grids move away from the measurement, and why the tail of the 25° car pulls over half as much again as measured.
+
+## Fans
+
+`Fan.run` solves the air through one passage of an axial fan, with its hub, the gap over the blade tips, the casing and the open air before and behind it.
+
+```
+let r = bw.fluid.Fan { row, flow: 1.4, rpm: 1486.0 }.run()?
+r.rise_pa
+r.shaft_w
+```
+
+`BladeRow` takes blade outlines at a few radii and grids the rest by itself. It refuses blades with a sharp tail, and grids whose cells fold. `bw fan01 --air` runs it on a measured fan, see [the comparison](fan01.md#the-whole-fan-in-3d).
 
 ## Walls on a slant
 
@@ -53,4 +67,4 @@ Near a wall speed rises as a logarithm. Cells that carry it in straight lines lo
 | NASA flat plate, drag | 0.00295 | 0.00283 | 0.00286, 0.00285 |
 | The same, first cells 28 wall units off | 0.00312 | 0.00304 | |
 | The same, first cells 10 wall units off | 0.00337 | 0.00329 | **15 to 18% high** |
-| Driver and Seegmiller's step, landing in heights | 6.16 | 6.09 | 6.26 measured |
+| Driver and Seegmiller's step, landing in heights | 6.01 | 6.09 | 6.26 measured, NASA's codes 6.1 and 6.5 |

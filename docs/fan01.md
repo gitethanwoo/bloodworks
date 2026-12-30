@@ -16,6 +16,7 @@ blood test -k FAN-01 --release
 ./target/bw fan01 --cascade --json
 ./target/bw fan01 --wake --cascade --set grid=64 --set limited=true --set sweeps=8 --set measured_flow=true --json
 ./target/bw fan01 --wake --cascade --set grid=64 --set limited=true --set sweeps=8 --json
+./target/bw fan01 --air
 ```
 
 Read `design` for the fast strip calculation nearest 1.4 m³/s, `curve` for the complete set of 20 operating points, and `wake.rotor_static_pa`, `wake.rotor_power_w` and `wake.rotor_efficiency` for the result after the requested coupling sweeps. Use `--set measured_flow=true` for the pressure and power comparison. For velocities, use the default nominal 1.4 m³/s of the LDA experiment. Compare `wake.probes` at matching radii. Errors are unweighted root mean squares, so each recorded location has the same influence, including the closely spaced near-wall probes.
@@ -76,7 +77,6 @@ Over these 11 flows the pressure RMSE is 20.3 Pa, against 36.5 Pa for the blade 
 
 The swirl comparison uses speeds measured 38 mm behind the blades, not at them. The rows assume that air keeps its radius and its axial speed through the blade.
 
-Do not size a motor from this yet. A 3D blade with its tip gap is the next step.
 
 ## Sensitivity of the wake at 1.4 m³/s
 
@@ -118,3 +118,29 @@ The derived geometry and measurement arrays adapt [FAN-01 v0.1.1](https://doi.or
 3. In `lda_data.zip`, use `time_averaged/n1ug_1_4_time_averaged_pressure_side.h5`, with 26 entries each from `radius_norm`, `ux_mean_in_m_per_s`, `uphi_mean_in_m_per_s` and `ur_mean_in_m_per_s`. Multiply radius by 250 mm. The recorded axial, swirl and radial velocities are signed. No measured velocity or turbulence intensity sets a boundary condition.
 4. For the section polar, use approximate values from [Team Sturm, Figure 6](https://xtra2upv.com/informes/catalogo/technical_report_pepe.pdf#page=10), a separate XFLR5 calculation at Re 140,000. Drag follows the [QPROP low-Re exponent](https://web.mit.edu/drela/Public/web/qprop/qprop_doc.txt) of −0.5. The section values are computational estimates. Extrapolation outside −2° to 12° is flagged on the strips.
 5. The optional interference model interpolates the curves in [Liu et al., Figure 1](https://kqdlxxb.xml-journal.net/cn/article/pdf/preview/10.7638/kqdlxxb-2025.0025.pdf#page=5) using pitch from the rotation plane and blade spacing divided by chord. The tabulation is a visual approximation and approaches isolated lift at large spacing. The thickness correction uses [Carolus and Starzmann, equations 22–23](https://torroja.dmt.upm.es/congresos/asme_2011/data/pdfs/trk-9/GT2011-45243.pdf#page=6). Both models are uncertain. Neither directly models tip vortices, separation or rig losses.
+
+## The whole fan in 3D
+
+```sh
+./target/bw fan01 --air
+./target/bw fan01 --air --set flow=1.593 --set model=menter
+```
+
+This solves the [turbulent flow](fluid.md#fans) round one of the nine blades with the 2.5 mm gap over its tip, the inlet nozzle, the rounded hub, the diffuser and the open air at both ends. 417,280 cells, 12 to 42 s on an M5 Ultra. Nothing is taken from the rig but its shape, speed and flow.
+
+| Flow (m³/s) | Rise, measured (Pa) | Spalart | Menter | Shaft, measured (W) | Spalart | Menter |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.090 | 137.1 | 125.1 | 134.3 | 299.2 | 336.2 | 365.6 |
+| 1.186 | 137.9 | 123.4 | 126.1 | 314.3 | 341.3 | 378.0 |
+| 1.403 | 126.5 | 113.6 | 120.9 | 333.3 | 339.1 | 384.2 |
+| 1.593 | 103.2 | 119.1* | 120.7 | 326.1 | 383.1* | 381.6 |
+| 1.804 | 63.9 | 83.4* | 89.8 | 292.9 | 350.9* | 348.8 |
+
+\* Still creeping after 1,500 rounds. The run says so.
+
+- **Near the design flow it is good.** At 1.403 m³/s Spalart's model gives the shaft power within 2% and the rise 10% low. From 140 to 216 mm the air behind the blades is within 0.7 m/s of the measured speeds, along and round.
+- **Above it, the blades do too much work:** 17 to 20% too much power and 16 to 26 Pa too much rise, with both models. The slices above lean the same way. Both take the air as turbulent from the nose of the blade. At this size it is partly laminar there, which may be the cause. That is not tested.
+- **The air at the tip turns too fast.** In the outer tenth Spalart's model has 12 to 13 m/s of swirl where the rig has 7 to 8.4.
+- **The rig agrees with itself.** Its air speeds at 1.4 m³/s carry 312 W of swirl, against 333 W at the shaft.
+
+At these five flows a motor sized from this would have 2 to 28% to spare. One fan is no proof for others.

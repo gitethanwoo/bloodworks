@@ -114,7 +114,7 @@ blood build bw.main --release -o ./target/bw
 ./target/bw fan01 --moving --set nt=64 --set nz=128 --set base=24 --set max_cells=48 --json
 ```
 
-The [comparison](docs/fan01.md) reports model errors. The blade model overpredicts pressure, and the Cartesian mesh cannot resolve the tip gap. For other rotors and fluid domains use [the Blood API](docs/flow-3d.md).
+The [comparison](docs/fan01.md) reports model errors. The blade model overpredicts pressure, and the Cartesian mesh cannot resolve the tip gap. `bw fan01 --air` solves the whole fan in 3D, gap included, in under a minute. For other rotors and fluid domains use [the Blood API](docs/flow-3d.md).
 
 The [moving-blade experiment](docs/moving-blades.md) uses CAD contours and adaptive radial bands across a 40° pitch. Pressure and power come from the simulated flow. The pressure error is large and the model needs [independent review](docs/fan01-review.md). Use it to investigate numerical behavior only.
 
