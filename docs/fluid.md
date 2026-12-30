@@ -15,29 +15,30 @@ The standard plain car shape, 40 m/s, without its stilts, half of it with a mirr
 
 | Slant | Model | Cells | Time | Drag coefficient | Measured | |
 |---|---|---|---|---|---|---|
-| 25° | Spalart | 0.65 million | 25 s | 0.310 | 0.285 to 0.300 | 3% high, the wake swings |
-| 25° | Menter | 0.65 million | 24 s | 0.279 | 0.285 to 0.300 | 2% low |
-| 25° | Spalart | 3.2 million | 68 s | 0.205 | 0.285 to 0.300 | **wrong: hardly any pull on the tail** |
-| 35° | Spalart | 0.65 million | 30 s | 0.263 | 0.257 to 0.279 | agrees |
-| 35° | Menter | 0.65 million | 40 s | 0.250 | 0.257 to 0.279 | 3% low, not settled |
-| 35° | Menter | 3.3 million | 87 s | 0.345 | 0.257 to 0.279 | **wrong, not settled** |
+| 25° | Spalart | 0.65 million | 27 s | 0.310 | 0.285 to 0.300 | 3% high, the wake swings |
+| 25° | Menter | 0.65 million | 32 s | 0.281 | 0.285 to 0.300 | 1% low, the wake swings |
+| 35° | Spalart | 0.65 million | 25 s | 0.263 | 0.257 to 0.279 | agrees |
+| 35° | Menter | 0.65 million | 33 s | 0.252 | 0.257 to 0.279 | 2% low, not settled |
+| 25° | Spalart | 3.2 million | 63 s | 0.205 | 0.285 to 0.300 | **wrong: hardly any pull on the tail** |
+| 35° | Spalart | 3.3 million | 65 s | 0.326 | 0.257 to 0.279 | **wrong, not settled** |
+| 35° | Menter | 3.3 million | 75 s | 0.341 | 0.257 to 0.279 | **wrong, not settled** |
 
-**Finer is not better here yet.** Both runs with over 3 million cells are far off, so agreement with 0.65 million cells is partly luck. Use this grid to compare shapes, not to quote a drag.
+**Finer is not better here yet.** All three runs with over 3 million cells are far off, so agreement with 0.65 million cells is partly luck. Use this grid to compare shapes, not to quote a drag.
 
 The 25° car by its parts, Spalart, 0.65 million cells:
 
 | Part | Here | Measured |
 |---|---|---|
 | Front | 0.020 | 0.020 |
-| Slant | 0.113 | 0.140 |
-| Tail | 0.115 | 0.070 |
+| Slant | 0.114 | 0.140 |
+| Tail | 0.116 | 0.070 |
 | Friction | 0.053 | 0.055 |
 
 With 0.16 million cells the drag comes out a third low: the wake behind the tail is lost between the cells.
 
 SOLIDWORKS Flow Simulation publishes 0.284 and 0.274 with 0.95 million cells.
 
-Open: why both finer grids move away from the measurement, and why the tail of the 25° car pulls over half as much again as measured.
+Open: why finer grids move away from the measurement, and why the tail of the 25° car pulls over half as much again as measured. The first is down to the thinner cells on the skin: a finer wake or road does not cause it. The 25° run also creeps from 0.203 to 0.228 over 450 rounds and is called settled all the same, so the rule for that is too lax.
 
 ## Fans
 
@@ -50,6 +51,23 @@ r.shaft_w
 ```
 
 `BladeRow` takes blade outlines at a few radii and grids the rest by itself. It refuses blades with a sharp tail, and grids whose cells fold. `bw fan01 --air` runs it on a measured fan, see [the comparison](fan01.md#the-whole-fan-in-3d).
+
+## NASA's wing and bump
+
+Grids that follow the surface, with cells down to a wall unit or less, run until nothing moves. NASA's runs have a little compression and these have none, so its lift is given less the usual correction for that (Prandtl and Glauert, 1 to 2%).
+
+| Case | Model | Lift | NASA | Drag | NASA | Time |
+|---|---|---|---|---|---|---|
+| NACA 0012, 0° | Spalart | 0 | 0 | 0.00816 | 0.0081 to 0.0083 | 42 s |
+| NACA 0012, 10° | Spalart | 1.080 | 1.079 | 0.0121 | 0.0123 | 21 s |
+| NACA 0012, 10° | Menter | 1.067 | 1.066 | 0.0120 | 0.0124 | 23 s |
+| NACA 0012, 15° | Menter | 1.497 | 1.489 | 0.0208 | 0.0222 | 37 s |
+| NACA 0012, 15° | Spalart | 1.5 to 1.8 | 1.529 | 0.026 to 0.037 | 0.0212 | **never at rest** |
+| Bump in a channel | Spalart | 0.0246 | 0.0244 | 0.00358 | 0.00357 | 6 s |
+
+- **Follow the load, not only the goal.** `Case.settle` stops when the momentum left over is small. At its default goal the drag of the wing is still 2% off or more, and the 15° run that never rests passes it. `Tunnel` and `Fan` watch the forces instead.
+- **Lift comes to rest last.** Long steps (`cfl: 400`) get it there several times sooner, and leave ripples in the friction that a few hundred steps at 60 clear.
+- Stacks of thin cells by a wall are solved in one go (`lines.blood`). Without that the bump stood still at a drag 60% too high and looked settled.
 
 ## Walls on a slant
 
@@ -64,7 +82,7 @@ Near a wall speed rises as a logarithm. Cells that carry it in straight lines lo
 
 | Case | Spalart | Menter | Reference |
 |---|---|---|---|
-| NASA flat plate, drag | 0.00295 | 0.00283 | 0.00286, 0.00285 |
-| The same, first cells 28 wall units off | 0.00312 | 0.00304 | |
-| The same, first cells 10 wall units off | 0.00337 | 0.00329 | **15 to 18% high** |
-| Driver and Seegmiller's step, landing in heights | 6.01 | 6.09 | 6.26 measured, NASA's codes 6.1 and 6.5 |
+| NASA flat plate, drag | 0.00293 | 0.00282 | 0.00286, 0.00285 |
+| The same, first cells 28 wall units off | 0.00312 | 0.00305 | |
+| The same, first cells 10 wall units off | 0.00337 | 0.00333 | **17 to 18% high** |
+| Driver and Seegmiller's step, landing in heights | 6.01 | 6.34 | 6.26 measured, NASA's codes 6.1 and 6.5 |

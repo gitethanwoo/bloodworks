@@ -126,21 +126,22 @@ The derived geometry and measurement arrays adapt [FAN-01 v0.1.1](https://doi.or
 ./target/bw fan01 --air --set flow=1.593 --set model=menter
 ```
 
-This solves the [turbulent flow](fluid.md#fans) round one of the nine blades with the 2.5 mm gap over its tip, the inlet nozzle, the rounded hub, the diffuser and the open air at both ends. 417,280 cells, 12 to 42 s on an M5 Ultra. Nothing is taken from the rig but its shape, speed and flow.
+This solves the [turbulent flow](fluid.md#fans) round one of the nine blades with the 2.5 mm gap over its tip, the inlet nozzle, the rounded hub, the diffuser and the open air at both ends. 417,280 cells, 16 to 61 s on an M5 Ultra. Nothing is taken from the rig but its shape, speed and flow.
 
 | Flow (m³/s) | Rise, measured (Pa) | Spalart | Menter | Shaft, measured (W) | Spalart | Menter |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1.090 | 137.1 | 125.1 | 134.3 | 299.2 | 336.2 | 365.6 |
-| 1.186 | 137.9 | 123.4 | 126.1 | 314.3 | 341.3 | 378.0 |
-| 1.403 | 126.5 | 113.6 | 120.9 | 333.3 | 339.1 | 384.2 |
-| 1.593 | 103.2 | 119.1* | 120.7 | 326.1 | 383.1* | 381.6 |
-| 1.804 | 63.9 | 83.4* | 89.8 | 292.9 | 350.9* | 348.8 |
+| 1.090 | 137.1 | 127.1 | 106.0* | 299.2 | 332.3 | 340.8* |
+| 1.186 | 137.9 | 129.8 | 110.0 | 314.3 | 339.8 | 345.6 |
+| 1.403 | 126.5 | 117.1 | 90.5 | 333.3 | 334.4 | 327.3 |
+| 1.593 | 103.2 | 124.6 | 100.6 | 326.1 | 384.3 | 381.2 |
+| 1.804 | 63.9 | 91.0 | 85.8 | 292.9 | 349.9 | 345.0 |
 
-\* Still creeping after 1,500 rounds. The run says so.
+\* Not settled after 1,500 rounds. The run says so.
 
-- **Near the design flow it is good.** At 1.403 m³/s Spalart's model gives the shaft power within 2% and the rise 10% low. From 140 to 216 mm the air behind the blades is within 0.7 m/s of the measured speeds, along and round.
-- **Above it, the blades do too much work:** 17 to 20% too much power and 16 to 26 Pa too much rise, with both models. The slices above lean the same way. Both take the air as turbulent from the nose of the blade. At this size it is partly laminar there, which may be the cause. That is not tested.
-- **The air at the tip turns too fast.** In the outer tenth Spalart's model has 12 to 13 m/s of swirl where the rig has 7 to 8.4.
+- **Near the design flow Spalart's model is good.** At 1.403 m³/s it gives the shaft power within 1% and the rise 7% low. From 140 to 216 mm the air behind the blades is within 0.8 m/s of the measured speeds, along and round.
+- **Menter's model is not to be trusted here.** Its rise is 28% low at 1.403 m³/s and dips there, which the rig does not. Before cells in stacks were solved together it gave 120.9 Pa and 384 W: the rise was better and the power 15% too high. Which of the two its equations really give is open.
+- **Above the design flow the blades do too much work:** 17 to 19% too much power with both models, and Spalart's rise is 21 to 27 Pa too high. The slices above lean the same way. Both take the air as turbulent from the nose of the blade. At this size it is partly laminar there, which may be the cause. That is not tested.
+- **The air at the tip turns too fast.** In the outer tenth Spalart's model has 9 to 13 m/s of swirl where the rig has 6 to 8.4.
 - **The rig agrees with itself.** Its air speeds at 1.4 m³/s carry 312 W of swirl, against 333 W at the shaft.
 
-At these five flows a motor sized from this would have 2 to 28% to spare. One fan is no proof for others.
+At these five flows a motor sized from this would have between 2% too little and 19% to spare. One fan is no proof for others.

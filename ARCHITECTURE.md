@@ -149,13 +149,13 @@ The [2D cascade](docs/cascade.md) shares the section geometry, neighbor indexing
 
 ### Layer 6 — General 3D flow (`pkg/fluid`, `bw.fluid`)
 
-`Case.settle` solves steady incompressible flow, laminar or with the Spalart-Allmaras or k-omega SST model, on any grid of cells with flat sides, still or turning about z, with a joined sector or without. It is a coupled-by-correction finite volume method, second order in space. An aggregation multigrid (`System`, `Multigrid`) solves the pressure, so rounds and steps stay about level as cells are added.
+`Case.settle` solves steady incompressible flow, laminar or with the Spalart-Allmaras or k-omega SST model, on any grid of cells with flat sides, still or turning about z, with a joined sector or without. It is a coupled-by-correction finite volume method, second order in space. An aggregation multigrid (`System`, `Multigrid`) solves the pressure, so rounds and steps stay about level as cells are added. Stacks of thin cells beside a wall are solved in one go (`lines.blood`), so their thinness does not hold the run back.
 
 `Block.mesh` gives graded blocks. `Room.fill` grids the space round or inside any `bw.solid.Solid` by itself: cubes within cubes, cut exactly along the surface, so cell volumes add up to the room less the solid. Each named face becomes a patch that takes a rim and reports its load. Walls thinner than a cell keep their two sides apart, except in the cells that hold their edges.
 
 `Tunnel.blow` puts any solids in a wind tunnel and gives their forces: coarse grids first, each handing its flow to the next, until the forces hold still. It says when they do not. `Fan.run` does the same for an axial fan with its tip gap: `BladeRow` grids one passage from blade outlines, and turns with the blades near them. [Results against measurements](docs/fluid.md).
 
-Tests hold it to exact pipe and turning-cylinder flow, a published lid-driven box and ball, NASA's flat plate, a measured backward-facing step and, on a coarse grid, the Ahmed car body. Heat, compression and flow that changes in time are not in it.
+Tests hold it to exact pipe and turning-cylinder flow, a published lid-driven box and ball, NASA's flat plate, bump and NACA 0012 wing, a measured backward-facing step and, on a coarse grid, the Ahmed car body. Heat, compression and flow that changes in time are not in it.
 
 ### Layer 7 — Interop & Visual/Agent I/O (`pkg/io`, `app/bw`)
 - **Scope (v0 implemented):** STEP from `bw.step`, binary STL from `bw.solid`, 3MF and text STL from `bw.io`, audits of all three, structured JSON diagnostic reports via `bw` CLI.
