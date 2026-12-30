@@ -4,6 +4,7 @@
 ///     r.drag_n
 namespace bw.fluid
 
+@derive(Copy)
 pub struct Tunnel {
     /// Of the air far off, m/s along x.
     pub speed: f64
@@ -20,7 +21,8 @@ pub struct Tunnel {
     pub rolling: bool = false
     /// The solids and the air mirror each other across y = 0. Only the half with y > 0 is worked out; forces are for both.
     pub mirrored: bool = false
-    pub effort: Effort = Effort { goal: 1e-6, rounds: 1000 }
+    /// The most rounds on the finest grid. It stops sooner when the forces hold still.
+    pub rounds: u64 = 1000
 }
 
 pub struct Gale {
@@ -50,6 +52,9 @@ pub struct Gale {
     pub trail: Vec<bw.math.Vec3>
     pub mesh: Mesh
     pub flow: Flow
+    /// Of the air far off, m/s, and whether the grid is only the half with y > 0.
+    pub speed: f64
+    pub mirrored: bool
 }
 
 fn Tunnel.case(t: Tunnel, solids: [bw.solid.Solid], detail: u64) -> Case needs { std.tasks.Tasks } fails { Error } {
@@ -94,57 +99,62 @@ fn Tunnel.case(t: Tunnel, solids: [bw.solid.Solid], detail: u64) -> Case needs {
     Case { mesh, density: t.density, viscosity: t.viscosity, rims, model: t.model, start: air }
 }
 
-/// Coarser grids come first and hand their flow on. The finest runs until it is at rest, or until its forces are: a wake
-/// may swing for ever, and then the answer is their mean.
+/// Coarser grids come first and hand their flow on. The finest runs until its forces hold still. A wake may swing for ever,
+/// and then the answer is the mean of the last half of the run, and is marked as not settled.
 pub fn Tunnel.blow(t: Tunnel, solids: [bw.solid.Solid]) -> Gale needs { std.tasks.Tasks } fails { Error } {
     let level = if t.detail < COARSEST { t.detail } else { COARSEST }
     let s = Solver.open(t.case(solids, level)?)?
     while level < t.detail {
-        s.trek(Effort { goal: t.effort.goal.max(1e-5), rounds: if t.effort.rounds < 200 { t.effort.rounds } else { 200 } }, t.mirrored)?
+        s.trek(if t.rounds < 200 { t.rounds } else { 200 }, t.mirrored)?
         level += 1
         let next = Solver.open(t.case(solids, level)?)?
         next.seed(s)
         s = next
     }
-    let trek = s.trek(t.effort, t.mirrored)?
+    let trek = s.trek(t.rounds, t.mirrored)?
     s.gale(t, trek)
 }
 
 /// Cells of the first grid along the longest side of the solids: 4 doubled this often.
 priv const COARSEST: u64 = 5
 
-/// Looks at the forces that are averaged, and how far two such means may differ, as a share of the whole force.
+/// Looks at the forces that are averaged, and how far such means may differ, as a share of the whole force.
 priv const LOOKS: u64 = 10
 priv const HOLD: f64 = 0.005
 
 struct Trek { rounds: u64, settled: bool, trail: Vec<bw.math.Vec3> }
 
-fn Solver.trek(mut s: Solver, e: Effort, mirrored: bool) -> Trek needs { std.tasks.Tasks } fails { Error } {
-    let pacer = Pacer.start(mut s, e)
+/// The mean of the last looks is that of the ones just before, and of ones well before those. A slow drift passes the first
+/// alone. How little momentum is left over is no proof: in a wide tunnel it is small long before the wake is at rest.
+fn still(v: [f64], size: f64) -> bool {
+    let n = v.len()
+    if n < 4*LOOKS { return false }
+    let now = mean_of(v, n-LOOKS, n)
+    (now-mean_of(v, n-2*LOOKS, n-LOOKS)).abs() < HOLD*size && (now-mean_of(v, n-4*LOOKS, n-3*LOOKS)).abs() < HOLD*size
+}
+
+fn Solver.trek(mut s: Solver, rounds: u64, mirrored: bool) -> Trek needs { std.tasks.Tasks } fails { Error } {
+    let pacer = Pacer.start(mut s, Effort {})
     let trail: Vec<bw.math.Vec3> = []
-    for k in 0..e.rounds {
+    for k in 0..rounds {
         pacer.step(mut s)?
         if k%EVERY == EVERY-1 {
             trail.push(s.pull(mirrored))
-            let n = trail.len()
-            if n >= 2*LOOKS {
-                let (now, before) = (mean_of(trail, n-LOOKS, n), mean_of(trail, n-2*LOOKS, n-LOOKS))
-                if now.sub(before).norm() < HOLD*now.norm() { return Trek { rounds: k+1, settled: true, trail } }
-            }
+            let size = trail[trail.len()-1].norm()
+            if still([p.x for p in trail], size) && still([p.y for p in trail], size) && still([p.z for p in trail], size) { return Trek { rounds: k+1, settled: true, trail } }
         }
-        if k >= 5 && s.imbalance < e.goal { return Trek { rounds: k+1, settled: true, trail } }
     }
-    Trek { rounds: e.rounds, settled: false, trail }
+    Trek { rounds, settled: false, trail }
 }
 
-fn mean_of(v: [bw.math.Vec3], from: u64, to: u64) -> bw.math.Vec3 {
-    let sum = bw.math.Vec3.zero()
-    for k in from..to { sum = sum.add(v[k]) }
-    sum.scale(1.0/(to-from).to_f64())
+fn mean_of(v: [f64], from: u64, to: u64) -> f64 {
+    let sum: f64 = 0.0
+    for k in from..to { sum += v[k] }
+    sum/(to-from).to_f64()
 }
 
 /// Rounds between two looks at the forces.
-priv const EVERY: u64 = 5
+const EVERY: u64 = 5
 
 /// Force on all the solids. What pushes one half sideways cancels against its mirror image.
 fn Solver.pull(s: Solver, mirrored: bool) -> bw.math.Vec3 {
@@ -179,14 +189,17 @@ fn Solver.gale(move s: Solver, t: Tunnel, move trek: Trek) -> Gale {
     let head = 0.5*t.density*t.speed*t.speed*shadow
     let (force, swing) = (push.add(rub), 0.0f64)
     let n = trek.trail.len()
-    if n >= LOOKS {
-        force = mean_of(trek.trail, n-LOOKS, n).scale(whole)
-        for k in n-LOOKS..n { swing = swing.max(trek.trail[k].scale(whole).sub(force).norm()) }
+    if n >= 2*LOOKS {
+        let from = if trek.settled { n-LOOKS } else { n/2 }
+        let sum = zero
+        for k in from..n { sum = sum.add(trek.trail[k]) }
+        force = sum.scale(whole/(n-from).to_f64())
+        for k in from..n { swing = swing.max(trek.trail[k].scale(whole).sub(force).norm()) }
     }
     let mesh = std.mem.replace(mut s.case.mesh, Mesh.empty())
     let cells = mesh.volume.len()
     Gale {
         drag_n: force.x, side_n: force.y, lift_n: force.z, push_n: push.x, rub_n: rub.x, shadow_m2: shadow, drag_coefficient: force.x/head,
-        lift_coefficient: force.z/head, faces, wall_units: units, cells, rounds: trek.rounds, settled: trek.settled, swing_n: swing, trail: trek.trail, mesh, flow: s.result(trek.rounds)
+        lift_coefficient: force.z/head, faces, wall_units: units, cells, rounds: trek.rounds, settled: trek.settled, swing_n: swing, trail: trek.trail, mesh, flow: s.result(trek.rounds), speed: t.speed, mirrored: t.mirrored
     }
 }
