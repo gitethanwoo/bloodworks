@@ -135,14 +135,14 @@ fn chk_shells(mates: Vec<u64>) -> (Vec<u64>, u64) {
 
 /// How far two triangles cut into each other: the shortest move that would part them. Zero when they only
 /// touch, negative when they are apart, by at least that much. Exact but for rounding: the shortest way out
-/// of two flat triangles is square to one of them or to a side of each. It stops looking once they are found to be apart by more
-/// than `enough`: most neighbours are, along the first way out.
-fn ChkTri.bite(p: ChkTri, q: ChkTri, enough: f64 = CHK_FAR) -> f64 {
+/// of two flat triangles is square to one of them or to a side of each. When given a threshold,
+/// stop if the overlap on any one axis has already ruled out the pair.
+fn ChkTri.bite(p: ChkTri, q: ChkTri, threshold: f64 = -1.0e300) -> f64 {
     let ps: [V3; 3] = [ORIGIN, p.b.sub(p.a), p.c.sub(p.a)]
     let qs: [V3; 3] = [q.a.sub(p.a), q.b.sub(p.a), q.c.sub(p.a)]
     let best = chk_min(chk_shade(ps, qs, p.n), chk_shade(ps, qs, q.n))
     for i in 0..3 {
-        if best < -enough { return best }
+        if best < threshold { return best }
         let e = ps[(i + 1) % 3].sub(ps[i])
         let f = qs[(i + 1) % 3].sub(qs[i])
         // In the plane of each: these tell flat neighbours apart.
@@ -245,12 +245,20 @@ fn chk_tangle_part(s: Solid, tree: ChkTree, from: u64, to: u64) -> ChkMess {
                 if j <= i { continue }
                 let q = tree.tris[j]
                 if q.is_sliver() { continue }
+                // Each leaf holds several triangles. Reject separated boxes
+                // before the triangle test, allowing the full touch distance.
+                let other = ChkNode { lo: chk_low(q.a, chk_low(q.b, q.c)), hi: chk_high(q.a, chk_high(q.b, q.c)), skip: 0, first: 0, count: 0 }
+                if box.gap(other) > 1e-16 { continue }
                 let qc = chk_corners(s.tris[q.id])
                 let common: u64 = 0
                 for x in pc { for y in qc { if x == y { common += 1 } } }
                 if common >= 2 { continue }
-                let bite = p.bite(q, 1e-9)
-                if bite > 1e-6 + 4.0 * (blur + q.blur()) {
+                // At a shared vertex only actual crossings matter. An
+                // overlap below the crossing tolerance cannot grow as
+                // more separating axes are considered.
+                let crossing = 1e-6f64
+                let bite = p.bite(q, if common == 0 { -1e-9 } else { crossing })
+                if bite > crossing + 4.0 * (blur + q.blur()) {
                     out.count += 1
                     if out.crossings.len() < CHK_LISTED {
                         let g = p.gap(q, CHK_FAR)
@@ -278,7 +286,56 @@ pub fn Solid.inspect(s: Solid) -> Health needs { std.tasks.Tasks } {
         out.flaws = flaws
         return out
     }
-    let tree = chk_tree(s)
+    // The spatial search and the connectivity walk only read the input
+    // triangles. Their results meet when the shells are checked for nesting.
+    let ((tree, mess), (shells, widest, corners)) = if s.tris.len() >= 4096 {
+        scope {
+            let space = fork { chk_spatial(s) }
+            let shells = chk_connectivity(s, mut out)
+            (space.join_ok(), shells)
+        }
+    } else { (chk_spatial(s), chk_connectivity(s, mut out)) }
+    if !corners.is_empty() {
+        for k in 0..shells.len() {
+            let i = widest[k]
+            let t = chk_tri(s.verts[s.tris[i].a], s.verts[s.tris[i].b], s.verts[s.tris[i].c], i)
+            let wraps = tree.wraps_behind(t)
+            if wraps != 1 {
+                out.flaw_count += 1
+                let kind: FlawKind = if wraps < 1 { .InsideOut } else { .Buried }
+                if k < CHK_LISTED { out.flaws.push(Flaw { kind, at: t.centre(), tri: i, other: i }) }
+            }
+            shells[k].void = shells[k].volume < 0.0
+            // Euler: corners - sides + triangles is 2 for a ball and 2 less for every handle. There are three sides to two triangles.
+            let most_corners = 2 + shells[k].tris / 2
+            // More only when a triangle uses one corner twice, and then there is nothing to count.
+            if corners[k] <= most_corners { shells[k].handles = .Some((most_corners - corners[k]) / 2) }
+            shells[k].volume = shells[k].volume.abs()
+            if shells[k].void { out.voids += 1 } else { out.bodies += 1 }
+        }
+    }
+    out.flaw_count += mess.count
+    for i in 0..std.num.min(CHK_LISTED, mess.crossings.len()) { out.flaws.push(mess.crossings[i]) }
+    out.touches = mess.touches
+    out.touch_at = mess.touch_at
+    out.sound = out.flaw_count == 0
+    if out.sound {
+        let through: u64 = 0
+        for x in shells { if !x.void { through += x.handles ?? 0 } }
+        out.holes = .Some(through)
+    }
+    out.shells = shells
+    out
+}
+
+fn chk_spatial(s: Solid) -> (ChkTree, ChkMess) needs { std.tasks.Tasks } {
+    let tree = chk_branches(chk_loose(s, s.verts))
+    let mess = chk_tangle(s, tree)
+    (tree, mess)
+}
+
+/// Connected shells, their widest triangles, and corner counts for a closed mesh.
+fn chk_connectivity(s: Solid, mut out: Health) -> (Vec<Shell>, Vec<u64>, Vec<u64>) {
     let sides = ChkSides.of(s.tris, s.verts.len())
     let mates = chk_mates(s.tris, sides)
     let ragged = chk_ragged(s, sides, mates)
@@ -291,7 +348,7 @@ pub fn Solid.inspect(s: Solid) -> Health needs { std.tasks.Tasks } {
         shown[k] += 1
     }
     // Measures, from the middle of the box so that a part far from the origin loses no precision.
-    let mid = chk_even(lo, hi)
+    let mid = chk_even(out.lo, out.hi)
     let (shell, count) = chk_shells(mates)
     let shells: Vec<Shell> = Vec.filled<Shell>(count, Shell { void: false, handles: .None, volume: 0.0, tris: 0, lo: v3(CHK_FAR, CHK_FAR, CHK_FAR), hi: v3(0.0 - CHK_FAR, 0.0 - CHK_FAR, 0.0 - CHK_FAR) })
     let widest: Vec<u64> = Vec.filled<u64>(count, 0)
@@ -337,39 +394,7 @@ pub fn Solid.inspect(s: Solid) -> Health needs { std.tasks.Tasks } {
     out.flaw_count += folds
     out.volume = six / 6.0
     out.centre = if six != 0.0 { mid.add(lean.scale(0.25 / six)) } else { mid }
-    if closed {
-        let corners = chk_corner_counts(mates, shell, count)
-        for k in 0..count {
-            let i = widest[k]
-            let t = chk_tri(s.verts[s.tris[i].a], s.verts[s.tris[i].b], s.verts[s.tris[i].c], i)
-            let wraps = tree.wraps_behind(t)
-            if wraps != 1 {
-                out.flaw_count += 1
-                let kind: FlawKind = if wraps < 1 { .InsideOut } else { .Buried }
-                if k < CHK_LISTED { out.flaws.push(Flaw { kind, at: t.centre(), tri: i, other: i }) }
-            }
-            shells[k].void = shells[k].volume < 0.0
-            // Euler: corners - sides + triangles is 2 for a ball and 2 less for every handle. There are three sides to two triangles.
-            let most_corners = 2 + shells[k].tris / 2
-            // More only when a triangle uses one corner twice, and then there is nothing to count.
-            if corners[k] <= most_corners { shells[k].handles = .Some((most_corners - corners[k]) / 2) }
-            shells[k].volume = shells[k].volume.abs()
-            if shells[k].void { out.voids += 1 } else { out.bodies += 1 }
-        }
-    }
-    let mess = chk_tangle(s, tree)
-    out.flaw_count += mess.count
-    for i in 0..std.num.min(CHK_LISTED, mess.crossings.len()) { out.flaws.push(mess.crossings[i]) }
-    out.touches = mess.touches
-    out.touch_at = mess.touch_at
-    out.sound = out.flaw_count == 0
-    if out.sound {
-        let through: u64 = 0
-        for x in shells { if !x.void { through += x.handles ?? 0 } }
-        out.holes = .Some(through)
-    }
-    out.shells = shells
-    out
+    (shells, widest, if closed { chk_corner_counts(mates, shell, count) } else { [] })
 }
 
 /// How many times the surface wraps around the point just behind a triangle. In a good solid that is 1:

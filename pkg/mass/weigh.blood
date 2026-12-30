@@ -56,11 +56,25 @@ pub fn weigh(s: bw.solid.Solid, o: Options) -> Report needs { std.tasks.Tasks } 
             fail bw.solid.Error.BadInput { message: "\"${s.faces[k].name}\" is known only by its facets, so its true shape cannot be weighed; `weigh_facets` takes it as it is" }
         }
     }
-    weigh_brep(bw.step.trace(s)?, o)?
+    weigh_parallel(bw.step.trace(s)?, o)?
 }
 
 /// Weighs a traced shape. A face that `trace` made of a single facet, because its surface was not known, counts as that flat facet.
 pub fn weigh_brep(b: bw.step.Brep, o: Options) -> Report fails { bw.solid.Error } {
+    weigh_with(b, o, { seams, skins, size, most => try serial_runs(seams, skins, size, most) }, { k, a, z => k.band(k.band_marks(a, z)) })?
+}
+
+/// The same integrals as weigh_brep, distributing independent edges and
+/// rows of large patches. Sums and errors still follow the file order.
+pub fn weigh_parallel(b: bw.step.Brep, o: Options) -> Report needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    weigh_with(b, o, { seams, skins, size, most => try integrate(seams, skins, size, most) }, { k, a, z => k.parallel_band(k.band_marks(a, z)) })?
+}
+
+fn weigh_with(
+    b: bw.step.Brep, o: Options,
+    integrate_edges: (Vec<Seam>, Vec<Skin>, f64, Option<[f64; 4]>) -> Result<Vec<Run>, bw.solid.Error>,
+    band: (Skin, f64, f64) -> [f64; 12],
+) -> Report fails { bw.solid.Error } {
     check_options(o)?
     if b.faces.is_empty() { fail bw.solid.Error.Empty }
     let (middle, size, far) = span_of(b)
@@ -77,11 +91,10 @@ pub fn weigh_brep(b: bw.step.Brep, o: Options) -> Report fails { bw.solid.Error 
     }
     let skins: Vec<Skin> = []
     for k in 0..b.faces.len() { skins.push(Skin.of(b.faces[k].surface, middle, rims[k])?) }
-    let runs: Vec<Run> = []
-    for e in seams { runs.push(e.run(skins, size, .None)?) }
+    let runs = match integrate_edges(seams, skins, size, .None) { .Ok(v) => v, .Err(e) => fail e }
     let stretches: u64 = 0
     for r in runs { stretches += r.stretches }
-    let out = total_of(b, skins, runs, size)?
+    let out = total_of(b, skins, runs, size, band)?
     let made = report(out, middle, size, far, o)
     for round_ in 0..5 {
         if made.met { break }
@@ -100,22 +113,51 @@ pub fn weigh_brep(b: bw.step.Brep, o: Options) -> Report fails { bw.solid.Error 
             }
         }
         let recut = changed
+        let refine: Vec<Seam> = []
+        let indices: Vec<u64> = []
         for m in 0..seams.len() {
             let asks = recut
             for k in 0..4 { if runs[m].left.doubt[k] > most[k] || runs[m].right.doubt[k] > most[k] { asks = true } }
             if !asks { continue }
-            let next = seams[m].run(skins, size, .Some(most))?
-            if next.stretches != runs[m].stretches { changed = true }
-            runs[m] = next
+            refine.push(seams[m].clone())
+            indices.push(m)
+        }
+        let updates = match integrate_edges(refine, skins, size, .Some(most)) { .Ok(v) => v, .Err(e) => fail e }
+        for i in 0..indices.len() {
+            let m = indices[i]
+            if updates[i].stretches != runs[m].stretches { changed = true }
+            runs[m] = updates[i].clone()
         }
         if !changed { break }
         stretches = 0
         for r in runs { stretches += r.stretches }
-        out = total_of(b, skins, runs, size)?
+        out = total_of(b, skins, runs, size, band)?
         made = report(out, middle, size, far, o)
     }
     if !(out.sum[1] > 0.0) { fail bw.solid.Error.BadInput { message: "the solid is inside out or has no volume" } }
     made
+}
+
+fn serial_runs(seams: Vec<Seam>, skins: Vec<Skin>, size: f64, most: Option<[f64; 4]>) -> Vec<Run> fails { bw.solid.Error } {
+    let runs: Vec<Run> = Vec.with_capacity(seams.len())
+    for e in seams { runs.push(e.run(skins, size, most, { k, at, r, w => k.along(at, r, w) })?) }
+    runs
+}
+
+fn integrate(seams: Vec<Seam>, skins: Vec<Skin>, size: f64, most: Option<[f64; 4]>) -> Vec<Run> needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if seams.len() < 2 || std.tasks.Tasks.width() == 1 || (seams.len() < 48 && !skins.any({ k => k.form == .Net })) {
+        return serial_runs(seams, skins, size, most)?
+    }
+    let runs: Vec<Run> = Vec.with_capacity(seams.len())
+    let grain: u64 = if seams.len() > 64 { 8 } else { 1 }
+    let spare = skins.len() <= std.tasks.Tasks.width() && seams.len() * 2 < std.tasks.Tasks.width()
+    let out = std.tasks.par_map_dynamic(seams, grain, { e => try e.run(skins, size, most, { k, at, r, w =>
+        if spare && k.form == .Net && k.grid.xs.len() >= 8 { k.parallel_along(at, r, w) } else { k.along(at, r, w) }
+    }) })
+    for r in move out {
+        match r { .Ok(row) => runs.push(row), .Err(e) => fail e }
+    }
+    runs
 }
 
 fn check_options(o: Options) fails { bw.solid.Error } {
@@ -191,7 +233,7 @@ fn seams_of(b: bw.step.Brep, middle: bw.solid.V3) -> Vec<Seam> fails { bw.solid.
 fn open_at(b: bw.step.Brep, face: u64) -> bw.solid.Error { bw.solid.Error.BadInput { message: "the solid is open at an edge of \"${b.faces[face].surface.name}\"" } }
 
 /// Puts the sums along the edges together, face by face.
-fn total_of(b: bw.step.Brep, skins: Vec<Skin>, runs: Vec<Run>, size: f64) -> Total fails { bw.solid.Error } {
+fn total_of(b: bw.step.Brep, skins: Vec<Skin>, runs: Vec<Run>, size: f64, band: (Skin, f64, f64) -> [f64; 12]) -> Total fails { bw.solid.Error } {
     let out = Total { sum: [0.0; 12], doubt: [0.0; 4], across: [], hair: [0.0; 4] }
     // Edges that no face uses have no run.
     let at: Vec<Option<u64>> = Vec.filled<Option<u64>>(b.edges.len(), .None)
@@ -215,7 +257,7 @@ fn total_of(b: bw.step.Brep, skins: Vec<Skin>, runs: Vec<Run>, size: f64) -> Tot
             add_to(mut one.sum, walk.sum, 1.0)
             for t in walk.turns { one.turns.push(t) }
         }
-        let sum = skins[k].closed(one, b.faces[k], size)?
+        let sum = skins[k].closed(one, b.faces[k], size, band)?
         out.across.push(sum[11])
         out.doubt[0] += sum[11]
         // Rounding: every place is known to a few units in the last digit of how far the surface reaches.
@@ -240,7 +282,7 @@ fn Side.follow(mut s: Side, k: Skin, e: Side, way: f64) {
 
 /// The whole sum over a face. Where the angle was counted afresh, the band of the surface below that place is missing or too much. On
 /// a surface without an end the edges cannot tell a face from the same face and the whole surface more: its area can.
-fn Skin.closed(k: Skin, s: Side, f: bw.step.Face, size: f64) -> [f64; 12] fails { bw.solid.Error } {
+fn Skin.closed(k: Skin, s: Side, f: bw.step.Face, size: f64, band: (Skin, f64, f64) -> [f64; 12]) -> [f64; 12] fails { bw.solid.Error } {
     let (bare, name) = (f.loops.is_empty(), f.surface.name.clone())
     let out = s.sum
     let round_: f64 = 0.0
@@ -253,14 +295,14 @@ fn Skin.closed(k: Skin, s: Side, f: bw.step.Face, size: f64) -> [f64; 12] fails 
                 fail bw.solid.Error.BadInput { message: "the edges of \"$name\" do not close round it" }
             }
         }
-        for t in s.turns { if t.1 != base { add_to(mut out, k.band(base, t.1), 0.0 - t.0) } }
+        for t in s.turns { if t.1 != base { add_to(mut out, band(k, base, t.1), 0.0 - t.0) } }
     }
     let side: f64 = if f.flipped { -1.0 } else { 1.0 }
     // The front of the map is not always the front of the surface.
     let area = out[0] * side * k.hand
     if k.is_shut() {
         let (y0, y1) = if k.low is .Some(a) && k.high is .Some(b) { (a, b) } else if k.form == .Net { (k.grid.ys[0], k.grid.ys[k.grid.ys.len() - 1]) } else { (0.0f64, k.y_turn ?? 0.0) }
-        let all = k.band(y0, y1)
+        let all = band(k, y0, y1)
         // A face so small that rounding could turn its sign counts as small, not as nearly everything.
         let times = if bare { 1.0 } else { 0.0 - (area / all[0] + 1e-13).floor() }
         if times != 0.0 { add_to(mut out, all, times * side * k.hand) }

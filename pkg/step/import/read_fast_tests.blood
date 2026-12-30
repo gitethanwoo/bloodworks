@@ -1,0 +1,101 @@
+namespace bw.step
+
+test "STEP import point-only evaluation matches the full patch at knots and inside every span" {
+    let p = wave()
+    for i in 1..p.us.len() {
+        for j in 1..p.vs.len() {
+            for t in [0.0f64, 0.25, 0.5, 0.85, 1.0] {
+                let u = p.us[i - 1] + t * (p.us[i] - p.us[i - 1])
+                let v_ = p.vs[j] - t * (p.vs[j] - p.vs[j - 1])
+                let a = patch_point(p, u, v_)
+                let b = p.at(u, v_).p
+                assert a.x == b.x && a.y == b.y && a.z == b.z
+            }
+        }
+    }
+}
+
+test "STEP import keeps the two circular edges of a drum, without the cut along its side" {
+    provide { std.tasks.PoolTasks } {
+        let text = file("AP203", "$MM_SPACE$DRUM#140=SHAPE_REPRESENTATION('drum',(#138),#9);")
+        let got = read(text)?
+        let .Some(snap) = got.parts[0].as_read else { std.test.fail_msg("no inspection"); return }
+        let .Some(b) = snap.boundary else { std.test.fail_msg("missing original edges"); return }
+        assert snap.health.sound && snap.health.bodies == 1 && snap.health.holes == .Some(0)
+        assert b.faces.len() == 3 && b.edges.len() == 2
+        for e in b.edges {
+            let .Circle { radius, .. } = e.curve else { std.test.fail_msg("circle required"); return }
+            assert e.from == e.to && radius == 0.5
+        }
+        assert b.faces[0].loops.len() == 2 && b.faces[1].flipped && !b.faces[2].flipped
+        // A repair can reverse a face. Never mix a repaired shell and its old uses.
+        let repaired = read(text.replace("FACE_OUTER_BOUND('',#128,.F.)", "FACE_OUTER_BOUND('',#128,.T.)"))?
+        assert !repaired.notes.is_empty()
+        let .Some(check) = repaired.parts[0].as_read else { std.test.fail_msg("no inspection"); return }
+        assert check.boundary.is_none()
+    }
+}
+
+test "STEP import proves a complete spline border across extra knots and rejects a changed handle" {
+    let row = PatchEdge { at: [2.0, 8.0], net: [v(0.0,0.0,0.0), v(2.0,4.0,0.0), v(4.0,2.0,0.0), v(6.0,0.0,0.0)] }
+    // Insert one knot at the midpoint without changing the cubic.
+    let spline = Spline {
+        along: Knots { degree: 3, knots: [0.0,0.0,0.0,0.0,0.5,1.0,1.0,1.0,1.0] },
+        net: [Heavy { p, w: 1.0 } for p in [row.net[0],v(1.0,2.0,0.0),v(3.0,3.0,0.0),v(5.0,1.0,0.0),row.net[3]]]
+    }
+    let corners: Vec<bw.solid.V3> = [row.net[0], row.net[3]]
+    let rim = Rim { entity: 1, from: 0, to: 1, ahead: true, tolerance: 0.01, pieces: 1, ids: [],
+        track: .Free(spline.clone()), walk: Walk { ts: [0.0, 1.0], pts: corners.clone() } }
+    let .Some(curve) = rim.kept_curve(corners[0], corners[1]) else { std.test.fail_msg("lost cubic"); return }
+    let edge = Edge { from: 0, to: 1, curve }
+    assert row.whole_edge(edge, corners) && row.reversed().whole_edge(edge, corners)
+    let wrong = row.clone()
+    wrong.net[2].y += 0.001
+    assert !wrong.whole_edge(edge, corners)
+    rim.ahead = false
+    rim.walk.ts = [1.0, 0.0]
+    let .Some(back) = rim.kept_curve(corners[1], corners[0]) else { std.test.fail_msg("lost reversed cubic"); return }
+    assert row.whole_edge(Edge { from: 1, to: 0, curve: back }, corners)
+    rim.walk.ts = [1.0, 0.25]
+    assert rim.kept_curve(corners[1], spline.at(0.25)).is_none()
+    spline.net[1].w = 2.0
+    assert spline.cubic_net().is_none()
+}
+
+test "STEP import evaluates the highest accepted degree and takes one-sided slopes at repeated knots" {
+    let ks = Vec.filled<f64>(52, 0.0)
+    for k in 26..52 { ks[k] = 1.0 }
+    let high = Knots { degree: 25, knots: ks }
+    let (value, slope) = high.run([Heavy { p: v(i.to_f64(),0.0,0.0), w: 1.0 } for i in 0..26], 0.5, 25)
+    assert value.p.x == 12.5 && slope.p.x == 25.0
+    let k = Knots { degree: 2, knots: [0.0,0.0,0.0,0.3,0.3,0.7,1.0,1.0,1.0] }
+    assert k.piece(0.3, true) == 2 && k.piece(0.3, false) == 4
+    assert k.piece(0.7, true) == 4 && k.piece(0.7, false) == 5
+    assert k.piece(0.0, true) == 2 && k.piece(1.0, false) == 5
+}
+
+test "STEP import keeps sparse references, duplicates and line numbers across parallel blocks" {
+    provide { std.tasks.PoolTasks } {
+        let data = ""
+        for i in 1..16001 { data.push("#$i=point('point',(.5,1.E2,-.7,3.0));\n") }
+        data.push("#999999999999999999=B(#2);\n#0=(A()C('last'));")
+        let text = wrapped_up(data)
+        assert text.len() > 524288
+        let got = parse_step(text)?
+        assert got.place.prefix == 16000 && got.entries.len() == 16002
+        assert got.place.lookup(1) == .Some(0) && got.place.lookup(16000) == .Some(15999)
+        assert got.place.lookup(999999999999999999) == .Some(16000) && got.place.lookup(0) == .Some(16001)
+        assert got.entries[16001].line == 16007 && got.entries[16001].records.len() == 2
+        assert got.name(15999) == "POINT"
+        for tail in ["#2=B();", "#0=C();", "#999999999999999999=C();", "#17=B(1..2;"] {
+            let broken = wrapped_up("$data\n$tail")
+            let .Err(a) = try parse_step(broken) else { std.test.fail_msg("accepted broken input"); return }
+            let .Err(b) = try listing(broken) else { std.test.fail_msg("serial accepted broken input"); return }
+            assert a.line == 16008 && a.line == b.line && a.entity == b.entity && a.message == b.message
+        }
+        // The tempting boundary is in a comment. Retry from the same byte.
+        let split = "#1=A(); /*\n#3=NOT_AN_ENTRY(); */\n#2=B();"
+        assert read_blocks(split, 0, 6).is_empty()
+        assert listing(wrapped_up(split))?.entries.len() == 2
+    }
+}

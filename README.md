@@ -99,6 +99,10 @@ blood run bw.samples.main --release -- target/parts
 ./target/bw inspect target/parts/from-rhino.step --all --json
 ```
 
+### Inspect a STEP file
+
+`bw inspect FILE.step --all --json` reports every part's dimensions, surface area, volume and face counts. It checks the file contents on every call and can reuse a local measurement report for an unchanged file. Use `--no-cache` to measure afresh without reading or writing cached reports. See [STEP inspection](docs/step-opening.md) for the cache limits, geometry checks and timings.
+
 ### Loads and stress at a point
 
 Give `verify` and `pick` the same support, load, mesh and material. The [bracket and sconce examples](docs/load-cases.md) show how to use named STEP faces and read incomplete results. Compare [fixed interior probes](docs/stress-comparison.md) as the mesh changes. The independent [3D bracket solution](docs/bracket-reference.md) tests the mesh away from the corner. [Signed arm stresses](docs/arm-load-study.md) show where beam theory becomes inaccurate. A sharp constraint can generate a growing local peak.

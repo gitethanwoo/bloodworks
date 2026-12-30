@@ -1,0 +1,93 @@
+/// Reopen an unchanged inspection without rebuilding the solid. Only
+/// inspect consumes this record. Geometry, verification and manufacturing
+/// checks always start from the original STEP bytes.
+namespace bw
+
+struct InspectCache { root: str, program: str }
+struct InspectSlot { dir: str, file: str, key: str }
+
+/// Three hex digits give 4096 slots of at most 64 KiB each. A collision
+/// replaces an older entry. The complete input key is checked on every hit.
+const INSPECTION_LIMIT: u64 = 65536
+
+fn inspect_cache() -> Option<InspectCache> needs { std.sys.Env, std.sys.Fs } {
+    let root = if std.sys.Env.var("XDG_CACHE_HOME") is .Some(dir) && !dir.is_empty() {
+        dir.clone()
+    } else {
+        let home = std.sys.Env.var("HOME")?
+        if home.is_empty() { return .None }
+        "$home/.cache"
+    }
+    if !root.starts_with("/") { return .None }
+    let program: Option<str> = try project.engine_path()
+    .Some(InspectCache { root, program: program? })
+}
+
+/// Small prismatic parts with ordinary holes are quicker to measure
+/// than to fingerprint the executable. Small files can still describe
+/// expensive curved faces. These hints affect caching only.
+fn worth_caching(bytes: [u8], args: Args) -> bool {
+    if args.has("--no-cache") { return false }
+    if bytes.len() >= 32768 || args.has("--walls") || args.has("--faces") || args.has("--tolerance") { return true }
+    let text = std.text.from_utf8_lossy(bytes).upper()
+    for kind in ["SPHERICAL_SURFACE", "TOROIDAL_SURFACE", "CONICAL_SURFACE", "SPLINE_SURFACE", "BEZIER_SURFACE", "UNIFORM_SURFACE", "SURFACE_OF_"] {
+        if text.contains(kind) { return true }
+    }
+    false
+}
+
+fn InspectCache.slot(c: InspectCache, bytes: [u8], args: Args) -> InspectSlot needs { std.sys.Fs } fails { std.sys.IoError } {
+    let inputs: Vec<str> = [project.engine_digest(c.program)?, oracle_digest(bytes)]
+    for (name, value) in args.given {
+        if name == "--json" || name == "--all" { continue }
+        inputs.push(name.clone())
+        inputs.push(value.clone())
+    }
+    let key = oracle_digest(std.bytes.of_str(std.json.encode(inputs)))
+    let dir = "${c.root}/bloodworks-inspect"
+    InspectSlot { dir, file: "$dir/${key[0..3]}.report", key }
+}
+
+/// Check the full key and the contents before decoding. No source path is
+/// saved, even when the caller supplied an absolute one.
+fn InspectSlot.stamp(s: InspectSlot, data: [u8]) -> str {
+    oracle_digest(std.bytes.of_str("${s.key}${oracle_digest(data)}"))
+}
+
+fn InspectSlot.private_dir(s: InspectSlot) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(s.dir)?
+    st.kind == .Dir && (st.mode & 63u16) == 0
+}
+
+fn InspectSlot.load(s: InspectSlot, file: str) -> Option<InspectReport> needs { std.sys.Fs } {
+    let .Ok(true) = try s.private_dir() else { return .None }
+    let .Ok(content) = try std.sys.Fs.read_regular_bounded_nofollow(s.file, INSPECTION_LIMIT) else { return .None }
+    let bytes = std.bytes.Bytes.into_vec(move content)
+    if bytes.len() <= 64 { return .None }
+    let body = bytes[64..bytes.len()]
+    if bytes[0..64].to_vec() != std.bytes.of_str(s.stamp(body)) { return .None }
+    let .Ok(report) = try std.json.decode_bytes<InspectReport>(body.to_vec()) else { return .None }
+    .Some(InspectReport { file: file.clone(), ..report })
+}
+
+fn InspectSlot.save(s: InspectSlot, r: InspectReport) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body = std.json.encode(InspectReport { file: "", ..r.clone() })
+    if body.len() + 64 > INSPECTION_LIMIT { return }
+    std.sys.Fs.make_dir_all(std.path.parent(s.dir) ?? ".")?
+    if !std.sys.Fs.exists(s.dir)? { std.sys.Fs.create_dir_mode(s.dir, 448u32)? }
+    if !s.private_dir()? { return }
+    let stamp = s.stamp(std.bytes.of_str(body))
+    std.sys.Fs.write_atomic(s.file, std.bytes.of_str("$stamp$body"))?
+}
+
+fn inspect_file(path: str, args: Args, cache: Option<InspectCache>) -> InspectReport needs { std.sys.Fs, std.tasks.Tasks } fails { CommandError } {
+    let bytes = step_bytes(path)?
+    let slot: Option<InspectSlot> = if cache is .Some(c) && worth_caching(bytes, args) { try c.slot(bytes, args) } else { .None }
+    if slot is .Some(s) && s.load(path) is .Some(r) { return r.clone() }
+    let report = inspect(parts_from(path, std.text.from_utf8_lossy(bytes), args)?, args)?
+    if slot is .Some(s) && !report.parts.any({ p => !p.exact }) {
+        // A read-only or full cache must never prevent an inspection.
+        if (try s.save(report)) is .Err(_) { return report }
+    }
+    report
+}

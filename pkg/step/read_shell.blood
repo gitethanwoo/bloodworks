@@ -10,17 +10,25 @@ const ONE: f64 = 1e-6
 /// A corner nearer to a surface than this is on it, in mm.
 const ON: f64 = 1e-5
 
-/// Reads a solid, and adds what had to be put right to `notes`. `tolerance` is how far facets may be off its surfaces, in mm.
-fn Listing.solid(l: Listing, id: u64, u: Units, tolerance: f64, mut notes: Vec<str>) -> bw.solid.Solid fails { ReadError } {
+/// Read the outer shell once and add the shells around any voids.
+fn Listing.build(l: Listing, q: Request) -> Made needs { std.tasks.Tasks } fails { ReadError } {
+    let id = q.entity
     let name = l.name(id)
     if name != "MANIFOLD_SOLID_BREP" && name != "BREP_WITH_VOIDS" { fail l.fault(id, "a $name, a kind of solid that is not supported") }
-    let out = bw.solid.Solid { verts: [], tris: [], face: [], faces: [] }
-    l.add_shell(l.ref_(id, 1)?, u, tolerance, false, mut out, mut notes)?
-    if name == "BREP_WITH_VOIDS" { for v in l.refs(id, l.list(id, 2)?)? { l.add_shell(v, u, tolerance, true, mut out, mut notes)? } }
+    let out = l.read_shell(l.ref_(id, 1)?, q.units, q.tolerance, false)?
+    if name == "BREP_WITH_VOIDS" {
+        out.boundary = .None
+        for v in l.refs(id, l.list(id, 2)?)? {
+            let void = l.read_shell(v, q.units, q.tolerance, true)?
+            for n in void.notes { out.notes.push(n.clone()) }
+            out.solid = beside(out.solid, void.solid)
+        }
+    }
     out
 }
 
-fn Listing.add_shell(l: Listing, id: u64, u: Units, tolerance: f64, hollow: bool, mut out: bw.solid.Solid, mut notes: Vec<str>) fails { ReadError } {
+fn Listing.read_shell(l: Listing, id: u64, u: Units, tolerance: f64, hollow: bool) -> Made needs { std.tasks.Tasks } fails { ReadError } {
+    let notes: Vec<str> = []
     let hull = l.hull(id, u, tolerance)?
     let agreed = if l.agreed(mut hull)? is .Some(note) { notes.push(note); false } else { true }
     let part = l.meshed(mut hull, tolerance)?
@@ -30,13 +38,9 @@ fn Listing.add_shell(l: Listing, id: u64, u: Units, tolerance: f64, hollow: bool
     let size = part.mesh().volume()
     if !(size.abs() > 0.0) { fail l.fault(id, "this shell encloses nothing") }
     let turn = (size < 0.0) != hollow
-    let (v0, f0) = (out.verts.len(), out.faces.len())
-    for p in part.verts { out.verts.push(p) }
-    for t in part.tris { out.tris.push(if turn { bw.solid.Tri { a: v0 + t.a, b: v0 + t.c, c: v0 + t.b } } else { bw.solid.Tri { a: v0 + t.a, b: v0 + t.b, c: v0 + t.c } }) }
-    for f in part.face { out.face.push(f0 + f) }
-    for f in part.faces {
-        out.faces.push(bw.solid.Surface { name: f.name.clone(), kind: f.kind, patch: f.patch.clone() })
-    }
+    if turn { for t in mut part.tris { let b = t.b; t.b = t.c; t.c = b } }
+    let boundary: Option<Brep> = if agreed && !hollow { hull.boundary(part, turn) } else { .None }
+    Made { solid: part, notes, boundary }
 }
 
 /// The faces and edges of a shell, with every edge once.
@@ -128,7 +132,7 @@ fn Listing.corner(l: Listing, id: u64, u: Units, mut h: Hull, mut corners: Map<u
 const ROUNDS: u64 = 7
 
 /// The shell as triangles, facing the way its faces do.
-fn Listing.meshed(l: Listing, mut h: Hull, tolerance: f64) -> bw.solid.Solid fails { ReadError } {
+fn Listing.meshed(l: Listing, mut h: Hull, tolerance: f64) -> bw.solid.Solid needs { std.tasks.Tasks } fails { ReadError } {
     h.find_touched()
     let crowded = Vec.filled<bool>(h.sides.len(), false)
     for round_ in 0..ROUNDS {
@@ -143,14 +147,17 @@ fn Listing.meshed(l: Listing, mut h: Hull, tolerance: f64) -> bw.solid.Solid fai
         let touching = h.numbered()
         let done: Vec<Facing> = []
         let trouble: Vec<u64> = []
-        for i in 0..h.sides.len() {
-            let s = h.sides[i].clone()
-            let made = s.facets(h.rims, touching, i, tolerance, round_) catch {
-                Trouble.Coarse => {
+        // Rims are fixed for this round. Facet each face independently, then
+        // handle errors, orientation changes and sewing in the file's order.
+        let faces = h.facet_faces(touching, tolerance, round_)
+        for i in 0..faces.len() {
+            let made = match faces[i].clone() {
+                .Ok(f) => f
+                .Err(.Coarse) => {
                     trouble.push(i)
                     continue
                 }
-                Trouble.Wrong { message } => fail l.fault(h.sides[i].entity, message)
+                .Err(.Wrong { message }) => fail l.fault(h.sides[i].entity, message)
             }
             h.sides[i].outward = made.outward
             h.sides[i].unsure = false
@@ -172,6 +179,11 @@ fn Listing.meshed(l: Listing, mut h: Hull, tolerance: f64) -> bw.solid.Solid fai
         }
     }
     fail l.fault(h.entity, "this shell could not be put together")
+}
+
+fn Hull.facet_faces(h: Hull, touching: Vec<Vec<u64>>, tolerance: f64, round_: u64) -> Vec<Result<Facing, Trouble>> needs { std.tasks.Tasks } {
+    let indices: Vec<u64> = [i for i in 0..h.sides.len()]
+    std.tasks.par_map_dynamic(indices, 1, { i => try h.sides[i].facets(h.rims, touching, i, tolerance, round_) })
 }
 
 /// Where two edges of a face leave a corner almost the same way, gives them points equally far from it. Otherwise a long piece of the one
@@ -227,18 +239,32 @@ fn Track.at_distance(c: Track, mut w: Walk, o: bw.solid.V3, last: bool, far: f64
 
 /// Finds the corners that lie on a face they are no part of. Its facets cut across below the surface, and such a corner would stick out.
 fn Hull.find_touched(mut h: Hull) {
-    let own: Vec<Set<u64>> = []
+    // Corner numbers are dense. Mark a face's own corners with its index, so
+    // testing a foreign corner needs neither hashing nor clearing a set.
+    let own = Vec.filled<u64>(h.corners.len(), h.sides.len())
+    let used = Vec.filled<bool>(h.corners.len(), false)
     for s in h.sides {
-        let mine: Set<u64> = Set.new()
-        for u in s.uses { for c in [h.rims[u.edge].from, h.rims[u.edge].to] { let _ = mine.insert(c) } }
-        own.push(mine)
+        for u in s.uses {
+            used[h.rims[u.edge].from] = true
+            used[h.rims[u.edge].to] = true
+        }
     }
-    let used: Set<u64> = Set.new()
-    for mine in own { for c in mine.items_view() { let _ = used.insert(c) } }
     for i in 0..h.sides.len() {
         if h.sides[i].kind is .Plane { .. } { continue }
+        for u in h.sides[i].uses {
+            own[h.rims[u.edge].from] = i
+            own[h.rims[u.edge].to] = i
+        }
         let on = bw.solid.Surface { name: "", kind: h.sides[i].kind, patch: h.sides[i].patch.clone() }
-        for c in 0..h.corners.len() { if used.contains(c) && !own[i].contains(c) && reading(on, h.corners[c]).off.abs() < ON { h.sides[i].touched.push(h.corners[c]) } }
+        // A Bezier patch stays inside the box of its controls, even between
+        // knots. Only project corners close enough to reach that box.
+        let box: Option<(bw.solid.V3, bw.solid.V3)> = if on.patch is .Some(p) { .Some(box_around(p.net)) } else { .None }
+        for c in 0..h.corners.len() {
+            if !used[c] || own[c] == i { continue }
+            let p = h.corners[c]
+            if box is .Some(b) && !holds(b, p, ON) { continue }
+            if reading(on, p).off.abs() < ON { h.sides[i].touched.push(p) }
+        }
     }
 }
 
@@ -272,17 +298,18 @@ fn Hull.sewn(h: Hull, done: Vec<Facing>) -> bw.solid.Solid {
         let number: Vec<Option<u64>> = f.ids.clone()
         for t in 0..f.flat.inside.len() {
             if !f.flat.inside[t] { continue }
-            let at: Vec<u64> = [f.twin[f.flat.sides[3 * t + k].from] for k in 0..3]
+            let at: [u64; 3] = [f.twin[f.flat.sides[3*t].from], f.twin[f.flat.sides[3*t+1].from], f.twin[f.flat.sides[3*t+2].from]]
             // At a pole a triangle may have no width.
             if at[0] == at[1] || at[1] == at[2] || at[2] == at[0] { continue }
-            let ids: Vec<u64> = []
-            for v in at {
+            let ids: [u64; 3] = [0; 3]
+            for k in 0..3 {
+                let v = at[k]
                 let id = number[v] ?? out.verts.len()
                 if number[v] is .None {
                     out.verts.push(f.spots[v])
                     number[v] = .Some(id)
                 }
-                ids.push(id)
+                ids[k] = id
             }
             out.tris.push(if s.outward { bw.solid.Tri { a: ids[0], b: ids[1], c: ids[2] } } else { bw.solid.Tri { a: ids[0], b: ids[2], c: ids[1] } })
             out.face.push(i)

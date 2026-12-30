@@ -35,7 +35,26 @@ struct Record { name: str, args: Vec<Value> }
 struct Entry { id: u64, line: u64, records: Vec<Record> }
 
 /// All entries of a file. `place` finds them by number.
-struct Listing { schema: str, entries: Vec<Entry>, place: Map<u64, u64> }
+struct Listing { schema: str, entries: Vec<Entry>, place: Places }
+
+/// STEP numbers are often consecutive from one. Keep the length of that
+/// prefix and only put later numbers in a map. A sparse input never
+/// allocates storage proportional to the largest number in the file.
+struct Places { prefix: u64, rest: Map<u64, u64> }
+
+fn Places.lookup(p: Places, id: u64) -> Option<u64> {
+    if id > 0 && id <= p.prefix { .Some(id - 1) } else { p.rest.lookup(id) }
+}
+
+fn Listing.append(mut l: Listing, move e: Entry) fails { ReadError } {
+    if l.place.prefix == l.entries.len() && e.id == l.place.prefix + 1 {
+        l.place.prefix += 1
+    } else {
+        if l.place.lookup(e.id).is_some() { fail ReadError { message: "there are two entries with this number", line: e.line, entity: .Some(e.id) } }
+        l.place.rest.insert(e.id, l.entries.len())
+    }
+    l.entries.push(e)
+}
 
 /// Lists in lists deeper than this are no STEP file, and would run out of stack.
 const DEEPEST: u64 = 40
@@ -100,7 +119,14 @@ fn Scan.keyword(mut s: Scan, text: str) -> str fails { ReadError } {
     if !is_letter(c) && c != '!' { fail s.wrong("expected a keyword but found ${said(text, s.at)}") }
     let from = s.at
     s.at += 1
-    while s.at < text.len() && (is_letter(text.byte(s.at)) || std.text.is_ascii_digit(text.byte(s.at)) || text.byte(s.at) == '-') { s.at += 1 }
+    let upper = !(c >= 'a' && c <= 'z')
+    while s.at < text.len() {
+        let b = text.byte(s.at)
+        if !is_letter(b) && !std.text.is_ascii_digit(b) && b != '-' { break }
+        if b >= 'a' && b <= 'z' { upper = false }
+        s.at += 1
+    }
+    if upper { return text[from..s.at].clone() }
     let out = ""
     for k in from..s.at {
         let b = text.byte(k)
@@ -112,16 +138,27 @@ fn Scan.keyword(mut s: Scan, text: str) -> str fails { ReadError } {
 fn Scan.number(mut s: Scan, text: str) -> f64 fails { ReadError } {
     let from = s.at
     let clean = ""
+    let start = from
     while s.at < text.len() {
         let c = text.byte(s.at)
         if !std.text.is_ascii_digit(c) && c != '+' && c != '-' && c != '.' && c != 'E' && c != 'e' { break }
         // `1.E5` and `.5` as other readers want them.
-        if c == '.' && (s.at == from || !std.text.is_ascii_digit(text.byte(s.at - 1))) { clean.push("0") }
-        clean.push_char(char_of(c.to_u32()))
-        if c == '.' && (s.at + 1 >= text.len() || !std.text.is_ascii_digit(text.byte(s.at + 1))) { clean.push("0") }
+        if c == '.' {
+            if s.at == from || !std.text.is_ascii_digit(text.byte(s.at - 1)) {
+                clean.push(text[start..s.at])
+                clean.push("0")
+                start = s.at
+            }
+            if s.at + 1 >= text.len() || !std.text.is_ascii_digit(text.byte(s.at + 1)) {
+                clean.push(text[start..s.at + 1])
+                clean.push("0")
+                start = s.at + 1
+            }
+        }
         s.at += 1
     }
-    let x = std.num.parse_f64(clean) catch { std.Malformed { .. } => fail s.wrong("${said(text, from)} is not a number") }
+    if !clean.is_empty() { clean.push(text[start..s.at]) }
+    let x = std.num.parse_f64(if clean.is_empty() { text[from..s.at] } else { clean }) catch { std.Malformed { .. } => fail s.wrong("${said(text, from)} is not a number") }
     if !x.is_finite() { fail s.wrong("${said(text, from)} is too large") }
     x
 }
@@ -289,13 +326,17 @@ fn Scan.take_record(mut s: Scan, text: str) -> Record fails { ReadError } {
 }
 
 /// Takes a whole file apart.
-fn listing(text: str) -> Listing fails { ReadError } {
+fn parse_step(text: str) -> Listing needs { std.tasks.Tasks } fails { ReadError } {
+    parse_sections(text, { file, at => read_blocks(file, at) })?
+}
+
+fn parse_sections(text: str, ahead: (str, u64) -> Vec<EntryBlock>) -> Listing fails { ReadError } {
     let s = Scan { at: 0, line: 1 }
     if text.starts_with("\u{FEFF}") { s.at = 3 }
     if s.peek(text)? == 0 { fail s.wrong("the file is empty") }
     if !is_letter(s.peek(text)?) || s.keyword(text)? != "ISO-10303-21" { fail ReadError { message: "this is not a STEP file: it does not start with ISO-10303-21", line: 1 } }
     s.take(text, ';')?
-    let out = Listing { schema: "", entries: [], place: Map.new() }
+    let out = Listing { schema: "", entries: [], place: Places { prefix: 0, rest: Map.new() } }
     let datas: u64 = 0
     loop {
         let _ = s.peek(text)?
@@ -305,11 +346,12 @@ fn listing(text: str) -> Listing fails { ReadError } {
             datas += 1
             if s.peek(text)? == '(' { let _ = s.take_list(text, 0)? }
             s.take(text, ';')?
+            if datas == 1 && text.len() - s.at >= 524288 {
+                let blocks = ahead(text, s.at)
+                s.collect_blocks(move blocks, mut out)?
+            }
             while s.peek(text)? == '#' {
-                let e = s.entry(text)?
-                if out.place.contains(e.id) { fail ReadError { message: "there are two entries with this number", line: e.line, entity: .Some(e.id) } }
-                out.place.insert(e.id, out.entries.len())
-                out.entries.push(e)
+                out.append(s.entry(text)?)?
             }
             let end = s.keyword(text)?
             if end != "ENDSEC" { fail s.wrong("expected the next entry or ENDSEC but found $end") }

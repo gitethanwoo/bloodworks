@@ -1,0 +1,89 @@
+namespace bw
+
+priv fn small_step(height: f64) -> str needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    bw.step.trace(bw.solid.Solid.block(width: 12.0, depth: 6.0, height: height)?)?.step("plate")
+}
+
+test "inspection cache keys follow the bytes, engine and measurement flags" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.write_text("bw", "first")?
+        let c = InspectCache { root: "/cache", program: "bw" }
+        let a = small_step(2.0)?
+        let b = small_step(3.0)?
+        assert a.len() == b.len()
+        let path = "before.step"
+        std.sys.write_text(path, a)?
+        let args = inspect_spec().read([path.clone(), "--json", "--all", "--tolerance=0.01"])?
+        let first = inspect_file(path, args, .Some(c.clone()))?
+        assert first.volume_mm3 == 144.0 && first.parts[0].exact
+        let slot = c.slot(std.bytes.of_str(a), args)?
+        assert slot.private_dir()?
+        assert !std.text.from_utf8_lossy(std.sys.Fs.read(slot.file)?).contains(path)
+        let next = "renamed.step"
+        let plain = inspect_spec().read([next.clone(), "--tolerance=0.01"])?
+        let same = c.slot(std.bytes.of_str(a), plain)?
+        assert slot.key == same.key
+        let .Some(saved) = same.load(next) else { std.test.fail_msg("missing complete inspection"); return }
+        assert saved.file == next && saved.volume_mm3 == first.volume_mm3
+        assert saved.text().contains(next) && !saved.text().contains(path)
+        std.sys.write_text("bw", "other")?
+        assert c.slot(std.bytes.of_str(a), args)?.key != slot.key
+        std.sys.write_text("bw", "first")?
+        let simple = inspect_spec().read([path.clone()])?
+        let basic = c.slot(std.bytes.of_str(a), simple)?
+        assert !worth_caching(std.bytes.of_str(a), simple)
+        assert worth_caching(std.bytes.of_str("spherical_surface"), simple)
+        assert inspect_file(path, simple, .Some(c.clone()))?.volume_mm3 == first.volume_mm3
+        assert basic.load(path).is_none()
+        for flag in ["--part=plate", "--faces", "--walls", "--material=al6061_t6", "--tolerance=0.002"] {
+            let changed = inspect_spec().read([path.clone(), flag.clone()])?
+            assert c.slot(std.bytes.of_str(a), changed)?.key != basic.key
+        }
+        let faces = inspect_spec().read([path.clone(), "--faces", "--material", "al6061_t6"])?
+        let detailed = inspect_file(path, faces, .Some(c.clone()))?
+        let detailed_slot = c.slot(std.bytes.of_str(a), faces)?
+        let .Some(back) = detailed_slot.load(path) else { std.test.fail_msg("missing detailed inspection"); return }
+        assert back.mass_g.is_some() && back.parts[0].face_list.len() == 6
+        assert std.json.encode(back) == std.json.encode(detailed)
+        // Same path, same size, different geometry.
+        std.sys.write_text(path, b)?
+        assert inspect_file(path, args, .Some(c.clone()))?.volume_mm3 == 216.0
+        std.sys.write_text(path, "broken")?
+        assert (try inspect_file(path, args, .Some(c.clone()))) is .Err(_)
+    }
+}
+
+test "inspection cache rejects a wrong key, corrupt bytes and links and respects bypass" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.write_text("bw", "first")?
+        let c = InspectCache { root: "/cache", program: "bw" }
+        let args = inspect_spec().read(["part.step", "--faces"])?
+        let bytes = std.bytes.of_str(small_step(3.0)?)
+        let slot = c.slot(bytes, args)?
+        std.sys.Fs.write_atomic("part.step", bytes)?
+        let bypass = inspect_spec().read(["part.step", "--faces", "--no-cache"])?
+        let fresh = inspect_file("part.step", bypass, .Some(c.clone()))?
+        assert !std.sys.Fs.exists(slot.dir)?
+        let saved = inspect_file("part.step", args, .Some(c.clone()))?
+        assert std.json.encode(saved) == std.json.encode(fresh)
+        let wrong = InspectSlot { key: "wrong", ..slot.clone() }
+        assert wrong.load("part.step").is_none()
+        let data = std.sys.Fs.read(slot.file)?
+        data[data.len() - 1] = 32
+        std.sys.Fs.write_atomic(slot.file, data)?
+        assert slot.load("part.step").is_none()
+        assert inspect_file("part.step", args, .Some(c.clone()))?.volume_mm3 == fresh.volume_mm3
+        assert slot.load("part.step").is_some()
+        std.sys.Fs.rename(slot.file, "/cache/elsewhere")?
+        std.sys.Fs.symlink("/cache/elsewhere", slot.file)?
+        assert slot.load("part.step").is_none()
+        let blocked = InspectCache { root: "/blocked", program: "bw" }
+        std.sys.Fs.make_dir_all(blocked.root)?
+        std.sys.Fs.symlink(slot.dir, "/blocked/bloodworks-inspect")?
+        assert !blocked.slot(bytes, args)?.private_dir()?
+        assert inspect_file("part.step", args, .Some(blocked))?.volume_mm3 == fresh.volume_mm3
+        let missing = InspectCache { root: "/empty", program: "no-such-file" }
+        assert inspect_file("part.step", args, .Some(missing))?.volume_mm3 == fresh.volume_mm3
+        assert !std.sys.Fs.exists("/empty")?
+    }
+}

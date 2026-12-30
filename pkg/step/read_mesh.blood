@@ -25,6 +25,9 @@ struct Facing {
     /// The ends of the map that the face reaches and that are one place each.
     poles: Vec<Pole>
     spots: Vec<bw.solid.V3>
+    /// The normal where each point was inserted. A seam can also use
+    /// another coordinate for that point, which is evaluated separately.
+    normals: Vec<Option<bw.solid.V3>> = []
     /// For points on edges: their number in the solid.
     ids: Vec<Option<u64>>
     twin: Vec<u64>
@@ -172,6 +175,7 @@ fn Side.facing(s: Side, rims: Vec<Rim>, touching: Vec<Vec<u64>>, me: u64, tolera
         curved: !(s.kind is .Plane { .. }), tolerance,
     }
     out.settle_points(grid, poles, used, runs, rims, bounds, s.outward)?
+    if out.curved { out.normals = [out.facing_at(p) for p in out.flat.places] }
     for p in s.touched { out.pin(p) }
     let all: Vec<u64> = [h for h in 0..out.flat.sides.len()]
     out.flat.improve(move all)
@@ -259,7 +263,7 @@ fn Facing.settle_points(
 
 fn Facing.lift(f: Facing, at: Uv) -> bw.solid.V3 { f.chart.at(f.base.0 + at.u.to_f64() * f.step.0, f.base.1 + at.v.to_f64() * f.step.1) }
 
-/// How far the straight line between two points is off the surface, at the worst of a few places.
+/// Bound the sampled departure of the chord, stopping at the first failure.
 fn Facing.sag(f: Facing, p: bw.solid.V3, q: bw.solid.V3, a: Uv, b: Uv) -> f64 {
     let worst: f64 = 0.0
     let long = q.sub(p)
@@ -269,8 +273,12 @@ fn Facing.sag(f: Facing, p: bw.solid.V3, q: bw.solid.V3, a: Uv, b: Uv) -> f64 {
         let (u, v) = (f.base.0 + (a.u.to_f64() + (b.u - a.u).to_f64() * t) * f.step.0, f.base.1 + (a.v.to_f64() + (b.v - a.v).to_f64() * t) * f.step.1)
         let away = f.chart.at(u, v).sub(p)
         let gap = away.sub(long.scale((away.dot(long) / long.dot(long).max(1e-300)).clamp(0.0, 1.0)))
-        // Along the surface it may run as it likes.
-        worst = worst.max(if f.chart.facing(u, v) is .Some(out) { gap.dot(out).abs() } else { gap.length() })
+        // The normal component cannot exceed the full distance. Only
+        // compute the normal if the distance could require a split.
+        let d = gap.length()
+        worst = worst.max(if d < f.tolerance * (1.0 - 1e-6) { d }
+            else if f.chart.facing(u, v) is .Some(out) { gap.dot(out).abs() } else { d })
+        if worst > f.tolerance { break }
     }
     worst
 }
@@ -289,14 +297,20 @@ fn Chart.pieces_between(c: Chart, du: f64, dv: f64) -> u64 {
 /// on that face: a cap of a ball on the disc below it.
 fn Facing.refine(mut f: Facing) fails { Trouble } {
     let todo: Vec<u64> = [t for t in 0..f.flat.inside.len()]
+    // Splits and diagonal flips can queue the same triangle several times.
+    // Keep the stack order, but test a settled triangle only once per rewrite.
+    let settled = Vec.filled<bool>(todo.len(), false)
     f.flat.changed.clear()
     while !todo.is_empty() {
         let t = todo.pop() ?? 0
-        if !f.flat.inside[t] { continue }
+        if !f.flat.inside[t] || settled[t] { continue }
         if f.flat.places.len() > CROWD { fail wrong("it needs more than $CROWD points at this tolerance") }
+        settled[t] = true
         for h in 3 * t..3 * t + 3 {
-            if !f.needs_cut(h) || !f.cut(h) { continue }
-            break
+            if !f.needs_cut(h) { continue }
+            // A rejected split may become possible when its neighbour changes.
+            settled[t] = false
+            if f.cut(h) { break }
         }
         if f.flat.changed.is_empty() && f.bulges(t) {
             let (a, b, c) = (f.flat.sides[3 * t].at, f.flat.sides[3 * t + 1].at, f.flat.sides[3 * t + 2].at)
@@ -306,20 +320,45 @@ fn Facing.refine(mut f: Facing) fails { Trouble } {
                 f.added(v, p)
             }
         }
-        for x in std.mem.take(mut f.flat.changed) { todo.push(x) }
+        while settled.len() < f.flat.inside.len() { settled.push(false) }
+        for x in f.flat.changed {
+            settled[x] = false
+            todo.push(x)
+        }
+        f.flat.changed.clear()
     }
 }
 
-fn Facing.needs_cut(f: Facing, h: u64) -> bool {
+fn Facing.needs_cut(mut f: Facing, h: u64) -> bool {
     let (s, e) = (f.flat.sides[h], f.flat.sides[after(h)])
-    if s.wall != Wall.Open || s.twin is .None || f.twin[s.from] == f.twin[e.from] { return false }
+    let .Some(g) = s.twin else { return false }
+    if s.wall != Wall.Open || s.passed || f.twin[s.from] == f.twin[e.from] { return false }
+    // A rewrite resets passed. On an untouched twin, the same chord
+    // still has the same neighbours at its ends and the same sag.
+    let same = f.flat.sides[g].at == e.at && f.flat.sides[after(g)].at == s.at
+    if same && f.flat.sides[g].passed {
+        f.flat.sides[h].passed = true
+        return false
+    }
     for k in f.beside[s.from] { if f.beside[e.from].contains(k) { return true } }
     let (a, b) = (f.straightened(s.from, s.at, e.at), f.straightened(e.from, e.at, s.at))
     // Where the surface turns away this much, triangles could fold over each other, however small they are.
     if !f.is_pole(s.from) && !f.is_pole(e.from) {
-        if f.facing_at(a) is .Some(one) && f.facing_at(b) is .Some(two) && one.dot(two) < 0.5 { return true }
+        if f.normal(s.from, a) is .Some(one) && f.normal(e.from, b) is .Some(two) && one.dot(two) < 0.5 { return true }
     }
-    f.sag(f.spots[s.from], f.spots[e.from], a, b) > f.tolerance
+    let sag = f.sag(f.spots[s.from], f.spots[e.from], a, b)
+    // Near the limit, do the reverse projection too, including its rounding.
+    // A translation far from the origin loses digits even on short chords.
+    let scale = f.spots[s.from].length().max(f.spots[e.from].length())
+    if sag + 1e-13 * scale < f.tolerance * (1.0 - 1e-6) {
+        f.flat.sides[h].passed = true
+        if same { f.flat.sides[g].passed = true }
+    }
+    sag > f.tolerance
+}
+
+fn Facing.normal(f: Facing, v: u64, p: Uv) -> Option<bw.solid.V3> {
+    if f.flat.places[v] == p { f.normals[v] } else { f.facing_at(p) }
 }
 
 /// Which end of the map a point is at when that end is one place: across v or u.
@@ -346,10 +385,10 @@ fn Facing.bulges(f: Facing, t: u64) -> bool {
     if f.is_pole(a.from) || f.is_pole(b.from) || f.is_pole(c.from) { return false }
     let (p, q, r) = (f.spots[a.from], f.spots[b.from], f.spots[c.from])
     let (u, v) = ((a.at.u + b.at.u + c.at.u).to_f64() / 3.0 * f.step.0 + f.base.0, (a.at.v + b.at.v + c.at.v).to_f64() / 3.0 * f.step.1 + f.base.1)
-    let .Some(out) = f.chart.facing(u, v) else { return false }
     let across = q.sub(p).cross(r.sub(p))
-    if across.dot(out).abs() < 0.5 * across.length() { return false }
-    f.chart.at(u, v).sub(p).dot(across.unit()).abs() > 2.0 * f.tolerance
+    if !(f.chart.at(u, v).sub(p).dot(across.unit()).abs() > 2.0 * f.tolerance) { return false }
+    let .Some(out) = f.chart.facing(u, v) else { return false }
+    across.dot(out).abs() >= 0.5 * across.length()
 }
 
 /// Puts a point where a corner of another face lies on this one, so that the facets go through it and not past it on the wrong side.
@@ -381,7 +420,9 @@ fn Facing.cut(mut f: Facing, h: u64) -> bool {
 
 /// Records a new point and turns the sides around it.
 fn Facing.added(mut f: Facing, v: u64, p: Uv) {
-    f.spots.push(f.lift(p))
+    let (point, normal) = f.chart.sample(f.base.0 + p.u.to_f64() * f.step.0, f.base.1 + p.v.to_f64() * f.step.1)
+    f.spots.push(point)
+    f.normals.push(normal)
     f.ids.push(.None)
     f.twin.push(v)
     f.beside.push([])

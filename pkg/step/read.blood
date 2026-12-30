@@ -6,13 +6,31 @@ namespace bw.step
 
 /// One part of a file. A part that is used several times comes once for each place. `path` names the assemblies around it, from
 /// the outermost. `colour` is red, green and blue from 0 to 1.
-pub struct Part { pub name: str, pub path: Vec<str>, pub solid: bw.solid.Solid, pub colour: Option<(f64, f64, f64)> }
+pub struct Part {
+    pub name: str
+    pub path: Vec<str>
+    pub solid: bw.solid.Solid
+    pub colour: Option<(f64, f64, f64)>
+    /// Inspection at import, if done on this exact mesh in this placement. Inspect again after editing.
+    pub as_read: Option<AsRead> = .None
+}
+
+/// A snapshot before any edits. Some closed shells also have exact edge
+/// curves in the file, so a measurement need not infer them from triangles.
+pub struct AsRead {
+    pub health: bw.solid.Health
+    pub boundary: Option<Brep>
+}
 
 /// `schema` is the kind of STEP file, as it says itself. `notes` say what the file has that was left out.
 pub struct Import { pub schema: str, pub parts: Vec<Part>, pub notes: Vec<str> }
 
-/// A solid of the file as triangles, in its own place, and how closely they follow it.
-struct Made { entity: u64, units: Units, tolerance: f64, solid: bw.solid.Solid }
+/// A solid to read once, in its own coordinates. Record the position of its
+/// notes among the assembly notes so workers cannot change their order.
+@derive(Copy)
+struct Request { entity: u64, units: Units, tolerance: f64, before: u64 }
+
+struct Made { solid: bw.solid.Solid, notes: Vec<str>, boundary: Option<Brep> = .None }
 
 /// A solid somewhere in the whole. `owner` tells the uses of parts apart.
 struct Placed { made: u64, place: Place, owner: u64, colour: Option<(f64, f64, f64)> }
@@ -24,6 +42,7 @@ struct Reader {
     list: Listing
     tolerance: f64
     colours: Map<u64, (f64, f64, f64)>
+    requests: Vec<Request>
     made: Vec<Made>
     pieces: Vec<Placed>
     owners: Vec<Owner>
@@ -47,11 +66,11 @@ pub fn read(text: str, tolerance: f64 = 0.01) -> Import needs { std.tasks.Tasks 
 }
 
 /// Everything up to the solids and their places. Whether they are sound is not known yet.
-fn gather(text: str, tolerance: f64) -> Reader fails { ReadError } {
+fn gather(text: str, tolerance: f64) -> Reader needs { std.tasks.Tasks } fails { ReadError } {
     if !(tolerance >= 1e-4 && tolerance <= 10.0) { fail ReadError { message: "a tolerance of $tolerance mm is not from 0.0001 to 10", line: 0 } }
-    let list = listing(text)?
+    let list = parse_step(text)?
     let colours = list.colours()?
-    let r = Reader { list, tolerance, colours, made: [], pieces: [], owners: [], used: Set.new(), same: Map.new(), inner: Map.new(), notes: [] }
+    let r = Reader { list, tolerance, colours, requests: [], made: [], pieces: [], owners: [], used: Set.new(), same: Map.new(), inner: Map.new(), notes: [] }
     r.relate()?
     r.walk_products()?
     r.walk_rest()?
@@ -63,7 +82,36 @@ fn gather(text: str, tolerance: f64) -> Reader fails { ReadError } {
         }
         fail ReadError { message: if r.notes.is_empty() { "there is no solid in this file" } else { "there is no solid in this file: ${r.notes[0]}" }, line: 0 }
     }
+    r.build_parts()?
     r
+}
+
+/// A gear repeated many times is still one job. Keep the first failure and
+/// the order of notes deterministic, regardless of which job finishes first.
+fn Reader.build_parts(mut r: Reader) needs { std.tasks.Tasks } fails { ReadError } {
+    let results = r.list.build_all(r.requests)
+    let notes = std.mem.take(mut r.notes)
+    let j: u64 = 0
+    for i in 0..results.len() {
+        while j < r.requests[i].before {
+            r.note(notes[j].clone())
+            j += 1
+        }
+        match results[i] {
+            .Ok(m) => {
+                for n in m.notes { r.note(n.clone()) }
+                r.made.push(m.clone())
+            }
+            .Err(e) => fail e.clone()
+        }
+    }
+    for k in j..notes.len() { r.note(notes[k].clone()) }
+}
+
+/// Borrow the listing. Cloning a file's nested records to capture them
+/// from a mutable reader can cost as much as parsing the file.
+fn Listing.build_all(list: Listing, requests: Vec<Request>) -> Vec<Result<Made, ReadError>> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(requests, 1, { q => try list.build(q) })
 }
 
 fn Reader.note(mut r: Reader, move text: str) { if r.notes.len() < 100 && !r.notes.contains(text) { r.notes.push(text) } }
@@ -74,7 +122,7 @@ fn Reader.relate(mut r: Reader) fails { ReadError } {
     for e in r.list.entries { if e.records[0].name == "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION" { let _ = placing.insert(r.list.ref_(e.id, 0)?) } }
     for e in r.list.entries {
         let id = e.id
-        let known = r.list.record_of(id, "REPRESENTATION_RELATIONSHIP")
+        let known = e.records.find_index({ record => record.name == "REPRESENTATION_RELATIONSHIP" })
         if known is .None && e.records[0].name != "SHAPE_REPRESENTATION_RELATIONSHIP" { continue }
         if placing.contains(id) { continue }
         let k = known ?? 0
@@ -229,12 +277,13 @@ fn Reader.add_piece(mut r: Reader, id: u64, units: Units, place: Place, owner: u
     if r.pieces.len() >= PARTS { fail r.list.fault(id, "there are more than $PARTS solids") }
     let fine = (r.tolerance / place.size().max(1.0)).max(1e-4)
     let made: Option<u64> = .None
-    for k in 0..r.made.len() { if r.made[k].entity == id && r.made[k].tolerance <= fine { made = .Some(k) } }
+    for k in 0..r.requests.len() {
+        let q = r.requests[k]
+        if q.entity == id && q.units == units && q.tolerance <= fine { made = .Some(k) }
+    }
     if made is .None {
-        let notes: Vec<str> = []
-        r.made.push(Made { entity: id, units, tolerance: fine, solid: r.list.solid(id, units, fine, mut notes)? })
-        for n in notes { r.note(n.clone()) }
-        made = .Some(r.made.len() - 1)
+        r.requests.push(Request { entity: id, units, tolerance: fine, before: r.notes.len() })
+        made = .Some(r.requests.len() - 1)
     }
     let colour = r.colour_of(id, around)?
     r.pieces.push(Placed { made: made ?? 0, place: place.clone(), owner, colour })
@@ -265,9 +314,10 @@ fn Reader.walk_rest(mut r: Reader) fails { ReadError } {
     let sources: Set<u64> = Set.new()
     for e in r.list.entries { if e.records[0].name == "REPRESENTATION_MAP" { let _ = sources.insert(r.list.ref_(e.id, 1)?) } }
     for links in r.inner.values() { for link in links { let _ = sources.insert(r.list.ref_(link, 2, r.list.record_of(link, "REPRESENTATION_RELATIONSHIP") ?? 0)?) } }
-    let ids: Vec<u64> = [e.id for e in r.list.entries]
+    let reps: Vec<u64> = [e.id for e in r.list.entries if e.records.len() > 1 || e.records[0].name.ends_with("REPRESENTATION")]
+    let solids: Vec<u64> = [e.id for e in r.list.entries if e.records[0].name == "MANIFOLD_SOLID_BREP" || e.records[0].name == "BREP_WITH_VOIDS"]
     let units: Option<Units> = .None
-    for id in ids {
+    for id in reps {
         let .Some((k, first)) = r.list.rep_record(id) else { continue }
         if r.list.list(id, first + 1, k)?.is_empty() || !r.has_solid(id, k, first + 1) { continue }
         if units is .None { units = .Some(r.list.units(id)?) }
@@ -278,9 +328,8 @@ fn Reader.walk_rest(mut r: Reader) fails { ReadError } {
         let seen: Set<u64> = Set.new()
         r.walk_rep(id, Place.here(), owner, .None, 0, mut seen)?
     }
-    for id in ids {
-        let name = r.list.name(id)
-        if name != "MANIFOLD_SOLID_BREP" && name != "BREP_WITH_VOIDS" || r.used.contains(id) { continue }
+    for id in solids {
+        if r.used.contains(id) { continue }
         let .Some(u) = units else { fail r.list.fault(id, "nothing says which units this solid has") }
         let label = r.list.label(id)
         r.owners.push(Owner { name: if label == "" { "part #$id" } else { label }, path: [] })
@@ -302,7 +351,8 @@ fn Reader.has_solid(r: Reader, rep: u64, record: u64, k: u64) -> bool {
 
 /// The parts, every one of them sound. The solids of one part that have one colour are one solid.
 fn Reader.parts(mut r: Reader) -> Vec<Part> needs { std.tasks.Tasks } fails { ReadError } {
-    for k in 0..r.made.len() { r.make_sound(k)? }
+    let checks = std.tasks.par_map_dynamic(r.made, 1, { m => m.solid.inspect() })
+    for k in 0..r.made.len() { if !checks[k].sound { checks[k] = r.make_sound(k, checks[k])? } }
     let out: Vec<Part> = []
     let from: u64 = 0
     while from < r.pieces.len() {
@@ -312,18 +362,26 @@ fn Reader.parts(mut r: Reader) -> Vec<Part> needs { std.tasks.Tasks } fails { Re
         let start = out.len()
         for k in from..to {
             let p = r.pieces[k].clone()
-            let solid = p.place.carry(r.made[p.made].solid)
+            let here = p.place.is_here()
+            let solid = if here { r.made[p.made].solid.clone() } else { p.place.carry(r.made[p.made].solid) }
             let home: Option<u64> = .None
             for m in start..out.len() { if out[m].colour == p.colour { home = .Some(m) } }
             if home is .Some(m) {
                 let both = beside(out[m].solid, solid)
-                if both.inspect().sound {
+                let combined = both.inspect()
+                if combined.sound {
                     out[m].solid = both
+                    out[m].as_read = .Some(AsRead { health: combined, boundary: .None })
                     continue
                 }
                 r.note("two solids of \"${r.owners[owner].name}\" are in each other's way, so they are parts of their own")
             }
-            out.push(Part { name: r.owners[owner].name.clone(), path: r.owners[owner].path.clone(), solid, colour: p.colour })
+            let as_read: Option<AsRead> = if here {
+                let health = checks[p.made].clone()
+                let boundary: Option<Brep> = if health.bodies == 1 && health.voids == 0 && health.touches == 0 { r.made[p.made].boundary.clone() } else { .None }
+                .Some(AsRead { health, boundary })
+            } else { .None }
+            out.push(Part { name: r.owners[owner].name.clone(), path: r.owners[owner].path.clone(), solid, colour: p.colour, as_read })
         }
         from = to
     }
@@ -341,18 +399,17 @@ fn beside(a: bw.solid.Solid, b: bw.solid.Solid) -> bw.solid.Solid {
 }
 
 /// Makes sure that a solid is sound. Facets of two faces that lie close may pass through each other, and finer ones do not.
-fn Reader.make_sound(mut r: Reader, k: u64) needs { std.tasks.Tasks } fails { ReadError } {
-    let id = r.made[k].entity
-    let health = r.made[k].solid.inspect()
-    let fine = r.made[k].tolerance
+fn Reader.make_sound(mut r: Reader, k: u64, first: bw.solid.Health) -> bw.solid.Health needs { std.tasks.Tasks } fails { ReadError } {
+    let id = r.requests[k].entity
+    let health = first.clone()
+    let fine = r.requests[k].tolerance
     while !health.sound && fine > 1e-3 {
         fine *= 0.25
         // It said all it had to say the first time.
-        let notes: Vec<str> = []
-        r.made[k].solid = r.list.solid(id, r.made[k].units, fine, mut notes)?
+        r.made[k] = r.list.build(Request { tolerance: fine, ..r.requests[k] })?
         health = r.made[k].solid.inspect()
     }
-    if health.sound { return }
+    if health.sound { return health }
     fail r.list.fault(id, "this solid is not sound: ${if health.flaws.is_empty() { "it has no inside" } else { "${flaw_name(health.flaws[0].kind)} near ${spot(health.flaws[0].at)}" }}")
 }
 

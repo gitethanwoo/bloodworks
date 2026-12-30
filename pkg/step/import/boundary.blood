@@ -1,0 +1,185 @@
+/// Bring the file's own edges along with a single intact shell. A face
+/// rebuilt from several faces, or a trim we cannot carry exactly, goes
+/// through the ordinary tracing path instead.
+namespace bw.step
+
+fn Hull.boundary(h: Hull, s: bw.solid.Solid, turn: bool) -> Option<Brep> {
+    if s.faces.len() != h.sides.len() || shared_name(s) is .Some(_) { return .None }
+    let facets = Vec.filled<Vec<u64>>(h.sides.len(), [])
+    for t in 0..s.face.len() { facets[s.face[t]].push(t) }
+    let edges: Vec<Edge> = []
+    let number = Vec.filled<Option<u64>>(h.rims.len(), .None)
+    let faces: Vec<Face> = []
+    for k in 0..h.sides.len() {
+        if facets[k].is_empty() { return .None }
+        let side = h.sides[k]
+        let uses = side.bounds()
+        if turn { uses.reverse() }
+        let loops: Vec<Vec<Use>> = []
+        let ring: Vec<Use> = []
+        let (first, end) = (0u64, 0u64)
+        for u in uses {
+            let r = h.rims[u.edge]
+            let forward = u.forward != turn
+            let from = if forward { r.from } else { r.to }
+            if ring.is_empty() { first = from } else if end != from { return .None }
+            end = if forward { r.to } else { r.from }
+            if number[u.edge] is .None {
+                let curve = r.kept_curve(h.corners[r.from], h.corners[r.to])?
+                number[u.edge] = .Some(edges.len())
+                edges.push(Edge { from: r.from, to: r.to, curve })
+            }
+            ring.push(Use { edge: number[u.edge]?, forward })
+            if end == first { loops.push(std.mem.take(mut ring)) }
+        }
+        if !ring.is_empty() { return .None }
+        faces.push(Face { surface: s.faces[k].clone(), flipped: side.outward == turn, loops, facets: facets[k].clone() })
+    }
+    let b = Brep { corners: h.corners.clone(), edges, faces, lumps: [Lump { outer: [k for k in 0..h.sides.len()], hollows: [] }], moved: 0.0 }
+    for i in 0..b.faces.len() { if !b.supports_rims(i) { return .None } }
+    if b.faked() is .Some(_) || b.band_flaw() is .Some(_) || (try b.plane_cuts()) is .Err(_) { return .None }
+    .Some(b)
+}
+
+/// The STEP file can supply an edge even if it is not the boundary
+/// of the surface we recovered. Check both incident surfaces. A free
+/// surface must be a complete patch or a verified turn between rings.
+fn Brep.supports_rims(b: Brep, i: u64) -> bool {
+    let f = b.faces[i]
+    if f.surface.kind is .Free {
+        let .Some(p) = f.surface.patch else { return false }
+        if f.loops.len() == 2 { return b.profile(i, b.corners).is_some() }
+        if f.loops.len() != 1 || f.loops[0].len() != 4 { return false }
+        let borders = rims(p)
+        let used: [bool; 4] = [false; 4]
+        for u in f.loops[0] {
+            let e = b.edges[u.edge]
+            let .Some(k) = borders.find_index({ r => r.whole_edge(e, b.corners) }) else { return false }
+            if used[k] { return false }
+            used[k] = true
+        }
+        return true
+    }
+    for ring in f.loops { for u in ring {
+        let e = b.edges[u.edge]
+        let (a, z) = (b.corners[e.from], b.corners[e.to])
+        match e.curve {
+            .Line => {
+                if !(f.surface.kind is .Plane { .. } | .Cylinder { .. } | .Cone { .. }) { return false }
+                for q in [a, a.add(z).scale(0.5), z] { if !(reading(f.surface, q).off.abs() < SAME) { return false } }
+            }
+            .Circle { .. } => for j in 0..16 {
+                if !(reading(f.surface, e.curve.at(a, std.f64.TAU * j.to_f64() / 16.0)).off.abs() < SAME) { return false }
+            }
+            .Spline { at, net } => {
+                let curve = PatchEdge { at: at.clone(), net: net.clone() }
+                if !curve.edge_on(f.surface) { return false }
+            }
+            .Ellipse { .. } => return false
+        }
+    } }
+    true
+}
+
+/// Match every control, in either direction. The knot scale of an
+/// independent edge need not equal the patch parameter scale.
+fn PatchEdge.whole_edge(r: PatchEdge, e: Edge, corners: Vec<bw.solid.V3>) -> bool {
+    let (a, z) = (corners[e.from], corners[e.to])
+    let last = r.net.len() - 1
+    let backwards = r.net[0].sub(z).length() < SAME
+    let (p, q) = if backwards { (z, a) } else { (a, z) }
+    if !(r.net[0].sub(p).length() < SAME && r.net[last].sub(q).length() < SAME) { return false }
+    if e.curve is .Line {
+        let run = q.sub(p)
+        let long = run.length()
+        if !(long > SAME) { return false }
+        let along = run.scale(1.0 / long)
+        let prior = 0.0f64
+        for c in r.net {
+            let d = c.sub(p)
+            let x = d.dot(along)
+            if !(d.cross(along).length() < SAME && x >= prior - SAME && x <= long + SAME) { return false }
+            prior = x
+        }
+        return true
+    }
+    let .Spline { at, net } = e.curve else { return false }
+    let curve = PatchEdge { at: at.clone(), net: net.clone() }
+    // An edge shared by two patches can carry the extra knots of the
+    // other patch. Compare on the union of their partitions. On each
+    // interval the control differences bound the entire cubic difference.
+    let one = r.unit_interval()
+    let two = if backwards { curve.reversed() } else { curve }.unit_interval()
+    let (i, j, x) = (0u64, 0u64, 0.0f64)
+    while i + 1 < one.at.len() && j + 1 < two.at.len() {
+        let y = one.at[i + 1].min(two.at[j + 1])
+        if !(y > x) { return false }
+        let left = one.edge_piece(i, x, y)
+        let right = two.edge_piece(j, x, y)
+        for k in 0..4 { if !(left[k].sub(right[k]).length() < SAME) { return false } }
+        if y == one.at[i + 1] { i += 1 }
+        if y == two.at[j + 1] { j += 1 }
+        x = y
+    }
+    x == 1.0
+}
+
+fn PatchEdge.unit_interval(r: PatchEdge) -> PatchEdge {
+    let w = r.at[r.at.len() - 1] - r.at[0]
+    PatchEdge { at: [(t - r.at[0]) / w for t in r.at], net: r.net.clone() }
+}
+
+/// Curve direction follows the EDGE_CURVE vertices. A shortened spline
+/// must be traced rather than extending it to its original ends.
+fn Rim.kept_curve(r: Rim, from: bw.solid.V3, to: bw.solid.V3) -> Option<Curve> {
+    if r.walk.ts.is_empty() { return .None }
+    let (a, b) = (r.walk.ts[0], r.walk.ts[r.walk.ts.len() - 1])
+    if r.track.point(a).sub(from).length() > SAME || r.track.point(b).sub(to).length() > SAME { return .None }
+    match r.track {
+        .Line { .. } => .Some(.Line)
+        .Round { centre, x, y } => {
+            let axis = if r.ahead { x.cross(y).unit() } else { y.cross(x).unit() }
+            if (x.length() - y.length()).abs() > 1e-10 { return .None }
+            .Some(.Circle { centre, axis, radius: x.length() })
+        }
+        .Free(s) => {
+            let (lo, hi) = s.along.ends()
+            // The nearest-point search may reconstruct an end parameter
+            // as start + span. Also require both end points to agree.
+            let roundoff = 2e-15 * (hi - lo)
+            if (a.min(b) - lo).abs() > roundoff || (a.max(b) - hi).abs() > roundoff { return .None }
+            let (at, net) = s.cubic_net()?
+            if !r.ahead {
+                net.reverse()
+                let total = at[0] + at[at.len() - 1]
+                at.reverse()
+                for t in mut at { t = total - t }
+            }
+            if net[0].sub(from).length() > SAME || net[net.len() - 1].sub(to).length() > SAME { return .None }
+            .Some(.Spline { at, net })
+        }
+        .Parabola { .. } | .Hyperbola { .. } => .None
+    }
+}
+
+/// Each non-rational span of degree at most three is exactly its Hermite
+/// cubic. Take both derivatives from the span itself at a repeated knot.
+fn Spline.cubic_net(s: Spline) -> Option<(Vec<f64>, Vec<bw.solid.V3>)> {
+    if s.along.degree > 3 || s.net.is_empty() || s.net.any({ p => p.w != s.net[0].w }) { return .None }
+    if s.turn_profile() is .Some(row) { return .Some(row) }
+    let at = s.along.joints()
+    let net: Vec<bw.solid.V3> = []
+    for k in 1..at.len() {
+        let piece = s.along.piece(at[k], true)
+        let (a, da) = s.along.run(s.net, at[k - 1], piece)
+        let (b, db) = s.along.run(s.net, at[k], piece)
+        let (p, u) = a.lift(da)
+        let (q, v) = b.lift(db)
+        let step = (at[k] - at[k - 1]) / 3.0
+        if net.is_empty() { net.push(p) } else if p.sub(net[net.len() - 1]).length() > SAME { return .None }
+        net.push(p.add(u.scale(step)))
+        net.push(q.sub(v.scale(step)))
+        net.push(q)
+    }
+    .Some((at, net))
+}
