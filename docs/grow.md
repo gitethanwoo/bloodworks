@@ -37,7 +37,9 @@ It weighs 323 g and is 204 mm deep, 152 mm high and 38 mm wide.
 | 222 N on the front edge | 2.0 | 61 |
 | 50 N sideways there | 6.1 | 73 |
 
-A finer mesh changes these stresses by less than 1%. The sheet yields at 193 MPa. The upper screw is pulled with 470 N. The flanges are on one side of the web, so the load twists it, and that is most of what it gives. The cubes see only 60% of that work here, because two of them across a sheet bend too stiffly: trust the tetrahedra. Twelve starts all ended in nearly the same web. Buckling was not calculated.
+A finer mesh changes these stresses by less than 1%. The sheet yields at 193 MPa. The upper screw is pulled with 470 N. The flanges are on one side of the web, so the load twists it, and that is most of what it gives. The cubes see only 60% of that work here, because two of them across a sheet bend too stiffly: trust the tetrahedra. Twelve starts all ended in nearly the same web.
+
+With less to spend it turns into a strut and a corner: `-- 12 265 8` weighs 248 g and carries the same loads at 121 MPa. By Euler's formula its strut (7.6 by 4.7 mm, 190 mm long) buckles at about the load it has if its ends could turn freely, and at four times that if they could not turn at all. The truth lies between, and was not calculated.
 
 ## How it works
 
