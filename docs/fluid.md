@@ -40,7 +40,7 @@ With 0.16 million cells the drag comes out a third low: the wake behind the tail
 
 SOLIDWORKS Flow Simulation publishes 0.284 and 0.274 with 0.95 million cells.
 
-The cause is not known. The wall law and the steady model are both suspects. [Where it stands](fluid-open.md) lists what was tried, what is ruled out and what comes next.
+The cause is not known. It is not how thick the wall cells are: finer cells anywhere close to the body bring it. The steady model is the first suspect. [Where it stands](fluid-open.md) lists what was tried, what is ruled out and what comes next.
 
 ## See the flow
 

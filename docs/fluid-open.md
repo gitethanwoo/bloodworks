@@ -16,12 +16,28 @@ For whoever picks up [the 3D flow solver](fluid.md) next. The goal is a general 
 4. **The wing at 15° never comes to rest with Spalart's model**, and `Case.settle` still passes it, because it looks only at the momentum left over. `Tunnel` and `Fan` watch the forces.
 5. Runs with over 3 million cells take 2 to 3 minutes and keep only some 19 of 36 cores busy.
 
-## Suspects for the car
+## The car: it is not how thick the wall cells are
 
-None is proven.
+Spalart's model, up to 1,000 rounds. `air` changes only where the wall cells sit on the wall law, on the same grid. `skin` changes only the size of the cubes at the surface.
 
-- **The wall law.** It holds for air that runs along a wall, not for air that leaves it. It may also be coded wrong in a way that only shows there.
-- **The steady model.** At 25° the air leaves the slant and lands again in a way that is not steady. A run in real time that resolves the large eddies would tell, and costs far more.
+| Grid | Change | Wall units | Drag at 25° | Drag at 35° |
+|---|---|---|---|---|
+| Measured | | | 0.285 to 0.300 | 0.257 to 0.279 |
+| Coarse | none | 67 | 0.310, swings | 0.263 |
+| Coarse | `air=2.3` | 31 | 0.312, swings | 0.280 |
+| Coarse | `skin=1` | 28 | 0.199 | 0.302 |
+| Fine | none | 28 | 0.230 | 0.304 |
+| Fine | `air=0.43` | 61 | 0.197 | 0.289, swings |
+| Fine | `skin=-1` | 69 | 0.223 | 0.305, swings |
+
+- **Wall units do not decide it.** Each grid keeps its own answer. They move the 35° car by some 0.016, and the 25° car not at all or the wrong way. `air` also changes the Reynolds number by the same factor, so part of that is real.
+- **Finer cells close to the body bring the fault, whether at the surface or just off it.** Either alone is enough. So the coarse grid most likely agrees because it smears the air there, and its good numbers are luck.
+- Most of the change at 25° is in the pull on the tail: 0.13 on the coarse grid, 0.02 to 0.05 with finer cells, 0.070 measured.
+
+Suspects left, none proven:
+
+- **The steady model.** At 25° the air leaves the slant and lands again in a way that is not steady.
+- **The wall law where air leaves the wall**, wrong at any thickness, or a slip in the code that shows only there. The step, which is separated flow too, comes out right, but its edge is square and fixed.
 - **The stilts** of the measured car are left out. Their drag is not known here.
 
 ## Tried on the car
@@ -64,7 +80,7 @@ Start two to four at once: one run does not fill the machine. Rerun only what a 
 
 ## Next
 
-1. Settle whether the wall cells cause the car's fault, with the two tests above. If they do, compare friction and pressure along the slant point by point. If not, build the run in real time.
+1. Compare pressure and friction along the slant with the measurements, point by point, on the coarse and the fine grid. It is cheap, and tells whether the air leaves the slant where it should. If the wall is right, build the run in real time that resolves the large eddies.
 2. Mend the blend near 10 wall units.
 3. Judge `Case.settle` by loads.
 4. A tunnel and a fan command for any part or STEP file.
