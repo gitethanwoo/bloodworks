@@ -54,9 +54,9 @@ fetch_compiler() {
     if command -v sha256sum >/dev/null; then actual=$(sha256sum <"$file")
     else actual=$(shasum -a 256 <"$file"); fi
     [ "${actual%% *}" = "$sha" ] || stop 'Compiler checksum mismatch' 'Check the pinned release before retrying'
-    mkdir "$stage/compiler"
-    tar -xzf "$file" -C "$stage/compiler"
-    compiler="$stage/compiler/blood"
+    mkdir "$bundle/compiler"
+    tar -xzf "$file" -C "$bundle/compiler"
+    compiler="$bundle/compiler/blood"
 }
 
 compiler=${BLOOD:-"${HOME:-}/.blood/bin/blood"}
@@ -67,7 +67,7 @@ pinned() {
 }
 if ! pinned; then
     if [ "$fetch" = true ]; then fetch_compiler
-    else stop 'Blood 0.0.25 is required for the build' 'Set BLOOD to the pinned compiler or rerun with --fetch-blood for a temporary copy'; fi
+    else stop 'Blood 0.0.25 is required for the build' 'Set BLOOD to the pinned compiler or rerun with --fetch-blood for a package-local copy'; fi
     pinned || stop 'Wrong compiler version' 'Check the release'
 fi
 case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
@@ -91,12 +91,20 @@ mkdir -p "$work/app" "$work/pkg"
     stop 'Build failed' 'See stderr for compiler diagnostics'
 cp skills/bloodworks/SKILL.md "$bundle/"
 cp skills/bloodworks/agents/openai.yaml "$bundle/agents/"
-cp skills/bloodworks/examples/guide.json "$bundle/examples/"
-cp skills/bloodworks/references/assembly.md "$bundle/references/"
+cp skills/bloodworks/examples/guide.json skills/bloodworks/examples/mount.blood "$bundle/examples/"
+cp skills/bloodworks/references/assembly.md skills/bloodworks/references/native.md "$bundle/references/"
+# The native builder needs the pure package sources. Include no tests,
+# checkout caches, symlinks, binaries or user projects from the workspace.
+(cd "$work" && find pkg -type f -name '*.blood' ! -name '*_tests.blood' -print >"$stage/sources" &&
+    tar -cf "$stage/sdk.tar" -T "$stage/sources") &&
+    tar -xf "$stage/sdk.tar" -C "$bundle" ||
+    stop 'Cannot package the native SDK' 'Check the checkout and available disk space'
 cp app/view/review/layout.html app/view/review/review.css app/view/review/review.js "$bundle/app/view/review/"
 cp app/pages/page.js "$bundle/app/pages/"
 # Smoke-test the staged runtime without relying on checkout-relative assets.
-(cd "$stage" && "$bundle/bin/bw" project doctor >"$stage/smoke.log" &&
+(cd "$stage" && export BLOOD="$compiler" XDG_CACHE_HOME="$stage/cache" &&
+    "$bundle/bin/bw" project doctor >"$stage/smoke.log" &&
+    "$bundle/bin/bw" project new sample --source "$bundle/examples/mount.blood" >>"$stage/smoke.log" &&
     "$bundle/bin/bw" project new test --recipe "$bundle/examples/guide.json" >>"$stage/smoke.log" &&
     "$bundle/bin/bw" project status test >>"$stage/smoke.log" &&
     "$bundle/bin/bw" project handoff test --out test.zip >>"$stage/smoke.log") ||
@@ -110,4 +118,5 @@ if [ -e "$dest" ] || [ -L "$dest" ]; then
 else
     mv "$bundle" "$dest"
 fi
-"$dest/bin/bw" project doctor
+case "$compiler" in "$bundle/compiler/blood") compiler="$dest/compiler/blood" ;; esac
+BLOOD="$compiler" "$dest/bin/bw" project doctor

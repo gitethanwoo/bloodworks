@@ -21,7 +21,8 @@ Packages only use what stands to their left; `blood map --deps` shows it as it i
 - `bw.solid`, `bw.step`, `bw.show` → `bw.sheet` (print sheets, as SVG and PDF) → `app/pages` (web pages of a design, to put on any host) → the `show` program of a design with `--pages`, which `app/view` runs when a sheet is opened
 - `bw.show` → the `show` program of a design (`app/sconce/show`), which `app/view` compiles and runs at every save
 - `bw.show`, `bw.step`, `bw.mass`, `app/pages` → [`app/parametric`](docs/authoring-parameters.md) → a single-part design such as `app/shim/show`
-- `app/pages`, `app/enclosure`, `app/parametric`, `app/shim` → [`app/project`](docs/agent-projects.md) → `bw`. The project command packages work from the same solids as its review. The local installer builds this path without the live library, SQLite or a browser server.
+- `bw.solid`, `bw.show`, `bw.reuse` → [`bw.design`](skills/bloodworks/references/native.md). An ordinary Blood build function returns solids and design intent through a fixed driver. The project host checks the model and owns file publication.
+- `app/pages`, `app/enclosure`, `app/parametric`, `app/shim`, `bw.design`, `bw.dfm` → [`app/project`](docs/agent-projects.md) → `bw`. The project command packages work from the same solids as its review. The local installer builds this path without the live library, SQLite or a browser server.
 - `app/library` (parts by name in one SQLite file, by Blood's own `sql.sqlite`) → `app/view`, which writes the parts placed in a design to `DESIGN.placed`; `bw.show.filled` seats them on the true faces
 - `bw.solid` → `bw.grow`, `bw.flat` (flat patterns, bends and DXF) → `app/shelf`, which checks what was grown with `bw.tet` and `bw.fea`
 - `bw.report` → `bw.mass`, `bw.dfm`, `bw.teeth`, and the programs

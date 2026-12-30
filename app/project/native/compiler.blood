@@ -1,0 +1,219 @@
+/// Compile only the selected text, against this installation's pure packages.
+/// Neither a project directory nor a handoff supplies manifests, executables,
+/// compiler options or a search path. The builder gets only a task pool.
+namespace project
+
+const NATIVE: str = "blood.show"
+
+const DRIVER: str = r##"namespace driver
+
+fn make(mut d: bw.design.Design) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    design.build(mut d)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(inputs) = try std.json.decode_bytes<bw.design.Inputs>(std.sys.Fs.read("inputs.json")?) else { return 4 }
+    let d = bw.design.Design.new(inputs)
+    provide { std.tasks.PoolTasks } {
+        let data = try {
+            make(mut d)?
+            d.encode()?
+        } catch {
+            bw.solid.Error.Empty => { std.sys.Stdio.eprintln("The design produced no solid."); return 2 }
+            bw.solid.Error.BadInput { message } | bw.solid.Error.Stuck { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 2
+            }
+        }
+        std.sys.Fs.write_atomic("geometry.bin", data)?
+    }
+    0
+}
+"##
+
+const DRIVER_PACKAGE: str = r##"Package {
+    name: "driver"
+    entry: "driver.main"
+    caps: [.Stdio,.Fs,.Clock,.Scheduler]
+    deps: [
+        Dep { name: "design", caps: [] }
+        Dep { name: "bw.design", caps: [] }
+        Dep { name: "bw.solid", caps: [] }
+    ]
+}
+"##
+
+/// Resolve a locally installed compiler or the pinned copy retained by setup.
+/// Never resolve a program relative to the received project.
+fn toolchain(root: str) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !cache.starts_with("/") { cache = if home.starts_with("/") { "$home/.cache" } else { "" } }
+    let specific = std.sys.Env.var("BLOOD") ?? ""
+    if !specific.is_empty() { return (specific, cache) }
+    let choices: Vec<str> = ["$root/compiler/blood", "$home/.blood/bin/blood"]
+    for dir in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+        if dir.starts_with("/") { choices.push("$dir/blood") }
+    }
+    for p in choices {
+        if std.sys.Fs.exists(p)? { return (p.clone(), cache) }
+    }
+    ("", cache)
+}
+
+/// Hash the exact sources that can reach the build, including their relative
+/// names. Keep those bytes so the compiler sees the same inputs we hashed.
+struct Sdk { names: Vec<str>, files: Vec<(str, Vec<u8>)>, hash: str }
+
+fn sdk_sources(root: str) -> Sdk needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list("$root/pkg")? {
+        if e.kind == .Dir && identifier(e.name) && std.sys.Fs.exists("$root/pkg/${e.name}/package.blood")? {
+            names.push(e.name.clone())
+        }
+    }
+    if !names.contains("design") { fail bad("Missing Bloodworks SDK. Run scripts/setup-agent.sh into a fresh directory.") }
+    names.sort()
+    let dirs = ["pkg/$name" for name in names]
+    let paths: Vec<str> = []
+    while (try dirs.pop()) is .Ok(dir) {
+        for e in std.sys.Fs.list("$root/$dir")? {
+            let path = "$dir/${e.name}"
+            if e.name.starts_with(".") { continue }
+            if e.kind == .Dir { dirs.push(path) }
+            else if e.kind == .File && e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") { paths.push(path) }
+        }
+    }
+    paths.sort()
+    let rows: Vec<str> = []
+    let files: Vec<(str, Vec<u8>)> = []
+    for path in paths {
+        let bytes = regular("$root/$path", 16777216)?
+        rows.push("${digest(bytes)}$path")
+        files.push((path.clone(), bytes))
+    }
+    Sdk { names, files, hash: digest(std.bytes.of_str(std.json.encode(rows))) }
+}
+
+/// Only local engine dependencies with no host capabilities. The fixed
+/// driver invokes user code through make(), which cannot pass it file access.
+fn layout(sdk: Sdk, root: str, source: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let created: Set<str> = Set.new()
+    for (path, data) in sdk.files {
+        let dir = std.path.parent(path) ?? "."
+        if created.insert(dir.clone()) { std.sys.Fs.make_dir_all("$root/$dir")? }
+        std.sys.Fs.write_atomic("$root/$path", data)?
+    }
+    let deps = "Package {\n    name: \"design\"\n    caps: []\n    deps: [\n"
+    for name in sdk.names { deps.push("        Dep { name: \"bw.$name\", caps: [] }\n") }
+    deps.push("    ]\n}\n")
+    std.sys.Fs.create_dir("$root/part")?
+    std.sys.Fs.create_dir("$root/driver")?
+    for (p, body) in [
+        ("part/package.blood", deps), ("driver/package.blood", DRIVER_PACKAGE), ("driver/main.blood", DRIVER)
+        ("workspace.blood", "Workspace { members: [\"pkg/*\", \"driver\", \"part\"] }\n")
+    ] {
+        std.sys.Fs.write_atomic("$root/$p", std.bytes.of_str(body))?
+    }
+    std.sys.Fs.write_atomic("$root/part/design.blood", source)?
+}
+
+fn concise(output: str) -> str {
+    let msg = ""
+    for line in output.trim().split("\n") {
+        if msg.len() > 2200 { msg.push("\n…"); break }
+        if line.len() > 1800 { msg.push("\n[long line omitted]"); continue }
+        if !msg.is_empty() { msg.push("\n") }
+        msg.push(line)
+    }
+    msg
+}
+
+fn invoke_native(tool: str, args: Vec<str>, folder: str, cache: str, stage: str) -> str
+    needs { std.sys.Process } fails { bw.solid.Error, std.sys.IoError }
+{
+    let cmd = std.sys.command(tool)
+    cmd.cwd = folder.clone()
+    cmd.args = args.clone()
+    cmd.env = .Some(["HOME=$cache", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR=$folder/", "BLOOD_JOBS=8"])
+    cmd.timeout_ns = 120_000_000_000
+    let result = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail bad("$stage exceeded 120 seconds.")
+        e => fail e
+    }
+    if result.status is .Code { code } && code == 0 { return result.stdout }
+    let report = concise("${result.stderr}\n${result.stdout}")
+    fail bad("$stage failed. $report")
+}
+
+/// A worker retains at most its last compiled program. Never cache a model,
+/// a check result or a verdict. Rehash the local executable before reuse.
+fn cached(home: str, key: str) -> bool needs { std.sys.Fs } {
+    let .Ok(stamp) = try regular("$home/stamp", 128) else { return false }
+    let .Ok(st) = try std.sys.Fs.lstat("$home/last") else { return false }
+    if st.kind != .File || st.mode & 64u16 == 0 || st.mode & 18u16 != 0 { return false }
+    let .Ok(bytes) = try regular("$home/last", FILE_LIMIT) else { return false }
+    stamp == std.bytes.of_str("$key${digest(bytes)}")
+}
+
+fn compile_in(rt: Runtime, folder: str, home: str, source: Vec<u8>, inputs: bw.design.Inputs) -> bw.design.Built
+    needs { std.sys.Fs, std.sys.Process } fails { bw.solid.Error, std.sys.IoError }
+{
+    let version = invoke_native(rt.compiler, ["--version"], folder, home, "Blood version check")?
+    if !version.starts_with("blood 0.0.25 ") && version.trim() != "blood 0.0.25" { fail bad("Expected Blood 0.0.25. Set BLOOD to its absolute path.") }
+    let sdk = sdk_sources(rt.root)?
+    let compiler = std.sys.Fs.stat(rt.compiler)?
+    let ids: Vec<str> = [
+        rt.engine.clone(), sdk.hash.clone(), digest(source), rt.compiler.clone(), version.clone(), "${compiler.changed.ns}"
+    ]
+    let key = digest(std.bytes.of_str(std.json.encode(ids)))
+    if !cached(home, key) {
+        layout(sdk, folder, source)?
+        let _ = invoke_native(rt.compiler, ["build","driver.main","--release","--no-color","-o","./model"], folder, home, "Blood build")?
+        let fingerprint = digest(regular("$folder/model", FILE_LIMIT)?)
+        std.sys.Fs.rename("$folder/model", "$home/last")?
+        std.sys.Fs.write_atomic("$home/stamp", std.bytes.of_str("$key$fingerprint"))?
+    }
+    std.sys.Fs.write_atomic("$folder/inputs.json", std.bytes.of_str(std.json.encode(inputs)))?
+    let _ = invoke_native("$home/last", [], folder, folder, "Design")?
+    let data = regular("$folder/geometry.bin", FILE_LIMIT)?
+    bw.design.decode(move data)?
+}
+
+fn private_cache(path: str) needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error } {
+    let made = try std.sys.Fs.create_dir_mode(path, 448u32)
+    if made is .Err(e) && !(e.kind is .Exists) { fail e.clone() }
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .Dir || (st.mode & 63u16) != 0 { fail bad("Choose a private cache under XDG_CACHE_HOME.") }
+}
+
+/// A stable compiler cache keeps rebuilds small. Recreate the actual
+/// workspace on every run. Two simultaneous designs cannot share files.
+fn compile(rt: Runtime, source: Vec<u8>, inputs: bw.design.Inputs) -> bw.design.Built
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, bw.solid.Error }
+{
+    if source.is_empty() || (try std.text.from_utf8_slice(source)).is_err() { fail bad("Supply one UTF-8 design.blood file.") }
+    if !rt.compiler.starts_with("/") || !std.sys.Fs.exists(rt.compiler)? {
+        fail bad("Native designs need Blood 0.0.25. Set BLOOD to the compiler's absolute path or install with scripts/setup-agent.sh --fetch-blood.")
+    }
+    if rt.cache.is_empty() { fail bad("Set HOME or XDG_CACHE_HOME to an absolute path for Blood builds.") }
+    std.sys.Fs.make_dir_all(rt.cache)?
+    let cache = "${rt.cache}/bloodworks-native"
+    private_cache(cache)?
+    for i in 0..4 {
+        let slot = "$cache/worker-$i"
+        private_cache(slot)?
+        let fd = std.sys.Fs.open("$slot/lock", .ReadWriteCreateNoFollow)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            e => fail e
+        }
+        let folder = "$slot/build"
+        if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+        std.sys.Fs.create_dir(folder)?
+        defer { let _ = try std.sys.Fs.remove_tree(folder) }
+        return compile_in(rt, folder, slot, source, inputs)?
+    }
+    fail bad("Four native designs are building. Retry when a build completes.")
+}

@@ -6,11 +6,33 @@ The agent installs Bloodworks, records the measurements, builds the model and pr
 
 From a source checkout, run `scripts/setup-agent.sh --fetch-blood`. The same script accepts a new destination as its last argument, such as a project-local `.agents/skills/bloodworks`. An explicit path is relative to the caller. The default is `target/agent/bloodworks` in the checkout. No global registration, Git hooks, live server or SQLite library is needed.
 
-- The installer prefers a local Blood 0.0.25 compiler. Set `BLOOD` to its executable path or omit `--fetch-blood` to forbid downloads. With the flag and no matching compiler it fetches the [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.25) for macOS arm64 or Linux x86-64 or arm64. It verifies the archive against a pinned SHA-256 before extracting it. This path needs `curl`, `tar` and either `sha256sum` or `shasum`.
+- The installer prefers a local Blood 0.0.25 compiler. Set `BLOOD` to its executable path or omit `--fetch-blood` to forbid downloads. With the flag and no matching compiler it fetches the [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.25) for macOS arm64 or Linux x86-64 or arm64. It verifies the archive against a pinned SHA-256 before extracting it into the installed skill's `compiler/` directory. This path needs `curl`, `tar` and either `sha256sum` or `shasum`.
 - The temporary build uses only the required local workspace packages. The script tests the assembled skill outside the checkout and removes the temporary workspace. An identical destination can be reused. For an upgrade, install to a new directory.
-- Read the JSON on stdout. `ready` includes absolute `skill` and `binary` paths. Load that [skill](../skills/bloodworks/SKILL.md) and invoke that binary from the job workspace. Below, `bw` stands for the returned binary. Move the complete installed folder to another location on the same platform and use `bin/bw project doctor` to rediscover it. The runtime can work offline.
+- Read the JSON on stdout. `ready` includes absolute `skill` and `binary` paths. Load that [skill](../skills/bloodworks/SKILL.md) and invoke that binary from the job workspace. Below, `bw` stands for the returned binary. Move the complete installed folder to another location on the same platform and use `bin/bw project doctor` to rediscover it. The runtime can work offline. `native_compiler` shows the discovered path. When using a locally installed compiler in a new shell, keep it on PATH, in the standard Blood location, or set `BLOOD` to its absolute path. Only native builds need it after installation.
 
-## Start from the brief
+## Build an original design
+
+Write one [Blood source file](../skills/bloodworks/references/native.md) with an ordinary `design.build` function. It can use the kernel packages directly, including custom helpers, curves, booleans, freeform surfaces, fit checks and design-specific measurements. Run `bw project describe blood` for a minimal signature. To try the shipped [mount](../skills/bloodworks/examples/mount.blood) from the skill directory, set `SKILL` to its absolute directory and work in a new job folder.
+
+```sh
+mkdir mount
+cp "$SKILL/examples/mount.blood" mount/design.blood
+bw project run mount
+bw project edit mount --set width=54
+bw project handoff mount --out mount.zip
+```
+
+Each checked part gets STEP, STL and 3MF, plus a STEP assembly for two or more parts. Declare `fdm: true` on a part to run the default FDM checks in the modeled orientation. For a custom numeric requirement use `d.check`. Report assumptions separately from evidence.
+
+- `run DIR` takes working `DIR/design.blood` if present, otherwise the saved source. Use `--source path.blood` with `new`, `run` or `edit` to snapshot a specific file. Only its bytes go into the revision. No project file is needed beforehand.
+- `edit DIR --set key=value` and `check DIR` work on the saved source. If you change the working file, use `run DIR --expect REVISION`. An override that differs from its old default persists by matching key. Values at the old default follow the new default. Undo and redo leave working files alone.
+- A source or compile error leaves history unchanged. A failed measurement retains the source, diagnostics and review in a revision without exports. After unpacking a ZIP, copy the selected revision's source into `DIR/design.blood` before making code edits. The saved copy belongs to the immutable revision.
+
+**Trust and execution.** Review received code before using commands that build it. The compiler takes one UTF-8 file up to 1 MiB plus the installed SDK and a fixed driver. It ignores project manifests, executables and other source files. The entry point receives only the task pool. Capability checks and process timeouts do not provide an OS sandbox. Each compiler or program invocation has a 120 second limit. `status`, `undo`, `redo` and `handoff` never compile or run a design.
+
+Native builds use up to four locked worker directories under `$XDG_CACHE_HOME/bloodworks-native` (default `~/.cache/bloodworks-native`). Each keeps compiler data and its last compiled program. Cache keys include the engine, compiler identity, kernel sources and design source. A parameter edit reruns the program with fresh inputs and redoes the checks. You can delete the native cache when no builds are running.
+
+## Start from a template
 
 ```sh
 bw project describe
@@ -20,7 +42,7 @@ bw project new case --design enclosure --set board_length=80 --set board_width=5
 
 `describe` reports the controls, allowed ranges, increments and scope. Only rows with `edit.key` are writable. Measurements are in mm. This enclosure assumes a bare 1.6 mm board with four centred 4.1 mm mounting holes, M3 hardware, heat-set inserts, a 6 mm round cable and a printed PETG-CF shell. There are no populated components or connector cutouts. Do not promise a populated board will fit.
 
-For a flat two-bolt spacer, start with `bw project describe shim`. For a new part or a multi-part assembly use `bw project new fixture --recipe FILE.json`. The [recipe guide](../skills/bloodworks/references/assembly.md) and [worked example](../skills/bloodworks/examples/guide.json) describe the primitives, shared dimensions, assembly order, gaps and straight insertion checks. Custom assemblies use Y up. The printed case and shim retain the Z-up build frame of their source models.
+For a flat two-bolt spacer, start with `bw project describe shim`. For block and cylinder parts or assemblies use `bw project new fixture --recipe FILE.json`. The [recipe guide](../skills/bloodworks/references/assembly.md) and [worked example](../skills/bloodworks/examples/guide.json) describe the primitives, shared dimensions, assembly order, gaps and straight insertion checks. Recipe assemblies use Y up. The printed case and shim retain the Z-up build frame of their source models.
 
 ## Revise and show
 
@@ -51,12 +73,12 @@ Inspect `overview.png` in the agent's image tool. Give the person a link to the 
 ## Reopen, recover and deliver
 
 - `bw project undo DIR` and `redo DIR` move through the history. Editing after undo starts a new branch of revisions. Previous directories stay on disk. Never pick an export by its folder number or timestamp.
-- Each `rN` contains the effective inputs, source recipe when applicable, checks, image, review and manifest. The revision is the SHA-256 of `manifest.json`. The history in `project.json` separately pins the review because the HTML displays the revision. The lock serializes project operations. An interrupted write cannot replace the active history with an incomplete revision.
+- Each `rN` contains the effective inputs, Blood source or recipe when applicable, checks, image, review and manifest. The revision is the SHA-256 of `manifest.json`. The history in `project.json` separately pins the review because the HTML displays the revision. The lock serializes project operations. An interrupted write cannot replace the active history with an incomplete revision.
 - `status` checks file names, hashes, verdict and engine. `check` can recover damaged outputs from intact inputs in a new revision. Restore missing or changed source inputs or history from the original copy. These checks detect accidental mismatches and do not authenticate the sender of a project.
 - `handoff` accepts only a current checked revision and a new ZIP path. It carries that revision's exact files, starts a one-entry history at `bloodworks/r1` and omits other revisions and unrelated files. The review embeds the complete geometry, including hidden parts. Extract to a fresh directory and run `bw project status bloodworks` from there. If the binary changed, recheck. Keep the original project if you need undo history.
 
 ## Verification
 
-Run `scripts/test-agent.sh PATH_TO_INSTALLED_SKILL` from the repository. It uses an empty temporary home, real shell commands and the system `unzip`. It checks three design paths, an incompatible request, stale edits, a blocked pin, a failed gap, correction, archive isolation, reopen and undo. No compiler is used by this test.
+Run `scripts/test-agent.sh PATH_TO_INSTALLED_SKILL` from the repository. It uses an empty temporary home, real shell commands and the system `unzip`. It checks three design paths, an incompatible request, stale edits, a blocked pin, a failed gap, correction, archive isolation, reopen and undo. No compiler is used by this test. Run `scripts/test-native.sh PATH_TO_INSTALLED_SKILL` with Blood 0.0.25 available to exercise source builds, failed measurements, capability refusal, source changes, cache recovery, portable handoff and byte-for-byte export replay.
 
 The installation and job have been exercised on Apple silicon. The Linux download paths need separate host tests. The scripted job measures the software and leaves open how an unfamiliar agent handles a brief. For a blind trial, give a fresh agent the checkout and a brief without commands. Ask for a revision after it shows the first result. Count tool calls, retries, time to first review, interventions and any design assumptions lost in the handoff.

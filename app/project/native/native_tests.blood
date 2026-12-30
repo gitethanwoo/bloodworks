@@ -1,0 +1,101 @@
+namespace project
+
+fn native_sample(width: f64, top: f64, preview: bool = false) -> Build
+    needs { std.tasks.Tasks } fails { bw.solid.Error }
+{
+    let d = bw.design.Design.new(bw.design.Inputs { edits: ["width=$width"] })
+    d.y_up = false
+    let span = d.mm("width", 32.0, 6.0, 80.0)?
+    let body = bw.solid.Solid.block(width: span, depth: 20.0, height: 4.0, corner: 2.0)?
+    let (a, b) = body.mesh().bounds()
+    d.check("stock", b.x - a.x, 12.0, top)
+    d.part("mount", body, fdm: true)?
+    let bytes = d.encode()?
+    design_build(bw.design.decode(move bytes)?, preview)?
+}
+
+test "native project hashes the exact source, carries measurements and refuses changed source without running it" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Process.Test } {
+        let rt = fixture()?
+        let source = std.bytes.of_str("namespace design\n")
+        let item = publication(rt, NATIVE, false, source, native_sample(35.0, 40.0)?)?
+        let b = Book {}
+        std.sys.Fs.create_dir("job")?
+        std.sys.Fs.write_atomic("job/project.lock", [])?
+        publish("job", mut b, item)?
+        let a = call(["status", "job"], rt)?
+        assert a.state == "checked" && a.checks == 7 && a.inputs_mm.contains("width=35.0")
+        assert a.exports.len() == 3 && !std.sys.Fs.exists("job/r1/assembly.step")?
+        assert std.sys.Fs.read("job/r1/design.blood")? == source
+        let (code, _) = run(parse(["handoff", "job", "--out", "one.zip"])?, rt)?
+        assert code == 0 && bw.io.audit_stored_zip(std.sys.Fs.read("one.zip")?, 11).ok
+        let changed = publication(rt, NATIVE, false, std.bytes.of_str("namespace design\n\n"), native_sample(35.0, 40.0)?)?
+        assert item.entry.revision != changed.entry.revision
+        let bad = publication(rt, NATIVE, false, source, native_sample(45.0, 40.0)?)?
+        publish("job", mut b, bad)?
+        let failed = call(["status", "job"], rt)?
+        assert failed.state == "failed" && failed.failed == 1 && failed.issues[0].contains("stock")
+        assert failed.exports.is_empty() && !std.sys.Fs.exists("job/r2/mount.step")? && failed.review.is_some()
+        let first = call(["undo", "job"], rt)?
+        assert first.revision == a.revision
+        std.sys.Fs.write_atomic("job/r1/design.blood", std.bytes.of_str("new source"))?
+        for verb in ["status", "check", "run"] {
+            let result: Option<(u8,str)> = try run(parse([verb.clone(), "job"])?, rt)
+            assert result.is_none()
+        }
+    }
+}
+
+test "native preview and print screening withhold files when appropriate" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let rt = fixture()?
+        let draft = native_sample(45.0, 40.0, true)?
+        assert draft.files.is_empty() && draft.findings.is_empty() && !draft.image.is_empty()
+        let d = bw.design.Design.new()
+        d.y_up = false
+        d.part("pin", bw.solid.Solid.cylinder(radius: 1.2, height: 12.0)?, fdm: true)?
+        let bytes = d.encode()?
+        let b = design_build(bw.design.decode(move bytes)?, false)?
+        assert b.findings.any({ f => f.group == "FDM" && !f.passed })
+        let item = publication(rt, NATIVE, false, std.bytes.of_str("namespace design"), b)?
+        assert item.saved.record.state == "failed" && !item.files.any({ f => f.0.ends_with(".stl") })
+    }
+}
+
+test "native assembly checks the insertion path, part gaps and assembly STEP" {
+    provide { std.tasks.PoolTasks } {
+        let d = bw.design.Design.new()
+        let block = bw.solid.Solid.block(width: 32.0, depth: 24.0, height: 6.0, centred: true)?
+        let cutter = bw.solid.Solid.cylinder(radius: 5.5, height: 8.0, centred: true)?
+        d.part("plate", block.cut(cutter)?)?
+        let pin = bw.solid.Solid.cylinder(radius: 5.0, height: 32.0, centred: true)?
+        d.part("pin", pin, insert: bw.solid.V3.Z)?
+        d.gap("pin", "plate", 0.4, 0.6)
+        let bytes = d.encode()?
+        let b = bw.design.decode(move bytes)?
+        let pass = design_build(b, false)?
+        assert pass.files.len() == 7 && pass.files[0].0 == "assembly.step"
+        assert pass.findings.all({ f => f.passed })
+        b.header.gaps[0].min = 0.55
+        let tight = design_build(b, false)?
+        assert tight.findings.filter({ f => !f.passed && f.name == "plate to pin" }).len() == 2
+        b.header.gaps[0].min = 0.4
+        b.pieces[1].way = .Some(bw.solid.V3.X)
+        let jam = design_build(b, false)?
+        assert jam.findings.filter({ f => !f.passed && f.name == "pin insertion" }).len() == 2
+    }
+}
+
+test "native CLI rejects mismatched project types, untrusted output names and stale build guards" {
+    assert parse(["run", "dir"])?.design == NATIVE
+    assert parse(["new", "dir", "--source", "body.blood"])?.design == NATIVE
+    provide { std.tasks.PoolTasks } { assert describe("blood")?.contains("pub fn build(") }
+    for words in ["run x --recipe y", "run x --design shim", "edit x --recipe a --source b",
+        "run x --from-preview a", "run x --expect stale", "check x --source file", "status x --source f"] {
+        assert (try parse(words.split(" "))).is_err()
+    }
+    assert (try native_files([])).is_err()
+    for name in ["valid", "../step", "assembly", "con", "abc.stl", "X"] {
+        assert (try native_files(["valid", name.clone()])).is_err()
+    }
+}

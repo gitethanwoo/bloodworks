@@ -1,0 +1,132 @@
+/// A native design builds ordinary Bloodworks solids. The project supplies
+/// dimensions and takes care of checks, files, history and the 3D review.
+namespace bw.design
+
+/// A new design starts empty. Set title and call mm, part, gap and check in build.
+/// Use y_up = false for a Z-up model. This sets the review camera and FDM up direction.
+pub struct Design {
+    pub title: str = "Custom design"
+    pub y_up: bool = true
+    priv inputs: Inputs
+    priv sizes: Vec<bw.show.Size> = []
+    priv pieces: Vec<bw.show.Piece> = []
+    priv fdm: Vec<bool> = []
+    priv gaps: Vec<Gap> = []
+    priv checks: Vec<Check> = []
+}
+
+/// Only sizes explicitly overridden at the CLI carry over when source changes.
+@derive(std.Json)
+pub struct Inputs { pub edits: Vec<str> = [], pub saved: Vec<bw.show.Size> = [] }
+
+pub fn Design.new(inputs: Inputs = Inputs {}) -> Design { Design { inputs: inputs.clone() } }
+
+fn bad(text: str) -> bw.solid.Error { bw.solid.Error.BadInput { message: text.clone() } }
+
+/// Declare and read one editable dimension in mm. The initial value and both
+/// endpoints must be on the grid starting at min. A repeated key is an error.
+pub fn Design.mm(mut d: Design, key: str, initial: f64, min: f64, max: f64, step: f64 = 0.1) -> f64 fails { bw.solid.Error } {
+    let value = initial
+    for old in d.inputs.saved {
+        if old.edit is .Some(e) && e.key == key && old.value != e.initial { value = old.value }
+    }
+    for word in d.inputs.edits {
+        let pair = word.split("=")
+        if pair.len() != 2 || pair[0] != key { continue }
+        value = std.num.parse_f64(pair[1]) catch { _ => fail bad("Expected a number for $key.") }
+    }
+    // Validate here, before a bad CLI value gets to any geometry code.
+    let row = bw.show.dimension("Dimensions", key.replace("_", " "), key, initial, initial, min, max, step)
+    let applied = bw.show.changed([row], key, value)?
+    if d.sizes.any({ s => s.edit is .Some(e) && e.key == key }) { fail bad("Repeated dimension $key.") }
+    d.sizes.push(applied[0].clone())
+    value
+}
+
+/// Names also become portable filenames in an editable handoff.
+pub fn part_name(name: str) -> bool {
+    let reserved: Vec<str> = ["assembly", "con", "prn", "aux", "nul"]
+    if name.is_empty() || name.len() > 40 || reserved.contains(name) { return false }
+    let bytes = std.bytes.of_str(name)
+    if bytes[0] < 'a' || bytes[0] > 'z' { return false }
+    if name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) && bytes[3] >= '0' && bytes[3] <= '9' { return false }
+    bytes.all({ b => b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' })
+}
+
+/// Insert points toward the seat in assembly coordinates. Leave it out
+/// for the first, fixed part. Set fdm to check that part upright on its own.
+@derive(Copy)
+pub struct Options {
+    pub insert: bw.solid.V3 = bw.solid.ORIGIN
+    pub colour: [f64;3] = [0.42, 0.60, 0.66]
+    pub clear: bool = false
+    pub fdm: bool = false
+}
+
+/// Add a named solid in its assembled pose, in the order it goes in.
+/// Each further part needs an insertion vector. All parts get STEP, STL and 3MF.
+pub fn Design.part(mut d: Design, name: str, solid: bw.solid.Solid, options: Options = Options {}) fails { bw.solid.Error } {
+    let n = options.insert.length()
+    let way: Option<bw.solid.V3> = if n == 0.0 { .None } else { .Some(options.insert.unit()) }
+    if !(n >= 0.0 && n < 1e9) { fail bad("Invalid insertion vector for $name.") }
+    let p = bw.show.Piece { name: name.clone(), solid: solid.clone(), colour: (options.colour[0], options.colour[1], options.colour[2]), clear: options.clear, way }
+    validate_piece(p, d.pieces)?
+    d.pieces.push(p)
+    d.fdm.push(options.fdm)
+}
+
+fn validate_piece(p: bw.show.Piece, before: Vec<bw.show.Piece>) fails { bw.solid.Error } {
+    if !part_name(p.name) || before.any({ q => p.name == q.name }) {
+        fail bad("Use a unique lowercase part name with digits or underscores. Assembly and device filenames are reserved. Got '${p.name}'.")
+    }
+    if p.way.is_some() == before.is_empty() {
+        fail bad("Leave insert out for the fixed part and supply a nonzero insert vector for every later part (${p.name}).")
+    }
+    if p.way is .Some(v) && !((v.length() - 1.0).abs() < 1e-9) { fail bad("Invalid insertion vector.") }
+    for c in [p.colour.0, p.colour.1, p.colour.2] {
+        if !(c >= 0.0 && c <= 1.0) { fail bad("Part colours need three components in [0,1].") }
+    }
+}
+
+@derive(std.Json)
+pub struct Gap { pub a: str, pub b: str, pub min: f64, pub max: f64 }
+
+/// Require the closest surface distance between two different named parts
+/// to lie inside [min, max] in mm, before and after STEP import.
+pub fn Design.gap(mut d: Design, a: str, b: str, min: f64, max: f64) {
+    d.gaps.push(Gap { a: a.clone(), b: b.clone(), min, max })
+}
+
+@derive(std.Json)
+pub struct Check { pub name: str, pub value: f64, pub min: f64, pub max: f64, pub unit: str }
+
+/// Retain a design-specific measurement. A value outside the inclusive range
+/// blocks handoff and still produces a review with the actual value and limits.
+pub fn Design.check(mut d: Design, name: str, value: f64, min: f64, max: f64, unit: str = "mm") {
+    d.checks.push(Check { name: name.clone(), value, min, max, unit: unit.clone() })
+}
+
+fn label(s: str) -> bool {
+    !s.trim().is_empty() && s.len() <= 128 && !std.bytes.of_str(s).any({ c => c < 32 || c == 127 })
+}
+
+fn validate(h: Header, parts: Vec<bw.show.Piece>) fails { bw.solid.Error } {
+    if parts.is_empty() || parts.len() != h.fdm.len() || parts.len() > 128 { fail bad("Supply 1 to 128 named parts.") }
+    if !label(h.title) { fail bad("Supply a short one-line design title.") }
+    let keys: Set<str> = Set.new()
+    for c in h.checks {
+        if !label(c.name) || !label(c.unit) || !keys.insert(c.name.clone()) ||
+            !c.value.is_finite() || !c.min.is_finite() || !c.max.is_finite() || c.min > c.max {
+            fail bad("Check '${c.name}' needs a unique name, finite value, units and ordered finite limits.")
+        }
+    }
+    let pairs: Set<str> = Set.new()
+    for g in h.gaps {
+        let key = if g.a.cmp(g.b) == .Less { "${g.a}:${g.b}" } else { "${g.b}:${g.a}" }
+        if g.a == g.b || !parts.any({ p => p.name == g.a }) || !parts.any({ p => p.name == g.b }) ||
+            !pairs.insert(key) || !(0.0 <= g.min && g.min <= g.max && g.max.is_finite()) {
+            fail bad("Give each gap two different part names and ordered nonnegative limits once.")
+        }
+    }
+    let _ = bw.show.Request {}.settings(h.sizes)?
+}

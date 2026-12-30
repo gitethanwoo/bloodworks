@@ -1,0 +1,79 @@
+/// Only geometry and design intent cross from a compiled design to the
+/// project. The project owns all paths, export settings and check outcomes.
+namespace bw.design
+
+@derive(std.Json)
+pub struct Header {
+    pub title: str, pub y_up: bool, pub sizes: Vec<bw.show.Size>
+    pub gaps: Vec<Gap>, pub checks: Vec<Check>, pub fdm: Vec<bool>
+}
+
+pub struct Built { pub header: Header, pub pieces: Vec<bw.show.Piece> }
+
+const MAGIC: str = "bloodworks.design.v1"
+
+/// Deliver the actual surfaces and topology. A mesh or an intermediate
+/// exchange file would lose named features or change the check inputs.
+pub fn Design.encode(d: Design) -> Vec<u8> fails { bw.solid.Error } {
+    let _ = bw.show.Request { edits: d.inputs.edits.clone() }.settings(d.sizes)?
+    let h = Header { title: d.title.clone(), y_up: d.y_up, sizes: d.sizes.clone(),
+        gaps: d.gaps.clone(), checks: d.checks.clone(), fdm: d.fdm.clone() }
+    validate(h, d.pieces)?
+    let writer = bw.reuse.Packer.about(MAGIC)
+    writer.text(std.json.encode(h))
+    for p in d.pieces {
+        writer.text(p.name)
+        writer.yes_no(p.clear)
+        writer.point(bw.solid.v3(p.colour.0, p.colour.1, p.colour.2))
+        writer.yes_no(p.way.is_some())
+        if p.way is .Some(v) { writer.point(v) }
+        writer.solid(p.solid)
+    }
+    writer.into_vec()
+}
+
+fn knots(values: Vec<f64>) -> bool {
+    if values.len() < 2 || !values[0].is_finite() { return false }
+    for i in 1..values.len() { if !values[i].is_finite() || values[i] <= values[i-1] { return false } }
+    true
+}
+
+/// A user may build a Solid by hand. Topology is checked by Solid.inspect,
+/// which works on the facets and does not inspect bicubic control grids.
+fn complete(s: bw.solid.Solid) -> bool {
+    if s.verts.is_empty() || s.tris.is_empty() || s.verts.any({ p => !p.dot(p).is_finite() }) { return false }
+    for face in s.faces {
+        let .Some(p) = face.patch else { continue }
+        if !knots(p.us) || !knots(p.vs) || p.net.len() != (3 * (p.us.len() - 1) + 1) * p.row() ||
+            p.net.any({ v => !v.dot(v).is_finite() }) { return false }
+    }
+    true
+}
+
+fn unpack(mut r: bw.reuse.Opener) -> Option<Built> {
+    if r.text()? != MAGIC { return .None }
+    let .Ok(h) = try std.json.decode<Header>(r.text()?) else { return .None }
+    let parts: Vec<bw.show.Piece> = []
+    if h.fdm.len() > 128 { return .None }
+    for _ in h.fdm {
+        let name = r.text()?
+        let clear = r.yes_no()?
+        let colour = r.point()?
+        let way: Option<bw.solid.V3> = if r.yes_no()? { .Some(r.point()?) } else { .None }
+        let solid = r.solid()?
+        if !complete(solid) { return .None }
+        let part = bw.show.Piece { name, colour: (colour.x, colour.y, colour.z), clear, way, solid }
+        if (try validate_piece(part, parts)).is_err() { return .None }
+        parts.push(part)
+    }
+    if !r.is_done() { return .None }
+    .Some(Built { header: h, pieces: parts })
+}
+
+/// Check the entire exchange before using the supplied geometry.
+pub fn decode(move bytes: Vec<u8>) -> Built fails { bw.solid.Error } {
+    let r = bw.reuse.Opener.new(move bytes)
+    let .Some(b) = unpack(mut r) else { fail bad("Incomplete native design result.") }
+    validate(b.header, b.pieces)?
+    b
+}

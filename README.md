@@ -14,11 +14,11 @@ The agent runs one command from a checkout on a supported Mac or Linux host.
 scripts/setup-agent.sh --fetch-blood
 ```
 
-Use the returned `skill` and `binary` paths. The [skill](skills/bloodworks/SKILL.md) covers discovery, design, revision and handoff. The installer uses Blood 0.0.25, fetching a temporary checksum-verified copy only if necessary. Omit `--fetch-blood` to require a local compiler. Everything needed at runtime travels in `target/agent/bloodworks`. The installer leaves global skills and Git hooks alone.
+Use the returned `skill` and `binary` paths. The [skill](skills/bloodworks/SKILL.md) covers discovery, design, revision and handoff. The installer uses a local Blood 0.0.25 compiler when available. With `--fetch-blood` it can download a checksum-verified copy into the installed package. The binary, skill, kernel source and viewer live in `target/agent/bloodworks`. The installer leaves global skills and Git hooks alone.
 
 The person receives an interactive offline 3D review and can point to a face with **Copy for agent**. Only a checked revision can produce a handoff ZIP. It contains the editable job, scope, checks and exports for that revision. Physical fit still needs a real build.
 
-See [agent projects](docs/agent-projects.md) for the enclosure, mounting shim and [custom assembly recipe](skills/bloodworks/references/assembly.md). These are the current project workflows. The wider engine below is available to contributors.
+For an original shape, write [a native Blood design](skills/bloodworks/references/native.md) in `DIR/design.blood` and run `bw project run DIR`. The same [project workflow](docs/agent-projects.md) supports the enclosure, mounting shim and [custom assembly recipes](skills/bloodworks/references/assembly.md).
 
 ## Workspace Layout (Strict Compile-Time DAG)
 
