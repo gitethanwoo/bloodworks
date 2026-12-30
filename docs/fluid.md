@@ -7,40 +7,20 @@ let r = bw.fluid.Tunnel { speed: 40.0, road: .Some(0.0), mirrored: true, detail:
 r.drag_coefficient
 ```
 
-Coarser grids run first and hand their flow on. The finest stops when the mean force over 50 rounds is within 0.5% of the 50 before and of those 150 before, and not before 200 rounds. `settled` is false when the rounds ran out first: the force is then the mean of the last half of the run. `swing_n` is how far the force still moves.
+Coarser grids hand their flow on. On the finest, the tunnel samples force every five iterations. It checks the last ten readings and two earlier means against the latest mean. All must lie within 0.5% of its magnitude. Turbulent runs with a budget of at least 250 iterations use feedback during startup, then must pass again after at least 50 iterations without it. `settled` describes the force. Individual parts of the flow may still change.
+
+`swing_n` is the greatest departure from the mean force in the reporting window. A settled run returns the mean of the last ten readings. An unfinished run uses the latter half of the readings, or the final state if there are fewer than 20. Treat an unfinished result as diagnostic. It can still include feedback. Set `sample: true` to keep pressure and signed tangential stress in Pa for each solid facet in `Gale.traction`, averaged over the same window as the named loads.
 
 ## Ahmed body
 
-The standard plain car shape, 40 m/s, without its stilts, half of it with a mirror plane.
+At 40 m/s, with a stationary floor, symmetry plane and no supports, Spalart–Allmaras gives the following drag coefficients. All four runs passed the force check.
 
-| Slant | Model | Cells | Drag coefficient | Measured | At rest | |
-|---|---|---|---|---|---|---|
-| 25° | Spalart | 0.65 million | 0.310 | 0.285 to 0.300 | no, the wake swings | 3% high, mean of 3,000 rounds |
-| 25° | Menter | 0.65 million | 0.283 | 0.285 to 0.300 | mean only, the wake swings | 1% low |
-| 35° | Spalart | 0.65 million | 0.263 | 0.257 to 0.279 | yes | agrees |
-| 35° | Menter | 0.65 million | 0.256 | 0.257 to 0.279 | no | at the low end |
-| 25° | Spalart | 3.2 million | 0.230 | 0.285 to 0.300 | yes | **19% low** |
-| 35° | Spalart | 3.3 million | 0.304 | 0.257 to 0.279 | yes | **9% high** |
-| 35° | Menter | 3.3 million | 0.328 | 0.257 to 0.279 | no | **18% high** |
+| Slant | About 0.65 million cells | About 3.2 million cells | Experimental comparison band |
+|---|---:|---:|---:|
+| 25° | 0.2890 | 0.2879 | 0.285–0.300 |
+| 35° | 0.2984 | 0.2994 | 0.257–0.279 |
 
-On an M5 Ultra a run with 0.65 million cells takes about a minute, 1,000 rounds and the coarser grids included, and one with over 3 million takes 2 to 3 minutes. One run keeps some 19 of 36 cores busy, so start several at once.
-
-**Finer is not better here yet.** With over 3 million cells the drag comes to rest, and at the wrong value, so agreement with 0.65 million cells is partly luck. Use this grid to compare shapes, not to quote a drag. The fine 25° car also has less drag than the 35° one, where the measurements have more.
-
-The 25° car by its parts, Spalart, 0.65 million cells:
-
-| Part | Here | Measured |
-|---|---|---|
-| Front | 0.020 | 0.020 |
-| Slant | 0.114 | 0.140 |
-| Tail | 0.116 | 0.070 |
-| Friction | 0.053 | 0.055 |
-
-With 0.16 million cells the drag comes out a third low: the wake behind the tail is lost between the cells.
-
-SOLIDWORKS Flow Simulation publishes 0.284 and 0.274 with 0.95 million cells.
-
-The cause is not known. It is not how thick the wall cells are: finer cells anywhere close to the body bring it. The steady model is the first suspect. [Where it stands](fluid-open.md) lists what was tried, what is ruled out and what comes next.
+**The two grids agree on drag, but predict the wrong ordering.** At 25° the measured flow reverses over part of the slant, while the computed flow stays attached. At 35° drag is high and lift changes with the grid. Read the [pressure, shear and velocity comparisons](ahmed.md) before using the results. The fine 35° case needs more than the default 1,000 iterations and exceeds the five-minute target on the M5 Ultra. [Where it stands](fluid-open.md) records the experiments.
 
 ## See the flow
 
@@ -48,7 +28,7 @@ The cause is not known. It is not how thick the wall cells are: finer cells anyw
 blood run view.main --release -- wind.show
 ```
 
-The viewer shows the Ahmed car with pressure on its skin, a cut through the air and the paths it takes, each with a colour bar. **Design Dimensions** has the slant, the air speed and the fineness of the grid, and gives the drag. A change takes some 10 seconds to solve with 0.2 million cells.
+The viewer shows the Ahmed car with pressure on its skin, a cut through the air and the paths it takes, each with a colour bar. **Design Dimensions** has the slant, the air speed and the fineness of the grid, and gives the drag. Surface pressure uses the same readings as drag. Speeds and paths come from the final flow.
 
 `Gale.skin`, `Gale.middle` and `Gale.paths` give the same pictures of any solid in the tunnel, as triangles with a value at each corner. Hand them to `bw.show` with a `Scale`. The cut shows the grid's own cells: nothing between them is made up.
 

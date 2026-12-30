@@ -1,0 +1,121 @@
+/// The same faces that contribute to total drag, on the simulated half of the body.
+namespace wind
+
+/// Face coordinates in m, outward area vectors of the fluid in m², pressure and skin friction divided by dynamic pressure.
+fn report(g: bw.fluid.Gale, head: f64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m: view bw.fluid.Mesh = g.mesh
+    std.sys.Stdio.write_out("patch,x,y,z,ax,ay,az,cp,cfx,cfy,cfz\n")?
+    for k in 6..m.patches.len() {
+        let label = m.patches[k].name.clone()
+        let name = if label.contains("\"") || label.contains(",") { "\"${label.replace("\"", "\"\"")}\"" } else { label }
+        let say = ""
+        for f in m.patches[k].from..m.patches[k].to {
+            let (p, a) = (m.at[f], m.area[f])
+            let t = g.traction[f-m.patches[5].to]
+            let v = t.shear.scale(1.0/head)
+            say.push("$name,${p.x},${p.y},${p.z},${a.x},${a.y},${a.z},${t.pressure/head},${v.x},${v.y},${v.z}\n")
+            if say.len() >= 65536 { std.sys.Stdio.write_out(say)?; say = "" }
+        }
+        std.sys.Stdio.write_out(say)?
+    }
+}
+
+/// One pressure tap from ERCOFTAC case 82. The experiment uses mm relative to the tail, on the other half.
+struct Tap { x: f64, y: f64, z: f64, cp: f64, patch: str }
+
+fn numbers(fields: [str], count: u64) -> Option<Vec<f64>> {
+    if fields.len() != count { return .None }
+    let v: Vec<f64> = []
+    for word in fields {
+        let n: Option<f64> = try std.num.parse_f64(word)
+        let number = n?
+        if !number.is_finite() { return .None }
+        v.push(number)
+    }
+    .Some(v)
+}
+
+fn taps(text: str, angle: f64) -> Option<Vec<Tap>> {
+    let out: Vec<Tap> = []
+    let slope = angle*std.f64.PI/180.0
+    let (run, drop) = (222.0*slope.cos(), 222.0*slope.sin())
+    for line in text.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.is_empty() || fields[0].starts_with("#") { continue }
+        let v = numbers(fields, 4)?
+        let (x, y, z) = (v[0], v[1], v[2])
+        if x < -944.0 || x > 0.0 || y.abs() > 194.5 || z < 50.0 || z > 338.0 { return .None }
+        let height = 338.0-(x+run).max(0.0)*drop/run
+        // The archive rounds coordinates to hundredths of a millimetre. Reject a different slant before solving.
+        if z > height+0.02 { return .None }
+        let patch = if x == 0.0 { "car tail" } else if y.abs() == 194.5 { "car base" } else if z == 50.0 { "car belly" }
+            else if z == 338.0 { "car roof" } else if (z-height).abs() <= 0.02 { "car slant" } else { return .None }
+        out.push(Tap { x, y, z, cp: v[3], patch })
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Nearest facet on the same patch. Crossing an edge to a closer tap can reverse the interpretation.
+fn compare_taps(g: bw.fluid.Gale, measured: [Tap], head: f64, angle: f64) -> Option<(str, str)> {
+    let m: view bw.fluid.Mesh = g.mesh
+    let slope = angle*std.f64.PI/180.0
+    let data = "patch,x_mm,y_mm,z_mm,measured_cp,computed_cp,delta_cp,cf_tangent,distance_mm\n"
+    let summary = ""
+    let seen: u64 = 0
+    for k in 6..m.patches.len() {
+        let p: view bw.fluid.Patch = m.patches[k]
+        let (error, square, worst): (f64, f64, f64) = (0.0, 0.0, 0.0)
+        let count: u64 = 0
+        for tap in measured {
+            if p.name != tap.patch { continue }
+            let at = bw.math.Vec3.new(tap.x+1044.0, tap.y.abs(), tap.z).scale(0.001)
+            let (best, miss) = (p.to, std.f64.MAX)
+            for f in p.from..p.to {
+                let d = m.at[f].sub(at).norm_sq()
+                if d < miss { best = f; miss = d }
+            }
+            if best == p.to { return .None }
+            let t = g.traction[best-m.patches[5].to]
+            let cp = t.pressure/head
+            let cf = if p.name == "car slant" { (t.shear.x*slope.cos()-t.shear.z*slope.sin())/head }
+                else if p.name == "car tail" { t.shear.z/head } else { t.shear.x/head }
+            let distance = miss.sqrt()*1000.0
+            let delta = cp-tap.cp
+            error += delta.abs()
+            square += delta*delta
+            worst = worst.max(distance)
+            count += 1
+            data.push("${p.name},${tap.x},${tap.y},${tap.z},${tap.cp},$cp,$delta,$cf,$distance\n")
+        }
+        if count > 0 {
+            seen += count
+            let n = count.to_f64()
+            summary.push("${p.name} $count taps, Cp mean absolute error ${error/n}, RMS ${(square/n).sqrt()}, furthest facet $worst mm\n")
+        }
+    }
+    if seen != measured.len() { .None } else { .Some((data, summary)) }
+}
+
+/// Contributions to Cd and the fraction of the slant with mean shear directed back
+/// towards the roof. Sum actual facets, not the irregularly spaced pressure taps.
+fn slant_load(g: bw.fluid.Gale, head: f64, angle: f64) -> Option<(f64, f64, f64)> {
+    if g.traction.is_empty() { return .None }
+    let m: view bw.fluid.Mesh = g.mesh
+    let b = angle*std.f64.PI/180.0
+    let tangent = bw.math.Vec3.new(b.cos(), 0.0, -b.sin())
+    let (pressure, shear, reverse, area) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for k in 6..m.patches.len() {
+        if m.patches[k].name != "car slant" { continue }
+        for f in m.patches[k].from..m.patches[k].to {
+            let t = g.traction[f-m.patches[5].to]
+            let size = m.area[f].norm()
+            area += size
+            if t.shear.dot(tangent) < 0.0 { reverse += size }
+            pressure += m.area[f].x*t.pressure
+            shear += size*t.shear.x
+        }
+    }
+    if area <= 0.0 { return .None }
+    let scale = (if g.mirrored { 2.0 } else { 1.0 })/(head*g.shadow_m2)
+    .Some((pressure*scale, shear*scale, reverse/area))
+}

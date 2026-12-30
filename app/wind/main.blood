@@ -1,49 +1,103 @@
 /// Drag of the Ahmed car, by its parts: `blood run wind.main --release -- 25 7 menter skin=1 air=0.5 rounds=1000`.
 /// Slant and detail come first. `skin` is `Tunnel.skin`. `air` multiplies the stickiness of the air: the grid stays the
-/// same while its wall cells move along the wall law.
+/// same while its wall cells move along the wall law. `sample` writes face coefficients to standard output, or use
+/// `taps=ahmed-25-press.dat` to compare with the experimental pressure taps instead. Add
+/// `layer=ahmed-25-yp000-bl.dat` for the measured centreline velocities. Used by itself, `layer` writes
+/// all the profile comparisons to standard output. The summaries always go to standard error.
 namespace wind
 
 /// What a run is asked for. A word it does not know stops it.
-@derive(Copy)
-struct Ask { slant: f64 = 25.0, detail: u64 = 7, skin: i8 = 0, air: f64 = 1.0, rounds: u64 = 1000, model: bw.fluid.Model = .Spalart }
+struct Ask { slant: f64 = 25.0, detail: u64 = 7, skin: i8 = 0, air: f64 = 1.0, rounds: u64 = 1000, model: bw.fluid.Model = .Spalart, sample: bool = false, path: str = "", layer: str = "" }
 
 fn asked(args: [str]) -> Option<Ask> {
     let a = Ask {}
     for i in 0..args.len() {
         let word = args[i].clone()
+        if word == "sample" && !a.sample { a.sample = true; continue }
+        if word.starts_with("taps=") && !a.sample && word.len() > 5 {
+            a.path = word.strip_prefix("taps=") ?? ""
+            a.sample = true
+            continue
+        }
+        if word.starts_with("layer=") && a.layer.is_empty() && word.len() > 6 {
+            a.layer = word.strip_prefix("layer=") ?? ""
+            continue
+        }
         if word == "menter" { a.model = .Menter; continue }
         if word == "spalart" { continue }
         let parts = [p.clone() for p in word.split("=")]
+        if parts.len() == 2 && parts[0] == "rounds" {
+            let steps: Option<u64> = try std.num.parse_u64(parts[1])
+            a.rounds = steps?
+            if a.rounds == 0 { return .None }
+            continue
+        }
         let value: Option<f64> = try std.num.parse_f64(parts[parts.len()-1])
         let v = value?
-        if parts.len() == 2 && parts[0] == "skin" { a.skin = v.to_i8() }
-        else if parts.len() == 2 && parts[0] == "air" { a.air = v }
-        else if parts.len() == 2 && parts[0] == "rounds" { a.rounds = v.to_u64() }
-        else if parts.len() == 1 && i == 0 { a.slant = v }
-        else if parts.len() == 1 && i == 1 { a.detail = v.to_u64() }
+        if !v.is_finite() { return .None }
+        if parts.len() == 2 && parts[0] == "skin" && v == v.round() && v.abs() <= 8.0 { a.skin = v.to_i8() }
+        else if parts.len() == 2 && parts[0] == "air" && v > 0.0 { a.air = v }
+        else if parts.len() == 1 && i == 0 && v >= 0.0 && v < 90.0 { a.slant = v }
+        else if parts.len() == 1 && i == 1 && v == v.round() && v >= 1.0 && v <= 9.0 { a.detail = v.to_u64() }
         else { return .None }
     }
     .Some(a)
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let ask = match asked(std.os.args()) {
         .Some(a) => a
-        .None => { std.sys.Stdio.eprintln("Write it like: 25 7 menter skin=1 air=0.5 rounds=1000"); return 2 }
+        .None => { std.sys.Stdio.eprintln("Write it like: 25 7 menter skin=1 air=0.5 rounds=1000 [sample | taps=FILE] [layer=FILE]"); return 2 }
+    }
+    let measured: Vec<Tap> = []
+    if !ask.path.is_empty() {
+        let txt = std.sys.Fs.read_text(ask.path) catch { _ => { std.sys.Stdio.eprintln("Cannot read ${ask.path}"); return 2 } }
+        measured = match taps(txt, ask.slant) {
+            .Some(t) => t
+            .None => { std.sys.Stdio.eprintln("Expected the ERCOFTAC pressure file for this slant."); return 2 }
+        }
+    }
+    let probes: Vec<Probe> = []
+    if !ask.layer.is_empty() {
+        let txt = std.sys.Fs.read_text(ask.layer) catch { _ => { std.sys.Stdio.eprintln("Cannot read ${ask.layer}"); return 2 } }
+        probes = match layer(txt, ask.slant) {
+            .Some(v) => v
+            .None => { std.sys.Stdio.eprintln("Expected the ERCOFTAC centreline file for this slant."); return 2 }
+        }
     }
     provide { std.tasks.PoolTasks } {
-        let say: Option<str> = try drive(ask)
+        let say: Option<str> = try drive(ask, measured, probes)
         std.sys.Stdio.eprintln(say ?? "The run broke off.")
         if say is .None { return 1 }
     }
     0
 }
 
-fn drive(a: Ask) -> str needs { std.tasks.Tasks } fails { bw.fluid.Error, bw.solid.Error } {
-    let g = bw.fluid.Tunnel { speed: 40.0, density: 1.2, viscosity: 1.8e-5*a.air, road: .Some(0.0), mirrored: true, detail: a.detail, skin: a.skin, model: a.model, rounds: a.rounds }.blow([ahmed(a.slant)?])?
-    let force = 0.5*1.2*1600.0*g.shadow_m2
+fn drive(a: Ask, measured: [Tap], probes: [Probe]) -> str needs { std.tasks.Tasks, std.sys.Stdio } fails { bw.fluid.Error, bw.solid.Error, std.sys.IoError } {
+    let tunnel = bw.fluid.Tunnel { speed: 40.0, density: 1.2, viscosity: 1.8e-5*a.air, road: .Some(0.0), mirrored: true, detail: a.detail, skin: a.skin, model: a.model, rounds: a.rounds, sample: a.sample }
+    let g = tunnel.blow([ahmed(a.slant)?])?
+    let head = 0.5*tunnel.density*tunnel.speed*tunnel.speed
+    let force = head*g.shadow_m2
     let say = "slant ${a.slant}, detail ${a.detail}, skin ${a.skin}, air ${a.air}: ${g.cells} cells, ${g.rounds} rounds, settled ${g.settled}\n"
     say.push("drag ${g.drag_coefficient}, lift ${g.lift_coefficient}, swing ${g.swing_n/force}, friction ${g.rub_n/force}, wall units ${g.wall_units}\n")
+    if slant_load(g, head, a.slant) is .Some((p, f, reverse)) {
+        say.push("slant Cd from pressure $p, from shear $f, reverse shear on ${100.0*reverse}% of slant area\n")
+    }
+    if !measured.is_empty() {
+        match compare_taps(g, measured, head, a.slant) {
+            .Some((rows, summary)) => { std.sys.Stdio.write_out(rows)?; say.push(summary) }
+            .None => fail bw.fluid.Error.BadGrid
+        }
+    } else if a.sample { report(g, head)? }
+    if !probes.is_empty() {
+        match compare_layer(g, probes, a.slant) {
+            .Some((rows, summary)) => {
+                if !a.sample { std.sys.Stdio.write_out(rows)? }
+                say.push(summary)
+            }
+            .None => fail bw.fluid.Error.BadGrid
+        }
+    }
     for (name, newtons) in g.faces { say.push("$name ${newtons/force}\n") }
     say.push("drag over the run:")
     for i in 0..g.trail.len() { if i%20 == 19 { say.push(" ${(2000.0*g.trail[i].x/force).round()/1000.0}") } }
