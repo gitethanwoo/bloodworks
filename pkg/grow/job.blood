@@ -1,0 +1,134 @@
+/// What a part has to do, and where it may be: the question to which `Growth` finds a shape.
+namespace bw.grow
+
+/// A piece of space, in mm.
+@derive(Copy)
+pub enum Zone {
+    Box { low: bw.solid.V3, high: bw.solid.V3 }
+    /// A round bar with flat ends.
+    Rod { from: bw.solid.V3, to: bw.solid.V3, radius: f64 }
+}
+
+pub fn Zone.has(z: Zone, p: bw.solid.V3) -> bool { z.depth(p) >= 0.0 }
+
+/// How far inside `p` is, in mm. Outside it is less than 0.
+pub fn Zone.depth(z: Zone, p: bw.solid.V3) -> f64 {
+    match z {
+        .Box { low, high } => (p.x-low.x).min(high.x-p.x).min(p.y-low.y).min(high.y-p.y).min(p.z-low.z).min(high.z-p.z)
+        .Rod { from, to, radius } => {
+            let along = to.sub(from)
+            let long = along.length()
+            let t = p.sub(from).dot(along)/long
+            let out = p.sub(from.add(along.scale(t/long))).length()
+            t.min(long-t).min(radius-out)
+        }
+    }
+}
+
+/// What the part rests on or is screwed to. It acts on the surface nodes in the zone.
+@derive(Copy)
+pub struct Hold {
+    pub zone: Zone
+    /// MPa that it takes to push the surface in by 1 mm along x, y and z.
+    pub stiff: bw.solid.V3
+    /// It only pushes: where the part moves off along x, it lets go. For a wall behind the part, at its low x.
+    pub lets_go: bool = false
+}
+
+pub struct Case {
+    pub name: str
+    /// N, spread evenly over the nodes in the zone.
+    pub pushes: Vec<(Zone, bw.solid.V3)>
+    /// How much this case counts beside the others.
+    pub weight: f64 = 1.0
+}
+
+pub struct Job {
+    /// The room for the part, in mm. It is mirrored across the middle of y when `mirrored`.
+    pub low: bw.solid.V3
+    pub high: bw.solid.V3
+    /// Always solid, for example what a screw or a shelf bears on.
+    pub keep: Vec<Zone>
+    /// Always empty, for example a screw hole and the way of the driver. It wins over `keep`.
+    pub clear: Vec<Zone>
+    pub holds: Vec<Hold>
+    pub cases: Vec<Case>
+    pub youngs_modulus_mpa: f64
+    pub poisson_ratio: f64
+    /// What the part may take, in mm³.
+    pub volume_mm3: f64
+    /// About the thinnest arm, in mm.
+    pub thinnest: f64 = 5.0
+    pub mirrored: bool = true
+}
+
+@derive(Copy, Eq)
+enum Fate { Free, Kept, Cleared }
+
+/// A job on cubes of one size.
+struct Ground {
+    grid: Grid
+    /// Edge of a cube, mm.
+    cell: f64
+    low: bw.solid.V3
+    fate: Vec<Fate>
+    /// Springs of the holds that never let go, and those that do.
+    fast: Vec<Spring>
+    loose: Vec<Spring>
+    loads: Vec<Vec<f64>>
+}
+
+fn Ground.of(job: Job, cell: f64) -> Ground fails { Error } {
+    let size = job.high.sub(job.low)
+    if !(cell > 0.0 && size.x > 0.0 && size.y > 0.0 && size.z > 0.0) || !(job.volume_mm3 > 0.0) || job.cases.is_empty() || size.z < 4.0*cell { fail .BadJob }
+    let g = Grid { nx: (size.x/cell-1e-6).ceil().to_u64(), ny: (size.y/cell-1e-6).ceil().to_u64(), nz: (size.z/cell-1e-6).ceil().to_u64() }
+    if g.cells() > 20000000 { fail .BadJob }
+    let (fate, loads): (Vec<Fate>, Vec<Vec<f64>>) = ([], [])
+    for i in 0..g.nx { for j in 0..g.ny { for k in 0..g.nz {
+        let p = bw.solid.V3 { x: job.low.x+(i.to_f64()+0.5)*cell, y: job.low.y+(j.to_f64()+0.5)*cell, z: job.low.z+(k.to_f64()+0.5)*cell }
+        let f: Fate = .Free
+        for z in job.keep { if z.has(p) { f = .Kept } }
+        for z in job.clear { if z.has(p) { f = .Cleared } }
+        fate.push(f)
+    } } }
+    let made = Ground { grid: g, cell, low: job.low, fate, fast: [], loose: [], loads: [] }
+    for h in job.holds {
+        let on = made.touched(h.zone)
+        if on.is_empty() { fail .BadJob }
+        for n in on {
+            for w in 0..3u64 {
+                let s = (if w == 0 { h.stiff.x } else if w == 1 { h.stiff.y } else { h.stiff.z })*cell*cell
+                let p = Spring { at: n.0*g.plane()+w*g.sheet()+n.1, stiff: s }
+                if s > 0.0 { if h.lets_go && w == 0 { made.loose.push(p) } else { made.fast.push(p) } }
+            }
+        }
+    }
+    for c in job.cases {
+        let load = Vec.filled(3*g.nodes(), 0.0f64)
+        for (zone, total) in c.pushes {
+            let on = made.touched(zone)
+            if on.is_empty() { fail .BadJob }
+            for n in on { for w in 0..3u64 { load[n.0*g.plane()+w*g.sheet()+n.1] += (if w == 0 { total.x } else if w == 1 { total.y } else { total.z })/on.len().to_f64() } }
+        }
+        loads.push(load)
+    }
+    made.loads = loads
+    made
+}
+
+/// Nodes in a zone, as their plane and place in it, but none that touch only empty space.
+priv fn Ground.touched(s: Ground, z: Zone) -> Vec<(u64, u64)> {
+    let g = s.grid
+    let out: Vec<(u64, u64)> = []
+    for i in 0..g.nx+1 { for j in 0..g.ny+1 { for k in 0..g.nz+1 {
+        let p = bw.solid.V3 { x: s.low.x+i.to_f64()*s.cell, y: s.low.y+j.to_f64()*s.cell, z: s.low.z+k.to_f64()*s.cell }
+        if z.depth(p) < -1e-6 { continue }
+        let open = false
+        for a in 0..8u64 {
+            let (x, y, w) = (i+end_of(a, 0), j+end_of(a, 1), k+end_of(a, 2))
+            if x > 0 && x <= g.nx && y > 0 && y <= g.ny && w > 0 && w <= g.nz && s.fate[g.cell(x-1, y-1, w-1)] != .Cleared { open = true }
+        }
+        if open { out.push((i, j*(g.nz+1)+k)) }
+    } } }
+    out
+}

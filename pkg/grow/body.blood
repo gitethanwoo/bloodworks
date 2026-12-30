@@ -1,0 +1,147 @@
+/// The finest grid: every cube is the same brick, some stiffer than others, so no matrix is kept.
+namespace bw.grow
+
+/// A spring from one number of the grid to the ground.
+@derive(Copy)
+struct Spring { at: u64, stiff: f64 }
+
+/// A brick looks the same in three mirrors. Sums and differences of its corners along each way therefore fall into eight groups
+/// of three that do not feel each other: 72 numbers in place of 576. Group `q` holds movement `w` with the signs `q ^ (4 >> w)`.
+fn mirrored_brick(k: [f64]) -> Vec<f64> {
+    let out = Vec.filled(72, 0.0f64)
+    for q in 0..8u64 { for r in 0..3u64 { for c in 0..3u64 {
+        let (row, col) = (q^(4u64 >> r), q^(4u64 >> c))
+        let sum: f64 = 0.0
+        for a in 0..8u64 { for b in 0..8u64 { sum += sign_of(row, a)*k[(3*a+r)*EDGE+3*b+c]*sign_of(col, b) } }
+        out[q*9+3*r+c] = sum/64.0
+    } } }
+    out
+}
+
+priv fn sign_of(group: u64, a: u64) -> f64 { if ((group&a).popcount())%2 == 0 { 1.0 } else { -1.0 } }
+
+/// Sums and differences of eight numbers along three ways, in place. Twice gives eight times the start.
+@inline(always) priv fn turn_over(mut v: [simd<f64, 4>; 8]) {
+    for half in [1u64, 2, 4] {
+        for a in 0..8u64 {
+            if a&half != 0 { continue }
+            let (x, y) = (v[a], v[a+half])
+            v[a] = std.simd.f64x4.add(x, y)
+            v[a+half] = std.simd.f64x4.sub(x, y)
+        }
+    }
+}
+
+/// Four cubes in a row along z from their movements: forces, not yet times their stiffness.
+@inline(always) priv fn four(m: [f64], mut u: [simd<f64, 4>; 8], mut v: [simd<f64, 4>; 8], mut w: [simd<f64, 4>; 8]) {
+    turn_over(mut u); turn_over(mut v); turn_over(mut w)
+    for q in 0..8u64 {
+        let (a, b, c) = (u[q^4], v[q^2], w[q^1])
+        u[q^4] = row_of(m, q*9, a, b, c)
+        v[q^2] = row_of(m, q*9+3, a, b, c)
+        w[q^1] = row_of(m, q*9+6, a, b, c)
+    }
+    turn_over(mut u); turn_over(mut v); turn_over(mut w)
+}
+
+@inline(always) priv fn row_of(m: [f64], at: u64, a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>) -> simd<f64, 4> {
+    std.simd.f64x4.fma(std.simd.f64x4.splat(m[at+2]), c, std.simd.f64x4.fma(std.simd.f64x4.splat(m[at+1]), b, std.simd.f64x4.mul(std.simd.f64x4.splat(m[at]), a)))
+}
+
+/// Which cubes of each line along z hold any material: from the first to behind the last.
+struct Busy { from: Vec<u32>, to: Vec<u32> }
+
+fn Busy.of(g: Grid, hard: [f64]) -> Busy {
+    let b = Busy { from: [], to: [] }
+    for l in 0..g.nx*g.ny {
+        let (from, to) = (g.nz, 0u64)
+        for k in 0..g.nz { if hard[l*g.nz+k] > 0.0 { if from == g.nz { from = k }; to = k+1 } }
+        // Four at a time.
+        from = from/4*4
+        b.from.push(from.to_u32()); b.to.push(to.to_u32())
+    }
+    b
+}
+
+/// Adds the forces of the cubes of one slab to the planes `first` and on that `out` holds.
+priv fn push_slab(g: Grid, m: [f64], hard: [f64], busy: Busy, x: [f64], slab: u64, first: u64, mut out: [f64]) {
+    let count = out.len()/g.plane()
+    let zero = std.simd.f64x4.splat(0.0)
+    let (u, v, w) = ([zero; 8], [zero; 8], [zero; 8])
+    for j in 0..g.ny {
+        let line = slab*g.ny+j
+        let k = busy.from[line].to_u64()
+        let end = busy.to[line].to_u64()
+        // Where the four lines of nodes round this line of cubes start, for movement along x.
+        let near: [u64; 4] = [g.line(slab, 0, j), g.line(slab, 0, j+1), g.line(slab+1, 0, j), g.line(slab+1, 0, j+1)]
+        let sheet = g.sheet()
+        while k < end {
+            let whole = k+4 <= g.nz
+            let at = if whole { k } else if g.nz >= 4 { g.nz-4 } else { 0 }
+            if g.nz < 4 { break }
+            for q in 0..4u64 { for h in 0..2u64 {
+                u[2*q+h] = std.simd.f64x4.load_slice(x, near[q]+at+h)
+                v[2*q+h] = std.simd.f64x4.load_slice(x, near[q]+sheet+at+h)
+                w[2*q+h] = std.simd.f64x4.load_slice(x, near[q]+2*sheet+at+h)
+            } }
+            four(m, mut u, mut v, mut w)
+            let e = std.simd.f64x4.load_slice(hard, line*g.nz+at)
+            // The last four overlap the ones before where the line is no multiple of four: those count nothing here.
+            if !whole {
+                let lone: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+                for q in 0..4u64 { if at+q >= k { lone[q] = hard[line*g.nz+at+q] } }
+                e = std.simd.f64x4.load_slice(lone, 0)
+            }
+            for q in 0..4u64 {
+                let plane = slab+q/2
+                if plane < first || plane >= first+count { continue }
+                for h in 0..2u64 {
+                    let to = near[q]+at+h-first*g.plane()
+                    std.simd.f64x4.fma(e, u[2*q+h], std.simd.f64x4.load_slice(out, to)).store_slice(mut out, to)
+                    std.simd.f64x4.fma(e, v[2*q+h], std.simd.f64x4.load_slice(out, to+sheet)).store_slice(mut out, to+sheet)
+                    std.simd.f64x4.fma(e, w[2*q+h], std.simd.f64x4.load_slice(out, to+2*sheet)).store_slice(mut out, to+2*sheet)
+                }
+            }
+            k += 4
+        }
+    }
+}
+
+/// y = A x with the springs.
+fn push_all(g: Grid, m: [f64], hard: [f64], busy: Busy, springs: [Spring], x: [f64], mut y: [f64], s: Split) needs { std.tasks.Tasks } {
+    let plane = g.plane()
+    std.tasks.par_for_chunks_mut(mut y, s.planes*plane, { q, mut part =>
+        for v in 0..part.len() { part[v] = 0.0 }
+        let first = q*s.planes
+        for slab in (if first == 0 { 0 } else { first-1 })..std.num.min(first+part.len()/plane, g.nx) { push_slab(g, m, hard, busy, x, slab, first, mut part) }
+    })
+    for p in springs { y[p.at] += p.stiff*x[p.at] }
+}
+
+/// What stands on the diagonal of the finest grid. All movements of a brick have the same share there.
+fn weight_of(g: Grid, k: [f64], hard: [f64], springs: [Spring]) -> Vec<f64> {
+    let out = Vec.filled(3*g.nodes(), 0.0f64)
+    for i in 0..g.nx { for j in 0..g.ny { for a in 0..8u64 { for w in 0..3u64 {
+        let to = g.line(i+end_of(a, 0), w, j+end_of(a, 1))+end_of(a, 2)
+        let at = g.cell(i, j, 0)
+        add_scaled(k[0], hard[at..at+g.nz], mut out[to..to+g.nz])
+    } } } }
+    for p in springs { out[p.at] += p.stiff }
+    out
+}
+
+/// Twice the energy of each brick at stiffness 1 when the nodes move by `x`, times `weight`, added to `out`.
+fn add_energy(g: Grid, k: [f64], hard: [f64], x: [f64], weight: f64, mut out: [f64], s: Split) needs { std.tasks.Tasks } {
+    let slab = g.ny*g.nz
+    std.tasks.par_for_chunks_mut(mut out, s.planes*slab, { q, mut part =>
+        let u = Vec.filled(EDGE, 0.0f64)
+        for e in 0..part.len() {
+            if hard[q*s.planes*slab+e] == 0.0 { continue }
+            let at = g.where_is(q*s.planes*slab+e)
+            for a in 0..8u64 { for w in 0..3u64 { u[3*a+w] = x[g.line(at.0+end_of(a, 0), w, at.1+end_of(a, 1))+at.2+end_of(a, 2)] } }
+            let sum: f64 = 0.0
+            for r in 0..EDGE { sum += u[r]*inner_part(k[r*EDGE..(r+1)*EDGE], u) }
+            part[e] += weight*sum
+        }
+    })
+}

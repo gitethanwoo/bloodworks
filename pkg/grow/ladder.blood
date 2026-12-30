@@ -1,0 +1,359 @@
+/// Solves the bricks for how they move, on a ladder of grids. Each grid has cubes twice as large as the one before and
+/// feels their exact stiffness, so what bends the whole part is found on a small grid, and a finer one only adds detail.
+/// The answer is that of the finest grid alone: the others only guide the way.
+namespace bw.grow
+
+@derive(Copy, Show)
+pub enum Error {
+    /// Sizes, loads or supports that make no sense, or a part that must be kept where it may not be.
+    BadJob
+    /// The supports leave something free to move, or the equations did not come to rest.
+    Loose
+}
+
+/// Numbers of a row of a coarser grid: 27 neighbours, 3 by 3 each.
+priv const WIDE: u64 = 243
+
+struct Level {
+    grid: Grid
+    split: Split
+    /// For each line of nodes, WIDE rows along it. Empty on the finest grid.
+    rows: Vec<f64>
+    /// Whether anything is there, for each line of nodes.
+    used: Vec<bool>
+    /// One over the diagonal.
+    over: Vec<f64>
+    x: Vec<f64>
+    b: Vec<f64>
+    rest: Vec<f64>
+}
+
+struct Ladder {
+    brick: Vec<f64>
+    /// The same in its groups.
+    groups: Vec<f64>
+    busy: Busy
+    /// Stiffness of each cube of the finest grid, in N/mm. Those of 0 are not there at all.
+    hard: Vec<f64>
+    levels: Vec<Level>
+    /// The coarsest grid is solved outright.
+    root: Root
+}
+
+/// Largest coarsest grid, in numbers.
+priv const ROOT: u64 = 2000
+/// Share of a full step that keeps every pass from growing an error.
+priv const CALM: f64 = 0.4
+/// Passes before and behind each step down.
+priv const PASSES: u64 = 1
+
+/// `springs` belong to the ground of this ladder. Those of the grid that is solved may differ from them somewhat.
+fn Ladder.build(g: Grid, move brick: Vec<f64>, move hard: Vec<f64>, springs: [Spring], alone: bool) -> Ladder needs { std.tasks.Tasks } fails { Error } {
+    let grids: Vec<Grid> = [g]
+    while grids.len() < 2 || 3*grids[grids.len()-1].nodes() > ROOT { grids.push(grids[grids.len()-1].coarser()) }
+    let parts: Vec<f64> = Vec.filled(8*FULL, 0.0)
+    let half = Vec.filled(FULL, 0.0f64)
+    for c in 0..8u64 { add_part(brick, c, mut half, mut parts[c*FULL..(c+1)*FULL]) }
+    let feet = feet_of(g, grids[1], springs)
+    let levels: Vec<Level> = [Level.new(g, [], [one_over(v) for v in weight_of(g, brick, hard, springs)], alone)]
+    let blocks: Vec<f64> = []
+    let root = Root { first: [], start: [], low: [], over: [] }
+    for l in 1..grids.len() {
+        let (now, fine) = (grids[l], grids[l-1])
+        if l > 1 {
+            let next = Vec.filled(now.cells()*FULL, 0.0f64)
+            let first = l == 2
+            std.tasks.par_for_chunks_mut(mut next, FULL*(if alone { now.cells() } else { 16 }), { q, mut out =>
+                let (half, small) = (Vec.filled(FULL, 0.0f64), Vec.filled(FULL, 0.0f64))
+                for e in 0..out.len()/FULL {
+                    let at = now.where_is(q*(if alone { now.cells() } else { 16 })+e)
+                    for c in 0..8u64 {
+                        let (i, j, k) = (2*at.0+end_of(c, 0), 2*at.1+end_of(c, 1), 2*at.2+end_of(c, 2))
+                        if i >= fine.nx || j >= fine.ny || k >= fine.nz { continue }
+                        if first {
+                            first_block(g, fine, hard, parts, feet, (i, j, k), mut small)
+                            add_part(small, c, mut half, mut out[e*FULL..(e+1)*FULL])
+                        } else {
+                            let from = fine.cell(i, j, k)*FULL
+                            add_part(blocks[from..from+FULL], c, mut half, mut out[e*FULL..(e+1)*FULL])
+                        }
+                    }
+                }
+            })
+            blocks = next
+        }
+        let first = l == 1
+        if l+1 == grids.len() {
+            root = Root.split(now)
+            let small = Vec.filled(FULL, 0.0f64)
+            for e in 0..now.cells() {
+                let at = now.where_is(e)
+                if first { first_block(g, now, hard, parts, feet, at, mut small) } else { let _ = std.slice.copy_from(mut small, blocks[e*FULL..(e+1)*FULL]) }
+                put_root(now, at, small, mut root)
+            }
+            if !root.finish() { fail .Loose }
+            levels.push(Level.new(now, [], [], alone))
+            break
+        }
+        let split = Split.of(now, alone)
+        let bar = (now.ny+1)*(now.nz+1)*WIDE
+        let rows = Vec.filled((now.nx+1)*bar, 0.0f64)
+        std.tasks.par_for_chunks_mut(mut rows, split.planes*bar, { q, mut part =>
+            let small = Vec.filled(FULL, 0.0f64)
+            for p in 0..part.len()/bar { for end in 0..2u64 {
+                let i = q*split.planes+p
+                if end == 1 && i == 0 || end == 0 && i == now.nx { continue }
+                for j in 0..now.ny { for k in 0..now.nz {
+                    if first { first_block(g, now, hard, parts, feet, (i-end, j, k), mut small); put_rows(now, end, j, k, small, mut part[p*bar..(p+1)*bar]) }
+                    else { let from = now.cell(i-end, j, k)*FULL; put_rows(now, end, j, k, blocks[from..from+FULL], mut part[p*bar..(p+1)*bar]) }
+                } }
+            } }
+        })
+        let over = Vec.filled(3*now.nodes(), 0.0f64)
+        for i in 0..now.nx+1 { for j in 0..now.ny+1 { for w in 0..3u64 { for k in 0..now.nz+1 {
+            over[now.line(i, w, j)+k] = one_over(rows[(i*(now.ny+1)+j)*WIDE*(now.nz+1)+(13*9+4*w)*(now.nz+1)+k])
+        } } } }
+        levels.push(Level.new(now, rows, over, alone))
+    }
+    let (groups, busy) = (mirrored_brick(brick), Busy.of(g, hard))
+    Ladder { brick, groups, busy, hard, levels, root }
+}
+
+/// A node that no cube touches stays where it is.
+@inline priv fn one_over(v: f64) -> f64 { if v > 0.0 { 1.0/v } else { 0.0 } }
+
+priv fn Level.new(g: Grid, move rows: Vec<f64>, move over: Vec<f64>, alone: bool) -> Level {
+    let n = 3*g.nodes()
+    let used = Vec.filled((g.nx+1)*(g.ny+1), false)
+    if !over.is_empty() { for i in 0..g.nx+1 { for j in 0..g.ny+1 { for k in 0..g.nz+1 { if over[g.line(i, 0, j)+k] > 0.0 { used[i*(g.ny+1)+j] = true } } } } }
+    Level { grid: g, used, split: Split.of(g, alone), rows, over, x: Vec.filled(n, 0.0f64), b: Vec.filled(n, 0.0f64), rest: Vec.filled(n, 0.0f64) }
+}
+
+fn Grid.where_is(g: Grid, e: u64) -> (u64, u64, u64) { (e/(g.ny*g.nz), e/g.nz%g.ny, e%g.nz) }
+
+/// Springs as cubes of the second grid feel them.
+priv struct Feet { which: Vec<u32>, blocks: Vec<f64> }
+
+priv fn feet_of(g: Grid, up: Grid, springs: [Spring]) -> Feet {
+    let f = Feet { which: Vec.filled(up.cells(), 0u32), blocks: [] }
+    for s in springs {
+        let (i, rest) = (s.at/g.plane(), s.at%g.plane())
+        let (way, flat) = (rest/g.sheet(), rest%g.sheet())
+        let at: [u64; 3] = [i, flat/(g.nz+1), flat%(g.nz+1)]
+        let most: [u64; 3] = [up.nx-1, up.ny-1, up.nz-1]
+        let (cube, share): ([u64; 3], [f64; 3]) = ([0, 0, 0], [0.0, 0.0, 0.0])
+        for w in 0..3u64 { cube[w] = std.num.min(at[w]/2, most[w]); share[w] = 0.5*(at[w]-2*cube[w]).to_f64() }
+        let e = up.cell(cube[0], cube[1], cube[2])
+        if f.which[e] == 0u32 { for _ in 0..FULL { f.blocks.push(0.0) }; f.which[e] = (f.blocks.len()/FULL).to_u32() }
+        let from = (f.which[e].to_u64()-1)*FULL
+        let part: [f64; 8] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        for a in 0..8u64 { for w in 0..3u64 { part[a] *= if end_of(a, w) == 1 { share[w] } else { 1.0-share[w] } } }
+        for a in 0..8u64 { for b in 0..8u64 { f.blocks[from+(3*a+way)*EDGE+3*b+way] += s.stiff*part[a]*part[b] } }
+    }
+    f
+}
+
+/// Stiffness of one cube of the second grid, from its eight bricks.
+priv fn first_block(g: Grid, up: Grid, hard: [f64], parts: [f64], feet: Feet, at: (u64, u64, u64), mut out: [f64]) {
+    for q in 0..FULL { out[q] = 0.0 }
+    for c in 0..8u64 {
+        let (i, j, k) = (2*at.0+end_of(c, 0), 2*at.1+end_of(c, 1), 2*at.2+end_of(c, 2))
+        if i < g.nx && j < g.ny && k < g.nz { add_scaled(hard[g.cell(i, j, k)], parts[c*FULL..(c+1)*FULL], mut out) }
+    }
+    let f = feet.which[up.cell(at.0, at.1, at.2)].to_u64()
+    if f > 0 { add_scaled(1.0, feet.blocks[(f-1)*FULL..f*FULL], mut out) }
+}
+
+/// Adds a cube to the rows of the plane at its low (0) or high (1) end.
+priv fn put_rows(g: Grid, end: u64, j: u64, k: u64, small: [f64], mut rows: [f64]) {
+    let line = g.nz+1
+    for a in 4*end..4*end+4 {
+        let from = (j+end_of(a, 1))*WIDE*line+k+end_of(a, 2)
+        for b in 0..8u64 {
+            let near = ((end_of(b, 0)+1-end_of(a, 0))*3+end_of(b, 1)+1-end_of(a, 1))*3+end_of(b, 2)+1-end_of(a, 2)
+            for r in 0..3u64 { for c in 0..3u64 { rows[from+(near*9+3*r+c)*line] += small[(3*a+r)*EDGE+3*b+c] } }
+        }
+    }
+}
+
+priv fn put_root(g: Grid, at: (u64, u64, u64), small: [f64], mut root: Root) {
+    let to = Vec.filled(EDGE, 0u64)
+    for a in 0..8u64 { for w in 0..3u64 { to[3*a+w] = g.line(at.0+end_of(a, 0), w, at.1+end_of(a, 1))+at.2+end_of(a, 2) } }
+    for r in 0..EDGE { for c in 0..EDGE { root.add(to[r], to[c], small[r*EDGE+c]) } }
+}
+
+/// A lower triangle L with L Lᵀ = A, of which each row starts at its first number that is not 0.
+struct Root { first: Vec<u64>, start: Vec<u64>, low: Vec<f64>, over: Vec<f64> }
+
+/// A number that nothing holds, or that others already tell, is left where it is: its row is made stiff beyond measure.
+/// None when the matrix holds what is not a number.
+priv fn Root.split(g: Grid) -> Root {
+    let n = 3*g.nodes()
+    let r = Root { first: [], start: [0], low: [], over: Vec.filled(n, 0.0f64) }
+    for i in 0..n {
+        // A node feels the plane before its own, and that whole one at most.
+        let plane = i/g.plane()
+        let first = if plane == 0 { 0 } else { (plane-1)*g.plane() }
+        r.first.push(first)
+        r.start.push(r.start[i]+i+1-first)
+    }
+    r.low = Vec.filled(r.start[n], 0.0f64)
+    r
+}
+
+priv fn Root.add(mut r: Root, i: u64, j: u64, v: f64) { if j <= i { r.low[r.start[i]+j-r.first[i]] += v } }
+
+priv fn Root.finish(mut r: Root) -> bool {
+    for i in 0..r.first.len() {
+        let (from, at) = (r.first[i], r.start[i])
+        let row = r.low[at..at+i+1-from].to_vec()
+        let was = row[i-from]
+        for j in from..i {
+            let begin = std.num.max(from, r.first[j])
+            let other = r.start[j]+begin-r.first[j]
+            row[j-from] = (row[j-from]-inner_part(row[begin-from..j-from], r.low[other..other+j-begin]))*r.over[j]
+        }
+        let s = was-inner_part(row[0..i-from], row[0..i-from])
+        if s.is_nan() { return false }
+        r.over[i] = if s > 1e-11*was { 1.0/s.sqrt() } else { 0.0 }
+        let _ = std.slice.copy_from(mut r.low[at..at+i+1-from], row)
+    }
+    true
+}
+
+priv fn Root.solve(r: Root, b: [f64], mut x: [f64]) {
+    let n = b.len()
+    for i in 0..n { let from = r.first[i]; x[i] = (b[i]-inner_part(r.low[r.start[i]..r.start[i]+i-from], x[from..i]))*r.over[i] }
+    for q in 0..n {
+        let i = n-1-q
+        let from = r.first[i]
+        x[i] = x[i]*r.over[i]
+        add_scaled(-x[i], r.low[r.start[i]..r.start[i]+i-from], mut x[from..i])
+    }
+}
+
+/// y = A x on a coarser grid.
+priv fn Level.push(l: Level, x: [f64], mut y: [f64]) needs { std.tasks.Tasks } {
+    let (g, plane) = (l.grid, l.grid.plane())
+    let line = g.nz+1
+    std.tasks.par_for_chunks_mut(mut y, l.split.planes*plane, { q, mut part =>
+        for v in 0..part.len() { part[v] = 0.0 }
+        for p in 0..part.len()/plane { for j in 0..g.ny+1 { for near in 0..27u64 {
+            let i = q*l.split.planes+p
+            let (di, dj, dk) = (near/9, near/3%3, near%3)
+            if i+di < 1 || i+di > g.nx+1 || j+dj < 1 || j+dj > g.ny+1 || !l.used[i*(g.ny+1)+j] { continue }
+            let (from, to) = (if dk == 0 { 1u64 } else { 0u64 }, if dk == 2 { line-1 } else { line })
+            for r in 0..3u64 { for c in 0..3u64 {
+                let a = (i*(g.ny+1)+j)*WIDE*line+(near*9+3*r+c)*line
+                let b = g.line(i+di-1, c, j+dj-1)+dk
+                let o = p*plane+r*g.sheet()+j*line
+                add_product(l.rows[a+from..a+to], x[b+from-1..b+to-1], mut part[o+from..o+to])
+            } }
+        } } }
+    })
+}
+
+/// x += share of (b - y)/diagonal
+priv fn Level.nudge(l: Level, b: [f64], y: [f64], mut x: [f64]) needs { std.tasks.Tasks } {
+    let step = l.split.planes*l.grid.plane()
+    std.tasks.par_for_chunks_mut(mut x, step, { q, mut part =>
+        let (bb, yy, oo) = (b[q*step..q*step+part.len()], y[q*step..q*step+part.len()], l.over[q*step..q*step+part.len()])
+        for i in 0..part.len() { part[i] += CALM*oo[i]*(bb[i]-yy[i]) }
+    })
+}
+
+priv fn Ladder.push(a: Ladder, l: u64, springs: [Spring], x: [f64], mut y: [f64]) needs { std.tasks.Tasks } {
+    if l == 0 { push_all(a.levels[0].grid, a.groups, a.hard, a.busy, springs, x, mut y, a.levels[0].split) } else { a.levels[l].push(x, mut y) }
+}
+
+/// Weights of a node's fine neighbours along one way: itself, and half of each beside it.
+priv fn gather(fine: Grid, up: Grid, rest: [f64], mut out: [f64], s: Split) needs { std.tasks.Tasks } {
+    let plane = up.plane()
+    std.tasks.par_for_chunks_mut(mut out, s.planes*plane, { q, mut part =>
+        for v in 0..part.len() { part[v] = 0.0 }
+        for p in 0..part.len()/plane { for di in 0..3u64 {
+            let i = 2*(q*s.planes+p)+di
+            if i < 1 || i > fine.nx+1 { continue }
+            for w in 0..3u64 { for j in 0..up.ny+1 { for dj in 0..3u64 {
+                if 2*j+dj < 1 || 2*j+dj > fine.ny+1 { continue }
+                let share = (if di == 1 { 1.0f64 } else { 0.5 })*(if dj == 1 { 1.0f64 } else { 0.5 })
+                let from = fine.line(i-1, w, 2*j+dj-1)
+                let to = p*plane+w*up.sheet()+j*(up.nz+1)
+                for k in 0..up.nz+1 {
+                    let s = if 2*k <= fine.nz { rest[from+2*k] } else { 0.0 }
+                    if k > 0 && 2*k-1 <= fine.nz { s += 0.5*rest[from+2*k-1] }
+                    if 2*k+1 <= fine.nz { s += 0.5*rest[from+2*k+1] }
+                    part[to+k] += share*s
+                }
+            } } }
+        } }
+    })
+}
+
+/// Adds the movement found on the coarser grid.
+priv fn spread(fine: Grid, up: Grid, x: [f64], mut out: [f64], s: Split) needs { std.tasks.Tasks } {
+    let plane = fine.plane()
+    std.tasks.par_for_chunks_mut(mut out, s.planes*plane, { q, mut part =>
+        for p in 0..part.len()/plane {
+            let i = q*s.planes+p
+            for near in 0..(1+i%2) { for w in 0..3u64 { for j in 0..fine.ny+1 { for beside in 0..(1+j%2) {
+                let share = (if i%2 == 1 { 0.5f64 } else { 1.0 })*(if j%2 == 1 { 0.5f64 } else { 1.0 })
+                let from = up.line(i/2+near, w, j/2+beside)
+                let to = p*plane+w*fine.sheet()+j*(fine.nz+1)
+                for k in 0..fine.nz+1 { part[to+k] += share*(if k%2 == 0 { x[from+k/2] } else { 0.5*(x[from+k/2]+x[from+k/2+1]) }) }
+            } } } }
+        }
+    })
+}
+
+/// One way down the ladder and up again, from levels[l].b to levels[l].x.
+priv fn Ladder.climb(mut a: Ladder, l: u64, springs: [Spring]) needs { std.tasks.Tasks } {
+    let b = std.mem.take(mut a.levels[l].b)
+    let x = std.mem.take(mut a.levels[l].x)
+    if l+1 == a.levels.len() {
+        a.root.solve(b, mut x)
+    } else {
+        let rest = std.mem.take(mut a.levels[l].rest)
+        for i in 0..x.len() { x[i] = CALM*a.levels[l].over[i]*b[i] }
+        for _ in 1..PASSES { a.push(l, springs, x, mut rest); a.levels[l].nudge(b, rest, mut x) }
+        a.push(l, springs, x, mut rest)
+        mix(1.0, b, -1.0, mut rest, a.levels[l].grid, a.levels[l].split)
+        let down = std.mem.take(mut a.levels[l+1].b)
+        gather(a.levels[l].grid, a.levels[l+1].grid, rest, mut down, a.levels[l+1].split)
+        a.levels[l+1].b = down
+        a.climb(l+1, springs)
+        spread(a.levels[l].grid, a.levels[l+1].grid, a.levels[l+1].x, mut x, a.levels[l].split)
+        for _ in 0..PASSES { a.push(l, springs, x, mut rest); a.levels[l].nudge(b, rest, mut x) }
+        a.levels[l].rest = rest
+    }
+    a.levels[l].b = b
+    a.levels[l].x = x
+}
+
+/// Moves `x` until what is left of the load is `near` of it. The start may be the answer to a load or part much like it.
+fn Ladder.solve(mut a: Ladder, springs: [Spring], load: [f64], mut x: Vec<f64>, near: f64, most: u64) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let (g, s) = (a.levels[0].grid, a.levels[0].split)
+    let n = x.len()
+    let (rest, way, pushed) = (Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64), Vec.filled(n, 0.0f64))
+    a.push(0, springs, x, mut rest)
+    mix(1.0, load, -1.0, mut rest, g, s)
+    let goal = near*near*inner(load, load, g, s)
+    let size = inner(rest, rest, g, s)
+    let last: f64 = 1.0
+    for round in 0..most {
+        if size <= goal { return round }
+        mix(1.0, rest, 0.0, mut a.levels[0].b, g, s)
+        a.climb(0, springs)
+        let now = inner(rest, a.levels[0].x, g, s)
+        mix(1.0, a.levels[0].x, if round == 0 { 0.0 } else { now/last }, mut way, g, s)
+        last = now
+        a.push(0, springs, way, mut pushed)
+        let bend = inner(way, pushed, g, s)
+        if !(bend > 0.0) { fail .Loose }
+        mix(now/bend, way, 1.0, mut x, g, s)
+        mix(-now/bend, pushed, 1.0, mut rest, g, s)
+        size = inner(rest, rest, g, s)
+    }
+    if !(size <= 100.0*goal) { fail .Loose }
+    most
+}

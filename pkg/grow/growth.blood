@@ -1,0 +1,291 @@
+/// Finds the shape that gives way least under the loads for what it may weigh. Every round asks each cube how much stiffer the
+/// part would be with more of it, which one solve tells for all of them, and moves material to where it does most.
+///
+///     let g = Growth.start(job, 4.0, Seed {})?
+///     g.run(job, 40, true)?
+namespace bw.grow
+
+/// Where a growth starts. Another start can end in another shape, because each only walks downhill.
+@derive(Copy)
+pub struct Seed {
+    pub number: u64 = 0
+    /// How uneven the first material lies, 0 to 1.
+    pub uneven: f64 = 0.0
+    /// Length of the lumps, mm.
+    pub lump: f64 = 40.0
+    /// How much of the room it fills at the start.
+    pub plenty: f64 = 0.35
+}
+
+pub struct Growth {
+    ground: Ground
+    plenty: f64
+    /// What the rounds change, from 0 to 1 per cube, and what is made of it: smoothed, then sharpened.
+    wish: Vec<f64>
+    solid: Vec<f64>
+    moved: Vec<Vec<f64>>
+    /// Which of the springs that let go hold now, for each case.
+    grip: Vec<Vec<bool>>
+    /// Rounds so far, and how many the plan has.
+    pub round: u64
+    pub plan: u64
+    /// Work of each load, N mm: how far it moves what it pushes on, times its force. Of the last round.
+    pub work: Vec<f64>
+    /// Work of all cases by their weights. Less is stiffer.
+    pub score: f64
+    /// How many solver rounds were needed so far.
+    pub passes: u64
+}
+
+/// Stiffness of nothing beside that of the material.
+priv const NOTHING: f64 = 1e-4
+
+pub fn Growth.start(job: Job, cell: f64, seed: Seed, plan: u64) -> Growth fails { Error } {
+    let ground = Ground.of(job, cell)?
+    let g = ground.grid
+    let wish: Vec<f64> = []
+    let waves = waves_of(seed)
+    for i in 0..g.nx { for j in 0..g.ny { for k in 0..g.nz {
+        let p = bw.solid.V3 { x: i.to_f64()*cell, y: ((2*j+1).to_f64()-g.ny.to_f64()).abs()*0.5*cell, z: k.to_f64()*cell }
+        let v: f64 = 0.0
+        for (way, shift) in waves { v += (p.dot(way)+shift).cos() }
+        wish.push((seed.plenty*(1.0+seed.uneven*v)).max(0.02).min(1.0))
+    } } }
+    let (moved, grip): (Vec<Vec<f64>>, Vec<Vec<bool>>) = ([], [])
+    for _ in job.cases { moved.push(Vec.filled(3*g.nodes(), 0.0f64)); grip.push(Vec.filled(ground.loose.len(), true)) }
+    let count = wish.len()
+    Growth { ground, plenty: seed.plenty, wish, solid: Vec.filled(count, 0.0f64), moved, grip, round: 0, plan, work: [], score: 0.0, passes: 0 }
+}
+
+/// A few waves in many directions, all from the number of the seed.
+priv fn waves_of(s: Seed) -> Vec<(bw.solid.V3, f64)> {
+    let out: Vec<(bw.solid.V3, f64)> = []
+    if s.uneven == 0.0 { return out }
+    let state = (s.number%65536*48271+12345)%2147483648
+    let draw: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for _ in 0..6u64 {
+        for q in 0..4u64 { state = (state*1103515245+12345)%2147483648; draw[q] = (state/65536).to_f64()/32768.0 }
+        let way = bw.solid.V3 { x: draw[0]-0.5, y: 0.7*(draw[1]-0.5), z: draw[2]-0.5 }
+        out.push((way.scale(2.0*std.f64.PI/(s.lump*way.length().max(0.05))), 6.2832*draw[3]))
+    }
+    out
+}
+
+/// The same growth on finer cubes, from where it stands.
+pub fn Growth.finer(s: Growth, job: Job, cell: f64, plan: u64) -> Growth fails { Error } {
+    let next = Growth.start(job, cell, Seed {}, plan)?
+    let (g, ratio) = (next.ground.grid, cell/s.ground.cell)
+    for i in 0..g.nx { for j in 0..g.ny { for k in 0..g.nz { next.wish[g.cell(i, j, k)] = s.at(((i.to_f64()+0.5)*ratio-0.5, (j.to_f64()+0.5)*ratio-0.5, (k.to_f64()+0.5)*ratio-0.5)) } } }
+    // It starts half way: nearly at its volume, and with edges still soft enough to move.
+    next.round = plan/2
+    next
+}
+
+/// The wish between the middles of cubes, by straight lines.
+priv fn Growth.at(s: Growth, p: (f64, f64, f64)) -> f64 {
+    let g = s.ground.grid
+    let most: [u64; 3] = [g.nx-1, g.ny-1, g.nz-1]
+    let v: [f64; 3] = [p.0, p.1, p.2]
+    let (low, share): ([u64; 3], [f64; 3]) = ([0, 0, 0], [0.0, 0.0, 0.0])
+    for w in 0..3u64 {
+        let c = v[w].max(0.0).min(most[w].to_f64())
+        low[w] = c.floor().to_u64(); share[w] = c-c.floor()
+    }
+    let sum: f64 = 0.0
+    for a in 0..8u64 {
+        let (at, part): ([u64; 3], f64) = ([0, 0, 0], 1.0)
+        for w in 0..3u64 { at[w] = std.num.min(low[w]+end_of(a, w), most[w]); part *= if end_of(a, w) == 1 { share[w] } else { 1.0-share[w] } }
+        sum += part*s.wish[g.cell(at[0], at[1], at[2])]
+    }
+    sum
+}
+
+/// The rounds that are left of its plan.
+pub fn Growth.finish(mut s: Growth, job: Job, alone: bool) needs { std.tasks.Tasks } fails { Error } { s.run(job, s.plan.saturating_sub(s.round), alone)? }
+
+/// `alone` keeps it on one core, for when many grow at once.
+pub fn Growth.run(mut s: Growth, job: Job, rounds: u64, alone: bool) needs { std.tasks.Tasks } fails { Error } {
+    let blur = Blur.of(s.ground.grid, (0.5*job.thinnest/s.ground.cell).max(1.0)+0.5)
+    for _ in 0..rounds { s.step(job, blur, alone)? }
+}
+
+/// The share of the whole plan that is behind it.
+priv fn Growth.far(s: Growth) -> f64 { (s.round.to_f64()/std.num.max(s.plan, 1).to_f64()).min(1.0) }
+
+priv fn Growth.step(mut s: Growth, job: Job, blur: Blur, alone: bool) needs { std.tasks.Tasks } fails { Error } {
+    let g = s.ground.grid
+    let split = Split.of(g, alone)
+    let far = s.far()
+    // Plenty of material at first, and less from round to round; soft edges at first, and sharper ones later.
+    let budget = job.volume_mm3/(s.ground.cell*s.ground.cell*s.ground.cell)
+    let plenty = s.plenty*g.cells().to_f64()
+    let much = if budget < plenty { budget*(plenty/budget).pow((1.0-1.8*far).max(0.0)) } else { budget }
+    let sharp = 1.0+11.0*(1.6*far-0.6).max(0.0)
+    let power = (1.5+4.0*far).min(3.0)
+    let soft = blur.smooth(s.wish, g, split)
+    let slope = Vec.filled(soft.len(), 0.0f64)
+    s.sharpen(soft, sharp, much, mut slope)
+    // How the part moves under each load.
+    let live = s.live()
+    let hard = [if live[i] { job.youngs_modulus_mpa*s.ground.cell*(NOTHING+(1.0-NOTHING)*s.solid[i].pow(power)) } else { 0.0 } for i in 0..s.solid.len()]
+    let springs = s.ground.fast.clone()
+    for q in 0..s.ground.loose.len() { if [c[q] for c in s.grip].contains(true) { springs.push(s.ground.loose[q]) } }
+    let ladder = Ladder.build(g, brick(job.poisson_ratio), hard, springs, alone)?
+    let gain = Vec.filled(soft.len(), 0.0f64)
+    s.work = []
+    s.score = 0.0
+    for c in 0..job.cases.len() {
+        let mine = s.ground.fast.clone()
+        for q in 0..s.ground.loose.len() { if s.grip[c][q] { mine.push(s.ground.loose[q]) } }
+        let x = std.mem.take(mut s.moved[c])
+        s.passes += ladder.solve(mine, s.ground.loads[c], mut x, if far < 1.0 { 0.1 } else { 0.001 }, 150)?
+        let work = inner(s.ground.loads[c], x, g, split)
+        s.work.push(work)
+        s.score += job.cases[c].weight*work
+        add_energy(g, ladder.brick, ladder.hard, x, job.cases[c].weight, mut gain, split)
+        for q in 0..s.ground.loose.len() { s.grip[c][q] = x[s.ground.loose[q].at] < 0.0 }
+        s.moved[c] = x
+    }
+    s.round += 1
+    // What a little more of each cube would save, passed back through the sharpening and the smoothing.
+    for i in 0..gain.len() { gain[i] = gain[i]*job.youngs_modulus_mpa*s.ground.cell*power*s.solid[i].max(1e-9).pow(power-1.0)*slope[i] }
+    let save = blur.back(gain, g, split)
+    let cost = blur.back(slope, g, split)
+    if job.mirrored { mirror(mut save, g); mirror(mut cost, g) }
+    s.trade(save, cost, much)
+}
+
+/// The cubes with material and those around them, as far as they hang together with a support. The rest is left out of the
+/// solve: it carries nothing. Where a load would be left out too, everything stays in.
+priv fn Growth.live(s: Growth) -> Vec<bool> {
+    let g = s.ground.grid
+    let near = Vec.filled(g.cells(), false)
+    for i in 0..g.nx { for j in 0..g.ny { for k in 0..g.nz {
+        if s.solid[g.cell(i, j, k)] < 0.02 { continue }
+        for a in std.num.max(i, 1)-1..std.num.min(i+2, g.nx) { for b in std.num.max(j, 1)-1..std.num.min(j+2, g.ny) { for c in std.num.max(k, 1)-1..std.num.min(k+2, g.nz) { near[g.cell(a, b, c)] = true } } }
+    } } }
+    let (live, line): (Vec<bool>, Vec<u64>) = (Vec.filled(g.cells(), false), [])
+    for p in s.ground.fast {
+        for e in s.beside(p.at) { if near[e] && !live[e] { live[e] = true; line.push(e) } }
+    }
+    while true {
+        let e = match try line.pop() { .Ok(e) => e, .Err(_) => break }
+        let (i, j, k) = g.where_is(e)
+        let next: [(bool, u64); 6] = [(i > 0, e.wrapping_sub(g.ny*g.nz)), (i+1 < g.nx, e+g.ny*g.nz), (j > 0, e.wrapping_sub(g.nz)), (j+1 < g.ny, e+g.nz), (k > 0, e.wrapping_sub(1)), (k+1 < g.nz, e+1)]
+        for (there, n) in next { if there && near[n] && !live[n] { live[n] = true; line.push(n) } }
+    }
+    for load in s.ground.loads { for q in 0..load.len() {
+        if load[q] == 0.0 { continue }
+        let on = false
+        for e in s.beside(q) { if live[e] { on = true } }
+        if !on { return Vec.filled(g.cells(), true) }
+    } }
+    live
+}
+
+/// The cubes round a node, by one of its numbers.
+priv fn Growth.beside(s: Growth, at: u64) -> Vec<u64> {
+    let g = s.ground.grid
+    let flat = at%g.plane()%g.sheet()
+    let (i, j, k) = (at/g.plane(), flat/(g.nz+1), flat%(g.nz+1))
+    let out: Vec<u64> = []
+    for a in 0..8u64 {
+        let (x, y, z) = (i+end_of(a, 0), j+end_of(a, 1), k+end_of(a, 2))
+        if x > 0 && x <= g.nx && y > 0 && y <= g.ny && z > 0 && z <= g.nz { out.push(g.cell(x-1, y-1, z-1)) }
+    }
+    out
+}
+
+/// Sharpens around a threshold that is chosen so that the volume comes out right.
+priv fn Growth.sharpen(mut s: Growth, soft: [f64], sharp: f64, much: f64, mut slope: [f64]) {
+    let (low, high) = (0.0f64, 1.0f64)
+    for _ in 0..24u64 {
+        let mid = 0.5*(low+high)
+        let sum: f64 = 0.0
+        for i in 0..soft.len() { sum += s.ground.fate[i].shaped(soft[i], sharp, mid).0 }
+        if sum > much { low = mid } else { high = mid }
+    }
+    for i in 0..soft.len() { let (v, d) = s.ground.fate[i].shaped(soft[i], sharp, high); s.solid[i] = v; slope[i] = d }
+}
+
+/// The sharpened share of a cube, and how fast it grows.
+@inline priv fn Fate.shaped(f: Fate, v: f64, sharp: f64, mid: f64) -> (f64, f64) {
+    match f {
+        .Kept => (1.0, 0.0)
+        .Cleared => (0.0, 0.0)
+        .Free => {
+            let (a, b, t) = ((sharp*mid).tanh(), (sharp*(1.0-mid)).tanh(), (sharp*(v-mid)).tanh())
+            ((a+t)/(a+b), sharp*(1.0-t*t)/(a+b))
+        }
+    }
+}
+
+/// Moves material from where it saves least to where it saves most, a step at a time, and keeps the volume.
+priv fn Growth.trade(mut s: Growth, save: [f64], cost: [f64], much: f64) {
+    let (low, high) = (1e-30f64, 1e30f64)
+    let step: f64 = 0.2
+    let free: f64 = 0.0
+    let kept: f64 = 0.0
+    for i in 0..save.len() { if s.ground.fate[i] == .Free { free += 1.0 } else if s.ground.fate[i] == .Kept { kept += 1.0 } }
+    let goal = (much-kept).max(0.001*free)
+    let pull = [(save[i]/cost[i].max(1e-12)).max(0.0).sqrt() for i in 0..save.len()]
+    let was = s.wish.clone()
+    for _ in 0..60u64 {
+        let price = (low*high).sqrt()
+        let root = 1.0/price.sqrt()
+        let sum: f64 = 0.0
+        for i in 0..was.len() { if s.ground.fate[i] == .Free { sum += (was[i]*pull[i]*root).max(was[i]-step).min(was[i]+step).max(1e-3).min(1.0) } }
+        if sum > goal { low = price } else { high = price }
+        if high/low < 1.0001 { break }
+    }
+    let root = 1.0/(low*high).sqrt().sqrt()
+    for i in 0..was.len() {
+        s.wish[i] = match s.ground.fate[i] { .Kept => 1.0, .Cleared => 0.0, .Free => (was[i]*pull[i]*root).max(was[i]-step).min(was[i]+step).max(1e-3).min(1.0) }
+    }
+}
+
+/// Makes both sides of the middle of y alike.
+priv fn mirror(mut v: [f64], g: Grid) {
+    for i in 0..g.nx { for j in 0..g.ny/2 { for k in 0..g.nz {
+        let (a, b) = (g.cell(i, j, k), g.cell(i, g.ny-1-j, k))
+        let mean = 0.5*(v[a]+v[b])
+        v[a] = mean; v[b] = mean
+    } } }
+}
+
+pub fn Growth.volume_mm3(s: Growth) -> f64 {
+    let sum: f64 = 0.0
+    for v in s.solid { sum += v }
+    sum*s.ground.cell*s.ground.cell*s.ground.cell
+}
+
+/// How undecided the cubes are: 0 when each is either full or empty, 1 when all are half full.
+pub fn Growth.grey(s: Growth) -> f64 {
+    let (sum, all) = (0.0f64, 0.0f64)
+    for v in s.solid { sum += 4.0*v*(1.0-v); all += v }
+    sum/all.max(1.0)
+}
+
+/// Seen from the side, a character for each column of cubes across: how full its fullest cube is.
+pub fn Growth.side(s: Growth) -> Vec<str> {
+    let g = s.ground.grid
+    let out: Vec<str> = []
+    for q in 0..g.nz {
+        let line = ""
+        for i in 0..g.nx {
+            let most: f64 = 0.0
+            for j in 0..g.ny { most = most.max(s.solid[g.cell(i, j, g.nz-1-q)]) }
+            line.push(if most > 0.75 { "#" } else if most > 0.4 { "+" } else if most > 0.1 { "." } else { " " })
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// How differently two growths on the same cubes lie: 0 when alike, 1 when they share nothing.
+pub fn Growth.unlike(a: Growth, b: Growth) -> f64 {
+    let (apart, all) = (0.0f64, 0.0f64)
+    if a.solid.len() != b.solid.len() { return 1.0 }
+    for i in 0..a.solid.len() { if a.ground.fate[i] == .Free { apart += (a.solid[i]-b.solid[i]).abs(); all += a.solid[i]+b.solid[i] } }
+    apart/all.max(1.0)
+}
