@@ -40,7 +40,7 @@ With 0.16 million cells the drag comes out a third low: the wake behind the tail
 
 SOLIDWORKS Flow Simulation publishes 0.284 and 0.274 with 0.95 million cells.
 
-What was ruled out: a finer wake or road does not cause the gap, and neither do runs that stop too soon (they did, and gave 0.205 and 0.326). Holding the eddies back inside a vortex (Dacles-Mariani) took the coarse 35° car out of the measured range and the fine 25° car further off. What is left is the kind of model: both take the wake as steady, and at 25° the air on the slant leaves and lands again in a way that is not. The next step is a run in real time that resolves the large eddies.
+The cause is not known. The wall law and the steady model are both suspects. [Where it stands](fluid-open.md) lists what was tried, what is ruled out and what comes next.
 
 ## See the flow
 
