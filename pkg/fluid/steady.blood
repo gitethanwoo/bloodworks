@@ -74,6 +74,9 @@ struct Solver {
     turn: u64 = 0
     /// Share of the pressure's error left after each round.
     loose: f64 = 0.3
+    /// How the speed near walls bows, and how strongly at present: friction speed over 0.41, along the wall.
+    bend: Bend
+    pull: Vec<bw.math.Vec3>
 }
 
 /// Highest speed at the rims, or that which the pressures between openings or the push on the fluid can give it.
@@ -97,7 +100,12 @@ fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error }
     let nf = c.mesh.own.len()
     if c.rims.len() != c.mesh.patches.len() || !(c.density > 0.0) || !(c.viscosity > 0.0) { fail .BadInput }
     let shape = Shape.of(c.mesh, c.rims)?
-    if !(c.model is .Laminar) { shape.wall = wall_distance(c.mesh, c.rims) }
+    let bend = Bend { foot: [], bow: [] }
+    if !(c.model is .Laminar) {
+        let (far, foot) = wall_feet(c.mesh, c.rims)
+        shape.wall = far
+        bend = shape.bend(c.mesh, c.rims, foot)
+    }
     let nu = c.viscosity/c.density
     let first: f64 = 0.0
     let second = c.model is .Menter
@@ -150,6 +158,7 @@ fn Solver.open(move c: Case) -> Solver needs { std.tasks.Tasks } fails { Error }
         pass: Vec.filled(nf, Pass { push: zero, near: 0.0, far: 0.0, nu: 0.0 }), cell: Vec.filled(n, Cell { rest: zero, rate: 0.0, links: 0.0, drag: 0.0 })
         move_u: Vec.filled(n, zero), old_u: Vec.filled(n, zero), link: Vec.filled(links, 0.0f64), diag: Vec.filled(n, 0.0f64)
         lead: Vec.filled(nf, Lead { flow: 0.0, give: 0.0 }), fix: Vec.filled(n, 0.0f64), rest: Vec.filled(n, 0.0f64), face_p: Vec.filled(nf, 0.0f64), pace
+        pull: Vec.filled(bend.foot.len(), zero), bend
         case: c, shape
     }
 }
@@ -211,12 +220,32 @@ fn Solver.slopes(mut s: Solver) needs { std.tasks.Tasks } {
     })
     s.slope = slope
     s.bound()
+    s.tug()
     let press = std.mem.take(mut s.press)
     let face_p = std.mem.take(mut s.face_p)
     s.press_faces(s.p, true, mut press, mut face_p)
     s.gather(face_p, mut press)
     s.press = press
     s.face_p = face_p
+}
+
+/// How strongly the speed bows in each cell near a wall, from the friction at its foot.
+fn Solver.tug(mut s: Solver) needs { std.tasks.Tasks } {
+    let pull = std.mem.take(mut s.pull)
+    std.tasks.par_for_chunks_mut(mut pull, CHUNK, { k, mut part =>
+        for q in 0..part.len() {
+            let foot = s.bend.foot[k*CHUNK+q]
+            if foot == RIM { continue }
+            let f = foot.to_u64()
+            let (_, drag) = s.drag(f)
+            let tau = drag.norm()/s.case.mesh.area[f].norm()
+            let speed = tau.sqrt()
+            // Below the log layer speed does rise in a line.
+            let units = speed*s.shape.wall[k*CHUNK+q]/s.nu
+            part[q] = if units > 5.0 { drag.scale(-((units-5.0)/25.0).min(1.0)*speed/(KAPPA*drag.norm())) } else { bw.math.Vec3.zero() }
+        }
+    })
+    s.pull = pull
 }
 
 /// Keep what a cell passes on within the speeds around it, give or take half their range. A smooth flow never gets
@@ -330,6 +359,14 @@ fn Solver.carry(mut s: Solver) needs { std.tasks.Tasks } {
                 let skew = t.skew
                 let joined = f >= m.join_from
                 let carried = if flow >= 0.0 { u.add(each(g.along(t.near), s.hold[i])) } else { v.add(each(h.along(t.far), s.hold[j])) }
+                let curl = bw.math.Vec3.zero()
+                if !s.pull.is_empty() {
+                    let b = s.bend.bow[f]
+                    let (l, w) = if flow >= 0.0 { (s.pull[i], b.near) } else { (s.pull[j], b.far) }
+                    carried = carried.add(l.scale(w.to_f64()))
+                    // The fast part of a face carries more of the flow than the slow part.
+                    curl = l.scale(l.dot(t.area)*b.spread.to_f64())
+                }
                 let bend = if joined {
                     v = m.join.turn(v)
                     if flow < 0.0 { carried = m.join.turn(carried) }
@@ -342,7 +379,7 @@ fn Solver.carry(mut s: Solver) needs { std.tasks.Tasks } {
                 // Only the straight part is implicit. In long thin slanted cells the rest would outgrow it.
                 let stress = main.add(side.scale(share_of(main.norm(), side.norm()))).scale(nu)
                 let c = nu*t.straight
-                part[q] = Pass { push: carried.scale(flow).sub(stress), near: c+(-flow).max(0.0), far: c+flow.max(0.0), nu }
+                part[q] = Pass { push: carried.scale(flow).add(curl).sub(stress), near: c+(-flow).max(0.0), far: c+flow.max(0.0), nu }
                 continue
             }
             part[q] = match s.case.rims[m.patch_of(f)] {
@@ -401,6 +438,9 @@ fn Solver.balance(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } {
             let v = m.volume[i]
             let rest = s.case.body.sub(s.press[i]).sub(swirl(s.case.spin, u)).scale(v)
             let (links, drag, out, skin): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+            // Air almost at rest crosses its cell slowly, but the push on it can speed it up within one step. The step is short
+            // enough for the speed that push gives it over the length of the cell, or a still cell beside a fast one is thrown.
+            let brisk = (u.norm()+(rest.norm()/v*v.cbrt()).sqrt())/6.0
             let lift = bw.math.Vec3.zero()
             let walled = false
             for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
@@ -417,7 +457,7 @@ fn Solver.balance(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } {
             // The turned part of the stress acts only where viscosity changes from place to place. It dies out at a wall,
             // and the slope of a cell cut by a sharp edge is too rough for it: there it would feed itself.
             if !walled { rest = rest.add(s.slope[i].across(lift)) }
-            part[q] = Cell { rest, rate: links.max(floor*skin)/(v*cfl)+1e-30, links: links/v, drag: drag/v }
+            part[q] = Cell { rest, rate: links.max(floor.max(brisk)*skin)/(v*cfl)+1e-30, links: links/v, drag: drag/v }
         }
     })
     s.cell = cell
@@ -502,6 +542,7 @@ fn Solver.lead(mut s: Solver) needs { std.tasks.Tasks } {
                 let (v, dv, g) = (s.u[j].add(s.slope[j].along(miss)), s.move_u[j], s.press[j])
                 if f >= m.join_from { v = m.join.turn(v); dv = m.join.turn(dv); g = m.join.turn(g) }
                 let now = s.u[i].add(s.slope[i].along(t.miss)).scale(a).add(v.scale(b)).dot(t.area)-ground
+                if !s.pull.is_empty() { let w = s.bend.bow[f]; now += s.pull[i].scale(a*w.mid_near.to_f64()).add(s.pull[j].scale(b*w.mid_far.to_f64())).dot(t.area) }
                 let next = now+s.move_u[i].scale(a).add(dv.scale(b)).dot(t.area)
                 let rate = a*c.rate+b*d.rate
                 let slow = rate+a*c.links+b*d.links
@@ -635,7 +676,7 @@ fn Solver.round(mut s: Solver, cfl: f64) needs { std.tasks.Tasks } fails { Error
     s.relax(2)
     s.lead()
     s.close()?
-    if !(s.case.model is .Laminar) { s.stir() }
+    if !(s.case.model is .Laminar) { s.stir()? }
 }
 
 /// When to stop.

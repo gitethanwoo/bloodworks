@@ -1,0 +1,184 @@
+/// Speed along a wall rises as the logarithm of the distance, not in a line. Where a grid lies along the wall this matters
+/// little. Where air crosses the faces on a slant, an error of one part in a hundred in the speed they carry is as large as
+/// the friction. So near walls every cell knows how far that curve bows away from its own straight slope, at each face.
+namespace bw.fluid
+
+/// For a face: the curve's mean over it less what a straight line gives, from either side and between the cells, and how
+/// far the curve spreads over the face. All for a curve ln(distance).
+@derive(Copy)
+struct Bow { near: f32, far: f32, mid_near: f32, mid_far: f32, spread: f32 }
+
+struct Bend {
+    /// Wall face each cell measures to. None where the wall is too far to matter.
+    foot: Vec<u32>
+    /// One for each inner face.
+    bow: Vec<Bow>
+}
+
+/// Cells further from the wall than this many times their size see no bow.
+priv const REACH: f64 = 6.0
+
+/// A face as triangles: corner heights over the wall's plane with the share of the face each has.
+priv fn Mesh.heights(m: Mesh, f: u64, base: bw.math.Vec3, up: bw.math.Vec3) -> Vec<(f64, f64, f64, f64)> {
+    let out: Vec<(f64, f64, f64, f64)> = []
+    let area = m.area[f]
+    let size = area.norm()
+    if size == 0.0 { return out }
+    let way = area.scale(1.0/size)
+    let (from, to) = (m.corner_first[f].to_u64(), m.corner_first[f+1].to_u64())
+    let centre = m.at[f]
+    let c = centre.sub(base).dot(up)
+    if from == to {
+        // A whole square of the lattice.
+        let half = 0.5*size.sqrt()
+        let (a, b) = if way.x.abs() > 0.5 { (up.y*half, up.z*half) } else if way.y.abs() > 0.5 { (up.z*half, up.x*half) } else { (up.x*half, up.y*half) }
+        let (p, q, r, s) = (c-a-b, c+a-b, c+a+b, c-a+b)
+        out.push((p, q, r, 0.5)); out.push((p, r, s, 0.5))
+        return out
+    }
+    let step: u64 = if m.loose { 3 } else { 1 }
+    let k = from
+    while k < to {
+        let (a, b, d) = if m.loose { (m.points[m.corner[k].to_u64()], m.points[m.corner[k+1].to_u64()], m.points[m.corner[k+2].to_u64()]) }
+            else { (centre, m.points[m.corner[k].to_u64()], m.points[m.corner[if k+1 < to { k+1 } else { from }].to_u64()]) }
+        out.push((a.sub(base).dot(up), b.sub(base).dot(up), d.sub(base).dot(up), 0.5*b.sub(a).cross(d.sub(a)).dot(way)/size))
+        k += step
+    }
+    // Triangles of a face may be listed either way about.
+    let sum: f64 = 0.0
+    for t in out { sum += t.3 }
+    [(t.0, t.1, t.2, t.3/sum) for t in out]
+}
+
+/// Means over a triangle of ln y, of its square and of y ln y - y, for corner heights a, b and c.
+/// The mean of a function over a triangle is twice the second difference of its second integral.
+fn triangle_means(a: f64, b: f64, c: f64, least: f64) -> (f64, f64, f64) {
+    let (x, y, z) = (a.max(least), b.max(least), c.max(least))
+    if x > y { let t = x; x = y; y = t }
+    if y > z { let t = y; y = z; z = t }
+    if x > y { let t = x; x = y; y = t }
+    let mid = (x+y+z)/3.0
+    let wide = z-x
+    if wide < 0.02*z {
+        let vary = ((x-mid)*(x-mid)+(y-mid)*(y-mid)+(z-mid)*(z-mid))/12.0
+        let l = mid.ln()
+        let one = l-0.5*vary/(mid*mid)
+        return (one, one*one+vary/(mid*mid), mid*l-mid+0.5*vary/mid)
+    }
+    // Corners at one height would divide nothing by nothing.
+    let gap = 1e-4*wide
+    if y-x < gap { y = x+gap } else if z-y < gap { y = z-gap }
+    // In parts of the greatest height, for exactness.
+    let (p, q) = (x/z, y/z)
+    let means = [0.0f64, 0.0, 0.0]
+    for k in 0..3u64 {
+        let (f, g, h) = (twice(k, p), twice(k, q), twice(k, 1.0))
+        means[k] = 2.0*((h-g)/(1.0-q)-(g-f)/(q-p))/(1.0-p)
+    }
+    let l = z.ln()
+    (means[0]+l, means[1]+2.0*l*means[0]+l*l, z*(means[2]+l*mid/z))
+}
+
+/// Second integral of ln y, of its square and of y ln y - y.
+@inline priv fn twice(k: u64, y: f64) -> f64 {
+    let l = y.ln()
+    if k == 0 { y*y*(0.5*l-0.75) } else if k == 1 { y*y*(0.5*l*l-1.5*l+1.75) } else { y*y*y*(l/6.0-11.0/36.0) }
+}
+
+/// Means over a face of ln y, its square, and y ln y - y.
+priv fn Mesh.face_means(m: Mesh, f: u64, base: bw.math.Vec3, up: bw.math.Vec3, least: f64) -> (f64, f64, f64) {
+    let (one, two, three): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for t in m.heights(f, base, up) {
+        let v = triangle_means(t.0, t.1, t.2, least)
+        one += t.3*v.0; two += t.3*v.1; three += t.3*v.2
+    }
+    (one, two, three)
+}
+
+fn Shape.bend(s: Shape, m: Mesh, rims: [Rim], foot: [u32]) -> Bend needs { std.tasks.Tasks } {
+    let n = m.volume.len()
+    // Wall plane of a cell, and the mean of ln y in it and its straight slope as the cell itself would draw it.
+    let feet = foot.to_vec()
+    let cells = Vec.filled(n, (0.0f64, bw.math.Vec3.zero(), false))
+    let plane = Vec.filled(n, (bw.math.Vec3.zero(), bw.math.Vec3.zero()))
+    for i in 0..n {
+        if feet[i] == RIM { continue }
+        let f = feet[i].to_u64()
+        let up = m.area[f].scale(-1.0/m.area[f].norm())
+        let y = m.centre[i].sub(m.at[f]).dot(up)
+        // Past the wall's end its plane says nothing.
+        if y > REACH*m.volume[i].cbrt() || !(y > 0.7*s.wall[i]) { feet[i] = RIM; continue }
+        plane[i] = (m.at[f], up)
+    }
+    let mean = Vec.filled(n, 0.0f64)
+    std.tasks.par_for_chunks_mut(mut mean, CHUNK, { k, mut part =>
+        for q in 0..part.len() {
+            let i = k*CHUNK+q
+            if feet[i] == RIM { continue }
+            part[q] = m.log_mean(i, plane[i].0, plane[i].1)
+        }
+    })
+    std.tasks.par_for_chunks_mut(mut cells, CHUNK, { k, mut part =>
+        for q in 0..part.len() {
+            let i = k*CHUNK+q
+            if feet[i] == RIM { continue }
+            let g = bw.math.Vec3.zero()
+            // Round an edge, air lies behind the wall's plane too, and the curve means nothing there.
+            let deep = -0.05*m.volume[i].cbrt()
+            let round = m.lowest(i, plane[i].0, plane[i].1) < deep
+            for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+                let f = m.face[e].to_u64()
+                if f < m.inner && !round { round = m.lowest((if m.own[f].to_u64() == i { m.far[f] } else { m.own[f] }).to_u64(), plane[i].0, plane[i].1) < deep }
+                // To the slope a wall shows the curve's own rise at the cell: one, for a logarithm.
+                let rise: f64 = if f < m.inner { m.log_mean((if m.own[f].to_u64() == i { m.far[f] } else { m.own[f] }).to_u64(), plane[i].0, plane[i].1)-mean[i] } else if rims[m.patch_of(f)] is .Wall { .. } { -1.0 } else { 0.0 }
+                g = g.add(s.speed_slope[e].scale(rise))
+            }
+            part[q] = (mean[i], g, round)
+        }
+    })
+    for i in 0..n { if cells[i].2 { feet[i] = RIM } }
+    let bow = Vec.filled(m.inner, Bow { near: 0.0f32, far: 0.0f32, mid_near: 0.0f32, mid_far: 0.0f32, spread: 0.0f32 })
+    std.tasks.par_for_chunks_mut(mut bow, CHUNK, { k, mut part =>
+        for q in 0..part.len() {
+            let f = k*CHUNK+q
+            if f >= m.join_from { continue }
+            let t: view Seat = s.seat[f]
+            let (i, j) = (m.own[f].to_u64(), m.far[f].to_u64())
+            let b = Bow { near: 0.0f32, far: 0.0f32, mid_near: 0.0f32, mid_far: 0.0f32, spread: 0.0f32 }
+            for side in 0..2u64 {
+                let c = if side == 0 { i } else { j }
+                if feet[c] == RIM { continue }
+                let (one, two, _) = m.face_means(f, plane[c].0, plane[c].1, 1e-3*m.volume[c].cbrt())
+                let rise = one-cells[c].0
+                if side == 0 { b.near = (rise-cells[c].1.dot(t.near)).to_f32(); b.mid_near = (rise-cells[c].1.dot(t.miss)).to_f32() }
+                else { b.far = (rise-cells[c].1.dot(t.far)).to_f32(); b.mid_far = (rise-cells[c].1.dot(t.miss)).to_f32() }
+                b.spread = b.spread.max((two-one*one).max(0.0).to_f32())
+            }
+            part[q] = b
+        }
+    })
+    Bend { foot: feet, bow }
+}
+
+/// Height of the lowest corner of a cell over a plane.
+priv fn Mesh.lowest(m: Mesh, i: u64, base: bw.math.Vec3, up: bw.math.Vec3) -> f64 {
+    let low: f64 = 1e300
+    for e in m.start[i].to_u64()..m.start[i+1].to_u64() { for t in m.heights(m.face[e].to_u64(), base, up) { low = low.min(t.0).min(t.1).min(t.2) } }
+    low
+}
+
+/// Mean of ln y over a cell, from its faces alone: ln y is the slope of y ln y - y.
+priv fn Mesh.log_mean(m: Mesh, i: u64, base: bw.math.Vec3, up: bw.math.Vec3) -> f64 {
+    let sum: f64 = 0.0
+    let least = 1e-3*m.volume[i].cbrt()
+    for e in m.start[i].to_u64()..m.start[i+1].to_u64() {
+        let f = m.face[e].to_u64()
+        let tilt = m.area[f].dot(up)
+        if tilt.abs() < 1e-9*m.area[f].norm() { continue }
+        let (_, _, whole) = m.face_means(f, base, up, least)
+        sum += if m.own[f].to_u64() == i { tilt*whole } else { -tilt*whole }
+    }
+    // A curve that bends down lies below its value at the mean height, and never far below in one cell.
+    let y = m.centre[i].sub(base).dot(up).max(least)
+    (sum/m.volume[i]).min(y.ln()).max(y.ln()-1.0)
+}
