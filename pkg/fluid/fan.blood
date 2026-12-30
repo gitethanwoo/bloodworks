@@ -1,0 +1,154 @@
+/// An axial fan at work: the rise in pressure, the power at the shaft and the air behind the blades.
+///
+///     let r = Fan { row, flow: 1.4, rpm: 1486.0 }.run()?
+///     r.rise_pa
+namespace bw.fluid
+
+pub struct Fan {
+    pub row: BladeRow
+    /// Air through the whole fan, m³/s.
+    pub flow: f64
+    pub rpm: f64
+    pub density: f64 = 1.204
+    /// Pa s.
+    pub viscosity: f64 = 1.81e-5
+    pub model: Model = .Spalart
+    pub effort: Effort = Effort { goal: 1e-6, rounds: 1500, cfl: 8.0 }
+}
+
+/// Rounds on the coarse grid, whose flow the fine one starts from.
+priv const COARSE: u64 = 150
+priv const ROUGH: u64 = 24
+
+pub struct FanRun {
+    /// Pressure where the air leaves less the whole pressure, with its speed, where it comes in.
+    pub rise_pa: f64
+    /// Turning hub and blades.
+    pub shaft_w: f64
+    /// Push of the fan against the air stream, N.
+    pub thrust_n: f64
+    pub efficiency: f64
+    /// Distance of the cells at the blade in wall units: the middle one by area.
+    pub wall_units: f64
+    pub cells: u64
+    pub rounds: u64
+    pub settled: bool
+    /// Rise and shaft power after every fifth round.
+    pub trail: Vec<(f64, f64)>
+    /// Shaft power taken by pressure and by friction on each turning part, W.
+    pub parts: Vec<(str, f64, f64)>
+    pub mesh: Mesh
+    pub flow: Flow
+}
+
+fn Fan.case(f: Fan, panels: u64) -> Case needs { std.tasks.Tasks } fails { Error } {
+    let r: view BladeRow = f.row
+    if !(f.flow > 0.0 && f.density > 0.0 && f.viscosity > 0.0) { fail .BadInput }
+    let mesh = BladeRow { blades: r.blades, hub: r.hub, tip: r.tip, casing: r.casing, length: r.length, outlines: r.outlines.clone(), line: r.line.clone(), wall: r.wall, round: r.round, panels, first: r.first, first_span: r.first_span }.mesh()?
+    let open: f64 = 0.0
+    for e in mesh.patches[0].from..mesh.patches[0].to { open += mesh.area[e].z.abs() }
+    let air = bw.math.Vec3.new(0.0, 0.0, f.flow/(r.blades.to_f64()*open))
+    let spin = f.rpm*std.f64.PI/30.0
+    let turning = Rim.Wall { slide: bw.math.Vec3.zero(), spin }
+    Case {
+        mesh, density: f.density, viscosity: f.viscosity, model: f.model, spin, turning: .Some((-0.5*r.length, 1.5*r.length)), start: air
+        rims: [.Inlet { velocity: air, eddy: 3.0 }, .Outlet { pressure: 0.0 }, .Slip, Rim.still(), .Slip, turning, turning, turning, turning, turning]
+    }
+}
+
+/// Rise and shaft power now.
+fn Solver.duty(s: Solver, f: Fan) -> (f64, f64, f64) {
+    let m: view Mesh = s.case.mesh
+    let (sum, through): (f64, f64) = (0.0, 0.0)
+    for e in m.patches[0].from..m.patches[0].to {
+        let v = s.u[m.own[e].to_u64()]
+        let q = m.area[e].z.abs()
+        sum += q*f.density*(s.face_pressure(e)+0.5*v.norm_sq())
+        through += q
+    }
+    let (turn, push): (f64, f64) = (0.0, 0.0)
+    for k in 5..10u64 { let l = s.load(k); turn += l.moment.z; push += l.pressure.z+l.friction.z }
+    let n = f.row.blades.to_f64()
+    (-sum/through, -turn*n*s.case.spin, -push*n)
+}
+
+pub fn Fan.run(f: Fan) -> FanRun needs { std.tasks.Tasks } fails { Error } {
+    // A coarse grid finds the way fast. The k-omega model does not settle on one, and starts on its own.
+    let warm = f.row.panels > ROUGH && f.model is .Spalart
+    let s = Solver.open(f.case(if warm { ROUGH } else { f.row.panels })?)?
+    let trail: Vec<(f64, f64)> = []
+    if warm {
+        let pacer = Pacer.start(mut s, f.effort)
+        for _ in 0..COARSE { pacer.step(mut s)? }
+        let next = Solver.open(f.case(f.row.panels)?)?
+        next.seed(s)
+        s = next
+    }
+    let pacer = Pacer.start(mut s, f.effort)
+    let (rounds, settled) = (0u64, false)
+    while rounds < f.effort.rounds && !settled {
+        pacer.step(mut s)?
+        rounds += 1
+        if rounds%5 == 0 {
+            let (rise, watts, _) = s.duty(f)
+            trail.push((rise, watts))
+            let n = trail.len()
+            if n > 20 {
+                let far: f64 = 0.0
+                for k in n-20..n { far = far.max(((trail[k].0-rise)/rise).abs()).max(((trail[k].1-watts)/watts).abs()) }
+                settled = far < 0.005
+            }
+        }
+        if s.imbalance < f.effort.goal { settled = true }
+    }
+    let (rise, watts, push) = s.duty(f)
+    let heights: Vec<(f64, f64)> = []
+    for e in s.case.mesh.patches[8].from..s.case.mesh.patches[8].to { heights.push((s.rub(e).1, s.case.mesh.area[e].norm())) }
+    let units = middle(heights)
+    let parts: Vec<(str, f64, f64)> = []
+    for k in 5..10u64 {
+        let l = s.load(k)
+        let all = -l.moment.z*f.row.blades.to_f64()*s.case.spin
+        let rub = s.rub_moment(k)*f.row.blades.to_f64()*s.case.spin
+        parts.push((s.case.mesh.patches[k].name.clone(), all-rub, rub))
+    }
+    let mesh = std.mem.replace(mut s.case.mesh, Mesh.empty())
+    let cells = mesh.volume.len()
+    FanRun { rise_pa: rise, shaft_w: watts, thrust_n: push, efficiency: f.flow*rise/watts, wall_units: units, cells, rounds, settled, trail, parts, mesh, flow: s.result(rounds) }
+}
+
+/// What friction on a patch takes to turn it about z, N m.
+priv fn Solver.rub_moment(s: Solver, patch: u64) -> f64 {
+    let sum: f64 = 0.0
+    for f in s.case.mesh.patches[patch].from..s.case.mesh.patches[patch].to { let (_, pull) = s.drag(f); let at = s.case.mesh.at[f]; sum += (at.x*pull.y-at.y*pull.x)*s.case.density }
+    sum
+}
+
+/// The value that half of the weight lies below.
+fn middle(move v: Vec<(f64, f64)>) -> f64 {
+    v.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let all: f64 = 0.0
+    for h in v { all += h.1 }
+    let seen: f64 = 0.0
+    for h in v { seen += h.1; if seen >= 0.5*all { return h.0 } }
+    0.0
+}
+
+/// Speed along the axis, round it and outward at a distance along the axis, averaged round the circle between radii.
+pub fn FanRun.behind(r: FanRun, z: f64, thick: f64, radii: [f64]) -> Vec<bw.math.Vec3> {
+    let sum = Vec.filled(radii.len()-1, bw.math.Vec3.zero())
+    let space = Vec.filled(radii.len()-1, 0.0f64)
+    for i in 0..r.mesh.volume.len() {
+        let c = r.mesh.centre[i]
+        if (c.z-z).abs() > thick { continue }
+        let a = (c.x*c.x+c.y*c.y).sqrt()
+        let k: u64 = 0
+        while k+1 < radii.len() && !(a >= radii[k] && a < radii[k+1]) { k += 1 }
+        if k+1 == radii.len() { continue }
+        let v = r.flow.velocity[i]
+        let w = r.mesh.volume[i]
+        sum[k] = sum[k].add(bw.math.Vec3.new(v.z, (c.x*v.y-c.y*v.x)/a, (c.x*v.x+c.y*v.y)/a).scale(w))
+        space[k] += w
+    }
+    [if space[k] > 0.0 { sum[k].scale(1.0/space[k]) } else { bw.math.Vec3.zero() } for k in 0..sum.len()]
+}

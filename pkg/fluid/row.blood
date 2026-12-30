@@ -1,0 +1,422 @@
+/// The grid of an axial fan: one blade and its share of the air, from the hub to the casing with the gap over the tip, and
+/// the open air before and behind a blunt hub. Rings of cells wrap the blade, and the same net lies at every radius.
+namespace bw.fluid
+
+/// Metres. The blade turns towards growing angle and drives air along z.
+pub struct BladeRow {
+    pub blades: u64
+    pub hub: f64
+    pub tip: f64
+    pub casing: f64
+    /// The hub is a plain cylinder from z = 0 to here.
+    pub length: f64
+    /// Outline of the blade at each radius, hub first: distance round the circle and along z, from the tail along the
+    /// suction side to the nose and back along the pressure side. Point k is the same place on every outline. The tail is
+    /// cut off blunt: first and last point lie apart, by 0.2% of the chord at least.
+    pub outlines: Vec<(f64, Vec<bw.math.Vec2>)>
+    /// The casing as a line of (z, radius), upstream first. It runs from where air comes in to where it leaves, and is a
+    /// plain cylinder of radius `casing` along the hub.
+    pub line: Vec<(f64, f64)>
+    /// Between these the line is a wall. Outside them it only bounds the open air.
+    pub wall: (f64, f64)
+    /// The front edge of the hub is rounded off by this much.
+    pub round: f64 = 0.0
+    /// Cells along each side of the blade. All other counts follow.
+    pub panels: u64 = 48
+    /// Height of the first cells on the blade, and on hub, tip and casing, with 48 panels. Coarser grids have thicker ones.
+    pub first: f64 = 3e-5
+    pub first_span: f64 = 3e-4
+}
+
+/// A net of flat cells, laid at every radius. `zone` 0 wraps the blade, 1 fills it, 2 lies ahead and 3 behind.
+priv struct Net { cells: Vec<Vec<u64>> = [], zone: Vec<u64> = [], mate: Vec<Option<u64>> = [], right: Vec<bool> = [], nodes: u64 = 0 }
+
+priv struct Plan { h: u64, base: u64, nx: u64, nz: u64, around: u64, layers: u64, within: u64, ahead: u64, behind: u64, turn: u64 }
+
+priv fn BladeRow.plan(r: BladeRow) -> Plan {
+    let (h, base) = (r.panels, 4u64)
+    let nx = 2*(h/5)
+    let p = Plan { h, base, nx, nz: h+base/2-nx, around: 2*h+base, layers: 5*h/6, within: h/6, ahead: h/2, behind: 5*h/6, turn: 0 }
+    // Turn the outermost ring until the lines from the blade to it run straightest.
+    let (best, least) = (0u64, std.f64.MAX)
+    for t in 0..p.around { p.turn = t; let twist = r.twist(p); if twist < least { least = twist; best = t } }
+    p.turn = best
+    p
+}
+
+/// How far the lines from the blade to the outermost ring lean from square to the blade, at hub, middle and tip.
+priv fn BladeRow.twist(r: BladeRow, p: Plan) -> f64 {
+    let sum: f64 = 0.0
+    let ring = p.around*p.layers
+    for radius in [r.hub, 0.5*(r.hub+r.tip), r.tip] {
+        let out = r.frame(p, ring+p.around, radius)
+        let wall = [bw.math.Vec2.new(radius*out[i].x, out[i].y) for i in 0..p.around]
+        let normal = outwards(wall)
+        for i in 0..p.around {
+            let d = bw.math.Vec2.new(radius*out[ring+i].x, out[ring+i].y).sub(wall[i])
+            let lean = 1.0-normal[i].dot(d)/d.norm()
+            sum += lean*lean
+        }
+    }
+    sum
+}
+
+/// Nodes of the wrapping rings come first, ring by ring from the blade outwards, each from the tail along the suction side.
+/// The outermost ring runs from the middle of the far edge down the left, along the near edge and up the right.
+priv fn Plan.net(p: Plan) -> Net {
+    let n = Net {}
+    let ring = p.around*(p.layers+1)
+    for j in 0..p.layers { for i in 0..p.around {
+        let k = (i+1)%p.around
+        // Outwards lies to the right when going round against the clock.
+        n.cells.push([p.around*(j+1)+i, p.around*(j+1)+k, p.around*j+k, p.around*j+i]); n.zone.push(0)
+    } }
+    // Inside of the blade, as the gap over the tip sees it: rings as thin as those outside, then rows across from the
+    // suction to the pressure side.
+    for j in 0..p.within { for i in 0..p.around {
+        let k = (i+1)%p.around
+        n.cells.push([p.deep(j, i), p.deep(j, k), p.deep(j+1, k), p.deep(j+1, i)]); n.zone.push(1)
+    } }
+    for i in 0..p.h { for t in 0..p.base {
+        let c: Vec<u64> = [p.inside(ring, i, t), p.inside(ring, i+1, t)]
+        // The two sides meet at the nose.
+        if i+1 < p.h { c.push(p.inside(ring, i+1, t+1)) }
+        c.push(p.inside(ring, i, t+1))
+        n.cells.push(c); n.zone.push(1)
+    } }
+    let from = ring+(p.h-1)*(p.base-1)
+    for j in 0..p.ahead { for i in 0..p.nx { n.cells.push([p.fore(from, i, j+1), p.fore(from, i+1, j+1), p.fore(from, i+1, j), p.fore(from, i, j)]); n.zone.push(2) } }
+    let rear = from+p.ahead*(p.nx+1)
+    for j in 0..p.behind { for i in 0..p.nx { n.cells.push([p.aft(rear, i, j), p.aft(rear, i+1, j), p.aft(rear, i+1, j+1), p.aft(rear, i, j+1)]); n.zone.push(3) } }
+    n.nodes = p.deep(p.within, p.around)
+    n.mate = Vec.filled(n.nodes, .None)
+    n.right = Vec.filled(n.nodes, false)
+    for k in 0..p.nz+1 { let (a, b) = (p.edge(0, k), p.edge(p.nx, k)); n.mate[b] = .Some(a); n.mate[a] = .Some(b); n.right[b] = true }
+    for j in 1..p.ahead+1 { let (a, b) = (p.fore(from, 0, j), p.fore(from, p.nx, j)); n.mate[b] = .Some(a); n.mate[a] = .Some(b); n.right[b] = true }
+    for j in 1..p.behind+1 { let (a, b) = (p.aft(rear, 0, j), p.aft(rear, p.nx, j)); n.mate[b] = .Some(a); n.mate[a] = .Some(b); n.right[b] = true }
+    n
+}
+
+/// Node of the outermost ring at place i along the edges and k up the sides.
+priv fn Plan.edge(p: Plan, i: u64, k: u64) -> u64 {
+    // The ring starts behind the middle of the far edge by half the tail.
+    let half = p.nx/2-p.base/2
+    let at = if i == 0 { half+(p.nz-k) } else if k == 0 { half+p.nz+i } else if i == p.nx { half+p.nz+p.nx+k } else { half+2*p.nz+p.nx+(p.nx-i) }
+    p.around*p.layers+(at+p.turn)%p.around
+}
+
+priv fn Plan.inside(p: Plan, ring: u64, i: u64, t: u64) -> u64 {
+    if i == p.h { return p.deep(p.within, p.h) }
+    if t == 0 { return p.deep(p.within, i) }
+    if t == p.base { return p.deep(p.within, 2*p.h-i) }
+    if i == 0 { return p.deep(p.within, 2*p.h+p.base-t) }
+    ring+(i-1)*(p.base-1)+t-1
+}
+
+/// Node i of ring j inside the blade. Ring 0 is the blade itself.
+priv fn Plan.deep(p: Plan, j: u64, i: u64) -> u64 {
+    if j == 0 { return i }
+    p.around*(p.layers+1)+(p.h-1)*(p.base-1)+(p.ahead+p.behind)*(p.nx+1)+(j-1)*p.around+i
+}
+
+priv fn Plan.fore(p: Plan, from: u64, i: u64, j: u64) -> u64 { if j == 0 { p.edge(i, 0) } else { from+(j-1)*(p.nx+1)+i } }
+
+priv fn Plan.aft(p: Plan, from: u64, i: u64, j: u64) -> u64 { if j == 0 { p.edge(i, p.nz) } else { from+(j-1)*(p.nx+1)+i } }
+
+/// Point q of outline k, as angle and z.
+@inline priv fn BladeRow.polar(r: BladeRow, k: u64, q: u64) -> bw.math.Vec2 { bw.math.Vec2.new(r.outlines[k].1[q].x/r.outlines[k].0, r.outlines[k].1[q].y) }
+
+/// The outline at a radius, as angle and z, at the plan's places: closer together at nose and tail.
+priv fn BladeRow.skin(r: BladeRow, p: Plan, radius: f64) -> Vec<bw.math.Vec2> {
+    let last = r.outlines.len()-1
+    let at = radius.max(r.outlines[0].0).min(r.outlines[last].0)
+    let k: u64 = 0
+    while k+1 < last && r.outlines[k+1].0 < at { k += 1 }
+    // A cubic from outline to outline: straight pieces would put a kink in the blade at each.
+    let w = (at-r.outlines[k].0)/(r.outlines[k+1].0-r.outlines[k].0)
+    let points: Vec<bw.math.Vec2> = []
+    for q in 0..r.outlines[k].1.len() {
+        let (a, b) = (r.polar(k, q), r.polar(k+1, q))
+        let wide = r.outlines[k+1].0-r.outlines[k].0
+        let before = if k == 0 { b.sub(a) } else { b.sub(r.polar(k-1, q)).scale(wide/(r.outlines[k+1].0-r.outlines[k-1].0)) }
+        let after = if k+1 == last { b.sub(a) } else { r.polar(k+2, q).sub(a).scale(wide/(r.outlines[k+2].0-r.outlines[k].0)) }
+        let (w2, w3) = (w*w, w*w*w)
+        points.push(a.scale(2.0*w3-3.0*w2+1.0).add(before.scale(w3-2.0*w2+w)).add(b.scale(3.0*w2-2.0*w3)).add(after.scale(w3-w2)))
+    }
+    let n = points.len()-1
+    let far: Vec<f64> = [0.0]
+    for q in 1..n+1 { let d = points[q].sub(points[q-1]); far.push(far[q-1]+(at*at*d.x*d.x+d.y*d.y).sqrt()) }
+    let out: Vec<bw.math.Vec2> = []
+    let middle = far[n/2]
+    for i in 0..p.around {
+        if i > 2*p.h { let t = (i-2*p.h).to_f64()/p.base.to_f64(); out.push(points[n].scale(1.0-t).add(points[0].scale(t))); continue }
+        let t = if i <= p.h { i.to_f64()/p.h.to_f64() } else { (i-p.h).to_f64()/p.h.to_f64() }
+        let a = 0.2*t+0.4*(1.0-(std.f64.PI*t).cos())
+        let d = if i <= p.h { a*middle } else { middle+a*(far[n]-middle) }
+        let q: u64 = 0
+        while q+1 < n && far[q+1] < d { q += 1 }
+        let u = ((d-far[q])/(far[q+1]-far[q])).min(1.0)
+        // A cubic through the points: straight pieces would show in the pressure.
+        let (p0, p1, p2, p3) = (points[if q == 0 { 0 } else { q-1 }], points[q], points[q+1], points[if q+2 > n { n } else { q+2 }])
+        let v = p1.scale(2.0).add(p2.sub(p0).scale(u)).add(p0.scale(2.0).sub(p1.scale(5.0)).add(p2.scale(4.0)).sub(p3).scale(u*u)).add(p1.scale(3.0).sub(p0).sub(p2.scale(3.0)).add(p3).scale(u*u*u))
+        out.push(v.scale(0.5))
+    }
+    out
+}
+
+/// Angle and z of every node at a radius.
+/// The blade and the edges of its share: the first and the last ring.
+priv fn BladeRow.frame(r: BladeRow, p: Plan, count: u64, radius: f64) -> Vec<bw.math.Vec2> {
+    let pitch = 2.0*std.f64.PI/r.blades.to_f64()
+    let skin = r.skin(p, radius)
+    let arc = radius.max(r.outlines[0].0)
+    let (nose, tail) = (skin[p.h], skin[0].add(skin[2*p.h]).scale(0.5))
+    // The sides of the share follow the blade and straighten out before and behind it.
+    let lean = ((tail.x-nose.x)/(tail.y-nose.y)).max(-STEEP/arc).min(STEEP/arc)
+    let soft = 0.12*(tail.y-nose.y)+0.002
+    let zero = 0.5*(nose.x+tail.x)-0.5*lean*(tail.y-nose.y)+lean*(ease(-nose.y, soft)-ease(-tail.y, soft))
+    let out = Vec.filled(count, bw.math.Vec2.zero())
+    for i in 0..p.around { out[i] = skin[i] }
+    // Places up the sides, evenly along them.
+    let run: Vec<f64> = [0.0]
+    let steps: u64 = 400
+    let side: Vec<bw.math.Vec2> = []
+    for q in 0..steps+1 {
+        let z = r.length*q.to_f64()/steps.to_f64()
+        side.push(bw.math.Vec2.new(zero+lean*(ease(z-nose.y, soft)-ease(z-tail.y, soft)-ease(-nose.y, soft)+ease(-tail.y, soft)), z))
+        if q > 0 { let d = side[q].sub(side[q-1]); run.push(run[q-1]+(arc*arc*d.x*d.x+d.y*d.y).sqrt()) }
+    }
+    for k in 0..p.nz+1 {
+        let d = run[steps]*k.to_f64()/p.nz.to_f64()
+        let q: u64 = 0
+        while q+1 < steps && run[q+1] < d { q += 1 }
+        let at = side[q].add(side[q+1].sub(side[q]).scale(((d-run[q])/(run[q+1]-run[q])).min(1.0)))
+        if k == 0 { at.y = 0.0 } else if k == p.nz { at.y = r.length }
+        out[p.edge(0, k)] = bw.math.Vec2.new(at.x-0.5*pitch, at.y)
+        out[p.edge(p.nx, k)] = bw.math.Vec2.new(at.x+0.5*pitch, at.y)
+    }
+    for i in 1..p.nx { for k in [0u64, p.nz] {
+        let (a, b) = (out[p.edge(0, k)], out[p.edge(p.nx, k)])
+        let t = i.to_f64()/p.nx.to_f64()
+        out[p.edge(i, k)] = a.scale(1.0-t).add(b.scale(t))
+    } }
+    out
+}
+
+/// Every node of the net at a radius, as angle and z.
+priv fn BladeRow.lay(r: BladeRow, p: Plan, count: u64, radius: f64) -> Vec<bw.math.Vec2> {
+    let arc = radius.max(r.outlines[0].0)
+    let out = r.frame(p, count, radius)
+    p.wrap(arc, r.first*48.0/r.panels.to_f64(), mut out)
+    let ring = p.around*(p.layers+1)
+    p.fill(arc, r.first*48.0/r.panels.to_f64(), mut out)
+    for i in 1..p.h { for t in 1..p.base { let w = t.to_f64()/p.base.to_f64(); out[p.inside(ring, i, t)] = out[p.inside(ring, i, 0)].scale(1.0-w).add(out[p.inside(ring, i, p.base)].scale(w)) } }
+    let from = ring+(p.h-1)*(p.base-1)
+    let rear = from+p.ahead*(p.nx+1)
+    let (fore, aft) = (graded(-r.line[0].0, p.ahead, 0.0012), graded(r.line[r.line.len()-1].0-r.length, p.behind, 0.0015))
+    for i in 0..p.nx+1 {
+        for j in 1..p.ahead+1 { let a = out[p.edge(i, 0)]; out[p.fore(from, i, j)] = bw.math.Vec2.new(a.x, -fore[j]) }
+        for j in 1..p.behind+1 { let a = out[p.edge(i, p.nz)]; out[p.aft(rear, i, j)] = bw.math.Vec2.new(a.x, r.length+aft[j]) }
+    }
+    out
+}
+
+/// The sides of the share run at most this far round the circle for each metre along the axis.
+priv const STEEP: f64 = 1.2
+
+/// Zero before 0 and the distance after it, with a round corner.
+@inline priv fn ease(z: f64, soft: f64) -> f64 { if z > 30.0*soft { z } else { soft*(1.0+(z/soft).exp()).ln() } }
+
+/// Lay the rings inside the blade. The innermost is the outline drawn in towards its middle line, short of both ends.
+priv fn Plan.fill(p: Plan, arc: f64, first: f64, mut out: [bw.math.Vec2]) {
+    let skin = [bw.math.Vec2.new(arc*out[i].x, out[i].y) for i in 0..p.around]
+    let middle = [skin[i].add(skin[2*p.h-i]).scale(0.5) for i in 0..p.h+1]
+    let far: Vec<f64> = [0.0]
+    for i in 1..p.h+1 { far.push(far[i-1]+middle[i].sub(middle[i-1]).norm()) }
+    let whole = far[p.h]
+    let (tail, nose) = ((1.0-DRAWN)*skin[0].sub(middle[0]).norm(), 0.03*whole)
+    for i in 0..p.around {
+        let m = if i <= p.h { i } else if i <= 2*p.h { 2*p.h-i } else { 0 }
+        let d = tail+far[m]*(whole-tail-nose)/whole
+        let q: u64 = 0
+        while q+1 < p.h && far[q+1] < d { q += 1 }
+        let on = middle[q].add(middle[q+1].sub(middle[q]).scale((d-far[q])/(far[q+1]-far[q])))
+        let across = on.add(skin[i].sub(middle[m]).scale(DRAWN)).sub(skin[i])
+        let long = across.norm()
+        let steps = graded(long, p.within, first.min(long/p.within.to_f64()))
+        for j in 1..p.within+1 { let v = skin[i].add(across.scale(steps[j]/long)); out[p.deep(j, i)] = bw.math.Vec2.new(v.x/arc, v.y) }
+    }
+}
+
+/// Share of the blade's thickness left to the innermost ring.
+priv const DRAWN: f64 = 0.45
+
+/// Square to a closed line at each of its points.
+priv fn outwards(wall: [bw.math.Vec2]) -> Vec<bw.math.Vec2> {
+    let n = wall.len()
+    let normal: Vec<bw.math.Vec2> = []
+    for i in 0..n {
+        let (a, b) = (wall[i].sub(wall[(i+n-1)%n]), wall[(i+1)%n].sub(wall[i]))
+        let v = bw.math.Vec2.new(a.y, -a.x).scale(1.0/a.norm()).add(bw.math.Vec2.new(b.y, -b.x).scale(1.0/b.norm()))
+        normal.push(v.scale(1.0/v.norm()))
+    }
+    normal
+}
+
+/// Fill the rings between the blade and the edge. Lines leave the blade square to it.
+priv fn Plan.wrap(p: Plan, arc: f64, first: f64, mut out: [bw.math.Vec2]) {
+    let n = p.around
+    let wall = [bw.math.Vec2.new(arc*out[i].x, out[i].y) for i in 0..n]
+    let edge = [bw.math.Vec2.new(arc*out[n*p.layers+i].x, out[n*p.layers+i].y) for i in 0..n]
+    let normal = outwards(wall)
+    let at = Vec.filled(n*(p.layers+1), bw.math.Vec2.zero())
+    let pull = Vec.filled(n*(p.layers+1), 0.0f64)
+    for i in 0..n {
+        let across = edge[i].sub(wall[i])
+        let long = across.norm()
+        let steps = graded(long, p.layers, first)
+        at[i] = wall[i]
+        at[n*p.layers+i] = edge[i]
+        for j in 1..p.layers {
+            let s = steps[j]/long
+            let turn = s*(2.0-s)*s.sqrt()
+            at[n*j+i] = wall[i].add(normal[i].scale(long*s*(1.0-turn))).add(across.scale(s*turn))
+            pull[n*j+i] = -2.0*(steps[j+1]-2.0*steps[j]+steps[j-1])/(steps[j+1]-steps[j-1])
+        }
+    }
+    p.ease_rings(pull, mut at)
+    for j in 1..p.layers { for i in 0..n { let v = at[n*j+i]; out[n*j+i] = bw.math.Vec2.new(v.x/arc, v.y) } }
+}
+
+/// Draw the outer rings smooth: places obey the equations of a potential between the blade's own layer and the edge
+/// (Winslow, 1966), with the spacing along each line kept (Thomas and Middlecoff, 1980). Such lines do not cross.
+priv fn Plan.ease_rings(p: Plan, pull: [f64], mut at: [bw.math.Vec2]) {
+    let n = p.around
+    let from = 2*p.layers/5
+    let count = p.layers-from+1
+    let (up, value) = (Vec.filled(count, 0.0f64), Vec.filled(count, bw.math.Vec2.zero()))
+    for _ in 0..200u64 { for i in 0..n {
+        let (l, r) = ((i+n-1)%n, (i+1)%n)
+        up[0] = 0.0
+        value[0] = at[n*from+i]
+        for j in from+1..p.layers {
+            let k = n*j
+            let (e, w) = (at[k+r], at[k+l])
+            let (along, out) = (e.sub(w).scale(0.5), at[k+n+i].sub(at[k-n+i]).scale(0.5))
+            let (a, b, c) = (out.norm_sq(), along.dot(out), along.norm_sq())
+            let cross = at[k+n+r].sub(at[k+n+l]).sub(at[k-n+r]).add(at[k-n+l]).scale(0.5*b)
+            let (low, high) = (c*(1.0-0.5*pull[k+i]), c*(1.0+0.5*pull[k+i]))
+            let q = j-from
+            let d = 2.0*(a+c)-low*up[q-1]
+            up[q] = high/d
+            value[q] = e.add(w).scale(a).sub(cross).add(value[q-1].scale(low)).scale(1.0/d)
+        }
+        for back in 1..count-1 { let j = p.layers-back; at[n*j+i] = value[j-from].add(at[n*(j+1)+i].scale(up[j-from])) }
+    } }
+}
+
+/// Radii of the net: from the core out to the hub, along the blade, and over its tip.
+priv fn BladeRow.levels(r: BladeRow, p: Plan) -> (Vec<f64>, u64, u64) {
+    let core = 0.1*r.hub
+    let out: Vec<f64> = []
+    let low = graded(r.hub-core, p.h/4, 0.001)
+    for k in 0..low.len() { out.push(r.hub-low[low.len()-1-k]) }
+    let hub = out.len()-1
+    for (length, count) in [(r.tip-r.hub, 2*(2*p.h/3)), (r.casing-r.tip, 2*(p.h/8))] {
+        let half = graded(0.5*length, count/2, (r.first_span*48.0/r.panels.to_f64()).min(length/count.to_f64()))
+        let from = out[out.len()-1]
+        for k in 1..half.len() { out.push(from+half[k]) }
+        for k in 1..half.len() { out.push(from+length-half[half.len()-1-k]) }
+    }
+    (out, hub, hub+2*(2*p.h/3))
+}
+
+/// Patches: in, out, core, casing, open, hub, hub front, hub back, blade, tip.
+pub fn BladeRow.mesh(r: BladeRow) -> Mesh needs { std.tasks.Tasks } fails { Error } {
+    if r.blades < 2 || r.outlines.len() < 2 || r.panels < 24 || r.panels%4 != 0 || !(r.hub > 0.0 && r.tip > r.hub && r.casing > r.tip) { fail .BadInput }
+    for k in 0..r.outlines.len() {
+        let n = r.outlines[k].1.len()
+        if n < 9 || n != r.outlines[0].1.len() { fail .BadInput }
+        let (a, b, c) = (r.outlines[k].1[0], r.outlines[k].1[n-1], r.outlines[k].1[n/2])
+        if a.sub(b).norm() < 0.002*a.sub(c).norm() { fail .BadInput }
+    }
+    let p = r.plan()
+    let net = p.net()
+    let (radii, hub, tip) = r.levels(p)
+    let top = radii.len()-1
+    let flat = std.tasks.par_map_dynamic(radii, 1, { a => r.lay(p, net.nodes, a) })
+    let pitch = 2.0*std.f64.PI/r.blades.to_f64()
+    let s = Sides { points: [], names: ["in", "out", "core", "casing", "hub", "hub front", "hub back", "blade", "tip"], join: Join { cos: pitch.cos(), sin: pitch.sin() } }
+    for k in 0..top+1 { for v in flat[k] { let (a, z) = r.bend(radii[k], v.y); s.points.push(bw.math.Vec3.new(a*v.x.cos(), a*v.x.sin(), z)) } }
+    // Levels each cell of the net spans, and its number at its lowest.
+    let count: u64 = 0
+    let (low, base): (Vec<u64>, Vec<u64>) = ([], [])
+    for z in net.zone { let l = if z == 0 { hub } else if z == 1 { tip } else { 0 }; low.push(l); base.push(count); count += top-l }
+    let edges: Map<(u64, u64), u64> = []
+    for c in 0..net.cells.len() { let q: view Vec<u64> = net.cells[c]; for e in 0..q.len() { edges.insert((q[e], q[(e+1)%q.len()]), c) } }
+    for c in 0..net.cells.len() {
+        let q: view Vec<u64> = net.cells[c]
+        for e in 0..q.len() {
+            let (a, b) = (q[e], q[(e+1)%q.len()])
+            let other = edges.lookup((b, a))
+            let joined = false
+            let patch = if net.zone[c] == 2 { 0u32 } else { 1u32 }
+            if other is .None {
+                if net.mate[a] is .Some(x) { if net.mate[b] is .Some(y) {
+                    if net.right[a] != net.right[b] { fail .BadGrid }
+                    if !net.right[a] { continue }
+                    other = edges.lookup((y, x))
+                    joined = true
+                } }
+            } else if other is .Some(d) {
+                patch = if net.zone[d] == 1 { 7u32 } else if net.zone[c] == 2 { 5u32 } else { 6u32 }
+            }
+            for k in low[c]..top {
+                let there = RIM
+                if other is .Some(d) { if k >= low[d] { there = (base[d]+k-low[d]).to_u32() } }
+                // The lower number lists a face between two cells.
+                if there != RIM && !joined && other is .Some(d) { if d < c { continue } }
+                let (u, v) = (k*net.nodes, (k+1)*net.nodes)
+                s.add([(u+a).to_u32(), (u+b).to_u32(), (v+b).to_u32(), (v+a).to_u32()], base[c]+k-low[c], there, if there == RIM { patch } else if joined { JOINED } else { PLAIN })
+            }
+        }
+        for k in low[c]..top+1 {
+            let up = [(k*net.nodes+n).to_u32() for n in q]
+            if k == low[c] {
+                let down = [up[up.len()-1-n] for n in 0..up.len()]
+                s.add(down, base[c], RIM, if net.zone[c] == 0 { 4u32 } else if net.zone[c] == 1 { 8u32 } else { 2u32 })
+            } else { s.add(up, base[c]+k-1-low[c], if k == top { RIM } else { (base[c]+k-low[c]).to_u32() }, if k == top { 3u32 } else { PLAIN }) }
+        }
+    }
+    let m = Mesh.close(s, count)?
+    m.split("casing", "open", { v => v.z < r.wall.0 || v.z > r.wall.1 })?
+    // Past a right angle two cells lie over each other, and speeds there grow without end.
+    if m.health().worst_deg > 88.0 { fail .BadGrid }
+    m
+}
+
+/// Radius of the casing line.
+priv fn BladeRow.casing_at(r: BladeRow, z: f64) -> f64 {
+    let k: u64 = 0
+    while k+2 < r.line.len() && r.line[k+1].0 < z { k += 1 }
+    let ((a, low), (b, high)) = (r.line[k], r.line[k+1])
+    low+(high-low)*((z-a)/(b-a)).max(0.0).min(1.0)
+}
+
+/// Fit the plain net to the casing line and the rounded hub.
+priv fn BladeRow.bend(r: BladeRow, radius: f64, z: f64) -> (f64, f64) {
+    let (out, along) = r.rounding((radius-r.hub).min(0.0), z.max(0.0))
+    // The shift fades out in the air around.
+    let far = ((radius-r.hub).max(0.0).pow(2.0)+z.min(0.0).pow(2.0)).sqrt()
+    let left = if r.round > 0.0 { (-far/r.round).exp() } else { 0.0 }
+    let (a, at) = (radius+out*left, z+along*left)
+    if a <= r.hub { (a, at) } else { (r.hub+(a-r.hub)*(r.casing_at(at)-r.hub)/(r.casing-r.hub), at) }
+}
+
+/// How far the rounding moves a place on the sharp hub, outwards and along. The sharp edge itself goes to the middle of
+/// the arc. `low` is the height against the edge, from below zero on the front to zero on the side.
+priv fn BladeRow.rounding(r: BladeRow, low: f64, z: f64) -> (f64, f64) {
+    if low <= -r.round || z >= r.round { return (0.0, 0.0) }
+    let turn = 0.25*std.f64.PI*(1.0+low/r.round+z/r.round)
+    (r.round*(turn.sin()-1.0)-low, r.round*(1.0-turn.cos())-z)
+}
