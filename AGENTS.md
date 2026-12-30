@@ -33,6 +33,7 @@ ls -t target/view/marks-*                           # what the user drew on it: 
 ## Where to look
 
 - Choose the simplest construction that preserves design intent. Use sketches and primitives for mechanical features, sweeps for a section along a path, and [NURBS](docs/freeform.md) for freeform surfaces. Run `./target/bw catalog "loft profiles"` or `./target/bw catalog "edge continuity"`. Sew closed surfaces before booleans and check the STEP round trip.
+- To make a part as light as its loads allow, [grow its shape](docs/grow.md) instead of drawing it; `app/shelf` does so for a printed bracket and for a laser-cut, folded one.
 - For heat, thermal stress or vibration, see [the reference cases](docs/heat.md) and run `./target/bw fea-test`. Check support assumptions and mesh convergence for the part itself.
 - [STEP load cases](docs/load-cases.md) use named faces. Pass the same material, supports, loads and mesh to `verify` and `pick`. Without loads neither solves for stress.
 - For [independent STEP comparisons](docs/step-oracle.md), use `oracle --step` or `oracle --batch` on the actual export. The bracket oracle's `--live` mode builds a second bracket in SOLIDWORKS. Report skipped and incomplete checks separately.
