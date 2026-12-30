@@ -1,0 +1,175 @@
+/// The smooth outside of a growth. The cubes only say how full each place is; the skin runs where that is one half.
+namespace bw.grow
+
+/// How many cubes the skin runs on past the room, so that walls of the room cut it square.
+priv const PAST: u64 = 3
+/// Rounds of evening out, each a step in and a somewhat larger one out, so that thin arms do not shrink (Taubin 1995).
+priv const EVEN: u64 = 30
+
+/// One closed skin with the walls of the room and the cleared pieces cut exactly. Kept pieces blend into the rest, so that no
+/// sharp inner corner is left beside them: they are true only where a wall or a cut bounds them. Loose crumbs are dropped and
+/// hollows without a way out are filled. The faces are `room top`, `room -x side` and so on, `cleared 0 side` with the place in
+/// the job, and `grown`.
+pub fn Growth.solid_part(s: Growth, job: Job) -> bw.solid.Solid fails { bw.solid.Error } {
+    // Softening takes a little off thin arms, so the skin is moved until the part has its volume.
+    let part = s.part_at(job, 0.5)?
+    // Too high a level gives too little, too low a level too much.
+    let (low, high, level) = (0.1f64, 0.9f64, 0.5f64)
+    let slope: f64 = -1.5
+    for _ in 0..6u64 {
+        let over = part.mesh().volume()/s.volume_mm3()-1.0
+        if over.abs() < 0.005 { break }
+        if over > 0.0 { low = level } else { high = level }
+        let next = level-over/slope
+        if next <= low || next >= high { next = 0.5*(low+high) }
+        part = s.part_at(job, next)?
+        let found = part.mesh().volume()/s.volume_mm3()-1.0
+        if next != level && (found-over)/(next-level) < -0.1 { slope = (found-over)/(next-level) }
+        level = next
+    }
+    let has = part.mesh().volume()/s.volume_mm3()
+    if (has-1.0).abs() > 0.05 { fail bw.solid.Error.Stuck { message: "the grown shape hangs together in only ${(100.0*has).round()}% of its volume; its arms are too thin for cubes of ${s.ground.cell} mm, so grow it on finer ones" } }
+    part
+}
+
+priv fn Growth.part_at(s: Growth, job: Job, level: f64) -> bw.solid.Solid fails { bw.solid.Error } {
+    let part = bw.solid.Solid.of(s.skin(level), "grown")
+    part = bw.solid.combine(part, block(job.low, job.high, "room")?, .Common)?
+    for i in 0..job.clear.len() { part = bw.solid.combine(part, piece(job.clear[i], "cleared $i")?, .Cut)? }
+    part
+}
+
+priv fn block(low: bw.solid.V3, high: bw.solid.V3, name: str) -> bw.solid.Solid fails { bw.solid.Error } {
+    let size = high.sub(low)
+    bw.solid.Solid.block(bw.solid.Solid.Block { width: size.x, depth: size.y, height: size.z, at: bw.solid.V3 { x: 0.5*(low.x+high.x), y: 0.5*(low.y+high.y), z: low.z }, name: name.clone() })?
+}
+
+priv fn piece(z: Zone, name: str) -> bw.solid.Solid fails { bw.solid.Error } {
+    match z {
+        .Box { low, high } => block(low, high, name)?
+        .Rod { from, to, radius } => bw.solid.Solid.cylinder(bw.solid.Solid.Cylinder { radius, height: to.sub(from).length(), at: from, axis: to.sub(from).unit(), name: name.clone() })?
+    }
+}
+
+/// Six tetrahedra fill each cube between eight middles of cells, all along the same long diagonal. The skin through them has
+/// no holes and never touches itself, whatever the numbers are.
+fn Growth.skin(s: Growth, level: f64) -> bw.solid.Mesh {
+    let g = s.ground.grid
+    let n = Grid { nx: g.nx+2*PAST, ny: g.ny+2*PAST, nz: g.nz+2*PAST }
+    // Outside the room it goes on as at its wall, but the outermost layer is empty.
+    let own = s.clear_of_edges()
+    let full: Vec<f64> = []
+    for i in 0..n.nx { for j in 0..n.ny { for k in 0..n.nz {
+        let edge = i == 0 || j == 0 || k == 0 || i+1 == n.nx || j+1 == n.ny || k+1 == n.nz
+        full.push(if edge { 0.0 } else { own[g.cell(within(i, g.nx), within(j, g.ny), within(k, g.nz))] })
+    } } }
+    // Once only: a second time wears thin joints away, and the part came out a third less stiff.
+    full = softened(n, full)
+    let made = bw.solid.Mesh { verts: [], tris: [] }
+    let place = Vec.filled(7*n.cells(), 0u64)
+    for i in 0..n.nx-1 { for j in 0..n.ny-1 { for k in 0..n.nz-1 {
+        let (some, all) = (false, true)
+        for a in 0..8u64 { if full[n.cell(i+end_of(a, 0), j+end_of(a, 1), k+end_of(a, 2))] > level { some = true } else { all = false } }
+        if !some || all { continue }
+        for (one, two) in [(1u64, 2u64), (2, 1), (1, 4), (4, 1), (2, 4), (4, 2)] {
+            let corners: [u64; 4] = [0, one, one|two, 7]
+            let (inside, outside): (Vec<u64>, Vec<u64>) = ([], [])
+            for a in corners { if full[n.cell(i+end_of(a, 0), j+end_of(a, 1), k+end_of(a, 2))] > level { inside.push(a) } else { outside.push(a) } }
+            if inside.is_empty() || outside.is_empty() { continue }
+            // The cut edges in order round the cut.
+            let round: Vec<(u64, u64)> = if inside.len() == 2 {
+                [(inside[0], outside[0]), (inside[0], outside[1]), (inside[1], outside[1]), (inside[1], outside[0])]
+            } else {
+                let list: Vec<(u64, u64)> = []
+                for a in inside { for b in outside { list.push((a, b)) } }
+                list
+            }
+            let mid = [corner(a).add(corner(b)).scale(0.5) for (a, b) in round]
+            let out = bw.solid.ORIGIN
+            for a in inside { out = out.sub(corner(a).scale(1.0/inside.len().to_f64())) }
+            for b in outside { out = out.add(corner(b).scale(1.0/outside.len().to_f64())) }
+            let turned = mid[1].sub(mid[0]).cross(mid[2].sub(mid[0])).dot(out) < 0.0
+            let ids: Vec<u64> = []
+            for (a, b) in round {
+                let (low, high) = (std.num.min(a, b), std.num.max(a, b))
+                let from = n.cell(i+end_of(low, 0), j+end_of(low, 1), k+end_of(low, 2))
+                let slot = 7*from+(high^low)-1
+                if place[slot] == 0 {
+                    let (u, v) = (full[from], full[n.cell(i+end_of(high, 0), j+end_of(high, 1), k+end_of(high, 2))])
+                    let t = ((level-u)/(v-u)).max(0.05).min(0.95)
+                    let p = corner(low).add(corner(high).sub(corner(low)).scale(t))
+                    let at = bw.solid.V3 { x: i.to_f64()+p.x, y: j.to_f64()+p.y, z: k.to_f64()+p.z }
+                    let shift = 0.5-PAST.to_f64()
+                    made.verts.push(s.ground.low.add(at.add(bw.solid.V3 { x: shift, y: shift, z: shift }).scale(s.ground.cell)))
+                    place[slot] = made.verts.len()
+                }
+                ids.push(place[slot]-1)
+            }
+            for q in 1..ids.len()-1 { made.tris.push(if turned { bw.solid.Tri { a: ids[0], b: ids[q+1], c: ids[q] } } else { bw.solid.Tri { a: ids[0], b: ids[q], c: ids[q+1] } }) }
+        }
+    } } }
+    evened(largest(made))
+}
+
+/// The cleared pieces are cut exactly later. Two skins that run almost on each other would leave slivers there, so the grown
+/// one goes a cube on into a cleared piece where something lies against it.
+priv fn Growth.clear_of_edges(s: Growth) -> Vec<f64> {
+    let g = s.ground.grid
+    let out = s.solid.clone()
+    for i in 0..g.nx { for j in 0..g.ny { for k in 0..g.nz {
+        if s.ground.fate[g.cell(i, j, k)] != .Cleared { continue }
+        for a in std.num.max(i, 1)-1..std.num.min(i+2, g.nx) { for b in std.num.max(j, 1)-1..std.num.min(j+2, g.ny) { for c in std.num.max(k, 1)-1..std.num.min(k+2, g.nz) {
+            if s.ground.fate[g.cell(a, b, c)] != .Cleared && s.solid[g.cell(a, b, c)] >= 0.5 { out[g.cell(i, j, k)] = 1.0 }
+        } } }
+    } } }
+    out
+}
+
+@inline priv fn within(i: u64, count: u64) -> u64 { std.num.min(i.saturating_sub(PAST), count-1) }
+@inline priv fn corner(a: u64) -> bw.solid.V3 { bw.solid.V3 { x: end_of(a, 0).to_f64(), y: end_of(a, 1).to_f64(), z: end_of(a, 2).to_f64() } }
+
+/// Each place takes a quarter from either side, along each way in turn.
+priv fn softened(n: Grid, move full: Vec<f64>) -> Vec<f64> {
+    for step in [n.ny*n.nz, n.nz, 1u64] {
+        let next = full.clone()
+        for q in step..full.len()-step { next[q] = 0.5*full[q]+0.25*(full[q-step]+full[q+step]) }
+        full = next
+    }
+    // The rows run on into each other, so the outermost layer is emptied again.
+    for i in 0..n.nx { for j in 0..n.ny { for k in 0..n.nz { if i == 0 || j == 0 || k == 0 || i+1 == n.nx || j+1 == n.ny || k+1 == n.nz { full[n.cell(i, j, k)] = 0.0 } } } }
+    full
+}
+
+/// Only the piece with the most triangles.
+priv fn largest(m: bw.solid.Mesh) -> bw.solid.Mesh {
+    let up = [i for i in 0..m.verts.len()]
+    for t in m.tris { for (a, b) in [(t.a, t.b), (t.b, t.c)] { let (p, q) = (top_of(mut up, a), top_of(mut up, b)); up[p] = q } }
+    let count = Vec.filled(m.verts.len(), 0u64)
+    for t in m.tris { count[top_of(mut up, t.a)] += 1 }
+    let best: u64 = 0
+    for i in 0..count.len() { if count[i] > count[best] { best = i } }
+    let out = bw.solid.Mesh { verts: [], tris: [] }
+    let new = Vec.filled(m.verts.len(), 0u64)
+    for i in 0..m.verts.len() { if top_of(mut up, i) == best { out.verts.push(m.verts[i]); new[i] = out.verts.len()-1 } }
+    for t in m.tris { if top_of(mut up, t.a) == best { out.tris.push(bw.solid.Tri { a: new[t.a], b: new[t.b], c: new[t.c] }) } }
+    out
+}
+
+priv fn top_of(mut up: [u64], i: u64) -> u64 {
+    let at = i
+    while up[at] != at { up[at] = up[up[at]]; at = up[at] }
+    at
+}
+
+priv fn evened(move m: bw.solid.Mesh) -> bw.solid.Mesh {
+    let count = Vec.filled(m.verts.len(), 0.0f64)
+    for t in m.tris { for v in [t.a, t.b, t.c] { count[v] += 1.0 } }
+    for q in 0..2*EVEN {
+        let sum = Vec.filled(m.verts.len(), bw.solid.ORIGIN)
+        // Every edge is met twice, once from each side, so taking the next corner of each triangle counts each neighbour once.
+        for t in m.tris { for (a, b) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] { sum[a] = sum[a].add(m.verts[b]) } }
+        let by = if q%2 == 0 { 0.5 } else { -0.53 }
+        for i in 0..sum.len() { m.verts[i] = m.verts[i].add(sum[i].scale(1.0/count[i]).sub(m.verts[i]).scale(by)) }
+    }
+    m
+}

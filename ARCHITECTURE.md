@@ -22,6 +22,7 @@ Packages only use what stands to their left; `blood map --deps` shows it as it i
 - `bw.show` → the `show` program of a design (`app/sconce/show`), which `app/view` compiles and runs at every save
 - `bw.show`, `bw.step`, `bw.mass`, `app/pages` → [`app/parametric`](docs/authoring-parameters.md) → a single-part design such as `app/shim/show`
 - `app/library` (parts by name in one SQLite file, by Blood's own `sql.sqlite`) → `app/view`, which writes the parts placed in a design to `DESIGN.placed`; `bw.show.filled` seats them on the true faces
+- `bw.solid` → `bw.grow` → `app/shelf`, which checks what was grown with `bw.tet` and `bw.fea`
 - `bw.report` → `bw.mass`, `bw.dfm`, `bw.teeth`, and the programs
 - `bw.parts`, `bw.tet`, `bw.fea` → `bw.teeth`
 - `bw.math`, `bw.solid`, `bw.tet` → `bw.fea`
@@ -146,6 +147,10 @@ The [3D solver](docs/flow-3d.md) advances face velocities and projects out diver
 The separate [moving-blade path](docs/moving-blades.md) passes `BladeStudy` contours and graded `radial_faces` to `solve_passage`. It advances absolute velocities on an annular grid and projects with periodic Fourier transforms and a radial tridiagonal solve. The CLI can use the resulting pilot velocities for a second, refined solve. A single pitch, a simplified rig and approximate wall conditions limit what can be inferred from the numbers.
 
 The [2D cascade](docs/cascade.md) shares the section geometry, neighbor indexing and periodic transform primitives. `solve_cascade` projects a planar staggered velocity field and blade fluxes together. `solve_panels` supplies an independent inviscid reference. The [viscous comparison](docs/cascade-reference.md) uses body-fitted triangles, a separate pressure solve and matched time windows. The CLI runs refinement and sensitivity cases concurrently and applies acceptance limits outside the kernel. The new wall and transport choices remain confined to this benchmark.
+
+### Layer 6 — Grown shapes (`pkg/grow`, `bw.grow`)
+
+A `Job` says what a part has to do: its room, what is always solid or always empty, what holds it, its loads and its volume. `Growth` finds the stiffest shape for that on equal cubes, `Race` does so from many starts and drops the losers, and `Growth.solid_part` puts a closed skin round the winner with walls and holes cut exactly. The solver (`Ladder`) is conjugate gradients with a multigrid of its own; it stores no matrix for the finest cubes. [How it works, what it was held to and what is missing](docs/grow.md).
 
 ### Layer 6 — General 3D flow (`pkg/fluid`, `bw.fluid`)
 

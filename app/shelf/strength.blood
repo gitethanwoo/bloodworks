@@ -1,0 +1,83 @@
+/// The grown bracket on tetrahedra that follow its skin, with a solver that shares nothing with the one that grew it.
+namespace shelf
+
+pub struct Verdict {
+    pub case: str
+    /// How far the most moved place goes, mm.
+    pub gives: f64
+    /// How far the loaded place goes on average along the load, times the load, N mm. `Growth.work` says the same on cubes.
+    pub work: f64
+    /// Largest von Mises stress in MPa, and further than 3 mm from supports and the edges of loads.
+    pub most: f64
+    pub clear: f64
+    pub at: bw.solid.V3
+    /// How hard the upper and the lower screw are pulled out of the wall, N.
+    pub pulls: Vec<f64>
+    pub nodes: u64
+    /// Solves until every patch of the wall either pushes or is left.
+    pub rounds: u64
+    pub result: bw.fea.StressResult
+}
+
+/// The wall behind is taken in patches this high, mm, and half as wide as the bracket, and each one pushes or is let go as a whole.
+priv const PATCH: f64 = 8.0
+
+pub fn Bracket.meshed(part: bw.solid.Solid, size: f64, finest: f64) -> bw.tet.Mesh fails { bw.solid.Error } {
+    bw.tet.Mesh.fill(part, bw.tet.Mesh.Options { size, turn: 45.0, finest: .Some(finest) }) catch { e => fail bw.solid.Error.Stuck { message: "$e" } }
+}
+
+/// `case` is a place in the cases of `Bracket.job`.
+pub fn Bracket.check(b: Bracket, mesh: bw.tet.Mesh, case: u64) -> Verdict needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let job = b.job()
+    let (zone, push) = job.cases[case].pushes[0]
+    let .Box { low, high } = zone else { fail bw.solid.Error.BadInput { message: "loads act on boxes" } }
+    let wall = "room -x side"
+    let patches: Vec<bw.solid.V3> = []
+    for q in 0..2*(b.tall/PATCH).to_u64() {
+        let middle = at(0.0, (if q%2 == 0 { -0.25 } else { 0.25 })*b.wide, ((q/2).to_f64()+0.5)*PATCH)
+        let seen: u64 = 0
+        for t in mesh.skin {
+            let p = mesh.nodes[t.a].add(mesh.nodes[t.b]).add(mesh.nodes[t.c]).scale(1.0/3.0)
+            if p.x.abs() < 1e-6 && (p.z-middle.z).abs() < 0.5*PATCH && (p.y-middle.y).abs() < 0.25*b.wide { seen += 1 }
+        }
+        if seen > 2 { patches.push(middle) }
+    }
+    let on = Vec.filled(patches.len(), true)
+    let rounds: u64 = 0
+    loop {
+        rounds += 1
+        let supports: Vec<bw.fea.Support> = []
+        for z in [b.upper, b.lower] { supports.push(.Soft { face: wall.clone(), press: 200.0, shear: 200.0, within: .Some(.Circle { centre: at(0.0, 0.0, z), axis: bw.solid.V3.X, radius: HEAD }) }) }
+        let held: Vec<u64> = []
+        for q in 0..patches.len() { if on[q] {
+            held.push(q)
+            supports.push(.Soft { face: wall.clone(), press: 25.0, shear: 0.0, within: .Some(.Box { centre: patches[q], size: at(1.0, 0.5*b.wide, PATCH) }) })
+        } }
+        let spot: bw.fea.Spot = .Box { centre: low.add(high).scale(0.5), size: high.sub(low) }
+        let study = bw.fea.StressStudy {
+            material: bw.fea.Material.petg_cf(), supports, clear_of: .Some(3.0)
+            loads: [.Force { face: "room top", total: push, within: .Some(spot) }]
+        }
+        let r = bw.fea.solve_stress_parallel(mesh, study) catch { e => fail bw.solid.Error.Stuck { message: "$e" } }
+        let changed = false
+        for i in 0..held.len() { if r.grips[2+i].force.x < 0.0 { on[held[i]] = false; changed = true } }
+        for q in 0..patches.len() {
+            // One that hardly touches could flip for ever; after a few rounds they are only let go.
+            if rounds > 3 || on[q] || held.contains(q) { continue }
+            let (sum, count) = (0.0f64, 0u64)
+            for i in 0..r.nodes.len() { if r.nodes[i].x.abs() < 1e-6 && (r.nodes[i].z-patches[q].z).abs() < 0.5*PATCH && (r.nodes[i].y-patches[q].y).abs() < 0.25*b.wide { sum += r.moved[i].x; count += 1 } }
+            if count > 0 && sum < 0.0 { on[q] = true; changed = true }
+        }
+        if changed && rounds < 12 { continue }
+        let (work, area) = (0.0f64, 0.0f64)
+        for t in r.skin {
+            let mid = r.nodes[t.a].add(r.nodes[t.b]).add(r.nodes[t.c]).scale(1.0/3.0)
+            if (mid.z-b.tall).abs() > 1e-6 || zone.depth(mid) < 0.0 { continue }
+            let own = r.nodes[t.b].sub(r.nodes[t.a]).cross(r.nodes[t.c].sub(r.nodes[t.a])).length()
+            work += own*r.moved[t.a].add(r.moved[t.b]).add(r.moved[t.c]).scale(1.0/3.0).dot(push)
+            area += own
+        }
+        let clear = if r.clear is .Some(c) { c.most_stressed.value } else { r.most_stressed.value }
+        return Verdict { case: job.cases[case].name.clone(), gives: r.most_moved.value, work: work/area, most: r.most_stressed.value, clear, at: r.most_stressed.place, pulls: [-r.grips[0].force.x, -r.grips[1].force.x], nodes: r.nodes.len(), rounds, result: r }
+    }
+}

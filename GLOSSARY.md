@@ -136,6 +136,8 @@
 - `CascadeStudy`, `CascadeWall` — One section in a periodic translating blade row and its boundary treatment
 - `CascadeResult`, `CascadeMean`, `CascadeEnergy` — Resolution and residuals, windowed loads per unit span, and the discrete energy balance
 - `PanelResult` — Independent inviscid cascade lift, pressure integration and conservation checks
+- `Growth`, `Seed`, `Race`, `Entrant` — A shape on cubes that is being found, where it starts, and many of them against each other
+- `Zone`, `Hold`, `Case` — A piece of space, what holds the part there, and one set of loads, of a `bw.grow.Job`
 
 ## Closed Suffixes & Style Laws
 - **`Spec`** — Input geometry/design definition (`LBracketSpec`)
