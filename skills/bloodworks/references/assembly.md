@@ -6,7 +6,7 @@ Start with [guide.json](../examples/guide.json). Copy it to the job folder, give
 
 - Declare measured dimensions once. Drive a pin from its diameter and the mating bore from `pin_diameter+2*radial_gap`. Keep an independent requirement in `gaps`. Increasing the bore must change the clearance check result.
 - Choose which part stays fixed, then list parts in their assembly order. `insert` is the direction the moving part travels **toward** its seat. A pin with its head on the positive Z side travels along `-z`. Check both final spacing and the path from outside.
-- Do not invent tolerances, features, loads or materials the geometry cannot establish. Ask for missing constraints that can change the design. Label a provisional value in the review message.
+- If a mating dimension is missing, model the interface with an editable provisional value and keep going. For example, build the mount and flag the bolt spacing to measure before claiming fit. Distinguish assumed dimensions, tolerances, loads and materials from verified data.
 
 ## Recipe fields
 
