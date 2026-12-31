@@ -1,6 +1,6 @@
 # Model an original part or assembly
 
-Use `bw project describe blood` for a minimal start or read [the drilled mount](../examples/mount.blood) for a helper, a loop, two cuts and an engineering check. Work in the user's directory. For a new job, create `DIR/design.blood` with this entry point.
+Use `bw project describe blood` for a minimal start or read [the drilled mount](../examples/mount.blood) for a helper, two cuts and measured hole spacing. Work in the user's directory. For a new job, create `DIR/design.blood` with this entry point.
 
 ```blood
 namespace design
@@ -22,7 +22,8 @@ bw project edit DIR --expect REVISION --set width=40
 bw project handoff DIR --expect NEW_REVISION --out foot.zip
 ```
 
-- **Shape.** Write ordinary Blood in one UTF-8 file up to 1 MiB. All packaged `bw.*` kernel libraries are available by qualified name. Use `bw catalog Sketch.` for member names, `bw catalog Sketch.rev` for a prefix or `bw catalog Sketch.revolve` for the signature and options. The same syntax works for fields and variants, e.g. `bw catalog StressStudy.` and `bw catalog Support.Fixed`. For an unfamiliar task, try its usual name, such as `bw catalog Workplane`. Propagate errors with `?`. Type a floating literal explicitly if it has no inferred type, e.g. `2.0f64.sqrt()`. The project supplies the workspace, exporter and viewer.
+- **Lookups.** Get signatures, defaults and result fields together with `bw catalog --batch Solid.block Solid.cylinder Solid.cut Solid.inspect "hole positions"`. Ask for one name to read its documentation. Use `bw catalog Sketch.` for names, `bw catalog Sketch.rev` for a prefix or `bw catalog Support.Fixed` for a variant. A familiar term like `bw catalog Workplane` can suggest an example.
+- **Shape.** Write ordinary Blood in one UTF-8 file up to 1 MiB. Use qualified `bw.*` names. Propagate failures even on a helper's final expression, e.g. `body.cut(tool)?`. To pass a borrowed string into an owned option, use `name: label.clone()`. Type a floating literal explicitly if needed, e.g. `2.0f64.sqrt()`. The project supplies the workspace, exporter and viewer.
 - **Joints.** The [pivoting arm](../examples/hinge.blood) uses `Assembly.revolute` to line up two bores and put their seats together. For a driven hinge, specify the two references that define zero and check the solved angle. STEP records the chosen pose. To check the path, look up `bw catalog "clearance during motion"`.
 - **Dimensions.** `d.mm(key, initial, min, max, 0.1)?` declares a writable dimension in mm. Use each lower-case key once. The default, maximum and edits must lie on the grid from the minimum. Imagine a likely edit and derive the geometry that should follow it. For example, widening a slot around a stock tab changes the clearance while the tab stays fixed. Check independent limits with `d.check("name", measured, low, high, "mm")` (inclusive). Step and unit are optional positional arguments. Omit them for 0.1 and `"mm"`. Measure the resulting shape where possible.
 - **Parts.** Add one closed solid per `d.part` in assembly order and final coordinates. Use unique lower-case filenames without extensions, starting with a letter, e.g. `"base_1"`. Optional arguments include `colour: [0.7, 0.5, 0.3]` and `clear: true`. The first part stays fixed. Give each later part an `insert:` vector toward its final seat, e.g. `bw.solid.V3.Y.scale(-1.0)`. For a required range of closest surface distances, call `d.gap("base", "pin", 0.2, 0.5)`. The project checks overlaps and straight insertion on both the design and the imported STEP.

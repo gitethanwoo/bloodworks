@@ -24,6 +24,7 @@ blood build bw.main -o ./target/bw
 
 ```sh
 ./target/bw catalog "round an edge"                 # calls, materials, screws, bearings, inserts, rules
+./target/bw catalog --batch Solid.cut Solid.inspect Design.part  # signatures, options and result fields together
 ./target/bw verify part.step --process fdm --json   # geometry and manufacturing checks
 ./target/bw pick part.step 25,15,2.5                # what is at a point
 ./target/bw compare before.step after.step          # what changed

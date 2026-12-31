@@ -26,13 +26,17 @@ bw project handoff mount --out mount.zip
 
 Each checked part gets STEP, STL and 3MF, plus a STEP assembly for two or more parts. Declare `fdm: true` on a part to run the default FDM checks in the modeled orientation. For a custom numeric requirement use `d.check`. Report assumptions separately from evidence.
 
+Use `bw catalog --batch Solid.block Solid.cylinder Solid.cut Solid.inspect "hole positions"` to get compact answers from one index load. Quote each multiword task. The command accepts up to 12 queries and keeps the results in order. A miss returns exit 1 with the other answers intact. With `--json`, read `results` and check each entry's `found`. Use `--most N` per query or `--full` for documentation. Without `--batch`, all words form one query.
+
 - `run DIR` takes working `DIR/design.blood` if present, otherwise the saved source. Use `--source path.blood` with `new`, `run` or `edit` to snapshot a specific file. Only its bytes go into the revision. No project file is needed beforehand.
 - `edit DIR --set key=value` and `check DIR` work on the saved source. If you change the working file, use `run DIR --expect REVISION`. An override that differs from its old default persists by matching key. Values at the old default follow the new default. Undo and redo leave working files alone.
 - A source or compile error leaves history unchanged. A failed measurement retains the source, diagnostics and review in a revision without exports. After unpacking a ZIP, copy the selected revision's source into `DIR/design.blood` before making code edits. The saved copy belongs to the immutable revision.
 
 **Trust and execution.** Review received code before using commands that build it. The compiler takes one UTF-8 file up to 1 MiB plus the installed SDK and a fixed driver. It ignores project manifests, executables and other source files. The entry point receives only the task pool. Capability checks and process timeouts do not provide an OS sandbox. Each compiler or program invocation has a 120 second limit. `status`, `undo`, `redo` and `handoff` never compile or run a design.
 
-Native builds use up to four locked worker directories under `$XDG_CACHE_HOME/bloodworks-native` (default `~/.cache/bloodworks-native`). Each keeps compiler data and its last compiled program. Cache keys include the engine, compiler identity, kernel sources and design source. A parameter edit reruns the program with fresh inputs and redoes the checks. You can delete the native cache when no builds are running.
+Native builds use up to four locked worker directories under `$XDG_CACHE_HOME/bloodworks-native` (default `~/.cache/bloodworks-native`). If that location is unavailable because of permissions or a missing home, the CLI uses the host's private temporary directory. With a shared temporary directory such as `/tmp`, it creates a fresh private workspace for each build and removes it afterward. Set `XDG_CACHE_HOME` to a writable absolute directory for warm edits in that case. An unsafe cache or four busy workers still stops the build.
+
+Each worker keeps compiler data and its last compiled program. Cache keys include the engine, compiler identity, kernel sources and design source. A parameter edit reruns the program with fresh inputs and redoes the checks. You can delete the native cache when no builds are running.
 
 ## Start from a template
 

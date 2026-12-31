@@ -34,22 +34,79 @@ request 0 checked new hinge --source "$kit/examples/hinge.blood"
 test -s hinge/r1/assembly.step
 grep -Fq '"swing"' hinge/r1/report.json || fail 'Missing hinge angle check'
 # A suggested construction must build through the same native entry point.
-for term in Workplane Sketch.spline RoundedRectangle; do
+for term in Workplane Sketch.spline RoundedRectangle 'plate with holes'; do
     "$bw" catalog "$term" > suggestion.txt
     {
         echo 'namespace design'
         echo 'pub fn build(mut d: bw.design.Design) needs { std.tasks.Tasks } fails { bw.solid.Error } {'
         awk '/^let body =/ {sample=1} sample && !NF {exit} sample {print}' suggestion.txt
+        if [ "$term" = 'plate with holes' ]; then
+            "$bw" catalog 'hole positions' | awk '/^let xs:/ {sample=1} sample && !NF {exit} sample {print}'
+            echo '    d.check("inward cylinders", xs.len().to_f64(), 1.0, 1.0, "bores")'
+            echo '    d.check("bore x", xs[0], 11.999, 12.001)'
+        fi
         echo '    d.part("example", body)?'
         echo '}'
     } > example.blood
     request 0 checked new "$term" --source example.blood
     test -s "$term/r1/example.step"
 done
+# Moving both drills symmetrically keeps stock, centroid and volume unchanged.
+# Only a measurement on the actual shape can catch the incorrect spacing.
+sed 's/\[-0.5 \* pitch, 0.5 \* pitch\]/[-0.5 * pitch - 1.0, 0.5 * pitch + 1.0]/' "$kit/examples/mount.blood" > shifted.blood
+request 1 failed new shifted --source shifted.blood
+grep -Fq 'measured pitch' reply.json && grep -Fq '34.0 mm' reply.json || fail 'Missed the shifted bores'
+test ! -e shifted/r1/plate.step
 # Compile the actual quick start to catch syntax drift in published examples.
 awk '/^```blood$/ {sample=1; next} /^```$/ && sample {exit} sample {print}' "$kit/references/native.md" > foot.blood
 request 0 checked new foot --source foot.blood --set width=36.5
 cmp "$kit/AGENTS.md" foot/AGENTS.md
+# The native worker can be present but unwritable in an agent sandbox.
+# Retain normal warm edits under a private TMPDIR, even without a home.
+(
+    export TMPDIR="$job/private temp" XDG_CACHE_HOME="$job/blocked"
+    mkdir "$TMPDIR" "$XDG_CACHE_HOME"
+    pool="$XDG_CACHE_HOME/bloodworks-native"
+    mkdir "$pool" "$pool/worker-0"
+    : > "$pool/worker-0/lock"
+    chmod 400 "$pool/worker-0/lock"
+    if [ ! -w "$pool/worker-0/lock" ]; then
+        request 0 checked new restricted --source foot.blood --set width=36.5
+        cmp restricted/r1/foot.step foot/r1/foot.step
+        [ ! -e "$pool/worker-0/last" ]
+    fi
+    # Reject unsafe caches even when the fallback could have worked.
+    export XDG_CACHE_HOME="$job/insecure"
+    mkdir "$XDG_CACHE_HOME"
+    ln -s "$pool" "$XDG_CACHE_HOME/bloodworks-native"
+    request 2 refused new unsafe --source foot.blood
+    grep -Fq 'private cache' reply.json || fail 'Trusted a cache symlink'
+    if [ -z "${BLOOD:-}" ] && [ ! -x "$kit/compiler/blood" ]; then
+        export BLOOD="${HOME:-}/.blood/bin/blood"
+        if [ ! -x "$BLOOD" ]; then BLOOD=$(command -v blood); fi
+    fi
+    unset HOME XDG_CACHE_HOME
+    request 0 checked new homeless --source foot.blood
+    last="$TMPDIR/bloodworks-native/worker-0/last"
+    saved=$(ls -i "$last")
+    request 0 checked edit homeless --set width=36.5
+    [ "$saved" = "$(ls -i "$last")" ] || fail 'Recompiled an unchanged program'
+    cmp homeless/r2/foot.step foot/r1/foot.step
+    # A shared parent can contain an unrelated, pre-existing cache.
+    export TMPDIR="$job/shared-temp"
+    mkdir -m 755 "$TMPDIR"
+    echo untouched > "$TMPDIR/bloodworks-native"
+    request 0 checked check homeless
+    cmp homeless/r3/foot.step foot/r1/foot.step
+    echo 'namespace design' > broken.blood
+    request 2 refused new broken --source broken.blood
+    grep -Fq 'Blood build failed' reply.json || fail 'Lost the original build error'
+    [ "$(ls -A "$TMPDIR")" = bloodworks-native ] && grep -Fxq untouched "$TMPDIR/bloodworks-native" ||
+        fail 'Touched or leaked files in a shared temporary directory'
+    export TMPDIR="$job/missing"
+    request 2 refused new nowhere --source foot.blood
+    grep -Fq 'XDG_CACHE_HOME' reply.json || fail 'Missing cache recovery advice'
+)
 mkdir personal shared
 echo 'Local instructions' > personal/AGENTS.md
 echo 'Keep this workspace unchanged' > shared/notes.txt

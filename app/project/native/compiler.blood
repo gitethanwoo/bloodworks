@@ -196,24 +196,77 @@ fn compile(rt: Runtime, source: Vec<u8>, inputs: bw.design.Inputs) -> bw.design.
     if !rt.compiler.starts_with("/") || !std.sys.Fs.exists(rt.compiler)? {
         fail bad("Native designs need Blood 0.0.25. Set BLOOD to the compiler's absolute path or install with scripts/setup-agent.sh --fetch-blood.")
     }
-    if rt.cache.is_empty() { fail bad("Set HOME or XDG_CACHE_HOME to an absolute path for Blood builds.") }
-    std.sys.Fs.make_dir_all(rt.cache)?
-    let cache = "${rt.cache}/bloodworks-native"
+    if !rt.cache.is_empty() {
+        let (slot, fd) = worker(rt.cache) catch {
+            std.sys.IoError { kind, .. } if inaccessible(kind) => return temporary_build(rt, source, inputs)?
+            _ => ?
+        }
+        return build_locked(rt, slot, move fd, source, inputs)?
+    }
+    temporary_build(rt, source, inputs)?
+}
+
+/// Only failure to acquire a workspace may trigger a fallback. A busy pool,
+/// an unsafe cache, compiler diagnostics and design failures must propagate.
+fn inaccessible(kind: std.sys.IoKind) -> bool {
+    kind == .Denied || kind == .NotPermitted || kind == .Other { code: std.os.EROFS }
+}
+
+fn worker(root: str) -> (str, std.os.Fd) from {} needs { std.sys.Fs } fails { std.sys.IoError, bw.solid.Error } {
+    std.sys.Fs.make_dir_all(root)?
+    let cache = "$root/bloodworks-native"
     private_cache(cache)?
     for i in 0..4 {
         let slot = "$cache/worker-$i"
         private_cache(slot)?
         let fd = std.sys.Fs.open("$slot/lock", .ReadWriteCreateNoFollow)?
-        defer { let _ = try std.sys.Fs.close(move fd) }
-        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => continue
-            e => fail e
-        }
         let folder = "$slot/build"
-        if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
-        std.sys.Fs.create_dir(folder)?
-        defer { let _ = try std.sys.Fs.remove_tree(folder) }
-        return compile_in(rt, folder, slot, source, inputs)?
+        let ready = try {
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+            std.sys.Fs.create_dir(folder)?
+        }
+        if ready is .Err(e) {
+            std.sys.Fs.close(move fd)?
+            if e.kind == .WouldBlock { continue }
+            fail e.clone()
+        }
+        return (slot, move fd)
     }
     fail bad("Four native designs are building. Retry when a build completes.")
+}
+
+fn build_locked(rt: Runtime, slot: str, move fd: std.os.Fd, source: Vec<u8>, inputs: bw.design.Inputs) -> bw.design.Built
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, bw.solid.Error }
+{
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let folder = "$slot/build"
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+    compile_in(rt, folder, slot, source, inputs)?
+}
+
+/// Reuse only a private, host-selected temporary directory. In a shared
+/// location such as /tmp create an exclusive directory and discard it.
+fn temporary_build(rt: Runtime, source: Vec<u8>, inputs: bw.design.Inputs) -> bw.design.Built
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, bw.solid.Error }
+{
+    let issue = bad("No writable private build cache. Set XDG_CACHE_HOME to a writable absolute directory.")
+    if !rt.temp.starts_with("/") { fail issue }
+    let .Ok(st) = try std.sys.Fs.stat(rt.temp) else { fail issue }
+    if st.kind != .Dir { fail issue }
+    let shared = st.mode & 63u16 != 0
+    let root = rt.temp.clone()
+    if shared {
+        // A shared writable parent needs the sticky bit to protect our directory.
+        if st.mode & 18u16 != 0 && st.mode & 512u16 == 0 { fail issue }
+        let (pid, nonce) = std.sys.Fs.temp_seed("bloodworks-native")
+        root = "$root/bloodworks-$pid-$nonce"
+        std.sys.Fs.create_dir_mode(root, 448u32) catch { _ => fail issue }
+    }
+    defer { if shared { let _ = try std.sys.Fs.remove_tree(root) } }
+    let (slot, fd) = worker(root) catch {
+        std.sys.IoError { kind, .. } if inaccessible(kind) => fail issue
+        _ => ?
+    }
+    build_locked(rt, slot, move fd, source, inputs)?
 }
