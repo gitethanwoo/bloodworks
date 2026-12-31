@@ -1,0 +1,73 @@
+namespace sconce
+
+test "sconce STEP curves require an explicit export and keep the same design inputs" {
+    let ordinary = verification_job(["out"])?
+    let chosen = verification_job(["out", "--step-curves"])?
+    assert !ordinary.step_curves && chosen.step_curves
+    assert ordinary.wish.file == chosen.wish.file && ordinary.wish.edits == chosen.wish.edits
+    let as_drawn = verification_job(["--step-curves", "out", "--set", "plate_grown=1.0"])?
+    assert as_drawn.step_curves && sconce.show.params_of(as_drawn.wish)?.plate_grown == 1.0
+    let preview = verification_job(["out", "--from-preview", "parameters.json", "--step-curves"])?
+    assert preview.step_curves && preview.preview == .Some("parameters.json")
+    let wrong: Vec<Vec<str>> = [
+        ["--step-curves"], ["out", "--step-curves", "--step-curves"], ["out", "--step-curves=no"],
+        ["--params", "--step-curves"], ["out", "--drawings", "--step-curves"], ["out", "--set", "--step-curves"]
+    ]
+    for args in wrong { assert read_job(args).is_none() }
+}
+
+test "sconce STEP curves use tight splines on the placed arm and explicit paths in both files" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let s = Params {}.build_local()?
+        let arm = oriented(s.arm, true)?
+        let regular = bw.step.trace(arm)?
+        let tight = bw.step.trace_with_tight_splines(arm)?
+        assert regular.step("arm") != tight.step("arm")
+        assert tight.step("arm") != tight.step_with_pcurves("arm")
+        for flag in [false, true] {
+            let folder = if flag { "paths" } else { "plain" }
+            write_true_solids(s, folder, flag)?
+            assert std.sys.Fs.list(folder)?.len() == PARTS.len() + 1
+            let actual = std.sys.Fs.read_text("$folder/arm.step")?
+            let expected = if flag { tight.step_with_pcurves("arm") } else { regular.step("arm") }
+            assert actual == expected
+            let assembly = std.sys.Fs.read_text("$folder/wall-sconce.step")?
+            assert assembly.split("=NEXT_ASSEMBLY_USAGE_OCCURRENCE(").len() == PARTS.len() + 1
+            assert assembly.contains("VERTEX_POINT('apex',")
+            assert assembly.split("=PCURVE(").len() == actual.split("=PCURVE(").len()
+            assert assembly.contains("=PCURVE(") == flag
+        }
+    }
+}
+
+test "sconce STEP curves propagate an unsupported tighter fit before replacing any files" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        // A coarse cone cut can be traced ordinarily but the tighter fit exceeds its movement budget.
+        let cone = bw.solid.Solid.cone(base_radius: 9.0, top_radius: 5.0, height: 16.0)?
+        let drill = bw.solid.Solid.cylinder(radius: 1.2, height: 24.0, axis: bw.solid.V3.X, at: bw.solid.v3(0.0, 0.4, 8.0), facets: .Over)?
+        let cut = cone.cut(drill)?
+        assert placed_trace(cut, false)?.step("coarse").contains("B_SPLINE_CURVE_WITH_KNOTS(")
+        assert (try placed_trace(cut, true)) is .Err(.Stuck { .. })
+        let s = Params {}.build_local()?
+        s.cord_grip = cut
+        std.sys.Fs.make_dir_all("old")?
+        std.sys.write_text("old/arm.step", "original")?
+        let refused: Option<()> = try write_true_solids(s, "old", true)
+        assert refused.is_none()
+        assert std.sys.Fs.list("old")?.len() == 1 && std.sys.Fs.read_text("old/arm.step")? == "original"
+    }
+}
+
+test "sconce STEP curves reject part and assembly writer diagnostics and incomplete files" {
+    provide { std.tasks.PoolTasks } {
+        let ring = bw.step.trace(bw.solid.Sketch.circle(radius: 3.0, at: (10.0, 0.0)).revolve(name: "ring")?)?
+        ring.faces[0].surface.kind = .Torus { centre: bw.solid.ORIGIN, spin: bw.solid.v3(0.0, 0.0, 10.0), radius: 10.0 }
+        let items: Vec<bw.step.Item> = [bw.step.Item { name: "bad", solid: ring.clone() }]
+        for text in [ring.step("bad"), ring.step_with_pcurves("bad"), bw.step.assembly("bad", items), bw.step.assembly_with_pcurves("bad", items)] {
+            assert text.starts_with("STEP export failed")
+            assert (try checked_step("bad", text.clone())) is .Err(.Stuck { message }) && message.contains("whole torus")
+        }
+        assert (try checked_step("short", "ISO-10303-21;\nHEADER;\n")).is_err()
+        assert (try checked_step("empty", "")).is_err()
+    }
+}

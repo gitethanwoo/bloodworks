@@ -13,6 +13,26 @@ cmp target/plate.step target/as-drawn/step/plate.step
 
 The last build deliberately exits 1. The engineering checks still enforce the enlarged reference model. Without `--photos DIR`, the three photograph checks are also left open. A photo comparison reads `front.bmp`, `side.bmp` and `angle.bmp` from that directory. Use `--pictures` only if the output may include copies of the photos.
 
+## Export tighter STEP curves
+
+Use separate fresh directories for the enlarged and as-drawn plates.
+
+```sh
+./target/sconce target/sconce-curves --step-curves
+./target/sconce target/drawn-curves --step-curves --set plate_grown=1.0
+```
+
+`--step-curves` traces each of the 26 placed Y-up solids with tighter cubic splines. It writes supported face curves into the usual `step/*.step` part files and `step/wall-sconce.step`. Other edges keep their usual representation. A refused trace or writer stops before any STEP files are replaced. Check the mode in `report.txt` and look for `NOT COMPLETE - exports pending` if a build stops. Omit the flag for the original exports.
+
+The two assemblies matched the files in the [assembly comparison](step-assembly-curves.md#combine-the-tighter-trace-and-cylinder-paths) and [lamp pole audit](step-poles.md) byte for byte.
+
+| Plate | SHA-256 of `step/wall-sconce.step` with `--step-curves` |
+| --- | --- |
+| Enlarged | `942f000e97827312baf492da2d9d6ec0da50befb51557e5025926c5009d43b6b` |
+| As drawn | `1cab7f0530586c4171154fd962d18f9d4b3a6b0d6c284ec5e8c89bc0e7b06dba` |
+
+The command performs no external CAD measurement. Use fresh [replay records](step-pcurves.md) for different bytes. Both examples still exit 1 without photos. The as-drawn plate also retains all three fixed-baseline faults.
+
 ## Identify a bundle
 
 `parameters.json` is the same snapshot as `sconce.show --params` with those edits. The header in `report.txt` repeats the six effective settings, including defaults, and the finished plate dimension. If a build stops before all exports finish, look for `NOT COMPLETE`. Use a fresh output directory for comparisons.
