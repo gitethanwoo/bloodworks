@@ -1,6 +1,6 @@
 # Does removing first-moment error fix drag?
 
-**Keep the original solver unchanged.** Cancelling the [normal filter](cascade-open.md#reproduction)'s local error on linear velocities reduces some grid differences. It leaves the error in drag much larger than the 5% screen. At N128 a half-cell shift changes drag by 17.46%, up from 10.82%. At N64 the same change looked favourable. The [work audit](open-loss.md) explains why this matters even with a closed energy balance.
+**Keep the original solver unchanged.** Cancelling the [normal filter](cascade-open.md#reproduction)'s local error on linear velocities reduces some grid differences. It leaves the error in drag much larger than the 5% screen. At N128 a half-cell shift changes drag by 17.46%, up from 10.82% using the original filter. At N256 the shift changes drag by only 1.76% but changes lift by 8.09%. The unshifted drag changes by 112.42% on refinement. The [work audit](open-loss.md) explains why this matters even with a closed energy balance.
 
 ## A controlled change
 
@@ -29,15 +29,18 @@ Use the same blade, pressure ramp, initial condition and grouping. Average the l
 | 32 | 0.959759 | 0.060134 | 1.031280 | 0.054524 | 6.95% / 39.61% | 7.45% / 9.33% |
 | 64 | 1.129556 | 0.036101 | 1.151951 | 0.033368 | 15.03% / 66.57% | 1.98% / 7.57% |
 | 128 | 1.287357 | 0.018104 | 1.240019 | 0.014943 | 12.26% / 99.41% | 3.68% / 17.46% |
+| 256 | 1.289623 | 0.008523 | 1.393936 | 0.008673 | 0.18% / 112.42% | 8.09% / 1.76% |
 
-[Runs](open-affine-runs.csv) include force coefficients, step counts, largest speeds, work rates per span and drift as a fraction of the later window. [Changes](open-affine-changes.csv) use percent. All 8 cases completed. Small changes between the last two four-passage windows do not establish spatial convergence. No time-step result from another filter transfers to these runs.
+The unshifted N256 lift passes the 2% refinement threshold on its own. In the half-cell placement, refining N128 to N256 changes lift by 11.04% and drag by 72.29%. Both placements must be checked.
+
+[Runs](open-affine-runs.csv) include force coefficients, step counts, largest speeds, work rates per span and drift as a fraction of the later window. [Changes](open-affine-changes.csv) use percent. All 10 cases completed. Small changes between the last two four-passage windows do not establish spatial convergence. No time-step result from another filter transfers to these runs.
 
 ## Reproduce
 
 Run `blood test --release -k 'affine filter' pkg/flow`. In the [long-run test](cascade-open.md#reproduction) use the following call inside `row_at`.
 
 ```blood
-let m = open_motion(open_blade(s)?,goal,s.fluid.viscosity_pa_s/s.fluid.density_kg_m3,true,.Affine)?
+let m = open_motion(open_blade(s)?,goal,s.fluid.viscosity_pa_s/s.fluid.density_kg_m3,true,.Affine,.Graph)?
 ```
 
-Call `row_at(n,phase,0.45,16)` for each row and placement 0 or 0.5. For N128 allow at least 2,400 seconds on a single worker. Compute the averages from the full impulses over passages 9–16 and compare 9–12 with 13–16. The experiment is confined to test files.
+Call `row_at(n,phase,0.45,16)` for each row and placement 0 or 0.5. For N128 allow at least 2,400 seconds on a single worker. The two N256 cases took 7,506 and 7,657 seconds on the same machine at low priority. Compute the averages from the full impulses over passages 9–16 and compare 9–12 with 13–16. The experiment is confined to test files.
