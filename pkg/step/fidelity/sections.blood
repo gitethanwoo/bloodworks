@@ -1,0 +1,140 @@
+namespace bw.step
+
+/// An ordinary cubic kept unchanged because a local bound was unavailable.
+/// The zero-based edge number indexes the returned Brep.
+pub struct RefusedSection {
+    pub edge: u64
+    pub reason: str
+}
+
+/// A partial trace on analytic surfaces. Every cubic appears once, as
+/// tightened, preserved within 1e-7 mm, or refused unchanged. All
+/// edge numbers are zero-based indices into the returned Brep.
+/// Lines and conics keep the usual checks and are absent from these lists.
+pub struct SectionTrace {
+    pub brep: Brep
+    pub tightened: Vec<u64> = []
+    pub preserved: Vec<u64> = []
+    pub refused: Vec<RefusedSection> = []
+}
+
+// Half the gradient of a quadratic defining the surface, or a constant
+// for a plane. These maps are affine. Their Lipschitz constants are 1 for
+// a cylinder and max(1, slope²) < 3 for a cone passing tight_support.
+priv fn section_normal(s: bw.solid.Surface, p: bw.solid.V3) -> bw.solid.V3 {
+    match s.kind {
+        .Plane { normal, .. } => normal
+        .Cylinder { origin, axis, .. } => {
+            let d = p.sub(origin)
+            d.sub(axis.scale(d.dot(axis)))
+        }
+        .Cone { apex, axis, slope } => {
+            let d = p.sub(apex)
+            d.sub(axis.scale((1.0 + slope * slope) * d.dot(axis)))
+        }
+        _ => bw.solid.ORIGIN
+    }
+}
+
+// In the convex hull of each old span, enlarged by FIT, the tangent to
+// the intersection must point strictly along its chord in one consistent
+// sense. A pair of exact solutions with the same chord projection would
+// have difference perpendicular to both gradients at their midpoint.
+// Hence at most one such solution exists. Test the bilinear determinant
+// at every pair of controls and reserve the change in both gradients.
+fn PatchEdge.section_order(r: PatchEdge, a: bw.solid.Surface, b: bw.solid.Surface) -> bool {
+    let sign = 0.0f64
+    let delta = 4.0 * FIT
+    for k in 0..r.at.len() - 1 {
+        let chord = r.net[3 * k + 3].sub(r.net[3 * k])
+        if !(chord.length() > 10.0 * FIT) { return false }
+        let way = chord.unit()
+        for i in 0..4 {
+            let u = section_normal(a, r.net[3 * k + i])
+            for j in 0..4 {
+                let v = section_normal(b, r.net[3 * k + j])
+                let triple = u.cross(v).dot(way)
+                if sign == 0.0 { sign = if triple < 0.0 { -1.0 } else { 1.0 } }
+                let guard = delta * (u.length() + v.length() + delta)
+                if !(sign * triple > guard + 0.01 * u.length() * v.length()) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn SectionTrace.section(mut result: SectionTrace, id: u64, all: Vec<bw.solid.Surface>, on: Vec<u64>,
+    mut budget: u64, mut left: u64) -> str needs { std.tasks.Tasks }
+{
+    let e = result.brep.edges[id]
+    let .Spline { at, net } = e.curve else { return "" }
+    if on.len() != 2 || on[0] == on[1] { return "expected two distinct supports" }
+    let a = all[on[0]]
+    let b = all[on[1]]
+    if a.patch.is_some() || b.patch.is_some() || !tight_support(a) || !tight_support(b) { return "expected a bounded plane, cylinder or cone on both sides" }
+    if at.len() < 2 || at.len() > EDGE_PIECES + 1 || net.len() != 3 * at.len() - 2 { return "unsupported cubic size" }
+    if budget < at.len() - 1 { return "section budget exhausted" }
+    budget -= at.len() - 1
+    let r = PatchEdge { at: at.clone(), net: net.clone() }
+    if !r.tight_controls() { return "unreliable written controls" }
+    let (p, q) = (result.brep.corners[e.from], result.brep.corners[e.to])
+    if !(net[0].sub(p).length() == 0.0 && net[net.len() - 1].sub(q).length() == 0.0) { return "edge and corner differ" }
+    if (e.from == e.to) != (p.sub(q).length() == 0.0) { return "inconsistent closure" }
+    if r.edge_on(a) && r.edge_on(b) {
+        result.preserved.push(id)
+        return ""
+    }
+    if !edge_fits(all, on, p, EDGE_AIM) || !edge_fits(all, on, q, EDGE_AIM) { return "fixed endpoint outside refinement budget" }
+    if !r.section_order(a, b) { return "cannot isolate a transverse branch" }
+    for k in 0..at.len() - 1 {
+        if !r.analytic_span(a, k, FIT) || !r.analytic_span(b, k, FIT) { return "source support bound inconclusive" }
+    }
+    let trial = r.clone()
+    for _ in 0..4 {
+        let .Some(next) = trial.refine_spans(all, on, e.from == e.to) else { return "cannot refine within existing fit and span limits" }
+        if budget < next.at.len() - 1 { return "section budget exhausted" }
+        budget -= next.at.len() - 1
+        trial = next
+        if !trial.edge_on(a) || !trial.edge_on(b) { continue }
+        if !trial.tight_controls() || !(trial.net[0].sub(p).length() == 0.0 && trial.net[trial.net.len() - 1].sub(q).length() == 0.0) {
+            return "cannot preserve controls and endpoints"
+        }
+        if !r.follows_spans(trial, mut left) { return "cannot bound travel along the source spans" }
+        let curve = Curve.Spline { at: trial.at.clone(), net: trial.net.clone() }
+        if !spline_fits(curve, all, on, SAME) { return "tight sample check failed" }
+        result.brep.edges[id].curve = curve
+        result.tightened.push(id)
+        return ""
+    }
+    "support bound inconclusive after four refinements"
+}
+
+/// Try to tighten individual transverse cubic sections of planes, cylinders
+/// and cones to 1e-7 mm on both supports. Inspect `refused` before using
+/// the result. Each unsupported edge stays exactly as traced. The ordinary
+/// `slack` in mm limits how far trace may move a facet corner. Refinement
+/// keeps all those corners. An invalid trace or final solid fails the call.
+/// See docs/stand-sections.md for the partial result and its limits.
+pub fn trace_sections(s: bw.solid.Solid, slack: f64 = 0.2) -> SectionTrace needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    if !(slack >= 0.0 && slack.is_finite()) { fail bw.solid.Error.BadInput { message: "trace slack must be finite and nonnegative in mm" } }
+    let result = SectionTrace { brep: trace(s, slack)? }
+    if !result.brep.edges.any({ e => e.curve is .Spline { .. } }) { return result }
+    let n = Net.of(s)?
+    n.absorb()
+    if result.brep.flaw(n).is_some() {
+        n.unite()
+        if result.brep.flaw(n) is .Some(why) { fail stuck(why) }
+    }
+    let beside = result.brep.faces_beside()
+    let all = [f.surface.clone() for f in result.brep.faces]
+    let (budget, left) = (PIECES, PIECES)
+    for id in 0..result.brep.edges.len() {
+        let reason = result.section(id, all, beside[id], mut budget, mut left)
+        if !reason.is_empty() { result.refused.push(RefusedSection { edge: id, reason }) }
+    }
+    if result.brep.flaw(n) is .Some(why) { fail stuck(why) }
+    if result.brep.faked() is .Some(why) { fail bw.solid.Error.BadInput { message: why } }
+    if result.brep.band_flaw() is .Some(why) { fail stuck(why) }
+    let _ = result.brep.plane_cuts()?
+    result
+}

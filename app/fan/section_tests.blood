@@ -1,0 +1,141 @@
+namespace fan
+
+// A simultaneous fit near a plane-cone section has a stricter travel
+// requirement than the two independent normal residuals suggest.
+priv fn section_far(p: bw.solid.V3, plane: bw.solid.SurfaceKind, cone: bw.solid.SurfaceKind) -> bool {
+    let .Plane { normal, offset } = plane else { return false }
+    let .Cone { apex, axis, slope } = cone else { return false }
+    let d = p.sub(apex)
+    let h = d.dot(axis)
+    let u = d.sub(axis.scale(h))
+    let n = u.unit().sub(axis.scale(slope)).unit()
+    let c = n.dot(normal)
+    let f = (u.length() - h * slope) / slope.hypot(1.0)
+    let gap = bw.step.FIT
+    if !(u.length() > gap) { return false }
+    // Subtract the plane component of the cone gradient, and allow
+    // the full second-order remainder over the ball of radius FIT.
+    let limit = n.cross(normal).length() * gap + 1e-7 * (1.0 + c.abs()) + gap * gap / (2.0 * (u.length() - gap))
+    (f - c * (normal.dot(p) - offset)).abs() > limit + 1e-6
+}
+
+priv fn section_witness(old: bw.step.Brep, id: u64) -> bool {
+    let on = [k for k in 0..old.faces.len() if old.faces[k].loops.any({ loop_ => loop_.any({ use => use.edge == id }) })]
+    let .Spline { net, at } = old.edges[id].curve else { return false }
+    let a = old.faces[on[0]].surface.kind
+    let d = old.faces[on[1]].surface.kind
+    for k in 0..at.len() - 1 {
+        let i = 3 * k
+        let p = net[i].add(net[i + 3]).add(net[i + 1].add(net[i + 2]).scale(3.0)).scale(0.125)
+        if section_far(p, a, d) || section_far(p, d, a) { return true }
+    }
+    false
+}
+
+priv fn check_sections(old: bw.step.Brep, t: bw.step.SectionTrace) needs { std.test.Asserts } {
+    let b = t.brep
+    assert b.faces.len() == 39 && b.edges.len() == 73 && b.corners.len() == 57
+    assert b.faces.len() == old.faces.len() && b.edges.len() == old.edges.len() && b.corners.len() == old.corners.len()
+    assert t.tightened.len() == 31 && t.preserved.len() == 2 && t.refused.len() == 14
+    for i in 0..b.corners.len() { assert old.corners[i].sub(b.corners[i]).length() == 0.0 }
+    let seen: Set<u64> = Set.new()
+    for i in t.tightened { assert seen.insert(i) }
+    for i in t.preserved { assert seen.insert(i) }
+    let far = 0u64
+    for r in t.refused {
+        assert seen.insert(r.edge) && !r.reason.is_empty()
+        if section_witness(old, r.edge) { far += 1 }
+    }
+    assert far == 2
+    for i in 0..b.edges.len() {
+        let e = old.edges[i]
+        let q = b.edges[i]
+        assert e.from == q.from && e.to == q.to
+        let .Spline { at, net } = e.curve else { assert !seen.contains(i); continue }
+        assert seen.contains(i)
+        let .Spline { at: knots, net: pts } = q.curve else { assert false; return }
+        if t.tightened.contains(i) {
+            assert knots.len() > at.len()
+            assert pts[0].sub(net[0]).length() == 0.0 && pts[pts.len() - 1].sub(net[net.len() - 1]).length() == 0.0
+        } else {
+            assert knots == at && pts.len() == net.len()
+            for j in 0..net.len() { assert pts[j].sub(net[j]).length() == 0.0 }
+        }
+    }
+}
+
+test "analytic sections on the stand preserve refused edges, split panel topology and native replay" {
+    provide { std.tasks.PoolTasks, bw.reuse.Memory.Empty, bw.reuse.Shelf.Empty } {
+        let part = Params {}.stand()?
+        let old = bw.step.trace(part)?
+        assert (try bw.step.trace_with_tight_splines(part)) is .Err(.Stuck { message }) && message.contains("neck between")
+        let t = bw.step.trace_sections(part)?
+        check_sections(old, t)
+        assert !old.step("stand").contains("SURFACE_CURVE('section cut',")
+        let text = t.brep.step_with_pcurves("stand")
+        assert text.split("SURFACE_CURVE('section cut',").len() == 34 && text.split("=PCURVE(").len() == 67
+        let audit = bw.io.audit_step_text(text, 39, 73)
+        assert audit.ok && audit.edge_curve_count == 95 && audit.advanced_face_count == 40
+        let read = bw.step.read(text)?
+        assert read.parts.len() == 1 && read.notes.is_empty() && read.parts[0].solid.faces.len() == 39
+        let replay = bw.step.trace_sections(read.parts[0].solid)?
+        assert replay.tightened.len() == 31 && replay.preserved.len() == 2 && replay.refused.len() == 14
+        let again = replay.brep.step_with_pcurves("stand")
+        assert again.split("SURFACE_CURVE('section cut',").len() == 34 && bw.io.audit_step_text(again, 39, 73).ok
+    }
+}
+
+// Follow explicit references on the split column. The host chart must
+// be second and the two cylinder references need different owners.
+priv fn section_id(row: str, k: u64) -> str {
+    let rest = row.split("#")[k + 1]
+    rest.split(",")[0].split(")")[0].split("=")[0].clone()
+}
+
+priv fn section_row(text: str, id: str) -> str {
+    for line in text.lines() { if line.starts_with("#$id=") { return line.clone() } }
+    ""
+}
+
+test "analytic sections on a reflected stand reject substituted and unowned surface paths" {
+    provide { std.tasks.PoolTasks, bw.reuse.Memory.Empty, bw.reuse.Shelf.Empty } {
+        let axis = bw.solid.v3(1.0, 2.0, -3.0)
+        let s = Params {}.stand()?.mirrored(normal: axis)?
+        let b = bw.step.trace_sections(s)?.brep
+        let text = b.step_with_pcurves("stand")
+        let audit = bw.io.audit_step_text(text, 39, 73)
+        assert audit.ok && text.split("SURFACE_CURVE('section cut',").len() == 34
+        let face = [x.clone() for x in text.lines() if x.contains("=ADVANCED_FACE('column side',")][0]
+        let host = section_id(face, 3)
+        let path = [x.clone() for x in text.lines() if x.contains("=PCURVE('',#$host,")][0]
+        let id = section_id(path, 0)
+        let cut = [x.clone() for x in text.lines() if x.contains(",#$id),.CURVE_3D.")][0]
+        let left = section_id(cut, 2)
+        let extra = path.replace("#$id=", "#${audit.entity_count + 1}=")
+        for (original, changed) in [
+            (cut.clone(), cut.replace("section cut", "")),
+            (cut.clone(), cut.replace(".CURVE_3D.", ".PCURVE_S1.")),
+            (cut.clone(), cut.replace("#$left,#$id", "#$id,#$left")),
+            (cut.clone(), cut.replace("#$left,#$id", "#$left,#$left")),
+            (path.clone(), "$path\n$extra"),
+        ] {
+            assert original != changed
+            let bad = bw.io.audit_step_text(text.replace(original, changed), 39, 73)
+            assert !bad.ok && bad.dangling_refs == 0 && bad.duplicate_ids == 0 && bad.non_manifold_edges == 0
+        }
+        // A changed UV control is structurally well formed. The reader
+        // must decline to join panels when the lift no longer agrees.
+        let def = section_row(text, section_id(path, 2))
+        let row = section_row(text, section_id(def, 1))
+        let pole = section_id(row, 3)
+        let damaged = text.replace(section_row(text, pole), "#$pole=CARTESIAN_POINT('',(1.,2.));")
+        assert text != damaged && bw.io.audit_step_text(damaged, 39, 73).ok
+        let wrong = text.replace("GEOMETRIC_REPRESENTATION_CONTEXT(2)", "GEOMETRIC_REPRESENTATION_CONTEXT(3)")
+        assert !bw.io.audit_step_text(wrong, 39, 73).ok
+        for altered in [damaged, wrong] {
+            if (try bw.step.read(altered)).ok() is .Some(back) {
+                assert !back.notes.is_empty() || back.parts.len() != 1 || back.parts[0].solid.faces.len() != 39
+            }
+        }
+    }
+}

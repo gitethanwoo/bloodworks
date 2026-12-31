@@ -1,0 +1,134 @@
+namespace bw.step
+
+// Project the cubic onto the exact writer frame. Elevate its two
+// coordinates to degree six by multiplying by a constant cubic.
+priv fn flat_section(net: Vec<bw.solid.V3>, some: bw.solid.V3, normal: bw.solid.V3) -> Option<Vec<(f64, f64)>> {
+    let x = sideways(normal)
+    let y = normal.unit().cross(x)
+    let three = [1.0f64, 3.0, 3.0, 1.0]
+    let six = [1.0f64, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0]
+    let poles: Vec<(f64, f64)> = []
+    for k in 0..(net.len() - 1) / 3 {
+        let row = [bw.solid.ORIGIN; 7]
+        for i in 0..4 {
+            let d = net[3 * k + i].sub(some)
+            if !(d.dot(normal).abs() < CROSS_GAP) { return .None }
+            for j in 0..4 { row[i + j] = row[i + j].add(d.scale(three[i] * three[j] / six[i + j])) }
+        }
+        for j in 0..7 {
+            if k == 0 || j != 0 { poles.push((x.dot(row[j]), y.dot(row[j]))) }
+        }
+    }
+    .Some(poles)
+}
+
+priv fn Face.section_uv(f: Face, some: bw.solid.V3, net: Vec<bw.solid.V3>) -> Option<Vec<(f64, f64)>> {
+    if !(some.length() < 1e4) { return .None }
+    match f.surface.kind {
+        .Cylinder { .. } => {
+            let (bore, zero) = f.drill_support()?
+            bore.cross_uv(net, zero)
+        }
+        .Cone { .. } => cone_path(f.surface, some, net)
+        .Plane { normal, .. } => flat_section(net, some, normal)
+        _ => .None
+    }
+}
+
+// An aperture winds once on the drill, and closes without a turn on
+// the host. Test the 3D cubic as well as the unwrapped endpoints.
+fn Bore.section_turn(c: Bore, row: Vec<bw.solid.V3>, path: Vec<(f64, f64)>) -> bool {
+    let (first, last) = (path[0], path[path.len() - 1])
+    let angle = last.0 - first.0
+    first.1 == last.1 && (angle.abs() - std.f64.TAU).abs() < 1e-12 && c.takes_turn(row, angle > 0.0)
+}
+
+priv fn Face.short_section(f: Face, path: Vec<(f64, f64)>) -> bool {
+    if f.surface.kind is .Plane { .. } { return true }
+    let (lo, hi) = (path[0].0, path[0].0)
+    for p in path { lo = lo.min(p.0); hi = hi.max(p.0) }
+    hi - lo < std.f64.TAU - 1e-10
+}
+
+priv fn open_section(a: bw.solid.SurfaceKind, d: bw.solid.SurfaceKind) -> bool {
+    match (a, d) {
+        (.Cylinder { .. }, .Cylinder { .. }) | (.Cylinder { .. }, .Cone { .. }) |
+        (.Cone { .. }, .Cylinder { .. }) | (.Cone { .. }, .Plane { .. }) |
+        (.Plane { .. }, .Cone { .. }) => true
+        _ => false
+    }
+}
+
+// The bore's seam joins its two rings. The host must still contain
+// the hole as a single bound when all its own seams have been written.
+priv fn Brep.section_hole(b: Brep, bore: (u64, u64, bool), host: (u64, u64, bool), row: Vec<bw.solid.V3>,
+    path: Vec<(f64, f64)>, seams: Vec<Option<Seam>>, cuts: Vec<Option<CrossSeam>>) -> bool
+{
+    let f = b.faces[bore.0]
+    let g = b.faces[host.0]
+    if !f.flipped || f.loops.len() != 2 || f.loops[bore.1].len() != 1 || cuts[bore.0].is_none() || seams[bore.0].is_some() { return false }
+    if !(g.surface.kind is .Cylinder { .. } || g.surface.kind is .Cone { .. }) || g.loops.len() < 2 || g.loops[host.1].len() != 1 { return false }
+    if cuts[host.0] is .Some(c) && (c.first == host.1 || c.second == host.1) { return false }
+    if seams[host.0] is .Some(c) && (g.loops.len() < 3 || c.first == host.1 || c.at == host.1) { return false }
+    let .Some((wall, _)) = f.drill_support() else { return false }
+    wall.section_turn(row, path)
+}
+
+// A split periodic patch has its own seams. Only consider independent
+// analytic pairs here and leave all split edges to the panel writer.
+fn Sheet.section_charts(mut s: Sheet, b: Brep, corners: Vec<bw.solid.V3>, seams: Vec<Option<Seam>>, cuts: Vec<Option<CrossSeam>>,
+    mut surfaces: Map<u64, u64>, mut curves: Map<u64, u64>)
+{
+    if b.edges.len() > 65536 || b.faces.len() > 65536 || b.corners.len() > 65536 { return }
+    let beside: Vec<Vec<(u64, u64, bool)>> = [[] for _ in b.edges]
+    let reserved = [surfaces.contains(i) for i in 0..b.faces.len()]
+    for f in 0..b.faces.len() {
+        for j in 0..b.faces[f].loops.len() {
+            for u in b.faces[f].loops[j] {
+                if u.edge >= beside.len() || beside[u.edge].len() >= 2 { return }
+                beside[u.edge].push((f, j, u.forward))
+            }
+        }
+    }
+    let (work, space) = (0u64, 0u64)
+    for id in 0..b.edges.len() {
+        let e = b.edges[id]
+        let .Spline { at, net } = e.curve else { continue }
+        let pair = beside[id]
+        if curves.contains(id) || pair.len() != 2 || pair[0].0 == pair[1].0 || pair[0].2 == pair[1].2 { continue }
+        if at.len() < 2 || at.len() > EDGE_PIECES + 1 || net.len() != 3 * at.len() - 2 { continue }
+        if !(net[0].sub(corners[e.from]).length() == 0.0 && net[net.len() - 1].sub(corners[e.to]).length() == 0.0) { continue }
+        let closed = e.from == e.to
+        let (i, j) = (pair[0].0, pair[1].0)
+        let a = b.faces[i]
+        let d = b.faces[j]
+        if reserved[i] || reserved[j] || a.surface.patch.is_some() || d.surface.patch.is_some() { continue }
+        if !tight_support(a.surface) || !tight_support(d.surface) { continue }
+        work += at.len()
+        if work > 4096 { return }
+        let r = PatchEdge { at: at.clone(), net: net.clone() }
+        let .Some(row) = r.drill_controls() else { continue }
+        if !r.edge_on(a.surface) || !r.edge_on(d.surface) || !r.section_order(a.surface, d.surface) { continue }
+        let first = b.corners[b.edges[a.loops[0][0].edge].from]
+        let last = b.corners[b.edges[d.loops[0][0].edge].from]
+        let .Some(x) = a.section_uv(first, row) else { continue }
+        let .Some(y) = d.section_uv(last, row) else { continue }
+        let (cx, cy) = (x[0] == x[x.len() - 1], y[0] == y[y.len() - 1])
+        if closed {
+            if cx == cy { continue }
+            if cx {
+                if !a.short_section(x) || !b.section_hole(pair[1], pair[0], row, y, seams, cuts) { continue }
+            } else if !d.short_section(y) || !b.section_hole(pair[0], pair[1], row, x, seams, cuts) { continue }
+        } else if cx || cy || !open_section(a.surface.kind, d.surface.kind) || !a.short_section(x) || !d.short_section(y) { continue }
+        let left = surfaces.lookup(i) ?? s.surface(a, b, first)
+        let right = surfaces.lookup(j) ?? s.surface(d, b, last)
+        surfaces.insert(i, left)
+        surfaces.insert(j, right)
+        if space == 0 { space = s.add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))") }
+        let curve = s.cubic(at, net, closed)
+        let low = s.drill_path(at, x, left, space)
+        let high = s.drill_path(at, y, right, space)
+        let (before, after) = if cx { (high, low) } else { (low, high) }
+        curves.insert(id, s.add("SURFACE_CURVE('section cut',#$curve,(#$before,#$after),.CURVE_3D.)"))
+    }
+}
