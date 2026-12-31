@@ -14,6 +14,14 @@ For a cornerless ring on two analytic cylinders, both walks identify the smaller
 
 The arm keeps its two original spline markers. On the first sun a different valid sample can start the inner rim after the first read. The [existing bicubic rule](step-retrace.md) and cone tolerances are unchanged.
 
+## Two walks on a faceted drill
+
+On a direct trace the polygon around a drilled hole can circumscribe its cylinder. The flats are tangent but their vertices can miss the cylinder by much more than `FIT`. Each grub screw rim on the arm has 44 such samples. Turning the part changed the preferred start on one side of each rim. If the opposite walk also chose a start before the first walk reached its mark, one closed spline became two open splines.
+
+The [tracer](../pkg/step/weave.blood) now keeps the first mark when a [second check](../pkg/step/cylinder/facet_rim.blood) proves that both walks cover the same coarse ring. It accepts only a smaller radial drill through the axis of a larger bore. The axes must intersect within `SAME`, be perpendicular within 10⁻¹² and the radii must differ by more than `FIT`. The two walks must be exact reverses around one marked vertex with just those two supports. Every incident border triangle must face inward and lie on a tangent plane within `SAME`.
+
+At least one raw point must miss a support by more than `FIT`. Every point must settle under the ordinary movement limit and then meet both cylinders within `SAME`. Along a generator of the drill, squared distance to the host axis is quadratic. Requiring the same strict derivative sign keeps the whole walk on one branch. The raw and settled samples must both make one monotone circuit in the same direction with steps below a quarter turn. The check stops at 40,000 sides. Any failed check leaves the existing starts alone. Curve fitting and the writer's generator checks still apply.
+
 ## Slotted cylinder beside a fillet
 
 On the fan rotor, the two full circles of the hub fillet acquired 96 and 92 samples. The two nearest starts no longer lay on a common meridian.
@@ -42,4 +50,6 @@ All nine changed assemblies completed pair checks. The five sconces had no posit
 
 A [separate trim audit](step-face-audit.md) found no sampled seam use above its imported edge tolerance. Other uses still exceed it. On the direct and first re-exported arm, 42 uses exceeded it at equal parameters. The count off the entire edge rose from 40 to 42. The first sun and rotor retained 3 and 56 whole-edge disagreements respectively.
 
-The ordinary direct trace of tilted or mirrored arm controls can still split a rim when the two walks choose different starts on coarse facets. Those samples are outside this rule's fit limits.
+On the [tilted and mirrored arms](../app/sconce/retrace_tests.blood) each direct file previously needed two seam repairs. Both now retain two closed drill rims and two mouth seams. Ordinary and [tight](edge-fidelity.md) exports and their first rewrites all passed Open CASCADE and oracle replay with the same topology as the arm above. The radial bound across those eight files was 1.068 × 10⁻⁶ mm for ordinary traces and 5.965 × 10⁻⁸ mm for tight traces. Direct ordinary volumes differed from the untransformed reference by less than 2.28 × 10⁻⁷ mm³.
+
+All 262 product exports matched their bytes before this change. Among the nine additional arm controls in [the edge study](edge-fidelity.md), only the tilted and mirrored direct exports changed. The 121 mm width still needs a seam on the spigot bore itself. Both drill rims there already have single starts. [Negative controls](../pkg/step/cylinder/facet_rim_tests.blood) cover non-tangent, damaged, offset and tilted cuts, extra markers and insufficient settlement allowance.
