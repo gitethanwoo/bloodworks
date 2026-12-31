@@ -17,8 +17,24 @@ struct Answer { status: str = "200 OK", kind: str = "text/plain", body: Vec<u8> 
 /// What was asked: the lines before the empty one, and what came after it.
 struct Asked { head: str, body: Vec<u8> }
 
-/// The files that make up the page.
-struct Page { html: Vec<u8>, marks: Vec<u8>, photo: Vec<u8> }
+const PAGE: str = "app/view/page.html"
+const MARKS_SCRIPT: str = "app/view/marks.js"
+const PHOTO_SCRIPT: str = "app/view/photo.js"
+const SIDEBAR_SCRIPT: str = "app/view/sidebar.js"
+const SIDEBAR_FILES: str = "target/view-sidebar"
+
+/// An empty revision means an editor may still be replacing one of the files.
+fn ui_revision() -> str needs { std.sys.Fs } {
+    let stamp = ""
+    for path in [PAGE, MARKS_SCRIPT, PHOTO_SCRIPT, SIDEBAR_SCRIPT, CATALOG_SCRIPT] {
+        let file = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "" }
+        stamp.push("${file.modified.ns}-${file.len}/")
+    }
+    if (try std.sys.Fs.stat("$SIDEBAR_FILES/surface.wasm")) is .Ok(module) {
+        stamp.push("${module.modified.ns}-${module.len}/")
+    }
+    stamp
+}
 
 /// The path that a request asks for. None unless it was sent to this computer by its own name: another website that points its name here
 /// gets nothing. Drawings and wishes for a photograph are sent with POST, and only this page may send them.
@@ -27,16 +43,16 @@ fn path_of(request: str, port: u16) -> Option<str> {
     let words = lines[0].split(" ")
     if words.len() != 3 || words[0] != "GET" && words[0] != "POST" { return .None }
     let sends = words[0] == "POST"
-    if sends != (words[1] == MARKS || words[1] == RENDER) { return .None }
-    let (at_home, from_home) = (false, false)
+    if sends != (words[1] == MARKS || words[1] == RENDER || words[1] == CATALOG) { return .None }
+    let (at_home, from_home) = ("", "")
     for l in lines {
         let l = l.lower()
         for name in ["localhost:$port", "127.0.0.1:$port"] {
-            if l == "host: $name" { at_home = true }
-            if l == "origin: http://$name" { from_home = true }
+            if l == "host: $name" { at_home = name.clone() }
+            if l == "origin: http://$name" { from_home = name.clone() }
         }
     }
-    if at_home && (from_home || !sends) { .Some(words[1].clone()) } else { .None }
+    if at_home != "" && (!sends || from_home == at_home) { .Some(words[1].clone()) } else { .None }
 }
 
 /// How many bytes follow the head.
@@ -83,18 +99,41 @@ fn order(body: Vec<u8>, shown: std.sync.Mutex<Shown>) -> Answer needs { std.sys.
 
 /// A file that the studio left.
 fn taken(name: str, kind: str) -> Answer needs { std.sys.Fs } {
-    let body = std.sys.Fs.read("$FOLDER/$name") catch { std.sys.IoError { .. } => return Answer { status: "404 Not Found" } }
+    file_answer("$FOLDER/$name", kind)
+}
+
+fn file_answer(path: str, kind: str) -> Answer needs { std.sys.Fs } {
+    let body = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return Answer { status: "404 Not Found" } }
     Answer { kind: kind.clone(), body }
 }
 
-fn answer(path: str, page: Page, shown: std.sync.Mutex<Shown>) -> Answer needs { std.sys.Fs } {
+fn answer(path: str, shown: std.sync.Mutex<Shown>) -> Answer needs { std.sys.Fs } {
     match path {
-        "/" => Answer { kind: "text/html; charset=utf-8", body: page.html.clone() }
-        "/marks.js" => Answer { kind: "text/javascript; charset=utf-8", body: page.marks.clone() }
-        "/photo.js" => Answer { kind: "text/javascript; charset=utf-8", body: page.photo.clone() }
+        "/" => {
+            let revision = ui_revision()
+            let page = file_answer(PAGE, "text/html; charset=utf-8")
+            if page.status == "200 OK" {
+                page.body = std.bytes.of_str(std.text.from_utf8_lossy(page.body).replace("VIEW_UI_REVISION", revision))
+            }
+            page
+        }
+        "/marks.js" => file_answer(MARKS_SCRIPT, "text/javascript; charset=utf-8")
+        "/photo.js" => file_answer(PHOTO_SCRIPT, "text/javascript; charset=utf-8")
+        "/sidebar.js" => file_answer(SIDEBAR_SCRIPT, "text/javascript; charset=utf-8")
+        "/catalog.js" => file_answer(CATALOG_SCRIPT, "text/javascript; charset=utf-8")
+        "/sidebar/surface.wasm" => file_answer("$SIDEBAR_FILES/surface.wasm", "application/wasm")
+        "/sidebar/ui.wgsl" => file_answer("$SIDEBAR_FILES/ui.wgsl", "text/plain")
+        "/sidebar/host.js" | "/sidebar/window.js" | "/sidebar/abi.js" | "/sidebar/trap.js" | "/sidebar/render.js" | "/sidebar/editor.js" => {
+            file_answer("$SIDEBAR_FILES/${path.split("/")[2]}", "text/javascript; charset=utf-8")
+        }
         "/rendered" => taken("render.done", "application/json")
         "/render.jpg" => taken("render.jpg", "image/jpeg")
-        "/state" => Answer { kind: "application/json", body: shown.with { mut s => std.bytes.of_str(std.json.encode(s.told)) } }
+        "/state" => {
+            let revision = ui_revision()
+            let told = shown.with { mut s => s.told.clone() }
+            told.ui = revision
+            Answer { kind: "application/json", body: std.bytes.of_str(std.json.encode(told)) }
+        }
         "/model" => Answer { kind: "application/octet-stream", body: shown.with { mut s => s.model.clone() } }
         _ => Answer { status: "404 Not Found" }
     }
@@ -118,7 +157,8 @@ fn asked(fd: std.os.Fd) -> Asked needs { std.sys.Net, std.sys.Poll } fails { std
                 let first = text.split(HEAD_END)[0].clone()
                 start = first.len() + HEAD_END.len()
                 let more = length_of(first)
-                most = start + if more < MOST_SENT { more } else { MOST_SENT }
+                let limit = if first.starts_with("POST /catalog ") { MAX_CATALOG_REQUEST + 1 } else { MOST_SENT }
+                most = start + if more < limit { more } else { limit }
                 head = .Some(first)
             }
         }
@@ -127,12 +167,12 @@ fn asked(fd: std.os.Fd) -> Asked needs { std.sys.Net, std.sys.Poll } fails { std
     Asked { head: head ?? "", body: if start < all.len() { all.slice(start, all.len()) } else { [] } }
 }
 
-fn attend(fd: std.os.Fd, port: u16, page: Page, shown: std.sync.Mutex<Shown>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn attend(fd: std.os.Fd, port: u16, shown: std.sync.Mutex<Shown>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let request = asked(fd)?
     if request.head.is_empty() { return }
     let a = match path_of(request.head, port) {
         .None => Answer { status: "403 Forbidden" }
-        .Some(path) => if path == MARKS { keep(request.body) } else if path == RENDER { order(request.body, shown) } else { answer(path, page, shown) }
+        .Some(path) => if path == MARKS { keep(request.body) } else if path == RENDER { order(request.body, shown) } else if path == CATALOG { save_to_catalog(request.body, shown) } else { answer(path, shown) }
     }
     let head = "HTTP/1.1 ${a.status}\r\nContent-Type: ${a.kind}\r\nContent-Length: ${a.body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
     std.sys.Net.send(fd, std.bytes.of_str(head))?
@@ -140,14 +180,14 @@ fn attend(fd: std.os.Fd, port: u16, page: Page, shown: std.sync.Mutex<Shown>) ne
 }
 
 /// Answers one connection after the other, for ever.
-fn serve(port: u16, page: Page, shown: std.sync.Mutex<Shown>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn serve(port: u16, shown: std.sync.Mutex<Shown>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let home = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }
     let door = std.sys.Net.listen(home, std.sys.ListenOptions {})?
     std.sys.Stdio.eprintln("http://localhost:$port")
     while true {
         let fd = std.sys.Net.accept(door) catch { std.sys.IoError { .. } => continue }
         // Someone who hangs up in the middle only misses the answer.
-        attend(fd, port, page, shown) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("a page hung up before its answer") }
+        attend(fd, port, shown) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("a page hung up before its answer") }
         std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("a connection did not close") }
     }
     std.sys.Net.close(move door)?
