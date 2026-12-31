@@ -2,6 +2,8 @@
 
 Use [`parametric.Part`](../app/parametric/part.blood) for one named, closed solid with a recipe you control. The design declares the inputs, builds the geometry and specifies what must be measured. The wrapper handles [viewer edits](parameters.md), command-line overrides, saved previews, STEP and drawing pages. It never infers construction history from a STEP file.
 
+For a design with multiple parts, use [`parametric.Assembly`](authoring-assemblies.md). A guide plate and flanged bushing demonstrate shared dimensions and checks on the fit between the two STEP bodies.
+
 ## Try a two-bolt shim
 
 From the workspace root, choose fresh output names under `target`.
@@ -26,7 +28,7 @@ Try `--params --set length=42`. With the default 32 mm pitch, the 4.5 mm holes w
 1. Copy the [shim package](../app/shim/package.blood) to a new folder in `app`. Change the package name, the `NAME.show.main` entry and the dependencies used by your geometry. Keep `parametric`, `bw.solid` and `bw.show`. Add the folder to `workspace.blood`.
 2. Implement the three methods in [the example](../app/shim/show/shim.blood). Put editable rows in `dimensions`. `parametric.control(label, key, start, min, max, step)` defaults to mm. Use stable keys and a positive step from the inclusive minimum. The starting value and maximum must land on that grid.
 3. In `build` read every editable key with `v.get("key")?`. Reject incompatible combinations before making the solid. Use `v.display(label, value)` for quantities calculated from the inputs. Return a named `bw.show.Piece` with your own geometry and drawing facts.
-4. In `measure` compare the reimported solid with independent expectations. Use the supplied true-face volume in mm³ when useful. Return one or more `parametric.Check` rows with unique names, units, expected and measured values, and absolute tolerances. A check defaults to exact comparison.
+4. In `measure` compare the reimported solid with independent expectations. Use the supplied true-face volume in mm³ when useful. Return one or more `parametric.Check` rows with unique names, units, expected and measured values, and absolute tolerances. A check defaults to exact comparison. Both examples use [`shim.mm`](../app/shim/check.blood) for lengths. When copying that helper, update the namespace and choose a tolerance suited to your measurements.
 5. Call `parametric.run` from `main` under `std.tasks.PoolTasks`, passing the part, the exact `NAME.show` namespace, a title and `std.os.args()`. Change the namespace in both places. The viewer already knows how to run a `.show` program.
 
 The three methods are pure. Keep filesystem access, clock reads and viewer plumbing in the wrapper. Test the limits, failed combinations and measurements that should block an export. The [wrapper tests](../app/parametric/part_tests.blood) show a second, simpler part. Run the examples with `blood test --release -k parametric app/parametric app/shim`.
