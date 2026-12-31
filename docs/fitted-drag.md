@@ -1,6 +1,6 @@
 # Where the fitted drag changes
 
-At the 189 mm section, **pressure loading accounts for most of the 0.07690 drop in no-slip CD from H64 to H128**. A second force estimate gives almost the same drop. In the energy balance the largest change is 0.05192 less numerical loss at interior edges, in CD units. Changing only the initial edge tangents alters H32 drag by 0.01359 over the same window. The larger meshes lack that paired history.
+At the 189 mm section, **pressure loading accounts for most of the 0.07690 drop in no-slip CD from H64 to H128**. A second force estimate gives almost the same drop. In the energy balance the largest change is 0.05192 less numerical loss at interior edges, in CD units. Changing only the initial edge tangents alters H32 drag by 0.01359 over the same window. See the [paired histories on H64 and H128](fitted-history.md) for the larger meshes.
 
 Two stationary shear controls expose an error in the transport discretization. Even an exactly continuous linear shear can acquire transverse advection on skew triangles. On the actual graded blade mesh, shear confined far from a motionless blade induces a pressure force, predominantly from upwinding. Both errors decrease with refinement in these controls. Neither control gives the error in a running cascade.
 
