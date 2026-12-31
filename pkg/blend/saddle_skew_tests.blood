@@ -145,7 +145,24 @@ priv fn SkewRoof.corner(c: SkewRoof, point: bw.solid.V3) -> (f64,f64) {
     (if point.x-c.g*point.y > 0.0 { 1.0 } else { 0.0 },if point.y > 0.0 { 1.0 } else { 0.0 })
 }
 
+// Identify cylinders by the four original edge lines, including on a
+// mirrored recess. Close or identical radii must not identify an edge.
+priv fn SkewRoof.cylinders(c: SkewRoof, b: bw.step.Brep, pose: u64) {
+    let rays = [v(1.0,0.0,c.p),v(-1.0,0.0,c.q),v(c.g,1.0,-c.r),v(-c.g,-1.0,-c.s)]
+    let radii = [c.right,c.left,c.top,c.bottom]
+    let seen: Set<u64> = Set.new()
+    for f in b.faces {
+        let .Cylinder { axis,radius,.. } = f.surface.kind else { continue }
+        let way = roof_unpose(axis,pose,true)
+        let ids = [i for i in 0..4 if way.cross(rays[i].unit()).length() < 1e-10]
+        assert ids.len() == 1 && seen.insert(ids[0])
+        near(radius,radii[ids[0]],1e-12)
+    }
+    assert seen.len() == 4
+}
+
 priv fn SkewRoof.graph(c: SkewRoof, b: bw.step.Brep, pose: u64, recess: bool) {
+    c.cylinders(b,pose)
     let (error,angle) = (0.0f64,0.0f64)
     let seen = 0u64
     for f in b.faces {
@@ -239,27 +256,36 @@ test "skew saddle at a stronger slant retains its contact and volume" {
     }
 }
 
+// At the positive X, negative Y corner, X = x times the bottom
+// radius and Y = -y. Dot the contact with each actual edge ray.
+priv fn SkewRoof.limits(c: SkewRoof) needs { std.tasks.Tasks } fails { bw.solid.Error } {
+    let point = c.contact(1.0,0.0)
+    let (x,y) = (point.x/c.bottom,-point.y)
+    let cross = c.g+c.p*c.s
+    let low = cross*y/((1.0+c.p*c.p)*x)
+    let high = (1.0+c.g*c.g+c.s*c.s)*y/(cross*x)
+    for tol in [0.002f64,0.2] {
+        for bottom in [low,low+1e-6,high-1e-6,high] {
+            let roof = SkewRoof { bottom,..c }
+            why(try fillet_sized(c.roof(),edges: roof.edges(),tolerance: tol),"positive saddle contact distance")
+        }
+        for bottom in [low+1e-5,high-1e-5] {
+            let roof = SkewRoof { bottom,..c }
+            let solid = fillet_sized(c.roof(),edges: roof.edges(),tolerance: tol)?
+            saddle_topology(bw.step.trace(solid)?,false)
+        }
+    }
+}
+
 test "skew saddle bounds both ends of the radius interval at one contact" {
     provide { std.tasks.PoolTasks } {
-        // At the positive X, negative Y corner, X = x times the bottom
-        // radius and Y = -y. Dot the contact with each actual edge ray.
-        let c = SkewRoof { p: 0.55,q: 0.45,r: 0.4,s: 0.6,g: 0.75 }
-        let point = c.contact(1.0,0.0)
-        let (x,y) = (point.x/c.bottom,-point.y)
-        let cross = c.g+c.p*c.s
-        let low = cross*y/((1.0+c.p*c.p)*x)
-        let high = (1.0+c.g*c.g+c.s*c.s)*y/(cross*x)
-        for tol in [0.002f64,0.2] {
-            for bottom in [low,low+1e-6,high-1e-6,high] {
-                let roof = SkewRoof { bottom,..c }
-                why(try fillet_sized(c.roof(),edges: roof.edges(),tolerance: tol),"positive saddle contact distance")
-            }
-            for bottom in [low+1e-5,high-1e-5] {
-                let roof = SkewRoof { bottom,..c }
-                let solid = fillet_sized(c.roof(),edges: roof.edges(),tolerance: tol)?
-                saddle_topology(bw.step.trace(solid)?,false)
-            }
-        }
+        SkewRoof { p: 0.55,q: 0.45,r: 0.4,s: 0.6,g: 0.75 }.limits()?
+    }
+}
+
+test "oblique saddle bounds both ends of the radius interval with symmetric ridges" {
+    provide { std.tasks.PoolTasks } {
+        SkewRoof { p: 0.5,q: 0.5,r: 0.4,s: 0.6,g: 0.75 }.limits()?
     }
 }
 
@@ -294,10 +320,13 @@ test "skew saddle catches an exhausted edge between stations" {
 test "skew saddle refuses an ambiguous frame and keeps the complete constant ring contract" {
     provide { std.tasks.PoolTasks } {
         let c = SkewRoof {}
-        for other in [SkewRoof { g: 1e-11 },SkewRoof { p: c.q+1e-11 },SkewRoof { r: c.s-1e-11 },SkewRoof { q: -0.1 }] {
+        for (other,reason) in [(SkewRoof { g: 1e-11 },"projected saddle axes"),
+                              (SkewRoof { p: c.q+1e-11 },"opposite slopes"),
+                              (SkewRoof { r: c.s-1e-11 },"opposite slopes"),
+                              (SkewRoof { q: -0.1 },"four positive slopes")] {
             let part = other.roof()
             assert part.inspect().sound && bw.step.trace(part)?.faces.len() == 9
-            why(try fillet_sized(part,edges: c.edges()),"equal constant radii")
+            why(try fillet_sized(part,edges: c.edges()),reason)
         }
         let edges = c.edges()
         edges[1].sizes = [(v(0.0,0.0,14.0),1.0),(v(12.0,0.0,14.0+12.0*c.p),1.01)]
@@ -320,5 +349,140 @@ test "skew saddle refuses unproved projections, remote contact and excessive wor
             why(try fillet_sized(other.roof(),edges: other.edges(),tolerance: 0.2),reason)
         }
         why(try fillet_sized(c.roof(),edges: c.wider(7.0).edges(),tolerance: 0.0001),"too many facets")
+    }
+}
+
+test "oblique saddle with symmetric ridge slopes and four different radii" {
+    provide { std.tasks.PoolTasks } {
+        let c = SkewRoof { p: 0.6,q: 0.6 }
+        c.check("equal-ridges",0.002)?
+    }
+}
+
+test "oblique saddle with symmetric valley slopes and negative slant in a recess" {
+    provide { std.tasks.PoolTasks } {
+        let c = SkewRoof { r: 0.52,s: 0.52,g: -0.35 }
+        c.check("equal-valleys",0.005,true)?
+    }
+}
+
+test "oblique saddle keeps nearly equal radii on two symmetric pairs" {
+    provide { std.tasks.PoolTasks } {
+        let c = SkewRoof { p: 0.75,q: 0.75,r: 0.5,s: 0.5,g: 0.1,left: 1.0+1e-9,top: 1.0-1e-9,bottom: 1.0+2e-9 }
+        c.check("near-radii",0.01)?
+    }
+}
+
+// At the centre of two symmetric pairs the tangent is horizontal.
+// There are only two corner normal lengths, for like and unlike signs.
+// The mean radii fix the height and their differences fix the shift.
+priv fn SkewRoof.middle(c: SkewRoof) -> bw.solid.V3 {
+    let (a,b,g) = (c.p,c.r,c.g)
+    let like = (1.0+a*a+(g*a+b)*(g*a+b)).sqrt()
+    let unlike = (1.0+a*a+(g*a-b)*(g*a-b)).sqrt()
+    let (m,d) = (0.5*(like+unlike),0.5*(like-unlike))
+    let (l,h) = ((1.0+a*a*(1.0+g*g)).sqrt(),b.hypot(1.0))
+    let (dr,dv) = (0.5*(c.right-c.left),0.5*(c.top-c.bottom))
+    let x = dr*(m-l)/a+dv*(g*b/h-d/a)
+    let y = dv*(m-h)/b+dr*(g*a/l-d/b)
+    let z = 14.0+0.5*((c.top+c.bottom)*(m-h)-(c.right+c.left)*(m-l))
+    v(x+g*y,y,z)
+}
+
+test "oblique saddle resolves a horizontal tangent with equal or unequal opposite radii" {
+    provide { std.tasks.PoolTasks } {
+        // Equal slopes per unit horizontal length on all four arms,
+        // equal mean radii, and thus exactly zero change of height.
+        let c = SkewRoof { p: 0.5,q: 0.5,r: 0.625,s: 0.625,g: 0.75,right: 0.98,left: 1.02,top: 0.96,bottom: 1.04 }
+        let uniform = SkewRoof { right: 1.0,left: 1.0,top: 1.0,bottom: 1.0,..c }
+        near(c.middle().z,14.0,1e-14)
+        assert c.middle().sub(v(0.0,0.0,14.0)).length() > 0.001
+        near(uniform.middle().sub(v(0.0,0.0,14.0)).length(),0.0,1e-14)
+        for roof in [c,uniform,SkewRoof { top: 0.99,..c }] {
+            let part = fillet_sized(roof.roof(),edges: roof.edges(),tolerance: 0.02)?
+            let b = bw.step.trace(part)?
+            saddle_topology(b,false)
+            roof.cylinders(b,0)
+            for face in b.faces {
+                let .Some(patch) = face.surface.patch else { continue }
+                let at = patch.at(0.5,0.5)
+                near(at.p.sub(roof.middle()).length(),0.0,PATCH_FIT)
+                near(at.du.cross(at.dv).unit().dot(bw.solid.V3.Z).abs(),1.0,5e-9)
+            }
+        }
+    }
+}
+
+test "oblique saddle separates confirmed symmetry from uncertain and resolved unequal slopes" {
+    provide { std.tasks.PoolTasks } {
+        let c = SkewRoof { p: 0.5,q: 0.5,r: 0.6,s: 0.6 }
+        for sign in [-1.0f64,1.0] {
+            for d in [1e-13f64,1e-8] {
+                let roof = SkewRoof { p: c.p+sign*d,..c }
+                let part = fillet_sized(roof.roof(),edges: roof.edges(),tolerance: 0.02)?
+                let b = bw.step.trace(part)?
+                saddle_topology(b,false)
+                roof.graph(b,0,false)
+            }
+            for roof in [SkewRoof { q: c.q+sign*1e-11,..c },SkewRoof { r: c.r+sign*1e-11,..c }] {
+                let s = roof.roof().rotated(axis: v(2.0,-1.0,3.0),degrees: 137.0)?
+                assert s.inspect().sound
+                why(try fillet_sized(s,edges: roof.edges()),"opposite slopes")
+            }
+        }
+    }
+}
+
+test "oblique saddle refuses unresolved angles before the offset fallback" {
+    provide { std.tasks.PoolTasks } {
+        // These radii satisfy the perpendicular offset rule. An angular
+        // error of 1.03e-10 in the projected axes can still give less
+        // than 1e-10 error on each individual unit ray.
+        let c = SkewRoof { p: 1.0,q: 0.5,r: 0.5,s: 0.5,g: 0.0,right: 1.125,left: 0.75*1.5f64.sqrt(),top: 1.0,bottom: 1.0 }
+        let plain = fillet_sized(c.roof(),edges: c.edges())?
+        saddle_topology(bw.step.trace(plain)?,false)
+        for sign in [-1.0f64,1.0] {
+            let unresolved = SkewRoof { g: sign*9.9e-11,..c }
+            why(try fillet_sized(unresolved.roof(),edges: c.edges()),"projected saddle axes")
+            for delta in [-5e-12f64,5e-12] {
+                let other = SkewRoof { g: sign*1.03e-10,r: c.r-delta,s: c.s+delta,..c }
+                why(try fillet_sized(other.roof(),edges: c.edges()),"opposite slopes")
+            }
+            let resolved = SkewRoof { g: sign*1e-6,..c }
+            let solid = fillet_sized(resolved.roof(),edges: c.edges())?
+            resolved.graph(bw.step.trace(solid)?,0,false)
+        }
+    }
+}
+
+test "oblique saddle refuses nearly coincident rays and ray planes" {
+    // Test the frame directly, independently of the rolling ball's
+    // earlier checks for nearly flush or excessively sharp edges.
+    let radii: Vec<f64> = [1.0,1.1,0.95,1.05]
+    for (p,g) in [(1e-4f64,0.3f64),(1e4,0.3),(0.5,1e4)] {
+        let d: Vec<bw.solid.V3> = [v(1.0,0.0,p).unit(),v(g,1.0,-0.6).unit(),v(-1.0,0.0,p).unit(),v(-g,-1.0,-0.6).unit()]
+        let made = try skew_turn(d,radii,"test frame")
+        assert made.is_err()
+    }
+}
+
+test "oblique saddle confirms symmetry without replacing the input slopes" {
+    let (p,q) = (0.5+2e-13f64,0.5-2e-13f64)
+    let d: Vec<bw.solid.V3> = [v(1.0,0.0,p).unit(),v(0.25,1.0,-0.6).unit(),v(-1.0,0.0,q).unit(),v(-0.25,-1.0,-0.6).unit()]
+    let .Some(t) = skew_turn(d,[1.0,1.1,0.95,1.05],"test frame")? else { assert false; return }
+    // With the test's shear along X, the first component of each
+    // unnormalized normal is exactly the negative of its X slope.
+    near(-t.right.a.x,p,1e-14)
+    near(t.left.a.x,q,1e-14)
+}
+
+test "oblique saddle approaches the even section from either side of a right angle" {
+    provide { std.tasks.PoolTasks } {
+        for g in [-1e-8f64,0.0,1e-8] {
+            let s = saddle_roof(0.75,0.5,g)
+            let part = fillet_sized(s,edges: saddle_sizes(1.0,1.1),tolerance: 0.01)?
+            saddle_topology(bw.step.trace(part)?,false)
+            saddle_section(part,0.75,0.5,1.0,1.1)
+        }
     }
 }
