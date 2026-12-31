@@ -34,9 +34,15 @@ no_exports() {
     grep -Fq '"exports":[]' reply.json || fail 'Unexpected export'
 }
 request 0 ready doctor
+grep -Fq '"agents":' reply.json || fail 'Missing path to the bundled agent guide'
+grep -Fq 'Write original CAD models in Blood' "$skill/AGENTS.md"
+grep -Fq 'no Python module' "$skill/AGENTS.md"
+grep -Fq 'no Python module' "$skill/SKILL.md"
 bw project describe enclosure > inputs.json
 grep -Fq '"key":"pitch_y"' inputs.json
 request 0 checked new "board case" --design enclosure
+cmp "$skill/AGENTS.md" 'board case/AGENTS.md'
+echo 'private workspace preferences' > 'board case/AGENTS.md'
 original=$(revision)
 [ -n "$original" ]
 request 2 refused edit "board case" --expect "$original" --set board_width=40
@@ -67,10 +73,12 @@ request 0 checked redo "board case" --expect "$preview"
 [ "$(revision)" = "$edited" ]
 echo private > "board case/r3/private.txt"
 request 0 checked handoff "board case" --expect "$edited" --out case.zip
+grep -Fxq 'private workspace preferences' 'board case/AGENTS.md'
 unzip -tq case.zip
 unzip -q case.zip -d ../recipient
 cd ../recipient
 [ ! -e bloodworks/r1/private.txt ]
+cmp "$skill/AGENTS.md" bloodworks/AGENTS.md
 [ ! -e bloodworks/r2 ]
 request 0 checked status bloodworks
 [ "$(revision)" = "$edited" ]

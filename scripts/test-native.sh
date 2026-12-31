@@ -30,14 +30,41 @@ revision() {
     sed -n 's/.*"revision":"\([0-9a-f]\{64\}\)".*/\1/p' reply.json
 }
 request 0 ready doctor
+request 0 checked new hinge --source "$kit/examples/hinge.blood"
+test -s hinge/r1/assembly.step
+grep -Fq '"swing"' hinge/r1/report.json || fail 'Missing hinge angle check'
+# A suggested construction must build through the same native entry point.
+for term in Workplane Sketch.spline RoundedRectangle; do
+    "$bw" catalog "$term" > suggestion.txt
+    {
+        echo 'namespace design'
+        echo 'pub fn build(mut d: bw.design.Design) needs { std.tasks.Tasks } fails { bw.solid.Error } {'
+        awk '/^let body =/ {sample=1} sample && !NF {exit} sample {print}' suggestion.txt
+        echo '    d.part("example", body)?'
+        echo '}'
+    } > example.blood
+    request 0 checked new "$term" --source example.blood
+    test -s "$term/r1/example.step"
+done
 # Compile the actual quick start to catch syntax drift in published examples.
 awk '/^```blood$/ {sample=1; next} /^```$/ && sample {exit} sample {print}' "$kit/references/native.md" > foot.blood
 request 0 checked new foot --source foot.blood --set width=36.5
+cmp "$kit/AGENTS.md" foot/AGENTS.md
+mkdir personal shared
+echo 'Local instructions' > personal/AGENTS.md
+echo 'Keep this workspace unchanged' > shared/notes.txt
+for dir in personal shared; do
+    cp foot.blood "$dir/design.blood"
+    request 0 preview run "$dir" --preview
+done
+grep -Fxq 'Local instructions' personal/AGENTS.md
+[ ! -e shared/AGENTS.md ]
 request 2 refused edit foot --set width=36.1
 grep -Fq 'steps of 0.5' reply.json || fail 'The documented step was ignored'
 mkdir 'my part'
 cp "$kit/examples/mount.blood" 'my part/design.blood'
 request 0 preview run "my part" --preview
+cmp "$kit/AGENTS.md" 'my part/AGENTS.md'
 first=$(revision)
 [ -n "$first" ] && [ ! -e 'my part/r1/plate.step' ]
 cmp 'my part/design.blood' 'my part/r1/design.blood'
@@ -89,6 +116,7 @@ unzip -q part.zip -d 'new home'
 cd 'new home'
 [ ! -e bloodworks/r2 ] && [ ! -e bloodworks/r1/private.txt ]
 cmp bloodworks/r1/design.blood '../my part/r5/design.blood'
+cmp "$kit/AGENTS.md" bloodworks/AGENTS.md
 (export BLOOD=/missing; request 0 checked status bloodworks)
 [ "$last" = "$(revision)" ]
 (export BLOOD=/missing; request 2 refused check bloodworks)

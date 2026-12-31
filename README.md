@@ -14,7 +14,9 @@ The agent runs one command from a checkout on a supported Mac or Linux host.
 scripts/setup-agent.sh --fetch-blood
 ```
 
-Use the returned `skill` and `binary` paths. The [skill](skills/bloodworks/SKILL.md) covers discovery, design, revision and handoff. The installer uses a local Blood 0.0.25 compiler when available. With `--fetch-blood` it can download a checksum-verified copy into the installed package. The binary, skill, kernel source and viewer live in `target/agent/bloodworks`. The installer leaves global skills and Git hooks alone.
+Read the returned `agents` guide and [skill](skills/bloodworks/SKILL.md), then use the returned `binary` path for `bw`. Write original models in Blood. Bloodworks has no Python module. Run `bw project describe blood` for a working entry point.
+
+The installer uses a local Blood 0.0.25 compiler when available. With `--fetch-blood` it can download a checksum-verified copy into the installed package. The binary, guide, skill, kernel source and viewer live in `target/agent/bloodworks`. The installer leaves global skills and Git hooks alone.
 
 The person receives an interactive offline 3D review and can point to a face with **Copy for agent**. Only a checked revision can produce a handoff ZIP. It contains the editable job, scope, checks and exports for that revision. Physical fit still needs a real build.
 

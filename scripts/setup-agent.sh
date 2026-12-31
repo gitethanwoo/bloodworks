@@ -91,7 +91,7 @@ mkdir -p "$work/app" "$work/pkg"
     stop 'Build failed' 'See stderr for compiler diagnostics'
 cp skills/bloodworks/SKILL.md "$bundle/"
 cp skills/bloodworks/agents/openai.yaml "$bundle/agents/"
-cp skills/bloodworks/examples/guide.json skills/bloodworks/examples/mount.blood "$bundle/examples/"
+cp skills/bloodworks/examples/guide.json skills/bloodworks/examples/mount.blood skills/bloodworks/examples/hinge.blood "$bundle/examples/"
 cp skills/bloodworks/references/assembly.md skills/bloodworks/references/native.md "$bundle/references/"
 # The native builder needs the pure package sources. Include no tests,
 # checkout caches, symlinks, binaries or user projects from the workspace.
@@ -103,8 +103,9 @@ cp app/view/review/layout.html app/view/review/review.css app/view/review/review
 cp app/pages/page.js "$bundle/app/pages/"
 # Smoke-test the staged runtime without relying on checkout-relative assets.
 (cd "$stage" && export BLOOD="$compiler" XDG_CACHE_HOME="$stage/cache" &&
-    "$bundle/bin/bw" project doctor >"$stage/smoke.log" &&
-    "$bundle/bin/bw" project new sample --source "$bundle/examples/mount.blood" >>"$stage/smoke.log" &&
+    "$bundle/bin/bw" project new sample --source "$bundle/examples/mount.blood" >"$stage/smoke.log" &&
+    cp sample/AGENTS.md "$bundle/AGENTS.md" &&
+    "$bundle/bin/bw" project doctor >>"$stage/smoke.log" &&
     "$bundle/bin/bw" project new test --recipe "$bundle/examples/guide.json" >>"$stage/smoke.log" &&
     "$bundle/bin/bw" project status test >>"$stage/smoke.log" &&
     "$bundle/bin/bw" project handoff test --out test.zip >>"$stage/smoke.log") ||

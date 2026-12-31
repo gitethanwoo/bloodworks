@@ -1,0 +1,161 @@
+/// A type, a member prefix and a full call are three different questions.
+namespace bw
+
+priv fn named_as(full: str, key: str) -> bool { full == key || full.ends_with(".$key") }
+
+priv fn member_name(full: str) -> (str, str) {
+    let i = full.len()
+    while i > 0 {
+        i -= 1
+        if full.byte(i) == '.' { return (full[0..i].clone(), full[i + 1..full.len()].clone()) }
+    }
+    ("", full.clone())
+}
+
+/// The index keeps fields and variants on their type. Expand only the
+/// requested type so a field like "name" never floods an ordinary search.
+priv fn field_name(call: str) -> str {
+    for i in 0..call.len() {
+        let c = call.byte(i)
+        if c == ':' || c == ' ' || c == '(' || c == '{' { return call[0..i].clone() }
+    }
+    call.clone()
+}
+
+/// Keep equally named types from different packages separate. A package
+/// called solid is not the type Solid, even in a case-insensitive search.
+priv fn member_report(all: Vec<CatalogEntry>, query: str, limit: Option<u64>, full: bool) -> Option<CatalogReport> {
+    let (typed, prefix) = member_name(query)
+    if typed.is_empty() || query.contains(" ") { return .None }
+    let owner = typed.lower()
+    let owners: Vec<str> = []
+    let members: Vec<CatalogEntry> = []
+    let start = prefix.lower()
+    for e in all {
+        if e.kind != "api" || !(e.call.starts_with("struct ") || e.call.starts_with("enum ")) || !named_as(e.name.lower(), owner) { continue }
+        owners.push(e.name.clone())
+        for m in e.members {
+            let (call, text) = member_parts(m)
+            let field = field_name(call)
+            if field.lower().starts_with(start) {
+                members.push(CatalogEntry { kind: "api", name: "${e.name}.$field", call, text, source: e.source.clone() })
+            }
+        }
+    }
+    if owners.is_empty() { return .None }
+    for e in all {
+        if e.kind != "api" { continue }
+        let (name, leaf) = member_name(e.name)
+        if owners.contains(name) && leaf.lower().starts_with(start) { members.push(e.clone()) }
+    }
+    if !prefix.is_empty() {
+        let exact = exact_entries(members, query)
+        if !exact.is_empty() { return .Some(exact_report(all, exact, query, limit)) }
+    }
+    let r = CatalogReport { query: query.clone(), found: 0, entries: [] }
+    if members.is_empty() {
+        // A partial package path like solid.Sketch can also look like a
+        // member of Solid. Preserve real declarations in that namespace.
+        let key = query.lower()
+        if !prefix.is_empty() && all.any({ e => named_as(e.name.lower(), key) }) { return .None }
+        r.hint = if prefix.is_empty() { "No public members. Use bw catalog ${owners[0]} for the type." }
+            else { "No matching member on ${std.text.join(owners, ", ")}. List names with bw catalog $typed." }
+        return .Some(r)
+    }
+    // Calls first, followed by their option types. Keep each owner together.
+    members.sort_by { a, b =>
+        let first = member_name(a.name).0
+        let second = member_name(b.name).0
+        let ca = a.call.starts_with("fn ")
+        let cb = b.call.starts_with("fn ")
+        if first != second { first.cmp(second) } else if ca != cb { if ca { .Less } else { .Greater } } else { a.name.cmp(b.name) }
+    }
+    // A field and a constructor can share a name. List it once in short mode.
+    let seen: Set<str> = Set.new()
+    let most = limit ?? members.len()
+    for e in members {
+        if !full && !seen.insert(e.name.clone()) { continue }
+        r.found += 1
+        if r.entries.len() < most {
+            r.entries.push(if full { e.clone() } else { CatalogEntry { kind: "api", name: e.name.clone() } })
+        }
+    }
+    .Some(r)
+}
+
+priv fn member_text(r: CatalogReport) -> str {
+    let out = ""
+    let last = ""
+    for e in r.entries {
+        let (owner, name) = member_name(e.name)
+        if owner != last {
+            if !last.is_empty() { out.push("\n") }
+            out.push("$owner\n  ")
+            last = owner.clone()
+        } else { out.push(", ") }
+        out.push(name)
+    }
+    out.push("\n")
+    if r.found > r.entries.len() { out.push("${r.found - r.entries.len()} more. Omit --most to list them all.\n") }
+    out.push("Use bw catalog ${r.entries[0].name} for details.\n")
+    out
+}
+
+/// Exact spelling first. In particular Sketch.revolve is the call,
+/// Sketch.Revolve its options and Outline.sketch a method on a different type.
+priv fn exact_entries(all: Vec<CatalogEntry>, query: str) -> Vec<CatalogEntry> {
+    let key = query.lower()
+    let exact: Vec<CatalogEntry> = []
+    let folded: Vec<CatalogEntry> = []
+    for e in all {
+        if named_as(e.name, query) { exact.push(e.clone()) }
+        else if named_as(e.name.lower(), key) { folded.push(e.clone()) }
+    }
+    if !query.contains(".") && exact.any({ e => e.call.starts_with("struct ") || e.call.starts_with("enum ") }) {
+        return exact
+    }
+    for e in folded { if e.call.starts_with("fn ") { exact.push(e.clone()) } }
+    for e in folded { if !e.call.starts_with("fn ") { exact.push(e.clone()) } }
+    exact
+}
+
+priv fn exact_report(all: Vec<CatalogEntry>, exact: Vec<CatalogEntry>, query: str, limit: Option<u64>) -> CatalogReport {
+    let r = CatalogReport { query: query.clone(), found: exact.len(), entries: exact.clone() }
+    r.entries.truncate(limit ?? 6)
+    r.see_also = [e.name.clone() for e in all if r.entries.any({ x => e.name.starts_with("${x.name}.") })]
+    r
+}
+
+priv fn catalog_answer(all: Vec<CatalogEntry>, raw: str, limit: Option<u64>, full: bool, whole: bool) -> CatalogReport {
+    let query = raw.trim()
+    let most = limit ?? (if whole { 60 } else { 6 })
+    let r = CatalogReport { query: raw.clone(), found: 0, entries: [] }
+    let got: Vec<CatalogEntry> = []
+    if whole {
+        got = [e.clone() for e in all if query.lower().starts_with(e.kind)]
+    } else {
+        let guide = discovery(query)
+        for name in guide.names {
+            if all.find({ e => e.name == name }) is .Some(e) { got.push(e.clone()) }
+        }
+        if !got.is_empty() {
+            r.hint = guide.hint.clone()
+            r.example = guide.example.clone()
+        } else {
+            if member_report(all, query, limit, full) is .Some(report) { return report }
+            let exact = exact_entries(all, query)
+            if !exact.is_empty() { return exact_report(all, exact, raw, limit) }
+            got = search(all, query)
+        }
+    }
+    r.found = got.len()
+    for k in 0..std.num.min(got.len(), most) {
+        let e = got[k].clone()
+        if !full {
+            e.text = first_sentence(e.text)
+            e.members.truncate(0)
+        }
+        r.entries.push(e)
+    }
+    r
+}

@@ -5,7 +5,7 @@ description: Create and revise local Bloodworks CAD projects from a brief, photo
 
 # Bloodworks
 
-You operate the tools. Give the person an inspectable part and a decision they can make. Start with the installed tools. Respect the person's software permissions even when packages are available in a local cache.
+**Write original CAD models in Blood.** Bloodworks has no Python module. Skip Python and CadQuery setup. Give the person an inspectable part and a decision they can make. Respect their software permissions even when packages are available in a local cache.
 
 Run `bin/bw` beside this skill by absolute path, from the user's workspace. In a source checkout, if the binary is missing, run `scripts/setup-agent.sh` at the repository root and use the returned `binary` path. It can fetch a pinned compiler with `--fetch-blood` when permitted. Keep projects outside the skill folder. Use `bw project doctor` if the package moved.
 

@@ -1,5 +1,7 @@
 # Bloodworks Agent Guide
 
+**Write original CAD models in Blood.** Bloodworks has no Python module. Skip Python and CadQuery setup. Use `bw project describe blood` for the entry point, write `DIR/design.blood`, then run `bw project run DIR`.
+
 For a **design job**, run `scripts/setup-agent.sh` from the checkout and follow its returned [skill](skills/bloodworks/SKILL.md) with the returned `binary`. With permission to download the pinned compiler, use `--fetch-blood`. Work in the person's project folder. Give them the current review, limitations and checked files. See [agent projects](docs/agent-projects.md).
 
 The rest of this file applies when changing the repository itself.

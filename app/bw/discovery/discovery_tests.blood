@@ -1,0 +1,121 @@
+namespace bw
+
+test "catalog lists every public declaration on its owner, with no unrelated matches" {
+    let all = catalog_entries(api_entries())
+    let seen: Set<str> = Set.new()
+    let count = 0u64
+    for e in all {
+        if e.kind != "api" || e.name.split(".").len() < 4 { continue }
+        let owner = member_name(e.name).0
+        if !seen.insert(owner.clone()) { continue }
+        count += 1
+        let want = [t.name.clone() for t in all if t.kind == "api" && t.name.starts_with("$owner.")]
+        let .Some(decl) = all.find({ t => t.name == owner }) else {
+            std.test.fail_msg("missing type $owner")
+            continue
+        }
+        for m in decl.members {
+            let name = "$owner.${field_name(m)}"
+            if !want.contains(name) { want.push(name) }
+        }
+        let answer = catalog_answer(all, "$owner.", .None, false, false)
+        let got = [m.name.clone() for m in answer.entries]
+        want.sort()
+        got.sort()
+        if got != want || got.len() != answer.found { std.test.fail_msg("incomplete catalog for $owner") }
+    }
+    assert count >= 134
+}
+
+test "catalog scopes fields and enum variants to their owner and respects case" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        for (query, call) in [
+            ("V3.x", "x: f64"), ("V3.X", "const V3.X"), ("Support.Fixed", "Fixed { face: str"),
+            ("Sketch.Extrude.height", "height: f64"), ("AxisKnots.Clamped", "Clamped(Knots)")
+        ] {
+            let r = std.json.decode<CatalogReport>(ran("catalog $query --json")?.1)?
+            assert r.entries[0].call.starts_with(call) && !r.entries[0].source.is_empty()
+        }
+        let fields = ran("catalog StressStudy.")?.1
+        assert fields.contains("supports") && fields.contains("material") && fields.contains("loads")
+        let both = ran("catalog RetainingRing.in_bore")?.1
+        assert both.contains("in_bore: bool") && both.contains("fn RetainingRing.in_bore")
+        let short = std.json.decode<CatalogReport>(ran("catalog RetainingRing.in_b --json")?.1)?
+        assert short.found == 1
+    }
+}
+
+test "catalog distinguishes a prefix, the exact method, its options and a missing method" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let compact = ran("catalog Sketch. --json")?.1
+        let list = std.json.decode<CatalogReport>(compact)?
+        assert list.found == list.entries.len() && list.found > 20 && compact.len() < 2600
+        assert list.entries.any({ e => e.name == "bw.solid.Sketch.curve" }) && !compact.contains("fn Sketch.")
+        let short = std.json.decode<CatalogReport>(ran("catalog Sketch.rev --json --most 1")?.1)?
+        assert short.found == 2 && short.entries.len() == 1 && short.entries[0].name == "bw.solid.Sketch.revolve"
+        let full = std.json.decode<CatalogReport>(ran("catalog Sketch.rev --json --full")?.1)?
+        assert full.entries[0].call.starts_with("fn Sketch.revolve") && !full.entries[1].members.is_empty()
+        for key in ["Sketch.revolve", "sketch.revolve", "bw.solid.Sketch.revolve"] {
+            let one = std.json.decode<CatalogReport>(ran("catalog $key --json")?.1)?
+            assert one.entries[0].name == "bw.solid.Sketch.revolve" && one.entries[1].name == "bw.solid.Sketch.Revolve"
+        }
+        assert ran("catalog Sketch.Revolve")?.1.starts_with("bw.solid.Sketch.Revolve ")
+        assert ran("catalog Sketch")?.1.starts_with("bw.solid.Sketch ")
+        assert ran("catalog solid.Sketch")?.1.starts_with("bw.solid.Sketch ")
+        let (code, missing) = ran("catalog Sketch.not_a_method --json")?
+        assert code == 1 && missing.contains("bw catalog Sketch.") && !missing.contains("bw.flat.")
+        let mesh = ran("catalog Mesh.")?.1
+        assert mesh.contains("bw.solid.Mesh") && mesh.contains("bw.tet.Mesh") && mesh.contains("bw.fluid.Mesh")
+        assert !ran("catalog bw.solid.Mesh.")?.1.contains("bw.tet.")
+        assert ran("catalog Sketch. --most 0.5")?.0 == 2
+        let (bad, why) = ran("catalog Sketch. --most 0 --json")?
+        assert bad == 2 && why.contains("--most 6") && !why.contains("size in mm")
+        assert ran("catalog Workplane --kind screw")?.0 == 1
+        assert ran("catalog M2.5")?.1.starts_with("M2.5  [screw]")
+    }
+}
+
+test "catalog interprets first guesses without inventing methods or hiding an explicitly named type" {
+    let all = catalog_entries(api_entries())
+    for (query, expected) in [
+        ("Workplane", "bw.solid.Sketch.start"), ("Sketch.cubic", "bw.solid.Sketch.curve"),
+        ("Sketch.spline", "bw.solid.Sketch.curve"), ("bw.solid.Sketch.spline", "bw.solid.Sketch.curve"),
+        ("spline", "bw.solid.Sketch.curve"), ("Spline", "bw.solid.Spline"), ("bw.solid.Spline", "bw.solid.Spline"),
+        ("Assembly.revolute", "bw.kin.Assembly.revolute"), ("hinge", "bw.kin.Assembly.revolute"),
+        ("revolute", "bw.kin.Assembly.revolute"), ("StaticStudy", "bw.fea.StressStudy"),
+        ("rounded_rectangle", "bw.solid.Sketch.rect"), ("hole", "bw.solid.Sketch.hole"),
+        ("bounding_box", "bw.solid.Mesh.bounds"), ("import_step", "bw.step.read"),
+        ("Solid.loft", "bw.solid.Nurbs.loft"), ("distanceTo", "bw.solid.Solid.clearance")
+    ] {
+        let r = catalog_answer(all, query, .None, false, false)
+        if r.entries.is_empty() || r.entries[0].name != expected { std.test.fail_msg("$query should lead to $expected") }
+        assert !r.entries[0].call.is_empty() && r.found >= discovery(query).names.len()
+    }
+    assert catalog_answer(all, "V3.spline", .None, false, false).entries.is_empty()
+    assert catalog_answer(all, "edit control points of a spline profile", .None, false, false).example.is_empty()
+}
+
+// First searches from the blind trial. These test discovery, never the
+// correctness of a design. Reworded examples exercise the same distinctions.
+test "catalog routes first searches to actual modeling and analysis operations" {
+    let all = catalog_entries(api_entries())
+    for (query, target) in [
+        ("smooth solid loft through coaxial circles at different heights export STEP", "bw.solid.Sketch.revolve")
+        ("parametric mounting plate rounded rectangle extrude four through holes edge offsets STEP export", "bw.solid.Sketch.hole")
+        ("create cylinder and washer check minimum clearance along linear motion path", "bw.kin.SweepReport.keeps")
+        ("cantilever beam static analysis fixed support distributed end load tip deflection peak von Mises stress", "bw.fea.solve_stress")
+        ("sketch spline through points close profile revolve 360° about vertical axis solid export STEP", "bw.solid.Sketch.curve")
+        ("parametric rounded rectangle extrude through holes offset from edges export STEP", "bw.solid.Sketch.rect")
+        ("STEP assembly fix base revolute joint concentric bores coincident faces 0–90° limits set angle 30°", "bw.kin.Assembly.revolute")
+        ("STEP import bounding box XYZ dimensions mass properties custom density center of mass", "bw.mass.weigh")
+        ("hinge a lid", "bw.kin.Assembly.revolute")
+        ("gap during the travel of a piston", "bw.kin.Assembly.sweep")
+        ("interpolate a cubic through measured stations", "bw.solid.Sketch.curve")
+    ] {
+        for prefix in ["", "Bloodworks CAD "] {
+            let r = catalog_answer(all, "$prefix$query", .None, false, false)
+            if !r.entries.any({ e => e.name == target }) { std.test.fail_msg("$query should offer $target") }
+            assert r.hint.len() < 250 && r.entries.len() <= 6
+        }
+    }
+}
